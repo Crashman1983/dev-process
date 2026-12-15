@@ -551,6 +551,9 @@ def supervise(evidence: Path) -> int:
     status = "failed"
     answers: dict | None = None
     observation: threading.Thread | None = None
+    # what any readable attempt stated — a stop, a D9 veto — before a retry reuses the result:
+    # no later attempt drops it (code review round 1, rulings 3 and 4)
+    signals: dict = {"stops": [], "vetoes": []}
 
     def interrupt(_sig, _frame):
         nonlocal interrupted
@@ -626,6 +629,8 @@ def supervise(evidence: Path) -> int:
                     structured_result(chunk, Path(rec["result"]))
             if rec.get("result"):
                 readable_envelope |= _readable_envelope(Path(rec["result"]))
+                if rec.get("phase") == "review" and not interrupted:
+                    _capture_signals(rec, signals, number, used + ran)
             if interrupted or expired or code != 0 or rec.get("phase") != "review" or _result_ok(rec):
                 break
         return ran
@@ -643,7 +648,7 @@ def supervise(evidence: Path) -> int:
         used = turn(config["argv"], 1)
         if (not interrupted and code == 0 and rec.get("phase") == "review" and _result_ok(rec)
                 and config.get("prompt_index") is not None):
-            answers = _return_turn(evidence, config, rec, turn, lambda: (interrupted, expired, code))
+            answers = _return_turn(evidence, config, rec, turn, lambda: (interrupted, expired, code), signals)
             if answers is not None and not interrupted:
                 code = 0  # the invocation completed: its first turn did, and an answer is selected
         status = "interrupted" if interrupted or (code is not None and code < 0) else (
@@ -665,7 +670,8 @@ def supervise(evidence: Path) -> int:
             **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
             "result_sha256": digest(result_path) if result_path and result_path.exists() else None,
-            **({"answers": answers} if answers is not None else {})})
+            **({"answers": answers} if answers is not None else {}),
+            **({"signals": signals} if signals["stops"] or signals["vetoes"] else {})})
         # The worker's deadline and terminal receipt cannot wait on observation I/O.
         if observation is not None:
             observation.join(timeout=REVIEW_OBSERVATION_FINISH_S)
@@ -674,14 +680,17 @@ def supervise(evidence: Path) -> int:
                       file=sys.stderr)
 
 
-def _return_turn(evidence: Path, config: dict, rec: dict, turn, state) -> dict | None:
-    """B inside the supervisor, after a usable first answer: None when it is not returned;
-    else the answers record for the receipt (`selected` None while stopped)."""
+def _return_turn(evidence: Path, config: dict, rec: dict, turn, state, signals: dict | None = None) -> dict | None:
+    """B inside the supervisor, after a usable first answer: None when it is not returned
+    (also when any first-turn attempt stated a stop or a veto, or the first answer is over
+    the continuation's cap); else the answers record for the receipt (`selected` None
+    while stopped)."""
+    signals = signals if signals is not None else {"stops": [], "vetoes": []}
     result = Path(rec["result"])
     first_raw = result.read_bytes()
     first = json.loads(first_raw)
     schema = json.loads(Path(rec["schema"]).read_text())
-    if not returnable(first, schema):
+    if not returnable(first, schema) or signals["stops"] or signals["vetoes"]:
         return None
     journal = evidence / RETURN_JOURNAL
     first_sha = hashlib.sha256(first_raw).hexdigest()
@@ -700,7 +709,7 @@ def _return_turn(evidence: Path, config: dict, rec: dict, turn, state) -> dict |
     argv = list(config["argv"])
     ran, launch_error = 0, None
     try:
-        argv[config["prompt_index"]] = return_prompt(first, evidence / FIRST_ANSWER)
+        argv[config["prompt_index"]] = return_prompt(first)
         ran = turn(argv, 2)
     except (OSError, ValueError) as exc:  # no rule file or no start: the saved block stands  # the return could not start: the saved block stands
         launch_error = f"the return could not start: {exc}"
@@ -714,7 +723,9 @@ def _return_turn(evidence: Path, config: dict, rec: dict, turn, state) -> dict |
         answers.update(selected=None, reason="stopped during the return; both answers kept, nothing attested",
                        vetoes=[])
     else:
-        selected, why, vetoes = select_answer(second_raw, rec)
+        later = {"stops": [x for x in signals["stops"] if x.get("turn") == 2],
+                 "vetoes": [x for x in signals["vetoes"] if x.get("turn") == 2]}
+        selected, why, vetoes = select_answer(second_raw, rec, first, later)
         if launch_error:
             selected, why, vetoes = "first", launch_error, []
         elif expired:  # an answer only counts from a return that ended inside the deadline
@@ -813,7 +824,7 @@ def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bo
             if state == "ok":
                 plan = rel
         gate = not plan_review and gate_code(cwd, artifact["base"], artifact["head"])
-        refute = refuter_report(cwd, artifact["head"], plan) if plan else None
+        refute = refuter_report(cwd, artifact["head"], plan, artifact["base"]) if plan else None
         schema = directory / "schema.json"
         atomic_json(schema, _schema(plan_review=plan_review, gate=gate, refute=refute))
         return {"binding": artifact, "schema": str(schema), "result": str(directory / "result.json"),
@@ -826,18 +837,19 @@ def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bo
         raise
 
 
-def refuter_report(cwd: Path, head: str, plan: str) -> dict | None:
-    """The independent refuter's newest report of `plan` committed at `head` (T5, AC-10:
-    `refute_rated.reports`), with the CONFIRMED labels the reviewer must rate — unless the
+def refuter_report(cwd: Path, head: str, plan: str, base: str | None = None) -> dict | None:
+    """The independent refuter's newest report of `plan` committed at `head` (T5, AC-10),
+    bound to this one plan by the work resolver (`refute_rated.plan_reports`, ruling 6), with
+    the CONFIRMED labels the reviewer must rate and the range the refuter saw — unless the
     plan already records a REFUTE line rated from it (a later round reviews the same report
-    once). None: nothing to rate; the plan's own record or skip decides at attest."""
+    once), or the gate delta of base..head changed after the report was written (it covers
+    a revision the refuter never saw). None: nothing to rate; the plan's own record or skip
+    decides at attest."""
     import refute_rated  # noqa: PLC0415
-    from attest_evidence import _binds  # noqa: PLC0415
-    from check_review import REFUTE_LINE, _plan_work_ids, plan_stem, readable  # noqa: PLC0415
+    from check_review import REFUTE_LINE, readable  # noqa: PLC0415
     try:
         plan_text = _git(cwd, "show", f"{head}:{plan}").decode("utf-8")
-        ids = _plan_work_ids(plan_stem(plan), readable(plan_text), include_dedated=True)
-        found = refute_rated.reports(cwd, head, lambda w: _binds(w, ids))
+        found = refute_rated.plan_reports(cwd, head, plan)
         if not found:
             return None
         rel = found[-1][1]
@@ -849,7 +861,15 @@ def refuter_report(cwd: Path, head: str, plan: str) -> dict | None:
         return None
     if refute_rated.parse(text)[2]:
         return None  # not a refuter report in its grammar: nothing to rate; attest asks for the record
-    return {"path": rel, "sha256": hashlib.sha256(raw).hexdigest(), "confirmed": refute_rated.confirmed(text)}
+    refuted = None
+    if base:
+        seen = refute_rated.refuted_head(cwd, head, rel)
+        then, now = (refute_rated.gate_digest(cwd, base, seen) if seen else None), refute_rated.gate_digest(cwd, base, head)
+        if then is None or then != now:
+            return None  # the gate changed after the refuter wrote its report: attest asks for a new refute
+        refuted = f"refuted: base={base} head={seen} gate_sha256={then}"
+    return {"path": rel, "sha256": hashlib.sha256(raw).hexdigest(), "confirmed": refute_rated.confirmed(text),
+            **({"refuted": refuted} if refuted else {})}
 
 
 def review_prompt(review: dict) -> str:
@@ -858,6 +878,7 @@ def review_prompt(review: dict) -> str:
     the bundle is built without them (`--evidence-only`). A missing or mismatched rule
     file raises `process_rules.RuleFileError` (a ValueError): no prompt without its rules."""
     import process_rules  # noqa: PLC0415
+    from make_review_bundle import TEST_EVIDENCE_QUESTION  # noqa: PLC0415 — one source with the bundle grammar
 
     plan_review = bool(json.loads(Path(review["schema"]).read_text()).get("x-plan-review"))
     kind = "the plan, before any code exists" if plan_review else "the implementation"
@@ -884,8 +905,8 @@ def review_prompt(review: dict) -> str:
         plan = f" `{review['plan']}` (work `{review['work']}`) only" if review.get("plan") else ""
         text += (f"`criteria`: one line per acceptance criterion of the plan{plan} — "
                  "`AC-<id>: <path>::<test>` naming the test that goes red when it breaks, `AC-<id>: unproven`, "
-                 "or `AC-<id>: struck` for one the plan strikes. When the bundle's UI section asks for "
-                 "`UX`/`SCREEN`/`DELTA`/`Usability` lines, put them in `criteria` after the AC lines. ")
+                 f"or `AC-<id>: struck` for one the plan strikes. {TEST_EVIDENCE_QUESTION} When the bundle's UI "
+                 "section asks for `UX`/`SCREEN`/`DELTA`/`Usability` lines, put them in `criteria` after the AC lines. ")
         # T5: the reviewer rates the independent refuter's scenarios; its own attack counts as none
         refuter = review.get("refute_report")
         # the path only: the labels are branch text, never part of the trusted prompt
@@ -919,15 +940,30 @@ def _validated(result: object, rec: dict) -> dict | None:
     for key in ("criteria", "refute"):
         if not (isinstance(result[key], list) and all(_one_line(x) for x in result[key])):
             return None
-    if result["verdict"] == "block" and not result["findings"]:
+    stopped = "stop" in schema["properties"] and result["stop"] != "none"
+    # a block rests on its findings or on a stated stop; a PASS rests on neither (code review r1, ruling 3)
+    if result["verdict"] == "block" and not result["findings"] and not stopped:
+        return None
+    if result["verdict"] == "pass" and stopped:
+        return None
+    # the pre-submit check, by machine, where the schema carries `stop`: a PASS lists no blocker
+    if "stop" in schema["properties"] and result["verdict"] == "pass" and highest(result) == "blocker":
         return None
     if "x-refute" not in schema:  # launched before T5: read as it was
         if schema.get("x-gate-code") and not result["refute"]:
             return None
     elif schema["x-refute"]:  # one rating per CONFIRMED scenario of the bound refuter report
         import refute_rated  # noqa: PLC0415
-        if refute_rated.ratings(result["refute"], schema["x-refute"].get("confirmed") or [])[1]:
+        got, problems = refute_rated.ratings(result["refute"], schema["x-refute"].get("confirmed") or [])
+        if problems:
             return None
+        # each scenario rated BLOCKER stands as an actionable blocker finding naming its label
+        # (ruling 5): a PASS never carries one, a block never drops it
+        for key, (severity, _origin) in got.items():
+            if severity == "BLOCKER" and not any(
+                    f["sev"] == "blocker" and f["action"] == "fix" and key in " ".join(f["title"].split()).lower()
+                    for f in result["findings"]):
+                return None
     return result
 
 
@@ -962,36 +998,99 @@ def answer_vetoes(result: dict) -> list[str]:
         return [f"(the D9 veto reader failed: {type(exc).__name__})"]
 
 
+def _capture_signals(rec: dict, signals: dict, number: int, attempt: int) -> None:
+    """Record what this attempt's readable answer states — a recognized stop, each D9 veto
+    line — whatever its validity, before a retry reuses the result. Only an invocation
+    launched with the schema that carries `stop`."""
+    try:
+        if not returns(json.loads(Path(rec["schema"]).read_text())):
+            return
+        raw = Path(rec["result"]).read_bytes()
+        answer = json.loads(raw) if len(raw) <= MAX_RESULT_BYTES else None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return
+    if not isinstance(answer, dict):
+        return
+    where = {"turn": number, "attempt": attempt}
+    if answer.get("stop") in STOPS and answer["stop"] != "none":
+        signals["stops"].append({**where, "stop": answer["stop"]})
+    shaped = {k: [x for x in answer.get(k) or [] if isinstance(x, str)] if isinstance(answer.get(k), list) else []
+              for k in ("criteria", "refute")}
+    shaped["findings"] = [f for f in answer.get("findings") or [] if isinstance(f, dict)
+                          and isinstance(f.get("title", ""), str)] if isinstance(answer.get("findings"), list) else []
+    for line in answer_vetoes(shaped):
+        signals["vetoes"].append({**where, "line": line})
+
+
 def returns(schema: dict) -> bool:
     """B applies only to an invocation launched with the schema that carries `stop`."""
     return "stop" in (schema.get("properties") or {})
 
 
 def returnable(result: dict, schema: dict) -> bool:
-    """The trigger: a valid block whose highest finding is MAJOR, no stated stop, no D9 veto."""
+    """The trigger: a valid block whose highest finding is MAJOR, no stated stop, no D9 veto,
+    and a first answer whose continuation fits the cap."""
     return (returns(schema) and result["verdict"] == "block" and highest(result) == "major"
-            and result.get("stop") == "none" and not answer_vetoes(result))
+            and result.get("stop") == "none" and not answer_vetoes(result)
+            and len(return_answer(result).split()) <= RETURN_ANSWER_WORDS)
 
 
-INLINE_ANSWER_BYTES = 32 * 1024  # a larger first answer is named by its path (an argument tops out near 128 KiB)
+# the bounded continuation (code review round 1, ruling 2): the first answer's part of the
+# return prompt in words; a first answer over it is not returned — its block stands. Measured
+# by `tools/route_words.py` (the `major-cap` rows) so the whole invocation stays below the
+# previous release's on every supervised row.
+RETURN_ANSWER_WORDS = 80
 
 
-def return_prompt(first: dict, first_path: Path) -> str:
+def _majors(first: dict) -> list[dict]:
+    return [f for f in first["findings"] if f["sev"] == "major"]
+
+
+def return_answer(first: dict) -> str:
+    """The part of the first answer the return carries: its verdict and stop, each MAJOR
+    as id, severity, title and place (`M1` …, in the answer's order), and its criteria
+    lines (the AC trace a PASS keeps; the D9 lines) — nothing else."""
+    lines = [f"verdict {first['verdict']}, stop {first.get('stop', 'none')}."]
+    lines += [f"M{i} [{f['sev']}] {f['title']} (at {f['at']})" for i, f in enumerate(_majors(first), 1)]
+    lines += [f"criteria: {c}" for c in first.get("criteria") or []]
+    return "\n".join(lines)
+
+
+def return_prompt(first: dict) -> str:
     """The provider-neutral continuation, a fresh call that replays neither the trusted
     prompt nor the bundle: the return rule (`rules/review-return.md`, read from this
-    controller's checkout), the majors it names, and the first answer. A missing or
-    mismatched rule file raises `process_rules.RuleFileError`: no return without it."""
+    controller's checkout) and the bounded part of the first answer (`return_answer`). A
+    missing or mismatched rule file raises `process_rules.RuleFileError`, a first answer
+    over the cap a ValueError: no return without either."""
     import process_rules  # noqa: PLC0415
 
-    titles = "; ".join(f["title"] for f in first["findings"] if f["sev"] == "major")
-    answer = json.dumps(first, ensure_ascii=False)
-    shown = answer if len(answer.encode("utf-8")) <= INLINE_ANSWER_BYTES else f"in {first_path}"
-    return f"{process_rules.flat('review-return')} The majors: {titles}. Your first answer: {shown}"
+    answer = return_answer(first)
+    if len(answer.split()) > RETURN_ANSWER_WORDS:
+        raise ValueError(f"the first answer exceeds the return's {RETURN_ANSWER_WORDS}-word cap")
+    return f"{process_rules.flat('review-return')} Your first answer:\n{answer}"
 
 
-def select_answer(second_raw: bytes | None, rec: dict) -> tuple[str, str, list[str]]:
+def kept_majors(first: dict, second: dict) -> list[str]:
+    """The first answer's majors a return PASS drops: each must stay a finding — by its id
+    (`M1` first in the title) or its unchanged title — as a residual or a resolution."""
+    titles = [" ".join(f["title"].split()) for f in second["findings"]]
+    dropped = []
+    for i, f in enumerate(_majors(first), 1):
+        if not any(t == " ".join(f["title"].split()) or re.match(rf"M{i}\b", t) for t in titles):
+            dropped.append(f"M{i}")
+    return dropped
+
+
+def select_answer(second_raw: bytes | None, rec: dict, first: dict | None = None,
+                  signals: dict | None = None) -> tuple[str, str, list[str]]:
     """(`first` | `return`, why, the return's vetoes) for a finished return. A `return` PASS
-    still has to pass handoff validation and the attest dry run (`handoff`)."""
+    still has to pass handoff validation and the attest dry run (`handoff`). `signals`:
+    what the return's attempts stated — a veto in any of them keeps the block with it, a
+    stop in any of them is never dropped by a later attempt."""
+    signals = signals or {"stops": [], "vetoes": []}
+    if signals["vetoes"]:
+        return ("first", "an attempt of the return carries a usability veto; the block stands with it",
+                list(dict.fromkeys(v["line"] for v in signals["vetoes"])))
     if second_raw is None:
         return "first", "the return gave no answer", []
     if len(second_raw) > MAX_RESULT_BYTES:
@@ -1006,8 +1105,12 @@ def select_answer(second_raw: bytes | None, rec: dict) -> tuple[str, str, list[s
         return "first", "the return carries a usability veto; the block stands with it", vetoes
     if second["verdict"] == "block":
         return "return", "the reviewer kept the block", []
+    if signals["stops"]:
+        return "first", "an attempt of the return stated a stop; no later answer drops it", []
     if highest(second) == "blocker" or second.get("stop") != "none":
         return "first", "the return passes but lists a blocker or a stop", []
+    if first is not None and (dropped := kept_majors(first, second)):
+        return "first", f"the return passes but drops the first answer's majors ({', '.join(dropped)})", []
     return "return", "the reviewer passed; the majors stay residuals", []
 
 
@@ -1093,10 +1196,12 @@ def _report_text(rec: dict, result: dict, *, work: str, plan_review: bool, rated
                      f"{origin}{cls}{rule} at={at if _valid_at(at) else '-'} {title}")
         if at and not _valid_at(at):
             lines.append(f"at-invalid: {at}")
+    if result.get("stop") not in (None, "none"):  # the stop the block rests on (code review r1, ruling 3)
+        lines += ["", f"Stop: {result['stop']} — the verdict rests on this stated stop."]
     if result["criteria"]:
         lines += ["", *result["criteria"]]
-    if kept_vetoes:  # B: the return's usability veto stays in the attested report of the block it kept
-        lines += ["", "The return's answer carried a usability veto; the original block stands with it:",
+    if kept_vetoes:  # a usability veto any attempt stated stays in the attested report (ruling 4)
+        lines += ["", "An attempt of this review carried a usability veto; it stands in this report:",
                   *kept_vetoes]
     if rated:  # T5: the refuter's report this review rated; the plan's REFUTE line counts it
         lines += ["", f"refute-rated: `{rated}`"]
@@ -1398,8 +1503,17 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None, interactiv
         raise ValueError(f"handoff refused: {exc}") from exc
     if unattestable:
         return _fall_back(root, rec, implementer, unattestable, interactive)
+    # what any readable attempt stated stands (code review r1, rulings 3 and 4): a stop makes
+    # the verdict a block resting on it; every D9 veto line rides the attested report
+    signals = row.get("signals") if isinstance(row.get("signals"), dict) else {}
+    stated = [x["stop"] for x in signals.get("stops") or []
+              if isinstance(x, dict) and x.get("stop") in STOPS and x["stop"] != "none"]
+    if stated and (result["verdict"] == "pass" or result.get("stop") in (None, "none")):
+        result = {**result, "verdict": "block", "stop": stated[0]}
     trial = trial and result["verdict"] == "pass"  # only a return PASS can fall back at the dry run
     kept = list(answers.get("vetoes") or []) if answers and (fallen or answers.get("selected") == "first") else []
+    kept += [x["line"] for x in signals.get("vetoes") or [] if isinstance(x, dict) and isinstance(x.get("line"), str)]
+    kept = [v for v in dict.fromkeys(kept) if v not in result["criteria"]]
     tier = rec.get("tier")
     if tier is None:
         raise ValueError("the run records no tier — start the review with --tier")
@@ -1498,17 +1612,23 @@ def _legacy_refute(wt: Path, rec: dict, result: dict, work: str, review_round: i
         schema = json.loads(Path(rec["schema"]).read_text())
     except (OSError, ValueError, KeyError):
         return lambda: None
+    # only a PASS being handed off: a previous-release BLOCK's attack stays in its report (ruling 7)
     if ("x-refute" in schema or plan_review or not plan or not rec.get("gate_code") or token != "cross-model"
-            or int(rec.get("tier") or 3) >= 3 or not result.get("refute")):
+            or int(rec.get("tier") or 3) >= 3 or not result.get("refute") or result.get("verdict") != "pass"):
         return lambda: None
     path = wt / plan
     before = path.read_bytes()
     text = before.decode("utf-8", errors="replace")
-    lines = "".join(f"REFUTE work={work} round={review_round}: {x}\n" for x in result["refute"])
+    # tagged with its invocation: attest counts it for this receipt's report only, never a later review
+    lines = "".join(f"REFUTE work={work} round={review_round}: {x} {LEGACY_TAG}{rec['invocation']}\n"
+                    for x in result["refute"])
     if lines.splitlines()[0] in text:  # a handoff that stopped after appending them
         return lambda: None
     path.write_text(text + ("" if text.endswith("\n") or not text else "\n") + "\n" + lines, encoding="utf-8")
     return lambda: path.write_bytes(before)
+
+
+LEGACY_TAG = "legacy-receipt="  # attest_evidence reads the same tag
 
 
 def _rate_refute(wt: Path, rec: dict, result: dict, who: str) -> tuple[str | None, object]:
@@ -1529,7 +1649,7 @@ def _rate_refute(wt: Path, rec: dict, result: dict, who: str) -> tuple[str | Non
     if hashlib.sha256(raw).hexdigest() != bound.get("sha256"):
         return None, lambda: None
     text, problems = refute_rated.render(raw.decode("utf-8", errors="replace"), list(result.get("refute") or []),
-                                         bound["path"])
+                                         bound["path"], bound.get("refuted"))
     if problems:
         print("handoff: the refuter report cannot be rated — " + "; ".join(problems), file=sys.stderr)
         return None, lambda: None

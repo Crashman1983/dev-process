@@ -304,3 +304,28 @@ def test_t5_the_refuter_rule_has_no_python_copy():
         flat = _flat((REPO / "template/scripts/process" / rel).read_text(encoding="utf-8"))
         assert not [s for s in sentences if s in flat], rel
         assert "TIER_TWO_BRIEF" not in flat, rel
+
+
+# --- code review r1, ruling 8: the test-evidence question, independent of the section map ---
+
+def test_r1_the_test_evidence_question_rides_every_ac_prompt_whatever_the_section_map(render, tmp_path):
+    """Ruling 8: a valid section map that leaves out the checklist's Completeness section
+    (where the stub question stands) still leaves the compact question on each input that
+    asks for AC/test claims — the supervised trusted prompt and the bundle-only grammar."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    _seed(out)
+    git(out, "checkout", "-q", "main")
+    commit(out, "docs/process/review-sections.local.json",
+           json.dumps({"classes": {"code": ["src/**", ".process-work/**", "docs/**"], "ui": ["frontend/**"]},
+                       "sections": {"Completeness": ["ui"], "Tests prove acceptance": ["ui"]}}), "section map")
+    git(out, "checkout", "-q", "feat/7-calc")
+    git(out, "merge", "-q", "--no-edit", "main")
+    question = ("could this test pass on a stub, a mocked-away call, or leaked state",
+                "pass on a stub, a mocked-away call, state outside its temp dir")
+    prompt, bundle = _supervised(out, tmp_path / "code", "feat/7-calc",
+                                 tier=2, plan_review=False, plan_paths=[], work="7")
+    assert "## Completeness" not in bundle and "omitted" in bundle  # the map took effect
+    assert any(q in _flat(prompt) for q in question)
+    only = _bundle(out, "feat/7-calc", "--tier", "2")
+    assert "## Completeness" not in only
+    assert any(q in _flat(only.split("## Required output grammar", 1)[1]) for q in question)

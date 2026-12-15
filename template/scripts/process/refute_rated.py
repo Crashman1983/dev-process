@@ -114,8 +114,9 @@ def ratings(lines: list[str], labels: list[str]) -> tuple[dict[str, tuple[str, s
     return got, problems
 
 
-def render(text: str, rates: list[str], source: str) -> tuple[str, list[str]]:
-    """(the rated file's text, problems) — nothing is rendered while a problem stands."""
+def render(text: str, rates: list[str], source: str, refuted: str | None = None) -> tuple[str, list[str]]:
+    """(the rated file's text, problems) — nothing is rendered while a problem stands.
+    `refuted`: the range the refuter saw (`refuted: base=… head=… gate_sha256=…`)."""
     scenarios, pattern, problems = parse(text)
     if problems:
         return "", problems
@@ -123,7 +124,7 @@ def render(text: str, rates: list[str], source: str) -> tuple[str, list[str]]:
     if problems:
         return "", problems
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    out = [f"refute-rated: from `{source}` sha256={digest}", ""]
+    out = [f"refute-rated: from `{source}` sha256={digest}", *([refuted] if refuted else []), ""]
     for s in scenarios:
         if s["held"]:
             out.append(f"SCENARIO {s['label']}: HELD" + (f" {s['rest']}" if s["rest"] else ""))
@@ -153,6 +154,80 @@ def reports(root: Path, ref: str, binds) -> list[tuple[int, str]]:
             if any(binds(w) for w in works):
                 found.append((int(m.group("round")), f"{REVIEWS}/{name}"))
     return sorted(found)
+
+
+def plan_reports(root: Path, ref: str, plan: str) -> list[tuple[int, str]]:
+    """The refuter reports at `ref` bound to exactly `plan` (code review r1, ruling 6): the
+    report's work id must resolve to this one plan through the work resolver attest uses
+    (`attest_evidence.work_plan`) and be no key of another plan at `ref` (the keys
+    `ui_evidence.shared_plan_keys` compares) — an issue two sibling plans declare binds
+    neither, so one report never clears both; each binds its report by its slug."""
+    import check_review  # noqa: PLC0415
+    import ui_evidence  # noqa: PLC0415
+    from attest_evidence import work_plan  # noqa: PLC0415 — attest_evidence imports the gate stack
+
+    try:
+        plans = ui_evidence.regular_plans(root, ref, own_rel=plan)
+    except ui_evidence.GitFailed:
+        return []
+
+    def keys(path: str, text: str) -> set:  # the keys `ui_evidence.shared_plan_keys` compares
+        ids = check_review._plan_work_ids(check_review.plan_stem(path), check_review._unfenced(text),
+                                          include_dedated=True)
+        slugs, issues = check_review.plan_report_keys(path, text)
+        return {check_review.work_key(i) for i in ids} | set(slugs) | set(issues)
+
+    others = set().union(*(keys(p, t) for p, t in plans.items() if p != plan))
+    cache: dict[str, bool] = {}
+
+    def binds(work: str) -> bool:
+        if work not in cache:
+            try:
+                state, rel = work_plan(root, work, ref)
+                shared = check_review.work_key(work) in others or check_review.DATE_PREFIX.sub("", work) in others
+            except (ValueError, OSError):
+                state, rel, shared = "unreadable", "", True
+            cache[work] = state == "ok" and rel == plan and not shared
+        return cache[work]
+    return reports(root, ref, binds)
+
+
+REFUTED = re.compile(r"^refuted: base=(?P<base>\S+) head=(?P<head>\S+) gate_sha256=(?P<gate>[0-9a-f]{64})$", re.M)
+
+
+def gate_digest(root: Path, base: str, ref: str) -> str | None:
+    """The gate delta of base..ref: each gate-path file the range changes, with its blob at
+    `ref` (or `deleted`), hashed — a later gate change on the branch changes it. None: git
+    cannot tell."""
+    from check_review import is_gate_path  # noqa: PLC0415
+
+    r = subprocess.run(["git", "diff", "--name-only", "--no-renames", base, ref], cwd=root,
+                       capture_output=True, text=True, check=False)
+    if r.returncode:
+        return None
+    rows = []
+    for rel in sorted(p for p in r.stdout.splitlines() if p and is_gate_path(p)):
+        blob = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{ref}:{rel}"], cwd=root,
+                              capture_output=True, text=True, check=False)
+        rows.append(f"{rel} {blob.stdout.strip() if blob.returncode == 0 else 'deleted'}")
+    return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+
+def refuted_head(root: Path, ref: str, report: str) -> str | None:
+    """The commit that last wrote the report at `ref`: what the refuter saw."""
+    r = subprocess.run(["git", "log", "-1", "--format=%H", ref, "--", report], cwd=root,
+                       capture_output=True, text=True, check=False)
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def stale(root: Path, rated_text: str, head: str) -> bool:
+    """Does the rated file's refuted range no longer cover the gate delta at `head` (from the
+    same base)? A rated file without a `refuted:` line (before this check) is read as it was."""
+    m = REFUTED.search(rated_text)
+    if m is None:
+        return False
+    now = gate_digest(root, m.group("base"), head)
+    return now is None or now != m.group("gate")
 
 
 def main(argv: list[str]) -> int:

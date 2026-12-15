@@ -379,6 +379,13 @@ def _fenced(body: str, info: str = "") -> str:
     return f"{fence}{info}\n" + body + ("" if body.endswith("\n") else "\n") + fence + "\n"
 
 
+# the test-evidence question (#225): one source for every route that asks for AC claims — the
+# bundle-only grammar here, the supervised trusted prompt (`_dispatch_codex.review_prompt`),
+# whatever a project's section map leaves of the checklist (code review r1, ruling 8)
+TEST_EVIDENCE_QUESTION = ("Would the named test fail if the behaviour were deleted, or pass on a stub, a "
+                          "mocked-away call, state outside its temp dir?")
+
+
 def _grammar_section(plan_review: bool = False, review_round: int | None = None,
                      lens: bool = False, *, work: str | None = None) -> str:
     # One executable example per output route (structural rebuild T4): the commands, and
@@ -408,8 +415,7 @@ def _grammar_section(plan_review: bool = False, review_round: int | None = None,
                "(`form.py evidence set` replaces the rows; `--struck` or `--unproven` instead of `--test`):\n\n"
                '    python scripts/process/form.py evidence add --report "<report>" --ac "<id>" '
                '--test "<path>::<test>"\n\n'
-               "Would the named test fail if the behaviour were deleted, or pass on a stub, a mocked-away "
-               "call, state outside its temp dir?\n\n")
+               f"{TEST_EVIDENCE_QUESTION}\n\n")
     return f"""Create the report from this bundle's pinned range; write findings above `## Acceptance`.{plan_note}
 
     python scripts/process/form.py report new --bundle "<this file>" --work {work_arg} --reviewer "<name>" --model "<model>"{phase_arg}{round_arg}
@@ -859,7 +865,6 @@ def _to_rate(root: Path, plans: dict[Path, str], missing: list[str], since: str 
     for the reviewer's ratings (`refute_rated.py`) — no warning that it did not run. A report
     a REFUTE line already names, or (on a delta) one the delta's start already had, is old."""
     import refute_rated  # noqa: PLC0415
-    from attest_evidence import _binds  # noqa: PLC0415
     out: dict[str, str] = {}
     def rateable(rel: str) -> bool:  # a refuter report in its grammar, not any file of that name
         body = _git(root, "show", f"HEAD:{rel}")
@@ -868,8 +873,8 @@ def _to_rate(root: Path, plans: dict[Path, str], missing: list[str], since: str 
         label = _label(root, plan)
         if label not in missing:
             continue
-        ids = _plan_ids(_rel(root, plan), text)
-        fresh = [rel for _r, rel in refute_rated.reports(root, "HEAD", lambda w, ids=ids: _binds(w, ids))
+        # bound to this one plan by the work resolver: sibling plans sharing an issue share no report
+        fresh = [rel for _r, rel in refute_rated.plan_reports(root, "HEAD", _rel(root, plan))
                  if f"`{rel}`" not in text and not (since and _git(root, "cat-file", "-e", f"{since}:{rel}") is not None)
                  and rateable(rel)]
         if fresh:
