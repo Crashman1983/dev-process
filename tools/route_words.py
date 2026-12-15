@@ -43,7 +43,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests/fixtures/route-words"
 PIN = FIXTURES / "previous.json"
-PREVIOUS_TAG = "v2.133.0"
+# the previous release is the tag the pin measured (its "ref"); no version string lives
+# here, so a release bump has nothing to find in this file (test_release_tool)
 
 _ALL_MODULES = ("speckit", "doc_drift_gate", "arch_onboarding", "feature_registry", "github_issues",
                 "contracts", "git_hooks", "security_floor", "sbom", "telemetry", "arch_docs",

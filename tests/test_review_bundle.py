@@ -3320,3 +3320,31 @@ def test_armed_plan_bundle_checks_example_provenance_and_observes_reality(render
     advisory = [row for row in rows if row["rules"] == ["form.reality-unset"]]
     assert advisory and all(row["kind"] == "form" and row["entry"] == "bundle"
                             and row["outcome"] == "observed" for row in advisory)
+
+
+def test_t6_surfaces_judges_three_ui_dimensions_by_the_judgment_rule(render, tmp_path):
+    """T6 (design §8): technical, usability and design quality, each judged by the blocker
+    rubric with no MAJOR cap — a design-quality miss that defeats a core goal's intent or
+    reference blocks; the judgment rule that names the missed core goal rides the same bundle."""
+    out = _visual_repo(render, tmp_path)
+    t = _run(out, "--skip-preflight", "--base", "main").stdout
+    s = " ".join(_surfaces(t).split())
+    assert "Judge three dimensions — technical, usability, design quality — each by the judgment rule" in s
+    assert "a miss that defeats a core goal's intent or reference blocks" in s
+    design = s.split("**Design quality:**", 1)[1].split(" - ", 1)[0]
+    assert "hierarchy, spacing, grouping and typography" in design and "intent" in design
+    assert "missed core goal" in " ".join(t.split())
+    assert not re.search(r"(?i)\b(at most|capped at|never above|no more than) (MAJOR|MINOR)\b", s)
+
+
+def test_t6_the_d9_veto_and_its_six_keys_stay_unchanged(render, tmp_path):
+    """T6: design quality adds no key and no grammar line; the usability veto is untouched."""
+    out = _visual_repo(render, tmp_path)
+    s = " ".join(_surfaces(_run(out, "--skip-preflight", "--base", "main").stdout).split())
+    source = (out / "scripts/process/ui_evidence.py").read_text(encoding="utf-8")
+    keys = re.search(r"^UX_KEYS = \(([^)]*)\)", source, re.M).group(1)
+    assert re.findall(r"`UX (\w+):`", s) == re.findall(r'"(\w+)"', keys)
+    assert "**`limited` and `not usable` block:**" in s
+    assert "Any `Usability:` line other than `usable — <reason>` still blocks" in s
+    assert "Only a steward's dated `usability-limited` decision lets `limited` pass." in s
+    assert "Design quality:" not in "".join(re.findall(r"`[^`]*`", s))
