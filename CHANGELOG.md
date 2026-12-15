@@ -10,6 +10,28 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.133.0 — Clearer instructions: worked invariants, observable-result review wording, intended visual hierarchy · 2026-12-15
+
+**Why.** The third roadmap release, about first-solution quality. Several process instructions told models *how* to work instead of *what result to show*. Some repeated a rule on the same route, and some were blanket directives ("fix every major") that cost rounds without catching more. Invariant decisions had no worked example of reuse, so two plans could pin the same rule with different tests. Visual work had no stated hierarchy, and the implementer saw the render only at review.
+
+**What changes.**
+- [recommended] Review and refute wording states the observable result. The first round reads "Follow the review route; check its tier first and stop on mismatch. Then effects and counterexamples. Name every blocker." on every entry path, including the supervised Codex prompt. The Tier 2 brief varies one causal condition after the first confirmed failure. `PATTERN` names the cause and owner shared by confirmed findings. The plan checklist asks for each consumer hit grouped by shared decision, with a case where outcomes differ.
+- [recommended] The fix-round prompt reads "Fix blockers first. Fix majors in scope or justify residuals." and asks to compare the first differing effect before and after the repair. The blanket "fix every major" directive is gone. The delta round names its full-review escalation once.
+- [recommended] Execute adapters: diagnose failed methods and try permitted equivalents. Only a block or a hold *that stops this work*, or a contradiction, ends in `DECISION NEEDED`. An integration-only hold does not stop building and review.
+- [recommended] Invariants: the design template's worked example keeps "at most one open review", names both submit outcomes, a forbidden row and an equivalent caller reusing the proof. The ADR template's `invariant` type names result, owner and distinguishing case, and criteria and transitions touching the rule cite the record and reuse its test.
+- [recommended] UI: the design template states reading order, grouping and emphasis, and delegates with the approved reference or the task intent and constraints. D8 asks the implementer to inspect the most revealing required AFTER early and reuse it while current. Quick reaches D8 on every adapter. The D9 keys read "visual hierarchy leads to the primary action", "each control's effect is clear, with labels and grouping where needed" and "captured states are visibly distinct and unambiguous". R5 cites applicable rule files only (`rules: n/a` stays valid). The design-contracts precedence names repository values as governing.
+
+**Effect.** Models get shorter, result-shaped directions on each route without losing a protection: every replaced sentence keeps its protected failure for the same reader (protection map in the details).
+
+**Known limitations.** The wording ships without an offline proof of effect (owner decision). Several routes still grow by a few words (about 0.5–2 %), and D8 names one extra early inspection by the implementer. The critical hold is unchanged: residual R9 (a critical draft lowered before review and renamed so that git does not pair it at 50 %, after a post-review squash) stays open. Its fix was cut after code review and is re-planned. The #551 fix (writer guard and explicit clear command) is not in this release. Until it comes, use the existing route: a pass at round N+1 outranks the round-N blocks. Never type `--round` by hand on a new head. The reviewer-independence decision (#554), JSON reviews, remote workers and the automatic fallback come later.
+
+**Changed sections.**
+- `scripts/process/dispatch.py`, `scripts/process/_dispatch_codex.py`, `scripts/process/make_review_bundle.py`, `scripts/process/ui_evidence.py`, `docs/process/adr/template.md`, `docs/process/definition-of-ready-and-done.md`, `docs/process/design-template.md`, `docs/process/refute.md`, `docs/process/review-checklist.md`, `docs/process/testing.md`, `docs/process/verification-independence.md`, `docs/process/workflow.md`, `docs/process/modules/design-contracts.md`, `.claude/commands/execute.md`, `.agents/skills/execute/SKILL.md`
+
+**Update.** `template_update.py` as usual.
+
+**Details.** [docs/analysis/2026-12-14-v2.133-first-pass.md](docs/analysis/2026-12-14-v2.133-first-pass.md) with the [protection map](docs/analysis/2026-12-14-v2.133-protection-map.md); #372, #552, #553.
+
 ## v2.132.0 — Real world: a tighter critical hold, measured review independence, counted lanes and nightlies, and a single-family way out · 2026-12-14
 
 **Why.** The second roadmap release. The critical hold could still be released by a draft lowered before review, a missing reviewed commit or a deleted plan. Review independence was only declared, not measured. Lane attempts, train wall time and the nightly full suite were not counted, so the roadmap's train goal had no baseline. When Codex and Antigravity were both unavailable, a review stalled until someone wrote the skip by hand.

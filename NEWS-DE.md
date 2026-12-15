@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.133.0 — Klarere Anweisungen für die erste Lösung
+
+Der Prozess sagt Modellen jetzt auf jedem Weg, welches Ergebnis sie zeigen sollen, statt wie sie arbeiten sollen, ohne dass ein Schutz wegfällt. Reviews prüfen zuerst Weg und Stufe, dann Wirkungen und Gegenbeispiele. Fix-Runden vergleichen, was sich vor und nach der Reparatur ändert. Invarianten-Entscheidungen bekommen ein Beispiel für ihre Wiederverwendung. UI-Arbeit nennt ihre beabsichtigte Hierarchie, und wer umsetzt, schaut früh auf das Rendering.
+
+Bekannte Grenzen: Die neuen Formulierungen kommen ohne gemessenen Wirkungsnachweis. Die Lücke im kritischen Halt nach einem Squash (R9) und der Fix zum Aufheben eines stehenden Blocks (#551) wurden aus diesem Release gestrichen und kommen später, ebenso JSON-Reviews und Remote-Worker.
+
 ## v2.132.0 — Echte Welt: strengerer kritischer Halt, gemessene Review-Unabhängigkeit, gezählte Lanes und Nightlies
 
 Eine kritische Story kommt nicht mehr über einen früher herabgestuften Entwurf, ein fehlendes Review oder einen gelöschten Plan am Owner vorbei; im Zweifel hält der Prozess an und fragt. Der Prozess misst jetzt, ob ein Review wirklich von einer zweiten Modellfamilie kam, wie lange der Zug braucht und was die nächtliche volle Suite findet, die Grundlage für schnellere Züge mit Testauswahl als Nächstes. Ist die zweite Modellfamilie nicht verfügbar, hält ein einziger Befehl den Grund fest und startet das Review mit derselben Familie, statt die Arbeit liegen zu lassen. Das zusätzliche dritte Planreview für große Stories entfällt standardmäßig.
