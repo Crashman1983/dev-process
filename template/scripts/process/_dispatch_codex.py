@@ -831,7 +831,7 @@ def review_prompt(review: dict) -> str:
             "pass|block; `findings` with sev, action, kind, issue ('-' when none; a follow-up names its issue), "
             "origin (draft: in the change as first reviewed — every finding of round 1; fix: brought in by the "
             "previous round's fix; late: stood since round 1 and was missed then; '-' when you cannot tell) and "
-            "title; ")
+            "title; `stop`: `none`, or the stop your verdict rests on (`tier-mismatch`, `veto`, `other`); ")
     if plan_review:
         text += ("Attack the plan per docs/process/refute.md (\"Refuting a plan\"). "
                  "`criteria` and `refute` empty. ")
