@@ -24,6 +24,7 @@ def review_session(render, tmp_path):
         "started": int(time.time()),
         "worktree": str(out),
         "evidence": str(evidence),
+        "invocation": "inv-review",
     }
     dispatch._write_record(out, rec["branch"], rec)
     return out, dispatch, train._tower, rec

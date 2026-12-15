@@ -4882,7 +4882,7 @@ def fallback(root: Path, work: str, *, plan_review: bool = False) -> int:
 
 
 def handoff(root: Path, branch: str, implementer: str | None = None, *,
-            suppress_duplicate_block: bool = False) -> int:
+            suppress_duplicate_block: bool = False, interactive: bool = True) -> int:
     """A finished Codex review: verified, attested and pushed by `_dispatch_codex.handoff`,
     then reported for the worker — `review-pass`, or `blocked` with the findings or the
     reasons attest refused — so the chain moves on as after any review."""
@@ -4893,7 +4893,7 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         return 3
     rec = found[1]
     try:
-        done = codex_run.handoff(root, rec, implementer=implementer)
+        done = codex_run.handoff(root, rec, implementer=implementer, interactive=interactive)
     except codex_run.CodexUnavailable as exc:
         # no usable review from this run: the recorded way out, with its row id
         offered = not rec.get("lens") and not rec.get("fallback_row")
@@ -4926,6 +4926,12 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         note += f"; route: fallback ({route.get('reason')})"
     if done.get("attest_notes"):
         note += f"; attest: {done['attest_notes'][-400:]}"
+    import publish_guard  # noqa: PLC0415
+    if attested and not done.get("pushed") and publish_guard.session_gone(done.get("push_error")):
+        # stopped or replaced before the push: this run's receipt holds it, the branch gets no row
+        print(f"dispatch: handoff {branch}: not pushed — {done.get('push_error')} (kept in this run's receipt)",
+              file=sys.stderr)
+        return 1
     if attested and not done.get("pushed"):
         note += f"; the attest commit is NOT pushed: {done.get('push_error')}"
         if state == "review-pass":
@@ -4944,8 +4950,22 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
         prev_phase = os.environ.get("PROCESS_PHASE")
         os.environ["PROCESS_PHASE"] = "review"
         try:
-            _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
-                                 model=rec.get("model"), blocked_class=cls)
+            with _review_slot_lock(root, branch):
+                # every append: only while this run is still the branch's session — a stopped or
+                # replaced run's outcome stays in its own receipt, never a row the next session reads
+                reason = publish_guard.revoked(root, rec, done.get("attest_commit"), _this()) \
+                    if state == "review-pass" else _session_gone(root, rec)
+                if publish_guard.session_gone(reason):
+                    codex_run.atomic_json(Path(rec["evidence"]) / codex_run.HANDOFF,
+                                          {**done, "unreported": {"state": state, "note": note, "reason": reason}})
+                    print(f"dispatch: handoff {branch}: {state} not reported — {reason} "
+                          "(kept in this run's receipt)", file=sys.stderr)
+                    return 1
+                if reason and state == "review-pass":  # commit point (b), #556 plan §3: veto or move
+                    state, cls = "blocked", "other"
+                    note += f"; revoked after push: {reason}"
+                _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
+                                     model=rec.get("model"), blocked_class=cls)
         finally:
             if prev_phase is None:
                 os.environ.pop("PROCESS_PHASE", None)
@@ -4953,6 +4973,19 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
                 os.environ["PROCESS_PHASE"] = prev_phase
     print(f"dispatch: handoff {branch}: {state} — {note}")
     return 0 if state == "review-pass" or (attested and done.get("verdict") == "block") else 1
+
+
+def _session_gone(root: Path, rec: dict) -> str | None:
+    """`publish_guard.revoked`'s session reasons alone: stopped (no record) or replaced."""
+    try:
+        found = _load_record(root, rec.get("branch"))
+    except (OSError, ValueError) as exc:
+        return f"the session record cannot be read ({exc})"
+    if found is None:
+        return "the session was stopped (no record)"
+    if not rec.get("invocation") or found[1].get("invocation") != rec.get("invocation"):
+        return "the session record names another run"
+    return None
 
 
 def _codex_env(extra: dict[str, str]) -> dict[str, str]:
@@ -7096,14 +7129,23 @@ def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
     """Emit a single `blocked` report for a Codex review session unless its latest
     non-train report is already `blocked`, restoring PROCESS_PHASE afterwards."""
     import tower  # noqa: PLC0415
-    prev_rep = session_report(rec, [r for r in _report.read_reports(root) if not tower._train_written(r)])
-    if prev_rep and prev_rep.get("state") == "blocked":
-        return
     prev_phase = os.environ.get("PROCESS_PHASE")
-    os.environ["PROCESS_PHASE"] = "review"
     try:
-        _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
-                             worker=rec["branch"], model=rec.get("model"), blocked_class="infra")
+        with _review_slot_lock(root, rec["branch"]):
+            # only while this run is still the branch's session — else the note stays in its evidence
+            reason = _session_gone(root, rec)
+            if reason:
+                with contextlib.suppress(OSError, KeyError, TypeError):
+                    (Path(rec["evidence"]) / "autopilot-unreported.json").write_text(json.dumps(
+                        {"invocation": rec.get("invocation"), "state": "blocked", "note": note,
+                         "reason": reason}) + "\n", encoding="utf-8")
+                return
+            prev_rep = session_report(rec, [r for r in _report.read_reports(root) if not tower._train_written(r)])
+            if prev_rep and prev_rep.get("state") == "blocked":
+                return
+            os.environ["PROCESS_PHASE"] = "review"
+            _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
+                                 worker=rec["branch"], model=rec.get("model"), blocked_class="infra")
     except (OSError, SystemExit):
         pass
     finally:
@@ -7168,7 +7210,7 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
                           file=sys.stderr)
                     continue
                 try:
-                    handoff(root, branch, suppress_duplicate_block=True)
+                    handoff(root, branch, suppress_duplicate_block=True, interactive=False)
                 except (Exception, SystemExit) as exc:  # noqa: BLE001
                     print(f"dispatch: autopilot push retry failed on {branch}: {exc}", file=sys.stderr)
                 handled += 1
@@ -7186,7 +7228,7 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
             handled += 1
             continue
         try:
-            rc = handoff(root, branch, suppress_duplicate_block=True)
+            rc = handoff(root, branch, suppress_duplicate_block=True, interactive=False)
         except (Exception, SystemExit) as exc:  # noqa: BLE001
             print(f"dispatch: autopilot handoff error on {branch}: {exc}", file=sys.stderr)
             try:
