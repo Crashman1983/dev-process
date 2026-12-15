@@ -407,7 +407,9 @@ def _grammar_section(plan_review: bool = False, review_round: int | None = None,
                "One line per acceptance criterion the plan names, the test that goes red when it breaks "
                "(`form.py evidence set` replaces the rows; `--struck` or `--unproven` instead of `--test`):\n\n"
                '    python scripts/process/form.py evidence add --report "<report>" --ac "<id>" '
-               '--test "<path>::<test>"\n\n')
+               '--test "<path>::<test>"\n\n'
+               "Would the named test fail if the behaviour were deleted, or pass on a stub, a mocked-away "
+               "call, state outside its temp dir?\n\n")
     return f"""Create the report from this bundle's pinned range; write findings above `## Acceptance`.{plan_note}
 
     python scripts/process/form.py report new --bundle "<this file>" --work {work_arg} --reviewer "<name>" --model "<model>"{phase_arg}{round_arg}
