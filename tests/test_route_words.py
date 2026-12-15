@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,9 @@ REPO = Path(__file__).resolve().parent.parent
 PIN = REPO / "tests/fixtures/route-words/previous.json"
 # the groups whose rows must already drop (T1: the review rows); later tasks add theirs
 ENFORCED = {"review"}
+# T3: the phase rows whose adapters and prompts carry the phase questions
+PHASE_ROWS = re.compile(r"/(adapter:(claude|antigravity|copilot):(brainstorm|plan|execute|quick)"
+                        r"|prompt/(brainstorm|plan|execute|execute-fix|execute-quick|execute-warm-t1|execute-warm-t2))$")
 
 
 def _tool():
@@ -80,3 +84,20 @@ def test_reads_follow_obligations_once_per_call(tmp_path):
     rules.mkdir()
     (rules / "r.md").write_text("<!-- rule: r v1 -->\nBlock at eighty.\n")
     assert tool.reads(tmp_path, "Block at eighty. Read `docs/process/rules/r.md`.") == 0
+
+
+def test_phase_rows_drop_strictly_against_the_previous_release(measured):
+    """AC-2 for T3: every brainstorm, plan, execute and quick adapter and every non-review
+    start prompt delivers strictly fewer words than the previous release, and reads no more."""
+    values, _rows, _found = measured
+    old = json.loads(PIN.read_text())["rows"]
+    rows = sorted(rid for rid in values if PHASE_ROWS.search(rid))
+    assert len(rows) == 3 * 4 + 4 + 4 + 3 * 7  # claude in 3 projects, agy and copilot in `all`, 7 prompts in 3
+    worse = []
+    for rid in rows:
+        was, new = old[rid], values[rid]
+        if not new["words"] < was["words"]:
+            worse.append(f"{rid}: words {was['words']} -> {new['words']}")
+        if new["reads"] > was["reads"]:
+            worse.append(f"{rid}: reads {was['reads']} -> {new['reads']}")
+    assert worse == []

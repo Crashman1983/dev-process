@@ -1,0 +1,156 @@
+"""Structural rebuild T3: phase questions, one source per phase.
+
+Each phase (brainstorm, plan, implement, self-check, repair, quick) asks a few concrete
+questions from one file under `docs/process/rules/`. The phase adapters include them at
+render, the dispatched execute and fix-round prompts read the repair rule from the
+controller's checkout, and `workflow.md` points to them instead of repeating them."""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+from _helpers import load_script
+
+REPO = Path(__file__).resolve().parent.parent
+RULES = REPO / "template/docs/process/rules"
+PHASES = ("phase-brainstorm", "phase-plan", "phase-implement", "phase-self-check", "phase-repair", "phase-quick")
+ALL = {"project_name": "demo", "harness": "claude+antigravity",
+       "harnesses": {"claude": True, "antigravity": True, "copilot": True, "agents_md": True}}
+# which rules each rendered phase adapter carries (included at render, once)
+CARRIES = {
+    "brainstorm": ("phase-brainstorm",),
+    "plan": ("phase-plan",),
+    "execute": ("phase-implement", "phase-repair", "phase-self-check"),
+    "quick": ("phase-quick", "phase-self-check"),
+}
+ADAPTERS = {"claude": ".claude/commands/{}.md", "antigravity": ".agents/skills/{}/SKILL.md",
+            "copilot": ".github/prompts/{}.prompt.md"}
+# the old directive wording the questions replaced: none survives in template source
+PARAPHRASES = ("compare the first differing effect before and after the repair",
+               "per blocker, identify sibling sites and write a class test",
+               "write a class test across sibling sites",
+               "state the mini-contract — goal, touched files, risk and the change as one observable sentence")
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _body(name: str, root: Path = REPO / "template") -> str:
+    return _flat((root / "docs/process/rules" / f"{name}.md").read_text(encoding="utf-8").split("\n", 1)[1])
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.;?])\s+", text) if len(s.split()) >= 5]
+
+
+def _dispatch(out: Path):
+    sys.modules.pop("process_rules", None)  # this render's rule reader, not one cached from another
+    return load_script(out / "scripts/process/dispatch.py", f"dispatch_t3_{abs(hash(str(out)))}")
+
+
+def test_phase_rule_files_are_versioned_and_safe_to_include():
+    rules = load_script(REPO / "template/scripts/process/process_rules.py", "process_rules_t3")
+    for name in PHASES:
+        text = (RULES / f"{name}.md").read_text(encoding="utf-8")
+        assert re.match(rf"<!-- rule: {name} v\d+ -->\n", text), name
+        assert not any(d in text for d in ("{{", "{%", "{#")), name
+        assert name in rules.VERSIONS, name
+
+
+@pytest.mark.parametrize("speckit", [True, False])
+def test_every_phase_adapter_carries_its_questions_once(render, tmp_path, speckit):
+    """Claude command, Antigravity skill and Copilot prompt of each phase include its rule
+    at render, exactly once and without the marker line; the tiny Copilot quick prompt
+    reaches it through the Quick section of workflow.md, which it reads."""
+    out = render(tmp_path, {**ALL, "modules": {"speckit": speckit}})
+    for phase, names in CARRIES.items():
+        for harness, pattern in ADAPTERS.items():
+            rel = pattern.format(phase)
+            text = (out / rel).read_text(encoding="utf-8")
+            assert "<!-- rule:" not in text and "{%" not in text, rel
+            flat = _flat(text)
+            if (harness, phase) == ("copilot", "quick"):
+                assert '`docs/process/workflow.md` ("Quick")' in text, rel
+                continue
+            for name in names:
+                assert flat.count(_body(name, out)) == 1, (rel, name)
+
+
+def test_workflow_phase_sections_point_to_their_questions(render, tmp_path):
+    out = render(tmp_path, {"project_name": "demo"})
+    text = (out / "docs/process/workflow.md").read_text(encoding="utf-8")
+    sections = dict(re.findall(r"^## (\w+)\n(.*?)(?=^## |\Z)", text, re.S | re.M))
+    for section, names in {"Brainstorm": ("phase-brainstorm",), "Plan": ("phase-plan",),
+                           "Execute": ("phase-implement", "phase-repair", "phase-self-check"),
+                           "Quick": ("phase-quick", "phase-self-check")}.items():
+        for name in names:
+            assert f"`docs/process/rules/{name}.md`" in sections[section], (section, name)
+            assert _body(name, out) not in _flat(sections[section]), (section, name)
+
+
+def test_no_phase_question_exists_outside_rules():
+    """One source: no question or directive of a phase rule, and none of the old
+    paraphrases, is copied into template source outside `rules/`."""
+    sentences = [s for name in PHASES for s in _sentences(_body(name))]
+    hits = []
+    for path in (REPO / "template").rglob("*"):
+        if not path.is_file() or RULES in path.parents or path.suffix not in (".md", ".py", ".jinja", ".json"):
+            continue
+        flat = _flat(path.read_text(encoding="utf-8", errors="replace"))
+        hits += [f"{path.relative_to(REPO)}: {s[:50]}" for s in sentences if s in flat]
+        hits += [f"{path.relative_to(REPO)}: {p[:50]}" for p in PARAPHRASES if p in flat]
+    assert hits == []
+
+
+def test_the_first_render_question_sits_under_the_ui_condition():
+    """Only a change that touches what counts as UI (DoD D8) asks about its first render;
+    a headless change meets no render question, render duty or waiver."""
+    check = _body("phase-self-check")
+    condition = "If the change touches what counts as UI (`areas.ui` or a design contract's `paths`, DoD D8):"
+    assert condition in check
+    before, after = check.split(condition)
+    assert "render" not in before and "first render" in after
+    assert not any(w in check for w in ("n/a", "waive", "waiver"))
+    for name in PHASES:
+        if name != "phase-self-check":
+            assert "render" not in _body(name), name
+
+
+def test_the_execute_and_fix_prompts_read_the_repair_rule_from_the_controller(render, tmp_path):
+    """The repair questions ride the execute and the fix-round prompt, read from the
+    checkout whose dispatch.py runs; an edit there changes the prompt (no Python copy)."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    mod = _dispatch(out)
+    repair = _body("phase-repair", out)
+    for kwargs in ({}, {"fix_report": ".process-work/reviews/r1.md"}):
+        text = _flat(mod.prompt_for("execute", 7, 2, "7-work", "m", **kwargs))
+        assert text.count(repair) == 1, kwargs
+    rule = out / "docs/process/rules/phase-repair.md"
+    rule.write_text(rule.read_text().replace("Per blocker:", "For each blocker, now:"))
+    assert "For each blocker, now:" in mod.prompt_for("execute", 7, 2, "7-work", "m")
+
+
+@pytest.mark.parametrize("damage", ["missing", "mismatched"])
+def test_a_missing_repair_rule_stops_the_start_with_a_message(render, tmp_path, monkeypatch, capsys, damage):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    rule = out / "docs/process/rules/phase-repair.md"
+    if damage == "missing":
+        rule.unlink()
+    else:
+        rule.write_text(rule.read_text().replace("phase-repair v1", "phase-repair v0"))
+    mod = _dispatch(out)
+    with pytest.raises(ValueError, match="docs/process/rules/phase-repair.md"):
+        mod.prompt_for("execute", 7, 2, "7-work", "m")
+    # the start refuses with that message instead of a traceback
+    from test_dispatch import _code_branch, _git, _start_prompt, _with_origin
+    _code_branch(out)
+    _with_origin(out, tmp_path)
+    _git(out, "checkout", "-q", "main")
+    real = mod.prompt_for
+    monkeypatch.setattr(mod, "prompt_for", lambda *a, **k: real("execute", 7, 2, "7-work", "m"))
+    rc = mod.start(out, issue=7, phase="execute", tier=1, branch="b", title=None, dry_run=True)
+    assert rc == 3 and "docs/process/rules/phase-repair.md" in capsys.readouterr().err
