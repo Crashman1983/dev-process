@@ -71,6 +71,21 @@ def test_a_moved_dirty_or_detached_worktree_is_revoked(repo):
     assert "not on 7-x" in g.revoked(out, rec, head)
 
 
+@pytest.mark.parametrize("hide", ["untracked-off", "skip-worktree", "assume-unchanged"])
+def test_r3_a_change_the_status_config_or_index_flags_hide_is_revoked(repo, hide):
+    """Review r3 #4: `status.showUntrackedFiles=no` hid an untracked file, a skip-worktree or
+    assume-unchanged flag hid an edit — the guard's status saw a clean worktree."""
+    out, d, g, rec = repo
+    head = _git(out, "rev-parse", "HEAD")
+    if hide == "untracked-off":
+        _git(out, "config", "status.showUntrackedFiles", "no")
+        (out / "stray.txt").write_text("x\n")
+    else:
+        _git(out, "update-index", f"--{hide}", "x.txt")
+        (out / "x.txt").write_text("changed\n")
+    assert g.revoked(out, rec, head) is not None
+
+
 @pytest.mark.parametrize("state", ["veto", "unreadable", "raises"])
 def test_an_open_or_unreadable_veto_is_revoked(repo, monkeypatch, state):
     out, d, g, rec = repo

@@ -123,6 +123,20 @@ def session_gone(reason: str | None) -> bool:
     return bool(reason) and str(reason).removeprefix("revoked: ").startswith(SESSION_GONE)
 
 
+def unclean(worktree: Path) -> list[str] | None:
+    """Every path the worktree differs in — tracked changes, untracked files one by one and
+    submodules, whatever `status.showUntrackedFiles` or `diff.ignoreSubmodules` say — plus each
+    path an assume-unchanged or skip-worktree flag could hide an edit behind (`tidy`'s rule).
+    None when git cannot tell."""
+    st = _git(worktree, "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none")
+    lv = _git(worktree, "ls-files", "-v", "-z")
+    if st.returncode or lv.returncode:
+        return None
+    changed = [e[3:] or e for e in st.stdout.split("\0") if e]  # a rename's source entry counts too
+    hidden = [e[2:] for e in lv.stdout.split("\0") if e[:1].islower() or e[:1] == "S"]
+    return changed + hidden
+
+
 def revoked(root: Path, rec: dict, oid: str | None, d=None) -> str | None:
     """None when no revocation is seen, else the reason: the session record is gone or names
     another run (a stop), the worktree is not on the branch at `oid` and clean, or an owner
@@ -151,11 +165,11 @@ def revoked(root: Path, rec: dict, oid: str | None, d=None) -> str | None:
     tip = _git(wt, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
     if head.returncode or tip.returncode or head.stdout.strip() != oid or tip.stdout.strip() != oid:
         return f"the worktree or the branch moved off {oid[:12]}"
-    status = _git(wt, "status", "--porcelain")
-    if status.returncode:
+    status = unclean(wt)
+    if status is None:
         return "the worktree's status cannot be read"
-    if status.stdout.strip():
-        return "the worktree has uncommitted changes"
+    if status:
+        return f"the worktree has uncommitted changes or hidden edits ({status[0]})"
     import owner_questions as oq  # noqa: PLC0415
     try:
         veto = oq.veto_state(root, rec, None, d._this() if hasattr(d, "_this") else d)
