@@ -129,9 +129,8 @@ Dispatching is harness-plumbing around that artifact — pick what exists:
   the measured authors where one is set up (`tower.md`, "Review routing"); an
   agy review attests the same way under the same supervisor. Its residual: whoever runs attest.py by hand with a report of
   their own bypasses handoff — the process's threat model is accidents, not
-  an attacker. Gate code reviewed `single-family` at Tier 2 needs a REFUTE in
-  the plan (or `skipped refute`): the reviewer's own refute counts only
-  cross-model.
+  an attacker. Gate code needs a REFUTE in the plan (or `skipped refute`)
+  from the separate refuter's report the reviewer rates; its own never counts.
 - **An OpenAI-compatible model through opencode** (e.g. DeepSeek behind a
   hosted endpoint): `opencode run -m <provider>/<model> --variant high < /tmp/bundle.md`,
   run in the repository. Declare the model in `opencode.json` with
