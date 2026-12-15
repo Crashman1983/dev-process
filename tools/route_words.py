@@ -338,7 +338,8 @@ def reads(proj: Path, delivered: str, trace: list | None = None) -> int:
                 continue
             seen.add(key)
             chosen = part if part is not None else body
-            if " ".join(chosen.split()) in flat:  # the call already carries it: same delivery
+            # the call already carries it (a rule file without its marker line): same delivery
+            if " ".join(re.sub(r"\A<!-- rule: [^>]* -->\n", "", chosen).split()) in flat:
                 continue
             words = len(chosen.split())
             if part is None:  # the whole file replaces the sections already counted

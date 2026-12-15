@@ -248,6 +248,8 @@ Rules:
 | `.claude/commands/review.md:15`, `SKILL.md:15` | "verify every blocking finding with a fresh subagent" | fresh verifier at 80 | `rules/review-judgment.md` in the bundle the adapter builds |
 | `review.prompt.md:12–13` | "working through `review-checklist.md`" | same | the prompt now builds the bundle that inlines it |
 | `review.prompt.md:32` | "Use [What blocks …] to score findings and apply the round caps" | scale; round caps | scale: the bundle's judgment rule; caps: pointer to `verification-independence.md` kept |
+| `make_review_bundle.py:752–754` | "A measured old/new difference scores 100: the scorer may refute the measurement, never lower the score" | a scorer talking a measured regression down | verifier sentence of `rules/review-judgment.md`: "a challenge alone lowers no score; a measured old/new difference scores 100 unless refuted"; `test_review_bundle.py` |
+| `.claude/commands/review.md:10`, `SKILL.md:10` (P..H, no bundle) | "Re-read … `review-checklist.md`" | the post-pass reviewer has no bundle | the same sentence: without a bundle (P..H) read the checklist and `rules/review-judgment.md`; `test_rule_parity.py` |
 | `make_review_bundle.py:1168–1169` (plan bundles) | `TIER_TWO_BRIEF` at Tier 2 | attack before judging | plan bundles: `PLAN_BRIEF` (refute.md, "Refuting a plan"); code bundles unchanged |
 
 ## Acceptance and independent enforcement

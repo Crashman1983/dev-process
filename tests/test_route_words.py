@@ -76,3 +76,7 @@ def test_reads_follow_obligations_once_per_call(tmp_path):
     assert tool.reads(tmp_path, "# A\n\none two three\n\n## Part\n\nfour five\n\nRead docs/process/a.md.") == 0
     assert tool.reads(tmp_path, "Read `docs/process/review.local.md` first if present.") == 0
     assert tool.reads(tmp_path, "See docs/process/a.md for more.") == 0
+    rules = docs / "rules"
+    rules.mkdir()
+    (rules / "r.md").write_text("<!-- rule: r v1 -->\nBlock at eighty.\n")
+    assert tool.reads(tmp_path, "Block at eighty. Read `docs/process/rules/r.md`.") == 0
