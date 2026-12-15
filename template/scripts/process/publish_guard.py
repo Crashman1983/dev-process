@@ -9,6 +9,9 @@ execute handoff (`dispatch.py land`).
 - `remote_read` / `remote_tip`: origin's exact `refs/heads/<branch>`.
 - `push_environment` and `spawn_push`: a normal, non-force push of one commit through the
   project's hooks, with no inherited gate skip (`docs/process/tower.md`, "Codex workers").
+- `start_land_attempt` / `await_attempt` and the `--land` runner: `land`'s push, leased to
+  the phase base, checked and started by the runner itself under the slot lock, its exit
+  status persisted by the runner before it lets go of the attempt lock.
 
 Not claimed: a push in flight cannot be recalled, the owner's veto writer takes no lock,
 and a hook that is not installed does not run — the same as a manual push.
@@ -20,6 +23,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -71,36 +75,43 @@ def push_environment(base: dict[str, str] | None = None) -> dict[str, str]:
     return git_environment(env)
 
 
-def push_argv(worktree: Path, oid: str, branch: str) -> list[str]:
-    """Exactly `oid` to exactly the branch: no tags, no submodules, no force."""
-    return ["git", "-C", str(worktree), "push", "--no-follow-tags", "--recurse-submodules=no", "origin",
-            f"{oid}:refs/heads/{branch}"]
+def push_argv(worktree: Path, oid: str, branch: str, lease: str | None = None) -> list[str]:
+    """Exactly `oid` to exactly the branch: no tags, no submodules. With `lease` (land: the
+    phase base, "" for absent) the update applies only while origin is still there — git's
+    `--force-with-lease`, which `land` uses only for a commit that descends from that base."""
+    lease_arg = [f"--force-with-lease=refs/heads/{branch}:{lease}"] if lease is not None else []
+    return ["git", "-C", str(worktree), "push", "--no-follow-tags", "--recurse-submodules=no", *lease_arg,
+            "origin", f"{oid}:refs/heads/{branch}"]
 
 
-def spawn_push(worktree: Path, oid: str, branch: str, status: Path | None = None) -> subprocess.Popen:
-    """Start the push (the caller holds the slot lock only for the start) in its own process
-    group where supported. With `status`, a runner (this file's `--push`) runs git and itself
-    writes `{"oid", "exit"}` there atomically once git exits — independent of the caller."""
-    argv = push_argv(worktree, oid, branch)
-    if status is not None:
-        argv = [sys.executable, "-I", str(Path(__file__).resolve()), "--push", str(status), *argv]
-    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, env=push_environment(), start_new_session=os.name == "posix")
+def spawn_push(worktree: Path, oid: str, branch: str, *, interactive: bool = False) -> subprocess.Popen:
+    """Start the review push (the caller holds the slot lock only for the start). A foreground
+    (`interactive`) handoff keeps the caller's stdin and process session, as a manual push
+    does — a credential prompt still reaches the terminal; the autopilot's push gets no stdin
+    and its own process group."""
+    extra = {} if interactive else {"stdin": subprocess.DEVNULL, "start_new_session": os.name == "posix"}
+    return subprocess.Popen(push_argv(worktree, oid, branch), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=push_environment(), **extra)
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    """The process group when the push leads its own (hook children too), else git alone."""
+    try:
+        if os.name == "posix" and os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+    except OSError:
+        pass
+    proc.kill()
 
 
 def wait_push(proc: subprocess.Popen) -> tuple[int, str]:
-    """(exit code, its output) — a push past the timeout is killed with its whole process
-    group (hook children too) and failed; the output drain after the kill is bounded."""
+    """(exit code, its output) — a push past the timeout is killed and failed; the output
+    drain after the kill is bounded."""
     try:
         out, err = proc.communicate(timeout=PUSH_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        try:
-            if os.name == "posix":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-        except OSError:
-            proc.kill()
+        _kill(proc)
         try:
             out, err = proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
@@ -112,23 +123,114 @@ def wait_push(proc: subprocess.Popen) -> tuple[int, str]:
     return proc.returncode, f"{out or ''}{err or ''}"
 
 
-def read_push_status(path: Path) -> dict | None:
-    """The runner's `{"oid", "exit"}`, or None when missing or unreadable (outcome unknown)."""
+# --- land's push attempts: one uniquely named attempt, owned by its runner until it has
+# persisted git's exit status (`<evidence>/land-push.<attempt>.{lock,status,log,reports}`) ---
+
+def attempt_paths(evidence: Path, attempt: str) -> dict[str, Path]:
+    return {k: evidence / f"land-push.{attempt}.{k}" for k in ("lock", "status", "log", "reports")}
+
+
+def _write_json(path: Path, value) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(value), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def start_land_attempt(root: Path, rec: dict, oid: str, base: str, attempt: str,
+                       reports: dict | None = None) -> subprocess.Popen:
+    """Spawn the runner for one attempt. The attempt lock is taken here, before the spawn, and
+    handed to the runner (inherited descriptor): it stays held while the runner lives — past
+    this process — and the runner drops it only after it has written the attempt's status."""
+    import fcntl  # noqa: PLC0415  (land is POSIX-only)
+    paths = attempt_paths(Path(rec["evidence"]), attempt)
+    _write_json(paths["reports"], reports or {})
+    fd = os.open(paths["lock"], os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with paths["log"].open("ab") as log:
+            return subprocess.Popen(
+                [sys.executable, "-I", str(Path(__file__).resolve()), "--land", str(root), rec["branch"],
+                 rec["invocation"], oid, base, attempt, str(rec["evidence"]), str(fd)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, pass_fds=(fd,),
+                start_new_session=True)
+    finally:
+        os.close(fd)
+
+
+def await_attempt(evidence: Path, attempt: str, timeout: float) -> dict | str | None:
+    """The attempt's status once its runner has let go of the attempt lock: a dict, None when
+    the runner left none (outcome unknown), or "busy" when it still runs after `timeout`."""
+    import fcntl  # noqa: PLC0415
+    paths = attempt_paths(evidence, attempt)
+    fd = os.open(paths["lock"], os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    return "busy"
+                time.sleep(0.1)
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(paths["status"].read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and isinstance(data.get("exit"), int) else None
+    if not isinstance(data, dict) or data.get("attempt") != attempt:
+        return None
+    return data
 
 
-def _run_push(status: Path, argv: list[str]) -> int:
-    """The runner: git's output passes through; its exit status is persisted before we exit."""
-    oid = argv[-1].split(":", 1)[0]
-    code = subprocess.call(argv)
-    tmp = status.with_name(f".{status.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"oid": oid, "exit": code}), encoding="utf-8")
-    os.replace(tmp, status)
-    return code
+def attempt_output(evidence: Path, attempt: str) -> str:
+    try:
+        return attempt_paths(evidence, attempt)["log"].read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _run_land(root: Path, branch: str, invocation: str, oid: str, base: str, attempt: str,
+              evidence: Path, fd: int) -> int:
+    """The runner: under the slot lock `stop` holds it runs the final stop/veto/hold check
+    and starts git — or records a refusal, git never started. It then waits (bounded, the
+    group killed on timeout) and persists git's exit status before it lets go of the lock."""
+    paths = attempt_paths(evidence, attempt)
+
+    def status(**value) -> None:
+        _write_json(paths["status"], {"attempt": attempt, "oid": oid, **value})
+
+    try:
+        try:
+            import dispatch as d  # noqa: PLC0415
+            try:
+                reports = json.loads(paths["reports"].read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                reports = {}
+            with d._review_slot_lock(root, branch):
+                found = d._load_record(root, branch)
+                rec = {**(found[1] if found else {}), "branch": branch, "invocation": invocation}
+                why = revoked(root, rec, oid, d) or d._land_hold(root, rec, reports)
+                if why:
+                    status(refused=why)
+                    return 3
+                proc = subprocess.Popen(push_argv(Path(rec["worktree"]), oid, branch, base),
+                                        stdin=subprocess.DEVNULL, env=push_environment(), start_new_session=True)
+        except Exception as exc:  # noqa: BLE001  (git never started: a refusal, not an unknown)
+            status(refused=f"the push runner failed before git started ({type(exc).__name__}: {exc})")
+            return 3
+        try:
+            code = proc.wait(timeout=PUSH_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            _kill(proc)
+            proc.wait()
+            print(f"push timed out after {PUSH_TIMEOUT_S} s", flush=True)
+            code = 124
+        status(exit=code)
+        return code
+    finally:
+        os.close(fd)
 
 
 SESSION_GONE = ("the session was stopped", "the session record names another run")
@@ -185,5 +287,6 @@ def revoked(root: Path, rec: dict, oid: str | None, d=None) -> str | None:
     return "an owner veto is open"
 
 
-if __name__ == "__main__" and len(sys.argv) > 3 and sys.argv[1] == "--push":
-    sys.exit(_run_push(Path(sys.argv[2]), sys.argv[3:]))
+if __name__ == "__main__" and len(sys.argv) == 10 and sys.argv[1] == "--land":
+    _root, _branch, _inv, _oid, _base, _attempt, _evidence, _fd = sys.argv[2:]
+    sys.exit(_run_land(Path(_root), _branch, _inv, _oid, _base, _attempt, Path(_evidence), int(_fd)))

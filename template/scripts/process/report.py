@@ -355,8 +355,11 @@ def _checked_git(root: Path, *args: str) -> str:
         raise ReportReadError(f"git {args[0]}: {exc}") from exc
 
 
-def strict_report_sources(root: Path, *, remote: bool = False) -> dict[str, list[dict]]:
-    """Read ordered rows per source, with the local file taking precedence for this host."""
+def strict_report_sources(root: Path, *, remote: bool = False,
+                          cache: dict[str, list[dict]] | None = None) -> dict[str, list[dict]]:
+    """Read ordered rows per source, with the local file taking precedence for this host.
+    `cache` ({blob id: parsed rows}) parses each published blob once across calls: the ref
+    listing and the local file are always read again; a changed ref is a new blob."""
     common = _checked_git(root, "rev-parse", "--git-common-dir").removesuffix("\n")
     if not common or "\0" in common:
         raise ReportReadError("cannot resolve the Git common directory for reports")
@@ -385,17 +388,23 @@ def strict_report_sources(root: Path, *, remote: bool = False) -> dict[str, list
             raise ReportReadError("invalid published report ref listing")
         if host == local_host:
             continue
+        if cache is not None and isinstance(cache.get(oid), list):
+            sources[ref] = [dict(r) for r in cache[oid]]
+            continue
         try:
             sources[ref] = _parse(_checked_git(root, "cat-file", "blob", oid), host, strict=True)
         except ReportReadError as exc:
             raise ReportReadError(f"{ref}: {exc}") from exc
+        if cache is not None:
+            cache[oid] = [dict(r) for r in sources[ref]]
     return sources
 
 
-def read_reports(root: Path, *, remote: bool = False, strict: bool = False) -> list[dict]:
+def read_reports(root: Path, *, remote: bool = False, strict: bool = False,
+                 cache: dict[str, list[dict]] | None = None) -> list[dict]:
     """Read local and optionally published reports, in their usual precedence order."""
     if strict:
-        return [r for source in strict_report_sources(root, remote=remote).values() for r in source]
+        return [r for source in strict_report_sources(root, remote=remote, cache=cache).values() for r in source]
     p = reports_path(root)
     out: list[dict] = []
     if p is not None and p.is_file():
