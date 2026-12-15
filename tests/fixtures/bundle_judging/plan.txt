@@ -2,10 +2,10 @@ USABILITY — judge each screen, do not only describe it; write this block into 
 - Whole screen first: read the AFTER as a user who has never seen it, top to bottom, before you look at the BEFORE.
 - One line per key, each with a reason (`ok`, `issue` or `n/a`):
   - `UX purpose: ok|issue|n/a — <reason>` — each element has a distinct purpose; a new navigation surface says what it does that the existing one does not
-  - `UX primary: ok|issue|n/a — <reason>` — the primary action sits where the eye starts
-  - `UX controls: ok|issue|n/a — <reason>` — every control's effect is clear
+  - `UX primary: ok|issue|n/a — <reason>` — visual hierarchy leads to the primary action
+  - `UX controls: ok|issue|n/a — <reason>` — each control's effect is clear, with labels and grouping where needed
   - `UX volume: ok|issue|n/a — <reason>` — the layout holds with real lengths and volumes (the stress render)
-  - `UX states: ok|issue|n/a — <reason>` — each state is unambiguous (empty, error, focus, hover where captured)
+  - `UX states: ok|issue|n/a — <reason>` — captured states are visibly distinct and unambiguous (empty, error, focus, hover, selection)
   - `UX tasks: ok|issue|n/a — <reason>` — the screen serves the plan's tasks, or its stated intent when it names no tasks
 - Per judged pair, the SCREEN line above its DELTA line (the `@<id>` binds your verdict to these pixels):
   - open `.process-work/reviews/panel/after-p-375-light.png` and `.process-work/reviews/panel/before-p-375-light.png` (not measured: not a PNG):

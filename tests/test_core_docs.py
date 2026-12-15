@@ -323,6 +323,23 @@ def test_usability_verdict_docs_v2119(render_ro):
     assert '{"synthetic": true, "entries": <int>, "longest": <int>, "empty": <bool>}' in testing
     assert "never reads production or customer data" in testing
     assert "`ui-fixture.json` in evidence directories" in flat("docs/process/journal-state-plans.md")
+    # v2.133 U1/U3/U4 (#372): intended hierarchy in the design, early look at a required render,
+    # the six meanings name the visible consequence; six keys, whole AFTER first, vetoes stay
+    design = flat("docs/process/design-template.md")
+    assert ("For UI, state responsive reading order, grouping and emphasis; delegate with the approved "
+            "reference or the task intent and constraints.") in design
+    assert ("Inspect the most revealing required AFTER early; correct in scope and reuse it while it still "
+            "shows the final state.") in dod
+    assert "The implementer looks at" not in dod
+    assert "`UX primary:` (visual hierarchy leads to the primary action)" in checklist
+    assert "`UX controls:` (each control's effect is clear, with labels and grouping where needed)" in checklist
+    assert ("`UX states:` (captured states are visibly distinct and unambiguous: empty, error, focus, hover, "
+            "selection)") in checklist
+    # D8 reaches every Quick adapter through the shared Workflow Quick paragraph
+    quick = flat("docs/process/workflow.md").split("## Quick", 1)[1].split("## Spike", 1)[0]
+    assert "(DoD D8–D9)" in quick
+    assert "`docs/process/workflow.md` (Quick)" in flat(".github/prompts/quick.prompt.md")
+    assert "**`limited` and `not usable` block:**" in checklist
 
 
 def test_failure_catalog_pointers_pass_doc_drift(render_ro):
@@ -569,3 +586,54 @@ def test_f_dispatch_fallback_contract_is_documented(render_ro):
     assert "review-fallback-available" in tower
     assert "dispatch.py fallback --work" in tower and "fast-forward" in tower
     assert "dispatch.py fallback --work" in independence and "--plan-review" in independence
+
+
+def test_v2133_q_wording_and_its_protections(render_ro):
+    """v2.133 Q (#552): the replaced directions name the observable result; the protection
+    each old sentence carried still reaches the same reader (protection map)."""
+    out = render_ro({"project_name": "demo", "harnesses": {"claude": True}})
+
+    def flat(rel: str) -> str:
+        return " ".join(_read(out, rel).split())
+    wf = flat("docs/process/workflow.md")
+    # Q1: hits grouped by the decision they share; search quoted, every hit in a task
+    assert "`## Consumers` holds only the search for its readers and writers (command and hits)" in wf
+    assert "the changes stay in the tasks" in wf  # Q1 lives in the Plan decides line the planner answers
+    assert "A gap found here costs a plan edit" not in wf
+    # Q1 reaches the plan reviewer: the filtered plan-review checklist carries it
+    sys.path.insert(0, str(out / "scripts/process"))
+    try:
+        import importlib
+        sys.modules.pop("make_review_bundle", None)
+        mrb = importlib.import_module("make_review_bundle")
+        kept, _note = mrb._plan_review_checklist(_read(out, "docs/process/review-checklist.md"))
+    finally:
+        sys.path.remove(str(out / "scripts/process"))
+        sys.modules.pop("make_review_bundle", None)
+    assert ("(command and hits), each hit in a task grouped by shared decision, with a case where "
+            "outcomes differ;") in " ".join(kept.split())
+    # Q2: exact code only in a [mechanical] task; anchors and proving command stay
+    assert "tasks with exact files, code, and test commands" not in wf
+    assert "`[mechanical]` where behaviour and interfaces are decided (exact files, code, contract, test, command)" in wf
+    assert "every task carries its anchors (`file:line`, the narrow command, red before and green after)" in wf
+    refute = flat("docs/process/refute.md")
+    # Q3: the gaps question asks for the plausible implementation that breaks the promise
+    assert "which plausible implementation passes the checks the plan names yet breaks a promise" in refute
+    assert "Each spec risk without a countermeasure and a test is one." in refute
+    assert "6. EXECUTABLE — could a small model run each `[mechanical]` task without deciding anything?" in refute
+    assert "is a touched dimension left undecided?" in flat("docs/process/review-checklist.md")
+    # Q6: after the first confirmed failure, vary one causal condition; PATTERN once
+    assert refute.count("vary one causal condition in the next applicable sibling scenario") == 2
+    assert refute.count("PATTERN names the cause and owner shared by confirmed findings, or") == 2
+    assert "four review rounds" not in refute and "four rounds" not in refute
+    assert "PATTERN: <shared cause and owner, or \"no common cause\">" in refute
+    # Q4: closest permitted counterpart, contradicting assertion challenged, rendered layer
+    testing = flat("docs/process/testing.md")
+    for token in ("The missing negative twin, the closest input treated differently,",
+                  "never from an old assertion the spec contradicts", "layout on the rendered geometry",
+                  "Expected values come from a source independent of the code"):
+        assert token in testing, token
+    # Q8: check against the strongest contrary evidence; scores and threshold stay
+    vi = flat("docs/process/verification-independence.md")
+    assert "against the strongest contrary evidence in the bundle" in vi
+    assert "A finding must score at least 80 to block." in vi and "A measured old/new difference scores 100." in vi

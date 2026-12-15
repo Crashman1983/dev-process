@@ -633,6 +633,13 @@ def test_the_copied_design_template_passes(render, tmp_path):
     assert "| Test |" in section and "one test per row" in section
     assert "rows of one equivalence class may name the same test" in section
     assert "\nInvariant: " in section and "from the first push" in section  # #312, #327
+    # v2.133 I: the example's invariant is an observable result with its distinguishing case
+    assert ("Invariant: an order has at most one open review (ADR 0007): a submit during review is refused, "
+            "one after rejection opens a new one — owner:") in section
+    assert "| in review | submit | forbidden | tests/test_order.py::test_one_open_review |" in section
+    # v2.133 I1: an equivalent caller reuses the governing proof; the line cites its record
+    assert "| in review | import opens a review | forbidden | tests/test_order.py::test_one_open_review |" in section
+    assert "cite it and reuse its test" in section
     _plan(out, GOOD + "\n" + section + "\n- [x] T1 states\n")
     r = _run(out, merge=True)
     assert r.returncode == 0, r.stdout

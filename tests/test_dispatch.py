@@ -6644,11 +6644,15 @@ def test_fix_round_block_report(render_git, tmp_path, monkeypatch, capsys, case)
     assert rc == 0, stderr
     prompt = prompts[-1]
     if case in {"match", "dated", "full"}:
-        assert f"the blocking review's findings are in {rel}" in prompt
+        assert f"Fix round: `{rel}`. Fix blockers first. Fix majors in scope or justify residuals." in prompt
+        # v2.133 Q9: no blanket major command against the MAJOR disposition
+        assert "blocker and major there first" not in prompt
+        # same red test, different first wrong effect: the root-cause check compares effects
+        assert "compare the first differing effect before and after the repair" in prompt
         refs = next(line for line in prompt.splitlines() if line.startswith("Reference artifacts"))
         assert (f"`{rel}`" in refs) == (case != "full"), refs
         if case == "full":
             assert "refs were full" in stderr
     else:
-        assert rel not in prompt and "This is a fix round" not in prompt
+        assert rel not in prompt and "Fix round:" not in prompt
         assert "no single report of the blocking review" in stderr

@@ -1304,8 +1304,15 @@ def test_review_prompt_names_ux_lines_in_criteria(mods, tmp_path):
     schema.write_text("{}")
     text = codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
     assert "`UX`/`SCREEN`/`DELTA`/`Usability` lines, put them in `criteria` after the AC lines" in text
+    # v2.133 Q7: the first-round order is a trusted instruction, not bundle evidence
+    assert ("Follow the review route; check its tier first and stop on mismatch. Then effects and "
+            "counterexamples. Name every blocker.") in text
     schema.write_text(json.dumps({"x-plan-review": True}))
-    assert "`UX`/`SCREEN`" not in codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
+    plan_text = codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
+    assert "`UX`/`SCREEN`" not in plan_text
+    # v2.133 Q7: the supervised plan review names its route, as the ordinary plan prompt does
+    assert 'docs/process/refute.md ("Refuting a plan")' in plan_text
+    assert "Refuting a plan" not in text
 
 
 def test_criteria_ux_lines_rendered_verbatim(mods):

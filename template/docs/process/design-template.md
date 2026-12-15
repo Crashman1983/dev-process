@@ -32,8 +32,10 @@ blocking.
 # Design: <topic>
 
 ## Intent
-What problem this solves and why now — the *what/why*, no implementation. Name
-the product goal (`PRODUCT.md`) it serves, or that it is product-neutral.
+What problem this solves, why now, and the product goal (`PRODUCT.md`) it
+serves or that it is product-neutral — the *what/why*, no implementation. For
+UI, state responsive reading order, grouping and emphasis; delegate with the
+approved reference or the task intent and constraints.
 
 ## Constraints read
 The decision records (`docs/process/adr/`) and product-frame entries read as
@@ -72,8 +74,7 @@ missing or unresolved input read as? Walk the classes of
 `docs/process/failure-catalog.md` the change touches; name the ones that apply.
 
 ## Transitions (state machines and event-driven work only)
-A table instead of prose transitions, and one line beside it for the
-invariant: state × event → result, including the
+A table instead of prose transitions: state × event → result, including the
 forbidden transitions and when a derived assignment expires (its basis gone
 or changed). Concurrency, a lifecycle, a guard and a parser count as state
 work too. Name the invariant, its one owner, and every writer and reader of
@@ -83,7 +84,8 @@ and a forbidden transition has a negative test. A test cell is `<path>::<test>` 
 `struck — <reason>`. The invariant is one line outside the table,
 `Invariant: <statement> — owner: <owner> — <test>`: the owner is the one
 function that keeps it (`module.function`, `path/file.py:function`), the test
-is written as in a test cell; a section without a real invariant says
+is written as in a test cell — when an accepted invariant record governs the
+rule, cite it and reuse its test; a section without a real invariant says
 `Invariant: none — <reason>`. In a Tier 2+ plan the `plan-structure` gate
 reads the table and the line: at least one row, every cell filled, a test in
 every test cell from the first push, and an invariant line in one of the two
@@ -98,10 +100,12 @@ section.
 | draft | submit | in review | tests/test_order.py::test_submit_starts_review |
 | in review | approve | approved | tests/test_order.py::test_decision_ends_review |
 | in review | reject | draft | tests/test_order.py::test_decision_ends_review |
+| in review | submit | forbidden | tests/test_order.py::test_one_open_review |
+| in review | import opens a review | forbidden | tests/test_order.py::test_one_open_review |
 | approved | submit | forbidden | tests/test_order.py::test_submit_after_approval_is_refused |
 | approved | price list changed | approval expires → draft | struck — prices are frozen at approval in this release |
 
-Invariant: an order has at most one open review — owner: `orders.review:submit` — tests/test_order.py::test_one_open_review
+Invariant: an order has at most one open review (ADR 0007): a submit during review is refused, one after rejection opens a new one — owner: `orders.review:submit` — tests/test_order.py::test_one_open_review
 
 ## Fresh-worktree dry run (migrations; deleted or replaced gate, hook or lane scripts)
 Required before the first plan review when the plan migrates (a template

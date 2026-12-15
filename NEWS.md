@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.133.0 — Clearer instructions for first solutions
+
+The process now tells models which result to show instead of how to work, on every route and without dropping a protection. Reviews check the route and tier first, then effects and counterexamples. Fix rounds compare what changed before and after the repair. Invariant decisions come with a worked example of reuse. UI work states its intended hierarchy, and the implementer looks at the render early.
+
+Known limits: the new wording ships without a measured proof of effect. The critical-hold gap after a squash (R9) and the fix for clearing a standing block (#551) were cut from this release and come later, as do JSON reviews and remote workers.
+
 ## v2.132.0 — Real world: a tighter critical hold, measured review independence, counted lanes and nightlies
 
 A critical story can no longer slip past the owner through an earlier lowered draft, a missing review or a deleted plan; when in doubt the process holds and asks. The process now measures whether a review really came from a second model family, how long the train takes and what the nightly full suite catches, the basis for faster trains with test selection next. When the second model family is unavailable, one command records the reason and starts the review with the same family instead of leaving the work stuck. The extra third plan review for large stories is gone by default.
