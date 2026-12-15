@@ -115,9 +115,15 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    bad = problems(Path(argv[0]).read_text(encoding="utf-8"))
+    text = Path(argv[0]).read_text(encoding="utf-8")
+    bad = problems(text)
     for line in bad:
         print(line)
+    table = rows(text)
+    bare = [n for n, cells in table if not any(_TEST.match(t.split()[0]) or _FILE.match(t.split()[0])
+                                                for t in _CODE.findall(cells[-1]) if t.split())]
+    print(f"{len(table)} rows, {len(table) - len(bare)} with a checked anchor; prose only (review judges): "
+          f"lines {', '.join(map(str, bare)) or 'none'}", file=sys.stderr)
     return 1 if bad else 0
 
 
