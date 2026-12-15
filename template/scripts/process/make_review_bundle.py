@@ -733,7 +733,8 @@ def _refute_owed(rows: list[dict], tier: int | None, gate_code: bool | None) -> 
 # at Tier 2 the review itself answers the refuter's brief (`docs/process/refute.md`)
 TIER_TWO_BRIEF = (
     "**Tier 2: the review is also the attack.** After tier and route, answer each in your report, with "
-    "evidence: "
+    "evidence (after the first confirmed failure, vary one causal condition in the next applicable "
+    "sibling): "
     "OWNER — does the diff re-implement a fact or rule existing code already owns (a second "
     "reader)? Prove it with an input on which both judge differently. FAIL-OPEN — what does a "
     "missing, failing or unresolved input read as? It must not read as the OK state. EDGE "
@@ -742,7 +743,7 @@ TIER_TWO_BRIEF = (
 
 # what each round judges — owned by verification-independence.md ("What each
 # round judges"); a template test pins these to that paragraph
-FIRST_ROUND_RULE = ("Tier first; stop on mismatch. Follow the review route, then effects and "
+FIRST_ROUND_RULE = ("Follow the review route; check its tier first and stop on mismatch. Then effects and "
                     "counterexamples. Name every blocker.")
 BLOCK_RULE = ('**BLOCKER** is a regression, a false green, a false certificate, data loss, or a missed '
               'core goal. A finding must score at least 80 to block. **MAJOR** is another defect '

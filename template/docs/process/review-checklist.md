@@ -35,11 +35,9 @@ resolution, `docs/process/` included, does.
 
 ## Does the declared tier hold?
 
-Asked first, from Tier 2 up, by the plan review and the code review alike:
-everything below scales with the tier, so a tier set too low skips exactly the
-checks that would have caught it (downstream: a Tier 2 plan rewrote the
-redirect path that held the only SSRF guard; nobody recomputed the tier, and
-the threat question below is asked at Tier 3 only).
+Check first at Tier 2 and above, in plan and code review, under the route
+that applies (the frontend lane's provisional tier included). The verified
+tier determines the remaining checks.
 
 **Plan decides:** the tier with its reason, naming the boundary the change
 touches (auth, persistence, a contract, a security surface — `risk-tiers.md`)
@@ -379,8 +377,8 @@ never the stylesheet.
     `UX purpose:` (each element has a distinct purpose; a new navigation
     surface says what it does that the existing one does not),
     `UX primary:` (visual hierarchy leads to the primary action),
-    `UX controls:` (each control's effect is clear from its label and
-    grouping), `UX volume:` (the layout holds with real lengths and
+    `UX controls:` (each control's effect is clear, with labels and
+    grouping where needed), `UX volume:` (the layout holds with real lengths and
     volumes — the stress render), `UX states:` (captured states are visibly
     distinct and unambiguous: empty, error, focus, hover, selection),
     `UX tasks:` (the screen serves the plan's tasks, or its stated intent);

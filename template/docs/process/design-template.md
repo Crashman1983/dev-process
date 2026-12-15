@@ -84,7 +84,8 @@ and a forbidden transition has a negative test. A test cell is `<path>::<test>` 
 `struck — <reason>`. The invariant is one line outside the table,
 `Invariant: <statement> — owner: <owner> — <test>`: the owner is the one
 function that keeps it (`module.function`, `path/file.py:function`), the test
-is written as in a test cell; a section without a real invariant says
+is written as in a test cell — when an accepted invariant record governs the
+rule, cite it and reuse its test; a section without a real invariant says
 `Invariant: none — <reason>`. In a Tier 2+ plan the `plan-structure` gate
 reads the table and the line: at least one row, every cell filled, a test in
 every test cell from the first push, and an invariant line in one of the two

@@ -221,8 +221,8 @@ work, model and independence flags. The ordinary REVIEW line binds P to H.
 If a fact is missing, review the whole range from the integration fork.
 
 **What each round judges.** This paragraph owns the rule; `/review` and the
-bundle preamble carry it. Round 1: tier first, stop on mismatch; follow the review
-route, then effects and counterexamples; name every blocker. A delta round judges the fix diff and the open
+bundle preamble carry it. Round 1: follow the review route; check its tier first and stop on
+mismatch; then effects and counterexamples; name every blocker. A delta round judges the fix diff and the open
 findings, and re-checks the fixed failure class everywhere it can recur, not
 only at the fixed spot (downstream, a fifth of the blockers were introduced
 by the previous fix). Route older defects and residuals using [What happens with the findings](refute.md#what-happens-with-the-findings). Its `DELTA_TOUCHES` line lists the files

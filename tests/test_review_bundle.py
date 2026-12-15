@@ -442,17 +442,19 @@ def test_delta_bundle_carries_findings_and_exact_delta_artifact(render, tmp_path
     preamble = text.split("## The binding rules", 1)[0]
     assert "re-check the fixed failure class everywhere it can recur" in preamble
     assert preamble.count("ask for a full bundle") == 1  # v2.133 Q10: DELTA_ROUND_RULE only
-    order = ("Tier first; stop on mismatch. Follow the review route, then effects and "
+    order = ("Follow the review route; check its tier first and stop on mismatch. Then effects and "
              "counterexamples. Name every blocker.")
     assert order not in preamble
     first = _run(out, "--base", "main").stdout.split("## The binding rules", 1)[0]
     assert order in first
     # v2.133 Q7: the constant carries the owning paragraph of verification-independence.md
     vi = " ".join((out / "docs/process/verification-independence.md").read_text().split())
-    assert ("Round 1: tier first, stop on mismatch; follow the review route, then effects and "
+    assert ("Round 1: follow the review route; check its tier first and stop on mismatch; then effects and "
             "counterexamples; name every blocker.") in vi
     tier2 = _run(out, "--base", "main", "--tier", "2").stdout
     assert "**Tier 2: the review is also the attack.** After tier and route, answer each" in tier2
+    # v2.133 Q6: the Tier 2 review substitutes for refute, so it carries the sibling variation
+    assert "after the first confirmed failure, vary one causal condition in the next applicable sibling" in tier2
 
 
 def test_delta_bundle_says_so_when_this_item_has_no_report(render, tmp_path):

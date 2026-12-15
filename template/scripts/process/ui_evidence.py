@@ -1596,7 +1596,7 @@ UX_MEANING = {
     "purpose": "each element has a distinct purpose; a new navigation surface says what it does "
                "that the existing one does not",
     "primary": "visual hierarchy leads to the primary action",
-    "controls": "each control's effect is clear from its label and grouping",
+    "controls": "each control's effect is clear, with labels and grouping where needed",
     "volume": "the layout holds with real lengths and volumes (the stress render)",
     "states": "captured states are visibly distinct and unambiguous (empty, error, focus, hover, selection)",
     "tasks": "the screen serves the plan's tasks, or its stated intent when it names no tasks",

@@ -8,16 +8,16 @@ Proposed | Accepted | Superseded by ADR-MMMM | Deprecated | Rejected
 
 architecture | product | process | invariant
 
-Which kind of decision this is. `architecture` = structure, boundaries,
-technology; `product` = scope, positioning, a deliberate non-goal; `process` =
-how the team works; `invariant` = a behavioural rule spanning features, with no
-single spec. One type per record. An `invariant` record states the observable
-result, its owner and the distinguishing case — the delivery writer (owner)
-leaves one write in total for a retry with the same delivery ID and two in
-total for a new ID with identical bytes; the move command (owner) keeps a
-file's identity, a replace does not — and its `## Test` names the
-table/property test pinning the whole rule, required once Accepted. The third
-fix on the same behaviour is the signal to write one (`workflow.md`, Debug).
+Choose one type: `architecture` (structure, boundaries, technology),
+`product` (scope, positioning, deliberate non-goals), `process` (team
+workflow), or `invariant` (behaviour spanning features without a single
+spec). An invariant names its result, owner and distinguishing case: the
+delivery writer leaves one write after a same-ID retry, two after two IDs with
+identical bytes; the move command preserves file identity, replacement
+changes it. Once Accepted, `## Test` names a table/property test for the whole
+rule; criteria and transitions that touch the rule cite this record and reuse
+that test. Record an invariant on the third fix of the same behaviour
+(`workflow.md`, Debug).
 
 ## Intent
 

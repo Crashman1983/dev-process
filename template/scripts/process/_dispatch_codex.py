@@ -736,7 +736,8 @@ def review_prompt(review: dict) -> str:
             "previous round's fix; late: stood since round 1 and was missed then; '-' when you cannot tell) and "
             "title; ")
     if plan_review:
-        text += "`criteria` and `refute` empty. "
+        text += ("Attack the plan per docs/process/refute.md (\"Refuting a plan\"). "
+                 "`criteria` and `refute` empty. ")
     else:
         plan = f" `{review['plan']}` (work `{review['work']}`) only" if review.get("plan") else ""
         text += (f"`criteria`: one line per acceptance criterion of the plan{plan} — "

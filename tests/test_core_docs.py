@@ -332,7 +332,7 @@ def test_usability_verdict_docs_v2119(render_ro):
             "shows the final state.") in dod
     assert "The implementer looks at" not in dod
     assert "`UX primary:` (visual hierarchy leads to the primary action)" in checklist
-    assert "`UX controls:` (each control's effect is clear from its label and grouping)" in checklist
+    assert "`UX controls:` (each control's effect is clear, with labels and grouping where needed)" in checklist
     assert ("`UX states:` (captured states are visibly distinct and unambiguous: empty, error, focus, hover, "
             "selection)") in checklist
     # D8 reaches every Quick adapter through the shared Workflow Quick paragraph
