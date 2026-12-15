@@ -5,8 +5,8 @@ Overlay: read `docs/process/commands/quick.local.md` first if present (`docs/pro
 Use the Tier 0/1 shortcut for small, isolated changes without a separate plan
 file. This command carries the operative steps. Before editing, answer:
 {% set r %}{% include "template/docs/process/rules/phase-quick.md" %}{% endset %}{{ r.split("-->", 1)[1].strip() }}
-If the change does not fit one sentence, it is not quick. Name its risk; add a
-test for Tier 1. A change a user notices brings its news fragment
+If the change does not fit one sentence, it is not quick. Tier 1 adds a
+test. A change a user notices brings its news fragment
 (`scripts/process/news.py new`, `docs/process/news.md`). Escalate to
 `/plan` the moment persistence, auth, contracts, external integrations, or
 anything another component depends on come into scope — and when the fix needs

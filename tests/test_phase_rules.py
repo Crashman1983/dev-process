@@ -165,7 +165,7 @@ def test_a_missing_repair_rule_stops_the_start_with_a_message(render, tmp_path, 
     with pytest.raises(ValueError, match="docs/process/rules/phase-repair.md"):
         mod.prompt_for("execute", 7, 2, "7-work", "m")
     # the start refuses with that message instead of a traceback
-    from test_dispatch import _code_branch, _git, _start_prompt, _with_origin
+    from test_dispatch import _code_branch, _git, _with_origin
     _code_branch(out)
     _with_origin(out, tmp_path)
     _git(out, "checkout", "-q", "main")

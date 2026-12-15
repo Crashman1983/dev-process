@@ -224,3 +224,14 @@ def test_the_post_pass_flow_without_a_bundle_still_reads_the_rules(render, tmp_p
         text = _flat((out / rel).read_text())
         assert re.search(r"without one \(P\.\.H\), read `docs/process/review-checklist\.md` and "
                          r"`docs/process/rules/review-judgment\.md`", text), rel
+
+
+def test_the_reviewer_checks_its_verdict_against_its_severities_before_submitting():
+    """Plan §4: one short question in the judgment rule, so every review carrier asks it:
+    a block needs a blocker finding or a stated stop, a pass lists no blocker."""
+    judgment = _body("review-judgment")
+    question = re.search(r"Before submitting[^?]*\?", judgment)
+    assert question, judgment[-200:]
+    for word in ("block", "blocker", "stop", "pass"):
+        assert word in question.group(0), word
+    assert len(question.group(0).split()) <= 25
