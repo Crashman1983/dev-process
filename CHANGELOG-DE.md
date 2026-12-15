@@ -9,6 +9,27 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.133.1 — Abgesicherter Review-Push · 2026-12-15
+
+**Warum.** Ein Stopp, ein Veto des Owners oder ein Halt des Stewards, der schon vor dem Review-Push des Dispatchers bestand, verhinderte weder den Push noch die `review-pass`-Zeile, und der Push schickte `HEAD` und meldete Erfolg allein nach dem Exit-Code von git.
+
+**Was sich ändert.**
+- [recommended] `dispatch.py handoff` pusht den Attest-Commit selbst (ohne Tags, ohne Submodule, ohne Force) durch den Pre-Push-Hook des Projekts; geerbte `PROCESS_SKIP*` und Gate-Hooks in `SKIP` fallen dabei weg. Direkt vor dem Push und direkt vor `review-pass` prüft er unter dem Slot-Lock, den `stop` hält, während er den Record entfernt, dass die Sitzung noch dieser Lauf ist, der Worktree sauber auf dem Branch bei diesem Commit steht (auch ungetrackte Dateien und Submodule; Index-Flags, die Änderungen verbergen, führen zur Verweigerung) und kein Veto offen ist (unlesbar zählt als offen).
+- [recommended] Gepusht wird genau der Commit, den attest erzeugt hat und der direkt danach festgehalten wird — nie ein späterer, nachträglich geänderter oder gemergter HEAD. Ein Handoff, der vor dem Festhalten abbrach, lässt die Attestierung unveröffentlicht; einen, den die v2.133-Skripte nach ihrem Attest-Commit hinterließen, schließt er ab, wenn dessen Pläne nur Records gewonnen haben. Ein Widerruf behält den Attest-Commit und schreibt `blocked`.
+- [recommended] Jede Zeile, die Handoff oder Autopilot anhängen, wird nur geschrieben, solange die Sitzung noch diesen Lauf nennt; das Ergebnis eines gestoppten oder ersetzten Laufs bleibt in dessen eigenem Beleg (`unreported`).
+- [recommended] Der Push zählt nur, wenn git mit 0 endet und der Branch auf origin genau dieser Commit ist; ein unlesbares origin wird beim nächsten Handoff ohne zweiten Push erneut gelesen, und ein gespeicherter Erfolg gilt nur, solange origin noch genau diesen Commit hält. Ein Handoff im Vordergrund behält für den Push das Terminal; der Push des Autopiloten hat kein stdin und wird nach dem Timeout samt Hook-Kindprozessen beendet.
+
+**Wirkung.** Ein Stopp oder Veto, der bei der Prüfung besteht, wird beachtet, und eine Erfolgszeile braucht genau den Commit auf origin.
+
+**Bekannte Grenzen.** Ein laufender Push wird nicht zurückgeholt; ein Veto zwischen letzter Prüfung und Zeile kann die Zeile noch sehen (die Veto-Zeile der Kette liest es); ein Steward-Halt vor einem Review-Push wird nicht gelesen; ein `start`, der die Sitzung zwischen letzter Identitätsprüfung und Zeile ersetzt, ist nicht abgesichert (wie bisher). Die Execute-Übergabe (`land`) wurde aus diesem Release gestrichen: einen hängenden Execute-Lauf pusht und meldet der Steward weiter von Hand.
+
+**Update.** Nichts zu tun. Ein laufender Review-Handoff der vorigen Version wird über die Prüfung erneut versucht.
+
+**Details.** Plan `docs/analysis/2026-12-15-publish-step.md`; die Execute-Übergabe (#556) bleibt offen.
+
+**Geänderte Abschnitte.**
+- `scripts/process/dispatch.py`, `scripts/process/_dispatch_codex.py`, `scripts/process/publish_guard.py` (neu), `docs/process/tower.md` (# The tower — situation table for parallel work; ## Dispatch and the model policy)
+
 ## v2.133.0 — Klarere Anweisungen: Invarianten mit Beispiel, Review-Formulierungen nach beobachtbarem Ergebnis, beabsichtigte visuelle Hierarchie · 2026-12-15
 
 **Warum.** Das dritte Release der Roadmap, zur Qualität der ersten Lösung. Mehrere Prozessanweisungen sagten Modellen, *wie* sie arbeiten sollen, statt *welches Ergebnis* zu zeigen ist. Manche wiederholten eine Regel auf demselben Weg. Andere waren Pauschalvorgaben („jedes Major beheben“), die Runden kosteten, ohne mehr zu finden. Für Invarianten-Entscheidungen fehlte ein Beispiel für die Wiederverwendung, sodass zwei Pläne dieselbe Regel mit verschiedenen Tests festhalten konnten. Visuelle Arbeit hatte keine festgelegte Hierarchie, und wer umsetzte, sah das Rendering erst im Review.

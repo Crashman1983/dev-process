@@ -2,7 +2,7 @@
 
 `tools/route_words.py` renders this working tree, seeds `tests/fixtures/route-words/`
 and builds every bundle, prompt and adapter input with the render's own scripts. The
-previous release is pinned in `tests/fixtures/route-words/previous.json` (measured by the
+previous release (v2.133.1) is pinned in `tests/fixtures/route-words/previous.json` (measured by the
 same tool from a `git archive` of its tag), so a shallow clone without the tag can run it."""
 from __future__ import annotations
 

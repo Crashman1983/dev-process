@@ -658,10 +658,9 @@ def supervise(evidence: Path) -> int:
         # what the worktree looked like when the reviewer ended, seen from outside the sandbox:
         # a review that moved HEAD or left files is never attested (round-1 refute 1)
         cwd = Path(config["cwd"])
-        try:
-            at_exit = {"head_at_exit": _head(cwd), "dirty_at_exit": dirty(cwd)}
-        except ValueError:
-            at_exit = {"head_at_exit": None, "dirty_at_exit": ["<unreadable>"]}
+        import publish_guard  # noqa: PLC0415  (every untracked file, hidden edits too)
+        seen = publish_guard.unclean(cwd)
+        at_exit = {"head_at_exit": _head(cwd), "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
         atomic_json(evidence / "terminal.json", {
             **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
@@ -1112,44 +1111,114 @@ def reviewer_of(rec: dict) -> str:
 INTENT = "intent.json"  # in a run's evidence folder: written before the attest commit
 
 
-def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool) -> dict | None:
-    """This run's own attest commit, if it is HEAD: a commit straight on the reviewed
-    head that adds this run's report and a `reviewer=<harness>` REVIEW line of this work,
-    model and head — and that this handoff announced (`intent.json`, written before it
-    commits). Only then does a handoff that stopped after its commit finish — an
-    unannounced, uncommitted or foreign line finishes nothing."""
-    from check_review import parse_review_lines  # noqa: PLC0415
-    b = rec["binding"]
-    who = reviewer_of(rec)
+def _attest_oid(wt: Path, rec: dict) -> str | None:
+    """The commit straight on the reviewed head on HEAD's first-parent line — the attest
+    operation's commit candidate, never simply HEAD (a later commit is not published)."""
+    try:
+        line = _git(wt, "rev-list", "--first-parent", "--reverse", f"{rec['binding']['head']}..HEAD").decode().split()
+    except (ValueError, KeyError, TypeError):
+        return None
+    return line[0] if line else None
+
+
+# machine-readable diff output, whatever the user's config says (color, external diff, textconv)
+_PLAIN_DIFF = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
+
+
+def _read_intent(rec: dict) -> dict | None:
     try:
         intent = json.loads((Path(rec["evidence"]) / INTENT).read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(intent, dict) or intent.get("invocation") != rec["invocation"] \
-            or intent.get("state") != "committing" or intent.get("reviewed_head") != b["head"]:
+    return intent if isinstance(intent, dict) else None
+
+
+def _legacy_plans_ok(wt: Path, commit: str, paths: set[str]) -> bool:
+    """A v2.133 intent named no plans: each other path must be a plan whose text in `commit`
+    is its parent's text plus records (`check_review.records_only`)."""
+    from check_review import records_only  # noqa: PLC0415
+    for rel in paths:
+        if not _is_plan(rel):
+            return False
+        try:
+            before = _git(wt, "cat-file", "blob", f"{commit}^:{rel}").decode("utf-8")
+            after = _git(wt, "cat-file", "blob", f"{commit}:{rel}").decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return False
+        if not records_only(before, after):
+            return False
+    return True
+
+
+def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool, commit: str = "HEAD") -> dict | None:
+    """This run's own attest commit `commit` (default HEAD): a single-parent commit straight on
+    the reviewed head that changes exactly the announced attestation (this run's report, its
+    announced rated refuter report, one journal shard, the announced plans — or, for an intent
+    from before plans were announced,
+    plans that only gained records) and whose journal change adds a `reviewer=<harness>` REVIEW
+    line of this work, model and head — and that this handoff announced (`intent.json`, written
+    before it commits). Only then does a handoff that stopped after its commit finish — an
+    unannounced, uncommitted or foreign line finishes nothing."""
+    from check_review import parse_review_lines  # noqa: PLC0415
+    b = rec["binding"]
+    who = reviewer_of(rec)
+    intent = _read_intent(rec)
+    if intent is None or intent.get("invocation") != rec["invocation"] \
+            or intent.get("state") not in ("committing", "committed") or intent.get("reviewed_head") != b["head"]:
         return None
+    legacy = "plans" not in intent
+    plans = intent.get("plans") if isinstance(intent.get("plans"), list) else []
+    report = intent.get("report")
+    if not isinstance(report, str):
+        return None
+    # T5: the rated refuter report rides beside the report — only the one the intent announced
+    # and the run record binds (`refute_report`, bound at start)
+    import refute_rated  # noqa: PLC0415
+    bound = rec.get("refute_report")
+    rated = intent.get("rated")
+    rated = rated if isinstance(bound, dict) and isinstance(bound.get("path"), str) \
+        and rated == refute_rated.rated_path(bound["path"]) else None
     try:
-        if _git(wt, "rev-parse", "HEAD^").decode().strip() != b["head"]:
+        parents = _git(wt, "rev-list", "--parents", "-n", "1", commit).decode().split()[1:]
+        if parents != [b["head"]]:
             return None
-        added = _git(wt, "diff", "--name-only", "--diff-filter=AM", "HEAD^", "HEAD").decode().splitlines()
+        changed = [p for p in _git(wt, *_PLAIN_DIFF, "-z", "--name-only", f"{commit}^", commit)
+                   .decode("utf-8", errors="surrogateescape").split("\0") if p]
     except ValueError:
         return None
-    if intent.get("report") not in added or not any(
-            p.startswith(f"{REVIEWS}/") and p.endswith(f"-{who}-{rec['invocation'][:8]}.md") for p in added):
+    # exactly the announced attestation: the report, the announced plans, one journal shard
+    journals = [p for p in changed if p.startswith(".process-work/journal/")]
+    rest = set(changed) - {report, *journals, *([rated] if rated else [])}
+    if report not in changed or not report.startswith(f"{REVIEWS}/") \
+            or not report.endswith(f"-{who}-{rec['invocation'][:8]}.md") or len(journals) != 1 \
+            or (not _legacy_plans_ok(wt, commit, rest) if legacy else rest - set(plans)):
         return None
+    try:
+        diff = _git(wt, *_PLAIN_DIFF, "-U0", f"{commit}^", commit, "--", journals[0]).decode(
+            "utf-8", errors="replace")
+    except ValueError:
+        return None
+    added = "\n".join(ln[1:] for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
     want = f"{work}-plan" if plan_review else work
-    for rel in added:
-        if not rel.startswith(".process-work/journal/"):
-            continue
-        try:
-            text = _git(wt, "show", f"HEAD:{rel}").decode("utf-8", errors="replace")
-        except ValueError:
-            continue
-        for _ln, r in parse_review_lines(text)[0]:
-            if (r.get("work") == want and r.get("model") == rec["model"] and r.get("head") == b["head"]
-                    and r.get("reviewer") == who):
-                return r
+    for _ln, r in parse_review_lines(added)[0]:  # the line this commit added, not one already there
+        if (r.get("work") == want and r.get("model") == rec["model"] and r.get("head") == b["head"]
+                and r.get("reviewer") == who):
+            return r
     return None
+
+
+def _recovery_oid(wt: Path, rec: dict) -> str | None:
+    """The commit a stopped handoff may finish: exactly the one it recorded right after attest
+    made it (`intent.json`, `attest_commit`). An intent from before that record (no `plans`,
+    the v2.133 scripts) falls back to the first-parent child of the reviewed head; a current
+    intent without a recorded commit finishes nothing."""
+    intent = _read_intent(rec)
+    if intent is None:
+        return None
+    if "plans" not in intent:
+        return _attest_oid(wt, rec)
+    oid = intent.get("attest_commit")
+    return oid if intent.get("state") == "committed" and isinstance(oid, str) and oid else None
 
 
 def _announced(rec: dict, previous: dict) -> bool:
@@ -1204,16 +1273,16 @@ def _fallen_back(evidence: Path, answers: dict | None) -> bool:
     return isinstance(row, dict) and row.get("selected") == "first" and row.get("first") == answers.get("first")
 
 
-def _fall_back(root: Path, rec: dict, implementer: str | None, why: str) -> dict:
+def _fall_back(root: Path, rec: dict, implementer: str | None, why: str, interactive: bool = True) -> dict:
     """Record that the return's PASS is unattestable, then hand off the saved block."""
     evidence = Path(rec["evidence"])
     answers = terminal(rec)["answers"]
     atomic_json(evidence / SELECTED, {"invocation": rec["invocation"], "selected": "first",
                                       "first": answers["first"], "reason": why[-2000:]})
-    return handoff(root, rec, implementer=implementer)
+    return handoff(root, rec, implementer=implementer, interactive=interactive)
 
 
-def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
+def handoff(root: Path, rec: dict, *, implementer: str | None = None, interactive: bool = True) -> dict:
     """A finished Codex review, verified and attested in one step, in the worker's
     worktree: receipts and digests against the bundle and the Git artifact, the result
     against its schema, independence from the implementer's family, then the report,
@@ -1240,12 +1309,22 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
             # the attest commit stood but its push failed: push it again — only while HEAD is
             # that very commit, never one amended or added after it
             if previous.get("pushed") is False and previous.get("attest_commit") == _head(wt):
-                return _finish(rec, wt, done, previous)
+                return _finish(root, rec, wt, done, previous, interactive)
             if previous.get("pushed") is False and "attest_commit" not in previous:
                 # a receipt from before the commit was recorded: name the way, push nothing unseen
                 previous["push_error"] = ((previous.get("push_error") or "").rstrip()
                                           + f" — push the attest commit by hand once checked: "
                                             f"git -C {wt} push origin HEAD:refs/heads/{rec['branch']}")
+            if previous.get("pushed") is True:
+                # a saved success (also one from before exact-tip verification) stands only
+                # while origin is exactly its attest commit now — otherwise nothing is reported
+                import publish_guard as guard  # noqa: PLC0415
+                tip = guard.remote_tip(root, rec["branch"])
+                if tip != previous.get("attest_commit"):
+                    return {**previous, "pushed": False,
+                            "push_error": f"the saved push receipt no longer holds: origin's branch is "
+                                          f"{tip or 'unreadable or absent'}, not the attest commit "
+                                          f"{previous.get('attest_commit')} — its new head needs a new review"}
             return previous
     plan_review = bool(rec.get("plan_review"))
     work = rec.get("work") or str(rec["issue"])  # the session's plan slug when the number is ambiguous (#290)
@@ -1269,13 +1348,16 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
         if ended == "failed":
             check_failed_review(rec)
             raise CodexUnavailable("the review run failed without a readable result")
-        line = _committed_attest(wt, rec, work, plan_review)
+        oid = _recovery_oid(wt, rec)
+        line = _committed_attest(wt, rec, work, plan_review, oid) if oid else None
         if line:
             # a handoff that stopped after its own attest commit: finish it, never attest again
-            return _finish(rec, wt, done, {"invocation": rec["invocation"], "artifact": b, "state": "attested",
-                                           "reviewed_head": b["head"],
+            # (the guard pushes it only while it is still HEAD)
+            return _finish(root, rec, wt, done, {"invocation": rec["invocation"], "artifact": b, "state": "attested",
+                                           "reviewed_head": b["head"], "attest_commit": oid,
                                            "verdict": line.get("verdict"), "report": "(committed)",
-                                           "note": "this run's attest commit is HEAD; it is pushed now"})
+                                           "note": "this run's attest commit is HEAD; it is pushed now"},
+                           interactive)
         if (previous is None or previous.get("state") != "refused") and dirty(wt):
             # only after a refusal may the steward append the records attest asked for
             raise ValueError(f"the first handoff needs a clean worktree, not {dirty(wt)[0]} — "
@@ -1315,7 +1397,7 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     except (OSError, KeyError, TypeError, RecursionError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"handoff refused: {exc}") from exc
     if unattestable:
-        return _fall_back(root, rec, implementer, unattestable)
+        return _fall_back(root, rec, implementer, unattestable, interactive)
     trial = trial and result["verdict"] == "pass"  # only a return PASS can fall back at the dry run
     kept = list(answers.get("vetoes") or []) if answers and (fallen or answers.get("selected") == "first") else []
     tier = rec.get("tier")
@@ -1372,7 +1454,8 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     for flag in ("--dry-run", "--commit"):
         if flag == "--commit":  # announced first: only an announced commit is ever finished later
             atomic_json(evidence / INTENT, {"invocation": rec["invocation"], "state": "committing",
-                                            "reviewed_head": b["head"], "report": rel})
+                                            "reviewed_head": b["head"], "report": rel, "plans": plans,
+                                            "rated": rated})
         r = subprocess.run([*cmd, flag, str(wt)], cwd=wt, capture_output=True, text=True, env=git_environment(),
                            timeout=300, check=False)
         if r.returncode != 0:
@@ -1385,15 +1468,23 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
                     d.rmdir()
             if trial and flag == "--dry-run":  # the attest dry run refuses the return's PASS
                 return _fall_back(root, rec, implementer, "the attest dry run refused the return's pass: "
-                                  + (r.stderr or r.stdout).strip()[-1500:])
+                                  + (r.stderr or r.stdout).strip()[-1500:], interactive)
             record.update(state="refused", reasons=(r.stderr or r.stdout).strip()[-2000:])
             atomic_json(done, record)
             return record
     record["state"] = "attested"
+    # the commit attest made, proven by its intent and content — not whatever HEAD is by now
+    oid = _attest_oid(wt, rec)
+    oid = oid if oid and _committed_attest(wt, rec, work, plan_review, oid) else None
+    if oid:  # recorded right after attest made it: a stopped handoff finishes only this commit
+        atomic_json(evidence / INTENT, {"invocation": rec["invocation"], "state": "committed",
+                                        "reviewed_head": b["head"], "report": rel, "plans": plans,
+                                        "rated": rated, "attest_commit": oid})
+    record["attest_commit"] = oid
     notes = (r.stdout or "").strip() + ("\n" if r.stdout and r.stderr else "") + (r.stderr or "").strip()
     if notes.strip():
         record["attest_notes"] = notes.strip()[-1500:]  # what attest said beside its pass (#292)
-    return _finish(rec, wt, done, record)
+    return _finish(root, rec, wt, done, record, interactive)
 
 
 def _legacy_refute(wt: Path, rec: dict, result: dict, work: str, review_round: int, token: str,
@@ -1492,19 +1583,45 @@ def _head(wt: Path) -> str | None:
         return None
 
 
-def _finish(rec: dict, wt: Path, done: Path, record: dict) -> dict:
+def _finish(root: Path, rec: dict, wt: Path, done: Path, record: dict, interactive: bool = True) -> dict:
     """Push the attest commit through the pre-push hook and record what happened —
-    with the commit itself, so a later handoff pushes again only that commit."""
-    record.setdefault("attest_commit", _head(wt))
-    push = subprocess.run(["git", "-C", str(wt), "push", "origin", f"HEAD:refs/heads/{rec['branch']}"],
-                          capture_output=True, text=True, env=git_environment(), timeout=600, check=False)
-    record.update(pushed=push.returncode == 0,
-                  push_error=None if push.returncode == 0 else (
-                      (push.stderr or push.stdout).strip()[-1000:]
-                      + " — if origin moved during the review, its new head needs a new review"))
+    with the commit itself, so a later handoff pushes again only that commit.
+    Refuse-only (#556 plan, §3): the push starts only while no stop or owner veto is
+    seen (checked and started under the slot lock `stop` holds), and it counts as
+    pushed only after git exits 0 and origin's branch is exactly that commit."""
+    import publish_guard as guard  # noqa: PLC0415
+    from dispatch import _review_slot_lock  # noqa: PLC0415
+
+    commit, branch = record.get("attest_commit"), rec["branch"]
+    if record.pop("verify", None) == "unreadable" and commit and guard.remote_tip(root, branch) == commit:
+        # the last push exited 0 but origin could not be read: it is there now — no second push
+        record.update(pushed=True, push_error=None)
+        atomic_json(done, record)
+        return record
+    with _review_slot_lock(root, branch):
+        reason = guard.revoked(root, rec, commit)
+        proc = None if reason else guard.spawn_push(wt, commit, branch, interactive=interactive)
+    if proc is None:
+        record.update(pushed=False, push_error=f"revoked: {reason}")
+        atomic_json(done, record)
+        return record
+    code, output = guard.wait_push(proc)
+    if code != 0:
+        record.update(pushed=False, push_error=(output.strip()[-1000:]
+                                                + " — if origin moved during the review, its new head needs a new review"))
+    else:
+        tip = guard.remote_tip(root, branch)
+        if tip == commit:
+            record.update(pushed=True, push_error=None)
+        elif tip is None:
+            record.update(pushed=False, verify="unreadable",
+                          push_error="git pushed, but origin's branch could not be read — hand off again to verify "
+                                     "(no second push when origin then holds the attest commit)")
+        else:
+            record.update(pushed=False, push_error=f"git pushed, but origin's branch is {tip}, not the attest "
+                                                   f"commit {commit} — origin moved; its new head needs a new review")
     atomic_json(done, record)
     return record
-
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--supervise":

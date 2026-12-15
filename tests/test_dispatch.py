@@ -4610,13 +4610,13 @@ def test_v2107_autopilot_codex_handoff_bounds_env_and_host_tidy(render, tmp_path
     mod._write_record(out, "feat/push-ok", {
         "branch": "feat/push-ok", "issue": 80, "phase": "review", "harness": "codex",
         "model": "gpt-6-sol", "started": 1, "pid": 999999, "pid_start": "1",
-        "worktree": str(out), "evidence": str(ev_push),
+        "worktree": str(out), "evidence": str(ev_push), "invocation": "inv-push",
     })
     mod._report.write_report(out, "blocked", issue=80,
                              note="Codex block attested (r.md); the attest commit is NOT pushed: net",
                              worker="feat/push-ok", model="gpt-6-sol")
     monkeypatch.setenv("PROCESS_PHASE", "execute")
-    monkeypatch.setattr(codex_mod, "handoff", lambda r, rec, implementer=None: {
+    monkeypatch.setattr(codex_mod, "handoff", lambda r, rec, implementer=None, **_k: {
         "state": "attested", "verdict": "block", "report": "r.md", "pushed": True,
     })
     # Real handoff() transitions from "NOT pushed" to pushed (writing updated report) AND restores env
@@ -4671,7 +4671,7 @@ def test_v2107_autopilot_codex_handoff_bounds_env_and_host_tidy(render, tmp_path
     monkeypatch.setattr(codex_mod, "outcome", lambda rec, alive: "completed")
     handoff_calls: list[str] = []
 
-    def fake_handoff(r, b, implementer=None, *, suppress_duplicate_block=False):
+    def fake_handoff(r, b, implementer=None, *, suppress_duplicate_block=False, interactive=True):
         handoff_calls.append(b)
         raise SystemExit("simulated report failure")
 

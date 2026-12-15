@@ -17,7 +17,7 @@ from test_dispatch_codex import fake_codex, review_repo as review_repo
 
 sys.dont_write_bytecode = True
 
-MODULES = ("dispatch", "_dispatch_codex", "attest", "attest_evidence", "check_review", "report", "process_git",
+MODULES = ("dispatch", "_dispatch_codex", "publish_guard", "attest", "attest_evidence", "check_review", "report", "process_git",
            "tower", "lane", "gate_invoke", "merge_route", "check_fix_streak", "plan_drift")
 AGY_ONLY = {"project_name": "d", "harness": "antigravity", "harnesses": {"claude": False, "antigravity": True}}
 SKILLS = ".agents/skills"
