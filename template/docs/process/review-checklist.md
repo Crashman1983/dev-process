@@ -74,15 +74,13 @@ rows of the touched files (`inventory.py for-plan`, where the project keeps
 inventories) in the tasks that touch them; and for a change a user notices,
 the task that writes its news fragment (`news.md`).
 
-- **Full acceptance trace.** Use `form.py report new` with the bundle's
-  range, work, phase and round. Put findings above `## Acceptance` and use
-  `form.py evidence add` for the test that fails when the criterion breaks.
-  Record `--struck` for a struck criterion or `--unproven` for a
-  `kind=test-gap` finding. `attest.py` checks the trace for Tier 3, gate
+- **Full acceptance trace.** `form.py report new` from the bundle's range;
+  findings above `## Acceptance`; per criterion `form.py evidence add` with
+  the test that fails when it breaks, `--struck`, or `--unproven` (a
+  `kind=test-gap` finding). `attest.py` checks the trace for Tier 3, gate
   code, and work without qualifying light evidence. Check the
   named test, not its name: does it pass on a stub, a mocked-away call, or
-  state outside its temp dir? Downstream, four of six missed majors in one
-  night were tests that could not go red (#225).
+  state outside its temp dir?
 - **Light Tier 2 product code.** Use one independent report and record what
   you reviewed below its header. Set `pass` with `form.py report verdict`,
   then pass the final report to attest.
@@ -316,10 +314,10 @@ supply:
 contract IDs the surface follows — and for a new navigation surface, what it
 does that the existing one does not.
 
-For any change with a UI surface. These are the defects that ship when nobody
-opens the page: each is cheap to see and expensive to discover from a user.
-Evidence is the rendered state (a browser, a screenshot, an in-page check),
-never the stylesheet.
+For any change with a UI surface; where the change's effects establish that
+none is touched, say so in one line and skip this section. Evidence is the
+rendered state (a browser, a screenshot, an in-page check), never the
+stylesheet.
 
 - Is **nothing clipped or pushed past the viewport** — at a narrow width, with
   long labels, dense content, a wrapped toolbar, an open menu, and 200% text?
@@ -347,8 +345,7 @@ never the stylesheet.
   spec's Owner brief and four-state table: is what was asked for what is
   on screen — and is each state the picture of *that* state? A story
   without the pair is not done; a pair whose images are byte-identical
-  under different names is evidence of nothing (the harness rendered the
-  wrong thing — observed: desktop renders under mobile names), and so is
+  under different names is evidence of nothing, and so is
   a pair that shows only a loading state. The review bundle names such
   images as VOID; a project puts screenshots of its known void states (a
   loading placeholder) under `docs/process/void-evidence/`, and any

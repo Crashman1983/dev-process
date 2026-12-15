@@ -183,6 +183,8 @@ def test_bad_crc_png_blocks_structure():
 
 
 def test_void_findings_identical_pair_invisible_and_shared_blob_void(tmp_path):
+    """A pair byte-identical under different names is evidence of nothing: the harness
+    rendered the wrong thing (observed: desktop renders under mobile names)."""
     d = tmp_path / ".process-work/reviews/s"
     d.mkdir(parents=True)
     a = img()

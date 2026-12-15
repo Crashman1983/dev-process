@@ -635,6 +635,9 @@ def test_a_criterion_quoted_in_backticks_is_an_example(repo):
 
 
 def test_a_criterion_the_plan_names_anywhere_needs_its_line(repo):
+    """#225: downstream, four of six missed majors in one night were tests that could not go
+    red — a Tier 2+ pass names, per criterion, the test that goes red (review-checklist.md,
+    "Full acceptance trace", keeps the reviewer's question; this holds the machine half)."""
     plan = repo / ".process-work/plans/2026-10-14-widget.md"
     plan.write_text(PLAN + "\n## Tasks\n\n1. Deliver AC-2.1 with test_widget.\n")
     _git(repo, "commit", "-qam", "docs: task")
