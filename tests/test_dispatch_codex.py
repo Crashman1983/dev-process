@@ -1905,7 +1905,10 @@ def test_b_unusable_first_attempt_then_major_only_block_goes_back_exactly_once(r
     assert len(prompts) == 3, "two first-turn attempts and exactly one return"
     assert CONTRADICTION not in prompts[0] and prompts[0] == prompts[1]
     ret = prompts[2]
-    assert ret.startswith(prompts[0]) and CONTRADICTION in ret and "wrong (major)" in ret
+    # the slim continuation: the return rule, the majors and the first answer — no replayed
+    # prompt, no bundle path to read
+    assert CONTRADICTION in ret and "wrong (major)" in ret and json.dumps(MAJOR_ONLY) in ret
+    assert prompts[0][:80] not in ret and "bundle" not in ret
     assert json.dumps(MAJOR_ONLY["findings"][0]["title"]) in ret or "wrong (major)" in ret
     evidence = Path(rec["evidence"])
     first = evidence / codex.FIRST_ANSWER
@@ -2157,7 +2160,7 @@ def test_b_agy_unusable_first_attempt_then_major_only_block_goes_back_exactly_on
     prompts = [json.loads(ln[len("AGY-CALL "):]) for ln in
                (Path(rec["evidence"]) / "stderr.log").read_text().splitlines() if ln.startswith("AGY-CALL ")]
     assert len(prompts) == 3 and prompts[0] == prompts[1]
-    assert prompts[2].startswith(prompts[0]) and CONTRADICTION in prompts[2]
+    assert CONTRADICTION in prompts[2] and prompts[0][:80] not in prompts[2]
     assert codex.terminal(rec)["answers"]["selected"] == "return"
     assert d.handoff(out, "7-widget") == 0
     journal = _journal(out)
@@ -2172,3 +2175,38 @@ def test_b_a_return_pass_from_a_failed_worker_never_counts(review_repo):
     assert row["outcome"] == "completed" and row["answers"]["selected"] == "first"
     assert d.handoff(out, "7-widget") == 0
     assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
+
+
+def test_b_a_missing_return_rule_launches_no_return_and_the_block_stands(review_repo):
+    """The continuation is read from the controller's rule file; without it, no return."""
+    out, d, codex = review_repo(None)
+    refuted = ["survives: the rule file change cannot pass the gate"]  # rules/ is gate code
+    calls = _sequence(out, d, [{**MAJOR_ONLY, "refute": refuted}, {**B_PASS, "refute": refuted}])
+    (out / "docs/process/rules/review-return.md").unlink()
+    _git(out, "commit", "-qam", "drop the return rule")
+    rec = _run_review(out, d, codex)
+    assert len(_prompts(calls)) == 1
+    row = codex.terminal(rec)
+    assert row["answers"]["selected"] == "first" and "review-return.md" in row["answers"]["reason"]
+
+
+def test_b_a_first_answer_veto_with_live_acceptance_active_is_never_returned(review_repo):
+    """AC-4 with `ui_live_acceptance` on: a reasonless `Usability: usable` line is a veto —
+    no return, and the block keeps the line in its attested report."""
+    out, d, codex = review_repo(None)
+    cfg = out / "docs/process/testing.local.json"
+    local = json.loads(cfg.read_text()) if cfg.exists() else {}
+    cfg.write_text(json.dumps({**local, "ui_live_acceptance": True}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "live acceptance on")
+    _git(out, "push", "-q", "origin", "7-widget")
+    assert importlib.import_module("ui_evidence").live_acceptance_on(out, "HEAD")
+    first = _answer("block", "major", criteria=["AC-1: tests/test_widget.py::test_widget", "Usability: usable"])
+    refuted = ["survives: the config change cannot pass the gate"]  # where the diff is gate code
+    calls = _sequence(out, d, [{**first, "refute": refuted}, {**_answer("pass"), "refute": refuted}])
+    rec = _run_review(out, d, codex)
+    assert len(_prompts(calls)) == 1 and "answers" not in codex.terminal(rec)
+    assert d.handoff(out, "7-widget") == 0
+    assert "verdict=block" in _attested(out)
+    report = next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
+    assert "\nUsability: usable\n" in report

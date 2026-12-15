@@ -195,7 +195,8 @@ prints. A supervisor
 15, `timeout_minutes` 120), schema validation (one retry), and receipts;
 reviews run read-only on a fresh bundle. A block whose highest finding is
 MAJOR, with `stop: none` and no usability veto, goes back once to the same
-reviewer inside the same invocation (the remaining deadline, its own retry):
+reviewer inside the same invocation (a short continuation with its first answer;
+the remaining deadline, its own retry):
 it keeps the block on a stated ground or passes with the majors as residuals.
 An invalid, vetoed, stopped-by-time or unattestable second answer leaves the
 saved block standing; `dispatch.py stop` during it attests nothing.

@@ -1,0 +1,2 @@
+<!-- rule: review-return v1 -->
+Your verdict is BLOCK but your highest finding is MAJOR. Reconcile the verdict with your own findings and the evidence you cited; no further read is required. Keep BLOCK and state the ground: rate the finding blocker with its input, path and wrong outcome, or set `stop`. Or return PASS and keep the majors as residuals. Answer again with the whole JSON in the same schema.

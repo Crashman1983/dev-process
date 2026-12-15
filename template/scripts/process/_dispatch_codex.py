@@ -699,12 +699,11 @@ def _return_turn(evidence: Path, config: dict, rec: dict, turn, state) -> dict |
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump({"invocation": rec["invocation"], "state": "launching", "first_sha256": first_sha}, fh)
     argv = list(config["argv"])
-    at = config["prompt_index"]
-    argv[at] = return_prompt(argv[at], first, evidence / FIRST_ANSWER)
     ran, launch_error = 0, None
     try:
+        argv[config["prompt_index"]] = return_prompt(first, evidence / FIRST_ANSWER)
         ran = turn(argv, 2)
-    except OSError as exc:  # the return could not start: the saved block stands
+    except (OSError, ValueError) as exc:  # no rule file or no start: the saved block stands  # the return could not start: the saved block stands
         launch_error = f"the return could not start: {exc}"
     second_raw = result.read_bytes() if result.exists() else None
     if second_raw is not None:
@@ -928,16 +927,17 @@ def returnable(result: dict, schema: dict) -> bool:
 INLINE_ANSWER_BYTES = 32 * 1024  # a larger first answer is named by its path (an argument tops out near 128 KiB)
 
 
-def return_prompt(prompt: str, first: dict, first_path: Path) -> str:
-    """The provider-neutral continuation: the first call's trusted prompt (it names the
-    bundle), the first answer, and the contradiction with explicit permission to keep the block."""
+def return_prompt(first: dict, first_path: Path) -> str:
+    """The provider-neutral continuation, a fresh call that replays neither the trusted
+    prompt nor the bundle: the return rule (`rules/review-return.md`, read from this
+    controller's checkout), the majors it names, and the first answer. A missing or
+    mismatched rule file raises `process_rules.RuleFileError`: no return without it."""
+    import process_rules  # noqa: PLC0415
+
     titles = "; ".join(f["title"] for f in first["findings"] if f["sev"] == "major")
     answer = json.dumps(first, ensure_ascii=False)
-    shown = answer if len(answer.encode("utf-8")) <= INLINE_ANSWER_BYTES else f"in {first_path} (read it)"
-    return (f"{prompt}\n\nYour first answer to this review: {shown}\n\n"
-            f"Your verdict is BLOCK but your highest finding is MAJOR ({titles}). Keep BLOCK and state the "
-            "ground (rate it blocker with input, path and wrong outcome, or set `stop`), or return PASS and "
-            "keep the majors as residuals. Answer again with the whole JSON in the same schema.")
+    shown = answer if len(answer.encode("utf-8")) <= INLINE_ANSWER_BYTES else f"in {first_path}"
+    return f"{process_rules.flat('review-return')} The majors: {titles}. Your first answer: {shown}"
 
 
 def select_answer(second_raw: bytes | None, rec: dict) -> tuple[str, str, list[str]]:

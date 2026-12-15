@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 RULES_REL = "docs/process/rules"
 # the version each rule file must carry for these scripts
-VERSIONS = {"review-first-round": 1, "review-judgment": 1}
+VERSIONS = {"review-first-round": 1, "review-judgment": 1, "review-return": 1}
 
 
 class RuleFileError(ValueError):
