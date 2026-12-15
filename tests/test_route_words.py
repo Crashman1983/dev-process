@@ -55,11 +55,38 @@ def test_review_rows_drop_strictly_against_the_previous_release(measured):
         if new["group"] not in ENFORCED:
             continue
         was = old[rid]
-        if not new["words"] < was["words"]:
+        # B's return rows: words enforced from T4 (`RETURN_WORDS_PENDING`); reads already
+        if not new["words"] < was["words"] and not new.get("words_pending"):
             worse.append(f"{rid}: words {was['words']} -> {new['words']}")
         if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
             worse.append(f"{rid}: reads {was['reads']} -> {new['reads']}")
     assert worse == []
+
+
+def test_the_return_turn_is_counted_per_model_call(measured):
+    """B (T2): the complete invocation of a MAJOR-only first answer — the first call, its
+    schema retry where there is one, and the slim return call (the return rule, the majors,
+    the first answer; no replayed prompt, no bundle, no required read) — counted per call
+    against the previous release, which ended after the block."""
+    values, _rows, _found = measured
+    old = json.loads(PIN.read_text())["rows"]
+    rows = {rid: v for rid, v in values.items() if v["entry"].startswith("return:")}
+    assert rows and all(v["group"] == "review" for v in rows.values())
+    for rid, new in rows.items():
+        first = values[rid.rsplit("/", 1)[0]]
+        retry = rid.endswith("-retry")
+        assert new["calls"] == old[rid]["calls"] + 1 == (3 if retry else 2), rid
+        assert new["reads"] == first["reads"] * (2 if retry else 1), f"{rid}: the return call requires no read"
+        assert 0 < new["words"] - first["words"] * (2 if retry else 1) < 400, rid
+
+
+def test_only_the_return_rows_wait_for_t4_and_only_on_words(measured):
+    """The one pending mark: return rows, words only, until T4 flips `RETURN_WORDS_PENDING`."""
+    values, _rows, _found = measured
+    pending = {rid for rid, v in values.items() if v.get("words_pending")}
+    flag = _tool().RETURN_WORDS_PENDING
+    assert pending == ({rid for rid, v in values.items() if v["entry"].startswith("return:")} if flag else set())
+    assert flag in (None, "T4")
 
 
 def test_reads_follow_obligations_once_per_call(tmp_path):

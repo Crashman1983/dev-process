@@ -100,7 +100,7 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
 | Plan delta bundle (`--plan-review --since`) | no | yes | delta rule + every applicable plan stop |
 | Delta bundle | **no** | yes | delta rule |
 | P..H bundle | no | yes | post-pass rule |
-| Return continuation | no | no (the first call's trusted prompt is replayed) | contradiction text |
+| Return continuation | no | no (no prompt replay; lead ruling, T2) | return rule (`rules/review-return.md`) + majors + first answer |
 
 - **Trusted carrier.** These rows describe **bundle-only** reviews. For a **supervised** review, the tier-stop and judgment rules (and the refuter rule at Tier 2) are carried in the trusted outer prompt; the bundle is built without them and is evidence only. One delivery per invocation.
 - **Parity, by machine.**
@@ -272,7 +272,7 @@ Rules:
 
 - [x] **T0 · Manifest and measurement.** Build the manifest and its two-way test. Commit `tools/route_words.py`: it renders from a `git archive` snapshot of `copier.yml` + `template` and builds every bundle, prompt and return replay on an in-repo fixture (`tests/fixtures/route-words/`: non-UI, indirect UI consumer, UI with screenshots, plan, delta, P..H). Pin the previous tag.
 - [x] **T1 · First slice.** Spike the include and the reader. Create the two review rule files with C and the verifier. Wire them per the placement table into the first-round, plan, delta and P..H bundles, `review_prompt` and the three review adapters, with the authority rules. Land AC-1, AC-5 and AC-11 for these rules, and AC-2 for the review rows. Choose include-at-render or the generator.
-- [ ] **T2 · B and the pre-submit check** (AC-3, AC-4, AC-6).
+- [x] **T2 · B and the pre-submit check** (AC-3, AC-4, AC-6).
 - [ ] **T3 · Phase questions.** `rules/phase-*.md`; the brainstorm/plan/execute/quick adapters on all harnesses; `dispatch.py:2140–2270`; `workflow.md.jinja` phase sections. Verify: `uv run pytest -q tests/test_command_adapters.py tests/test_adapters.py tests/test_rule_parity.py`.
 - [ ] **T4 · Trimming** (AC-7). `make_review_bundle.py:381–441,507–609,1454–1457`; `review-checklist.md:322–411`; Codex field text `_dispatch_codex.py:731–749`. Verify: `uv run pytest -q tests/test_review_bundle.py tests/test_route_words.py`.
 - [ ] **T5 · Roles, independent refute and fix hierarchy** (AC-10). `refute.md:17–28,86–184`; `_dispatch_codex.py:745–748,774,861,1059`; `attest_evidence.py:3361`; `refute_line.py` (unchanged); `workflow.md.jinja:139`; MAINTAINING.md. Verify: `uv run pytest -q tests/test_refute_line.py tests/test_dispatch_codex.py tests/test_attest_evidence.py`.
@@ -365,6 +365,13 @@ DECISION 2026-12-15 owner: "Nur A hält auf" — only Study A's hard rules can s
 - T1: a rule file is **mismatched** when its first line is not `<!-- rule: <name> v<n> -->` with the version the scripts expect (`process_rules.VERSIONS`).
 - T1: the plan bundle carries the plan brief (a pointer to `refute.md`, "Refuting a plan") instead of the Tier 2 code attack. The Tier 2 refuter rule (`TIER_TWO_BRIEF`) and `DELTA_ROUND_RULE` stay Python text until T5 and T3; on the supervised route the refuter rule still rides in the evidence-only bundle until T5 moves its carrier.
 - T1: the Copilot review prompt builds and reads the bundle like the other review adapters.
+- Lead 2026-12-15 (T2, AC-2 for the return rows): the return call replays neither the trusted prompt nor the bundle. Its input is the return rule (`rules/review-return.md`, read from the controller checkout like the other rules; missing or mismatched → no return, the saved block stands), the named majors and the first answer; no required read. The return rows stay in the AC-2 group, counted per call. Their reads drop now; their words wait for T4's trimming (`RETURN_WORDS_PENDING = "T4"` in `tools/route_words.py`; T4 sets it to `None` and every row is strict). Measured (module-off, words/reads, previous → now): major-only 6,421/28,241 → 6,521/28,083; with retry 12,842/56,482 → 12,906/56,166; the return call alone is 136 words; defaults and all modules alike.
+- T2: the D9 reader (`ui_evidence._verdict_lines`) is applied to both answers whether or not live acceptance is on: any `Usability:` line that is not a reasoned `usable` (reasonless, malformed, `limited`, `not usable`) is a veto. This never returns where the live-acceptance reader would veto; without live acceptance it only withholds a return.
+- T2: "restart" is a second supervisor run on the same evidence folder: an existing `return.json` means no return launch. The unattestable-PASS fallback is recorded in `selected.json`, so a later handoff never flips back. A return *block* that fails handoff validation also falls back to the saved block.
+- T2: a return answer counts only from a worker that exited 0 inside the deadline; a PASS written by a hung or failing return is no answer. The first-answer veto tests run without `ui_live_acceptance` (the reader does not depend on it); a live-acceptance project is not separately covered.
+- T2: the reviewer-side half of the pre-submit check (the review question "Does your verdict match your severities and stops?") lives in the review rule files and lands with T3's phase questions; T2 ships the machine half.
+- T2: the form route has no structured `stop`; `form.py report verdict` and `attest.py` name a block whose highest finding is below blocker and a pass beside a blocker, as a note on stderr, and never refuse.
+- T2: the route-word fixtures under `.process-work/` were untracked (`.gitignore`); the T3 branch's fix commit is cherry-picked unchanged so both branches merge cleanly.
 
 ## Review round 1 — answers
 

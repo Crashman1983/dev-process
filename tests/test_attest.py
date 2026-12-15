@@ -2112,3 +2112,19 @@ def test_291_bold_issue_header_at_attest(render, tmp_path, sealed_plan):
         report.write_text(report.read_text() + EVIDENCE.replace("AC-1", "AC-2"))
         run = _attest_raw(out, "--with", str(report), "--dry-run")
         assert run.returncode == 0 and "AC-9" in run.stderr + run.stdout, run.stderr
+
+
+@pytest.mark.parametrize(("sevs", "named"), [(("major", "minor"), True), (("minor",), True), ((), True),
+                                             (("blocker", "major"), False)],
+                         ids=["major-only", "minor-only", "no-finding", "with-a-blocker"])
+def test_the_dry_run_names_a_verdict_severity_mismatch_and_allows_the_block(render, tmp_path, sevs, named):
+    """Structural rebuild AC-6 (pre-submit check): a block whose highest finding is below
+    blocker is named — a block is never refused for it."""
+    out, base, head = _repo(render, tmp_path)
+    rep = out / ".process-work/reviews/round-1.md"
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text("# Review\n\n" + "".join(f"FINDING sev={s} action=fix by=fresh title {s}\n" for s in sevs))
+    r = _attest(out, "--base", base, "--head", head, "--verdict", "block", "--dry-run",
+                "--with", str(rep.relative_to(out)))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ("verdict block but the highest finding is" in r.stderr) is named, r.stderr

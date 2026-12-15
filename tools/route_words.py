@@ -208,9 +208,15 @@ for key, (branch, kwargs) in spec["supervised"].items():
     parent = Path(tempfile.mkdtemp())
     try:
         review = codex.prepare_review(root, parent, **kwargs)
-        out["supervised"][key] = {"prompt": codex.review_prompt(review),
+        prompt = codex.review_prompt(review)
+        out["supervised"][key] = {"prompt": prompt,
                                   "bundle": Path(review["binding"]["bundle"]).read_text(),
                                   "gate_code": review["gate_code"]}
+        # B's return call, built by this render's own code from the same MAJOR-only first answer;
+        # a release without it has no return (its invocation ends after the block)
+        if hasattr(codex, "return_prompt"):
+            out["supervised"][key]["return"] = codex.return_prompt(
+                spec["major_only"], Path(review["schema"]).parent / "answer.1.json")
     except Exception as exc:  # measured as a failure, never as zero words
         out["supervised"][key] = {"error": f"{type(exc).__name__}: {exc}"}
 git("checkout", "-q", "main")
@@ -218,11 +224,26 @@ print(json.dumps(out))
 '''
 
 
+# AC-2 for the B return rows (first call + return call) is enforced from T4 (trimming): until
+# then their words may not yet drop (their reads must). T4 sets this to None — every row strict.
+RETURN_WORDS_PENDING = "T4"
+
+# the one schema-valid, MAJOR-only first answer both tags replay through the return turn
+MAJOR_ONLY = {"verdict": "block", "stop": "none", "criteria": ["AC-1: tests/test_calc.py::test_add"], "refute": [],
+              "findings": [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-",
+                            "class": "testable", "rule": "-", "at": "src/calc.py:3", "origin": "draft",
+                            "title": "add() drops the carry on a negative operand"},
+                           {"sev": "minor", "action": "accept", "kind": "test-gap", "issue": "-",
+                            "class": "judgment", "rule": "-", "at": "-", "origin": "draft",
+                            "title": "the test names no boundary"}]}
+
+
 def probe_spec() -> dict:
     model = "test-model"
     calc, fmt, button, gate, plan = (BRANCHES[k][0] for k in ("non-ui", "ui-indirect", "ui-screens", "gate", "plan"))
     common = {"issue": 7, "tier": 2, "branch": calc, "model": model}
     return {
+        "major_only": MAJOR_ONLY,
         "bundles": {
             "code-non-ui": (calc + "~2", ["--base", "main", "--tier", "2"]),
             "code-ui-indirect": (fmt, ["--base", "main", "--tier", "2"]),
@@ -420,11 +441,14 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
                     continue
                 call = [sup["prompt"], sup["bundle"]]
                 row(f"{project}/{entry}", "review", entry, project, [call])
-                # the return turn: a schema-valid, MAJOR-only first answer, without and with a schema retry
+                # the return turn: a schema-valid, MAJOR-only first answer, without and with a schema
+                # retry, then (where the release has B) the return call: the continuation alone (rule,
+                # majors, first answer) — no replayed prompt, no required read
                 if kind == "code":
+                    back = [[sup["return"]]] if sup.get("return") else []
                     for retry in (False, True):
                         rid = f"{project}/{entry}/major-only{'-retry' if retry else ''}"
-                        row(rid, "review", f"return:{harness}", project, [call] * (2 if retry else 1))
+                        row(rid, "review", f"return:{harness}", project, [call] * (2 if retry else 1) + back)
         # the standalone refuter: its brief beside the change
         refute = _adapter(proj, "docs/process/refute.md")
         row(f"{project}/refuter/code", "refute", "refuter:code", project, [[refute, b["code-non-ui"]]])
@@ -479,8 +503,10 @@ def measure(projects: dict[str, Path], rows: list[dict]) -> dict[str, dict]:
         words = sum(len(part.split()) for call in r["calls"] for part in call)
         read = sum(reads(proj, "\n\n".join(call)) for call in r["calls"])
         failed = any("FAILED" in part[:40] for call in r["calls"] for part in call)
+        pending = RETURN_WORDS_PENDING if r["entry"].startswith("return:") and RETURN_WORDS_PENDING else None
         out[r["id"]] = {"group": r["group"], "entry": r["entry"], "words": words, "reads": read,
-                        "calls": len(r["calls"]), **({"failed": True} if failed else {})}
+                        "calls": len(r["calls"]), **({"failed": True} if failed else {}),
+                        **({"words_pending": pending} if pending else {})}
     return out
 
 

@@ -1198,10 +1198,16 @@ def _main() -> int:
     plain = args.work.removesuffix("-plan") if args.plan_review else args.work
     from form import form_findings
 
+    from form import verdict_mismatch
+
     carried, carried_problems = snap.carried, list(snap.problems)
     for rel, data in carried:
         if data is not None:
             carried_problems += form_findings(rel, data)
+            # the pre-submit check: a mismatch is named, never refused (a block always stands)
+            if (rel.endswith(".md") and record_kind(rel) is None  # a review report, never a plan or shard
+                    and (note := verdict_mismatch(data.decode("utf-8", "replace"), args.verdict))):
+                print(f"attest: note — verdict mismatch in {rel}: {note}", file=sys.stderr)
     origin_problems, origin_notes = _report_origin_findings(root, args, carried, resolved_head or None)
     carried_problems += origin_problems
     for note in origin_notes:
