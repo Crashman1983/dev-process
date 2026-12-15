@@ -117,7 +117,8 @@ def _overlay(proj: Path, name: str) -> None:
         if path.is_file():
             target = proj / path.relative_to(src)
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
+            # a fresh mtime: a copied one can equal the index's and hide a same-size edit from git
+            shutil.copyfile(path, target)
 
 
 def render(src: Path, dest: Path, data: dict) -> Path:
@@ -131,14 +132,20 @@ def render(src: Path, dest: Path, data: dict) -> Path:
     local.setdefault("areas", {})["ui"] = ["app/ui/**"]
     cfg.write_text(json.dumps(local, indent=2) + "\n")
     _overlay(dest, "base")
-    _sh(dest, "git", "add", "-A", env=env)
-    _sh(dest, "git", "commit", "-qm", "base", env=env)
+    # fixed, increasing commit times: what the bundle says about the age of screenshots
+    # against the last UI commit must not depend on two commits sharing a second
+    stamp = iter(range(1_765_000_000, 1_765_000_000 + 3600, 60))
+
+    def commit(message: str) -> None:
+        when = f"@{next(stamp)} +0000"
+        _sh(dest, "git", "add", "-A", env=env)
+        _sh(dest, "git", "commit", "-qm", message, env={**env, "GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when})
+    commit("base")
     for branch, overlays, _issue in BRANCHES.values():
         _sh(dest, "git", "checkout", "-q", "-b", branch, "main", env=env)
         for name in overlays:
             _overlay(dest, name)
-            _sh(dest, "git", "add", "-A", env=env)
-            _sh(dest, "git", "commit", "-qm", f"fixture: {name}", env=env)
+            commit(f"fixture: {name}")
             _sh(dest, "git", "tag", f"fx-{name}", env=env)
     _sh(dest, "git", "checkout", "-q", "main", env=env)
     return dest
@@ -311,10 +318,11 @@ def pointers(text: str) -> list[tuple[str, str | None, str | None]]:
     return found
 
 
-def reads(proj: Path, delivered: str) -> int:
+def reads(proj: Path, delivered: str, trace: list | None = None) -> int:
     """Words of every required read reached from `delivered`, each once (see the docstring)."""
     flat = " ".join(delivered.split())
     seen: set[tuple[str, str]] = set()
+    sections: dict[str, int] = {}  # words counted per file for its sections, until the whole file comes
     total = 0
     queue = [delivered]
     while queue:
@@ -326,15 +334,20 @@ def reads(proj: Path, delivered: str) -> int:
             body = path.read_text(encoding="utf-8", errors="replace")
             part = _section(body, name, anchor) if (name or anchor) else None
             key = (str(path), (name or anchor or "") if part is not None else "")
-            whole = (str(path), "")
-            if key in seen or whole in seen:
-                continue
-            chosen = part if part is not None else body
-            if " ".join(chosen.split()) in flat:  # the call already carries it: same delivery
-                seen.add(key)
+            if key in seen or (str(path), "") in seen:
                 continue
             seen.add(key)
-            total += len(chosen.split())
+            chosen = part if part is not None else body
+            if " ".join(chosen.split()) in flat:  # the call already carries it: same delivery
+                continue
+            words = len(chosen.split())
+            if part is None:  # the whole file replaces the sections already counted
+                total -= sections.pop(str(path), 0)
+            else:
+                sections[str(path)] = sections.get(str(path), 0) + words
+            total += words
+            if trace is not None:
+                trace.append((rel, key[1], words))
             queue.append(chosen)
     return total
 
@@ -368,8 +381,9 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
                     for kind in ("code-non-ui", "code-ui-indirect", "code-ui-screens", "code-gate",
                                  "code-delta", "plan", "plan-delta"):
                         row(f"{project}/{entry}/{kind}", "review", entry, project, [[text, b[kind]]])
-                    # the P..H report-and-attest flow: no bundle (its own row)
-                    row(f"{project}/{entry}/post-pass-no-bundle", "review", entry, project, [[text]])
+                    # the P..H report-and-attest flow (no bundle): its own row where the adapter documents it
+                    if "P..H" in text:
+                        row(f"{project}/{entry}/post-pass-no-bundle", "review", entry, project, [[text]])
                     row(f"{project}/{entry}/post-pass-bundle", "review", entry, project,
                         [[text, b["code-post-pass"]]])
                 else:
@@ -469,8 +483,9 @@ def measure(projects: dict[str, Path], rows: list[dict]) -> dict[str, dict]:
     return out
 
 
-def run(ref: str | None, work: Path | None = None) -> tuple[dict, set[str], set[str]]:
-    """(values per row, entry points of the rows, discovered entry points) for one render."""
+def run(ref: str | None, work: Path | None = None, keep: bool = False) -> tuple[dict, set[str], set[str]]:
+    """(values per row, entry points of the rows, discovered entry points) for one render;
+    `keep` leaves the renders in place (printed) to inspect a row."""
     tmp = Path(tempfile.mkdtemp(prefix="route-words-", dir=work))
     try:
         src = snapshot(ref, tmp / "src")
@@ -479,7 +494,10 @@ def run(ref: str | None, work: Path | None = None) -> tuple[dict, set[str], set[
         rows = manifest(projects, probes)
         return measure(projects, rows), entries(rows), discover(projects, probes)
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        if keep:
+            print(f"renders kept in {tmp}", file=sys.stderr)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main(argv: list[str]) -> int:
@@ -489,8 +507,9 @@ def main(argv: list[str]) -> int:
     which.add_argument("--worktree", action="store_true", help="this checkout's working tree")
     ap.add_argument("--json", help="write the values here (the pin: tests/fixtures/route-words/previous.json)")
     ap.add_argument("--compare", help="a pinned file to compare against")
+    ap.add_argument("--keep", action="store_true", help="keep the rendered projects to inspect")
     args = ap.parse_args(argv)
-    values, rows, found = run(None if args.worktree else args.ref)
+    values, rows, found = run(None if args.worktree else args.ref, keep=args.keep)
     if rows != found:
         print(f"manifest/entry mismatch: rows only {sorted(rows - found)}; entries only {sorted(found - rows)}",
               file=sys.stderr)
