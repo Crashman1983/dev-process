@@ -3338,3 +3338,8 @@ def test_t5_a_committed_refuter_report_waits_for_ratings_not_a_warning(render, t
     assert r.returncode == 0, r.stderr
     assert "REFUTE WARNING" not in r.stdout
     assert f"**REFUTE TO RATE:** `{report}`" in r.stdout
+    # a file of that name that is no refuter report (a usability block, an empty file) is no refute
+    (out / report).write_text("review: widget\nround: 1\n")
+    _git(out, "commit", "-qam", "not a refuter report")
+    r = _run(out, "--base", "main")
+    assert "REFUTE TO RATE" not in r.stdout and "REFUTE WARNING" in r.stdout

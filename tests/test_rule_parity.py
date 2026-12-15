@@ -288,6 +288,13 @@ def test_t5_the_supervised_prompt_reads_the_tier_the_bundle_decided(render, tmp_
     prompt, _ = _supervised(out, tmp_path / "s", "feat/7-calc", tier=None, plan_review=False, plan_paths=[],
                             work="7")
     assert _body("review-refuter", out) in _flat(prompt)
+    # the counter-case: `--tier 2` is only a floor — a Tier 3 plan gets no Tier 2 attack rule
+    plan = out / ".process-work/plans/2026-12-01-calc.md"
+    plan.write_text(plan.read_text().replace("tier: 2", "tier: 3"))
+    git(out, "commit", "-qam", "tier 3")
+    prompt, _ = _supervised(out, tmp_path / "t3", "feat/7-calc", tier=2, plan_review=False, plan_paths=[],
+                            work="7")
+    assert _body("review-refuter", out) not in _flat(prompt)
 
 
 def test_t5_the_refuter_rule_has_no_python_copy():

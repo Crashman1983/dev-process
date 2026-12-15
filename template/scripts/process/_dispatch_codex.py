@@ -804,7 +804,7 @@ def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bo
             raise ValueError("the review bundle was refused: " + r.stderr.decode(errors="replace")[-500:])
         # the tier the bundle decided (the plan's, `--tier` only a floor): it says so on stderr
         # where it left the Tier 2 refuter rule to this prompt
-        told = re.search(r"^bundle-tier: (\d+)$", r.stderr.decode(errors="replace"), re.MULTILINE)
+        told = re.search(r"^bundle-tier: (\d+|None)$", r.stderr.decode(errors="replace"), re.MULTILINE)
         artifact = binding(cwd, bundle)
         plan = ""
         if not plan_review and work is not None:
@@ -819,7 +819,9 @@ def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bo
         atomic_json(schema, _schema(plan_review=plan_review, gate=gate, refute=refute))
         return {"binding": artifact, "schema": str(schema), "result": str(directory / "result.json"),
                 "gate_code": gate, "plan_paths": list(plan_paths), "work": work, "plan": plan,
-                "bundle_tier": int(told.group(1)) if told else tier, "refute_report": refute}
+                # no line (a plan review, an older bundle): no Tier 2 attack is assumed
+                "bundle_tier": int(told.group(1)) if told and told.group(1).isdigit() else None,
+                "refute_report": refute}
     except BaseException:
         shutil.rmtree(directory, ignore_errors=True)
         raise
@@ -846,6 +848,8 @@ def refuter_report(cwd: Path, head: str, plan: str) -> dict | None:
         return None
     if any(f"rated from `{rel}`" in m.group("text") for m in REFUTE_LINE.finditer(readable(plan_text))):
         return None
+    if refute_rated.parse(text)[2]:
+        return None  # not a refuter report in its grammar: nothing to rate; attest asks for the record
     return {"path": rel, "sha256": hashlib.sha256(raw).hexdigest(), "confirmed": refute_rated.confirmed(text)}
 
 
@@ -885,8 +889,9 @@ def review_prompt(review: dict) -> str:
                  "`UX`/`SCREEN`/`DELTA`/`Usability` lines, put them in `criteria` after the AC lines. ")
         # T5: the reviewer rates the independent refuter's scenarios; its own attack counts as none
         refuter = review.get("refute_report")
+        # the path only: the labels are branch text, never part of the trusted prompt
         text += (f"`refute`: rate each CONFIRMED scenario of the refuter's report {refuter['path']} "
-                 f"({', '.join(refuter['confirmed'])}) as `<label>: <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING>`. "
+                 "as `<label>: <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING>`. "
                  if refuter and refuter.get("confirmed") else "`refute` empty. ")
     return text + ("Do not modify files, commit, push, run report.py or attest.py, or write REVIEW lines: "
                    "dispatch.py handoff verifies your result and attests it.")

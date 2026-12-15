@@ -861,13 +861,17 @@ def _to_rate(root: Path, plans: dict[Path, str], missing: list[str], since: str 
     import refute_rated  # noqa: PLC0415
     from attest_evidence import _binds  # noqa: PLC0415
     out: dict[str, str] = {}
+    def rateable(rel: str) -> bool:  # a refuter report in its grammar, not any file of that name
+        body = _git(root, "show", f"HEAD:{rel}")
+        return body is not None and not refute_rated.parse(body)[2]
     for plan, text in plans.items():
         label = _label(root, plan)
         if label not in missing:
             continue
         ids = _plan_ids(_rel(root, plan), text)
         fresh = [rel for _r, rel in refute_rated.reports(root, "HEAD", lambda w, ids=ids: _binds(w, ids))
-                 if f"`{rel}`" not in text and not (since and _git(root, "cat-file", "-e", f"{since}:{rel}") is not None)]
+                 if f"`{rel}`" not in text and not (since and _git(root, "cat-file", "-e", f"{since}:{rel}") is not None)
+                 and rateable(rel)]
         if fresh:
             out[label] = fresh[-1]
     return out
@@ -1146,11 +1150,11 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             add(PLAN_BRIEF + "\n")
     elif tier == 2:
         # the Tier 2 refuter rule: in the bundle on a bundle-only route; supervised, the trusted
-        # outer prompt carries it (`_dispatch_codex.review_prompt`, by the tier named on stderr)
+        # outer prompt carries it (`_dispatch_codex.review_prompt`, by the tier this bundle names on stderr)
         if not evidence_only:
             add(_rules.rule("review-refuter") + "\n")
-        else:
-            print("bundle-tier: 2", file=sys.stderr)
+    if evidence_only and not plan_review:
+        print(f"bundle-tier: {tier}", file=sys.stderr)
 
     if resolved is not None:
         files, lines = review_size(root, resolved)

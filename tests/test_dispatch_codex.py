@@ -924,7 +924,8 @@ def test_t5_a_rated_refuter_report_is_the_supervised_refute(review_repo):
     rec = _run_review(out, d, codex)
     assert rec["refute_report"]["path"] == rel and rec["refute_report"]["confirmed"] == ["2 FAIL-OPEN"]
     prompt = codex.review_prompt(rec)
-    assert rel in prompt and "2 FAIL-OPEN" in prompt and "this diff touches gate code" not in prompt
+    # the trusted prompt names the report's path, never its branch-written labels
+    assert rel in prompt and "2 FAIL-OPEN" not in prompt and "this diff touches gate code" not in prompt
     assert d.handoff(out, "7-widget") == 0
     plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
     assert f"REFUTE work=7 round=1: 2 scenarios, 1 findings (1 major) — rated from `{rel}`" in plan
@@ -935,6 +936,19 @@ def test_t5_a_rated_refuter_report_is_the_supervised_refute(review_repo):
     assert "verdict=pass" in _journal(out)
     report = next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
     assert "REFUTE work=" not in report
+
+
+def test_t5_a_rated_refuter_report_rides_a_tier_2_pass_without_gate_code(review_repo):
+    """The data-loss/concurrency trigger at Tier 2 (no gate code): the rated file rides the
+    attest commit beside the report and does not count as a second review report."""
+    out, d, codex = review_repo({**PASS, "refute": ["2 FAIL-OPEN: MINOR PRE-EXISTING"]})
+    rel = _with_refuter(out)
+    rec = _run_review(out, d, codex)
+    assert rec["gate_code"] is False and rec["refute_report"]["path"] == rel
+    assert d.handoff(out, "7-widget") == 0
+    plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+    assert "REFUTE work=7 round=1: 2 scenarios, 1 findings (1 minor; 1 pre-existing)" in plan
+    assert "verdict=pass" in _journal(out)
 
 
 def test_t5_a_missing_or_foreign_rating_makes_the_answer_unusable(review_repo):
