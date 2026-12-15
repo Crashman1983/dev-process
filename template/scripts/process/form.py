@@ -802,8 +802,28 @@ def _edit_report(args, root: Path) -> str:
         else:
             lines.insert(sep, f"verdict: {args.verdict}{_ending(raw)}")
         raw = "".join(lines)
+        if note := verdict_mismatch(raw, args.verdict):
+            print(f"form: note — verdict mismatch: {note}", file=sys.stderr)
     _publish(root, rel, raw.encode("utf-8"), old)
     return rel
+
+
+_SEVERITIES = ("nit", "minor", "major", "blocker")
+
+
+def verdict_mismatch(raw: str, verdict: str) -> str | None:
+    """The pre-submit check (structural rebuild, section 4): does the verdict match the
+    report's severities? A note, never a refusal — a block always stands."""
+    lines = re.findall(r"^[ \t]*(?:[-*+]\s+)?[*_]*FINDING\s+(\S+=.*)$", review._unfenced(raw), re.MULTILINE)
+    sevs = [m[1].lower() for line in lines if (m := re.search(r"(?:^|\s)sev=(\w+)", line))]
+    top = max((s for s in sevs if s in _SEVERITIES), key=_SEVERITIES.index, default=None)
+    if verdict == "block" and top != "blocker":
+        return (f"verdict block but the highest finding is {top or 'none'} — keep the block on a stated "
+                "ground (a blocker with input, path and wrong outcome, or a stop such as a tier mismatch "
+                "or a veto), or pass and keep the findings as residuals")
+    if verdict == "pass" and top == "blocker":
+        return "verdict pass beside a blocker finding — block, or lower the finding with its reason"
+    return None
 
 
 def _finding_family(root: Path, raw: str, n: int) -> str:
