@@ -56,7 +56,7 @@ def fake_codex(where: Path, mode: str = "ok", result: dict | None = None, models
 MODE, RESULT, ROWS = {mode!r}, {json.dumps(json.dumps(result))}, {rows!r}
 if len(sys.argv) > 1 and sys.argv[1] == 'exec':
     assert sys.stdin.read() == ''
-    if MODE == 'commit':  # an execute worker: one commit in its worktree
+    if MODE == 'commit' and 'workspace-write' in sys.argv:  # an execute worker: one commit
         import subprocess
         pathlib.Path('landed.txt').write_text('work')
         subprocess.run(['git', 'add', 'landed.txt'], check=True)

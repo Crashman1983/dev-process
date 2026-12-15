@@ -88,8 +88,8 @@ def wait_push(proc: subprocess.Popen) -> tuple[int, str]:
     except subprocess.TimeoutExpired:
         proc.kill()
         out, err = proc.communicate()
-        return 124, f"push timed out after {PUSH_TIMEOUT_S} s\n{err or out or ''}"
-    return proc.returncode, (err or out or "")
+        return 124, f"push timed out after {PUSH_TIMEOUT_S} s\n{out or ''}{err or ''}"
+    return proc.returncode, f"{out or ''}{err or ''}"
 
 
 def revoked(root: Path, rec: dict, oid: str | None, d=None) -> str | None:
