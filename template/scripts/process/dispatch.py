@@ -4444,8 +4444,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
                 _write_record(root, branch, rec)
                 _remember_issue(root, issue, branch)
+                if first and not dry_run and not _fallback:
+                    _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
                 codex_run.activate(rec)
-            if first and not dry_run:  # after the slot lock: the claim syncs over the network
+            if first and not dry_run and _fallback:
                 _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind
@@ -4671,22 +4673,15 @@ def _review_slot_lock(root: Path, branch: str) -> _FileLock:
 
 @contextlib.contextmanager
 def _fallback_launch(root: Path, rec: dict, intent: dict | None):
-    """Launch and install the record under the branch's review slot lock — every start, so a
-    replacement never lands between a handoff's final check and its row append. The session
-    starts after the branch's last row: one written in the same second stays the old run's."""
+    if intent is None:
+        yield
+        return
     branch = rec["branch"]
     with _review_slot_lock(root, branch):
-        if intent is not None:
-            current = _read_optional_json(_record_path(root, branch))
-            if not isinstance(current, dict) or current.get("invocation") != intent["invocation"]:
-                drop_grant_file(rec)
-                raise ValueError("the fallback invocation was stopped or replaced before launch")
-        try:
-            last = max((int(r.get("epoch") or 0) for r in _report.read_reports(root) if r.get("worker") == branch),
-                       default=0)
-        except (OSError, ValueError, TypeError):
-            last = 0
-        rec["started"] = max(int(time.time()), int(rec.get("started") or 0), last + 1)
+        current = _read_optional_json(_record_path(root, branch))
+        if not isinstance(current, dict) or current.get("invocation") != intent["invocation"]:
+            drop_grant_file(rec)
+            raise ValueError("the fallback invocation was stopped or replaced before launch")
         yield
 
 

@@ -5,7 +5,7 @@ attested review handoff (`_dispatch_codex._finish`, `dispatch.py handoff`).
   publish `oid`? Local reads only — every network read happens before it. The callers run
   the final check and the action it authorizes (spawning the push, appending the success
   row) under the session's review slot lock, which `stop` holds while it removes the record.
-- `remote_read` / `remote_tip`: origin's exact `refs/heads/<branch>`.
+- `remote_tip`: origin's exact `refs/heads/<branch>`.
 - `push_environment` and `spawn_push`: a normal, non-force push of one commit through the
   project's hooks, with no inherited gate skip (`docs/process/tower.md`, "Codex workers").
 
@@ -38,23 +38,18 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(args, 127, "", str(exc))
 
 
-def remote_read(root: Path, branch: str) -> tuple[str, str | None]:
-    """("ref", oid) | ("absent", None) | ("unreadable", None) from one exact
-    `git ls-remote origin refs/heads/<branch>` — never `feat/<branch>`."""
+def remote_tip(root: Path, branch: str) -> str | None:
+    """origin's commit of exactly this branch (one `git ls-remote origin refs/heads/<branch>`,
+    never `feat/<branch>`); None when absent or unreadable."""
     ref = f"refs/heads/{branch}"
     r = _git(root, "ls-remote", "origin", ref)
     if r.returncode != 0:
-        return "unreadable", None
+        return None
     for line in r.stdout.splitlines():
         sha, _, name = line.partition("\t")
         if name.strip() == ref:
-            return "ref", sha.strip()
-    return "absent", None
-
-
-def remote_tip(root: Path, branch: str) -> str | None:
-    """origin's commit of exactly this branch; None when absent or unreadable."""
-    return remote_read(root, branch)[1]
+            return sha.strip()
+    return None
 
 
 def push_environment(base: dict[str, str] | None = None) -> dict[str, str]:

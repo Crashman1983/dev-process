@@ -202,7 +202,7 @@ and pushes the attest commit itself (`<commit>:refs/heads/<branch>`, no tags,
 no submodules, no force) through the project's pre-push hook; an inherited
 `PROCESS_SKIP*` or a gate hook in `SKIP` is dropped for that push. Right
 before the push and again right before `review-pass` it checks, under the
-slot lock `stop` and `start` hold while they remove or replace the record,
+slot lock `stop` holds while it removes the record,
 that the session record is still this run, the worktree is on the branch at
 that commit and clean (every untracked file and submodule counted; an
 assume-unchanged or skip-worktree flag refuses), and no owner veto is open
@@ -226,7 +226,8 @@ credential prompt still works); the autopilot's push has no stdin, its own
 process group, and is killed with its hook children past its timeout. Not
 claimed: a push in flight is not recalled, and a veto written between the last
 check and the row may still see the row (the chain's veto row reads it). A
-steward hold before a review push is not read.
+steward hold before a review push is not read, and a `start` that replaces the
+session between the last check and the row is not fenced.
 
 A supervised review that fails without a readable
 result records its invocation, work, round and reviewed head in

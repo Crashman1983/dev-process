@@ -2263,66 +2263,6 @@ def test_r3_a_colored_or_external_diff_config_still_proves_the_attest_commit(rev
     assert done["attest_commit"] == head and _remote(out) == head
 
 
-def test_r3_a_start_waits_for_the_row_append_and_never_reads_the_old_row(review_repo, monkeypatch):
-    """Review r3 #2, refute r3 #4: a real `start` that replaces the session between the final
-    check and the row append waits for the append (slot lock) and reads no earlier row."""
-    import threading
-    out, d, codex = review_repo(PASS)
-    rec = _run_review(out, d, codex)
-    guard = _guard(out)
-    real = guard.revoked
-    calls, started = [], []
-
-    def start_at_the_boundary(root, r, oid, dd=None):
-        reason = real(root, r, oid, dd)
-        calls.append(reason)
-        if len(calls) == 2:  # commit point (b): the check before the review-pass row
-            t = threading.Thread(target=lambda: started.append(d.start(
-                out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
-                harness="codex")))
-            t.start()
-            t.join(timeout=5)
-            started.append(t)
-        return reason
-
-    monkeypatch.setattr(guard, "revoked", start_at_the_boundary)
-    assert d.handoff(out, "7-widget") == 0
-    t = next(x for x in started if isinstance(x, threading.Thread))
-    t.join(timeout=60)
-    assert 0 in started
-    new = d._load_record(out, "7-widget")[1]
-    assert new["invocation"] != rec["invocation"]
-    assert _review_pass_rows(d, out)  # the old run's row was appended
-    assert d.session_report(new, d._report.read_reports(out)) is None
-    _wait(codex, d, new)
-
-
-def test_r3_a_start_that_wins_the_slot_after_the_push_gets_no_review_pass(review_repo, monkeypatch):
-    """Review r3 #2, the other ordering: a real `start` replaces the session after the push and
-    before the row's check — the handoff appends no review-pass, the outcome stays in the old
-    run's receipt, and the new session reads no row."""
-    out, d, codex = review_repo(PASS)
-    rec = _run_review(out, d, codex)
-    guard = _guard(out)
-    real = guard.wait_push
-
-    def start_after_the_push(proc):
-        got = real(proc)
-        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
-                       harness="codex") == 0
-        return got
-
-    monkeypatch.setattr(guard, "wait_push", start_after_the_push)
-    assert d.handoff(out, "7-widget") == 1
-    assert not _review_pass_rows(d, out)
-    receipt = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
-    assert receipt["unreported"]["state"] == "review-pass" and "another run" in receipt["unreported"]["reason"]
-    new = d._load_record(out, "7-widget")[1]
-    assert new["invocation"] != rec["invocation"]
-    assert d.session_report(new, d._report.read_reports(out)) is None
-    _wait(codex, d, new)
-
-
 @pytest.mark.parametrize("how", ["stopped", "replaced"])
 def test_r3_the_autopilots_fallback_block_never_lands_on_another_session(review_repo, how):
     """Review r3 #3, refute r3 #3: `_emit_once_blocked` appends only while the record still

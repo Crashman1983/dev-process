@@ -103,13 +103,13 @@ def test_an_open_or_unreadable_veto_is_revoked(repo, monkeypatch, state):
 
 def test_remote_tip_reads_the_exact_ref(repo, tmp_path):
     out, d, g, rec = repo
-    assert g.remote_read(out, "7-x") == ("absent", None)
+    assert g.remote_tip(out, "7-x") is None
     _git(out, "push", "-q", "origin", "7-x:refs/heads/feat/7-x")  # a longer name ending the same way
     assert g.remote_tip(out, "7-x") is None
     _git(out, "push", "-q", "origin", "7-x")
     assert g.remote_tip(out, "7-x") == _git(out, "rev-parse", "HEAD")
     _git(out, "remote", "set-url", "origin", str(tmp_path / "nowhere.git"))
-    assert g.remote_read(out, "7-x") == ("unreadable", None)
+    assert g.remote_tip(out, "7-x") is None
 
 
 def test_the_push_environment_never_skips_a_gate(repo):

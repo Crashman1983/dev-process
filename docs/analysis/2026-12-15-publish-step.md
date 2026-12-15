@@ -2,7 +2,7 @@
 
 tier: 3
 issue: #556 (execute handoff); owner goals 2026-12-10 and 2026-12-14 (remote release)
-risk: elevated. The plan adds refuse-only checks to the dispatcher's existing review push and adds a `land` command for the execute handoff. A defect could still let a success report through after a stop, veto or steward hold (lost stop/veto) or report `pushed` for a commit the remote does not hold (false certificate).
+risk: elevated. The plan adds refuse-only checks to the dispatcher's existing review push (the `land` command for the execute handoff was CUT, owner 2026-12-15). A defect could still let a success report through after a stop, veto or steward hold (lost stop/veto) or report `pushed` for a commit the remote does not hold (false certificate).
 
 Route: plan review Codex Sol — round 3 by owner decision (cap lifted once, 2026-12-15); Claude implements; an independent Codex Sol refute of the implementation **before** the first code review, then code review Codex Sol.
 Gate code: `_dispatch_codex.py`, `dispatch.py`, new `publish_guard.py`.
@@ -24,7 +24,7 @@ Gate code: `_dispatch_codex.py`, `dispatch.py`, new `publish_guard.py`.
 ## 1. Goal and what it removes
 
 - **Review handoff.** Today a stop, an owner veto or a steward hold that exists before the push does not prevent the push or the `review-pass` row. Goal: such a revocation that exists at the check is honoured, and a success row is written only after the remote is seen to hold exactly the attested commit.
-- **Execute handoff (#556).** Today the steward pushes a stalled finished run by hand and reports `pushed`. Goal: `dispatch.py land <branch>` runs those same commands behind refuse-only preconditions.
+- **Execute handoff (#556) — CUT (owner 2026-12-15).** The steward still pushes a stalled finished run by hand and reports `pushed`.
 
 What the plan does **not** claim: it does not recall a push already in flight, does not serialize against owner or report writers, and does not certify that a hook ran. These are today's properties of a manual push as well; §5 lists the residual windows.
 
@@ -35,7 +35,7 @@ What the plan does **not** claim: it does not recall a push already in flight, d
 2. The bound worktree's symbolic `HEAD` is `refs/heads/<branch>`, it and the local branch ref equal `oid`, and the worktree is clean.
 3. `veto_state` at the worktree is false; unreadable counts as vetoed (`owner_questions.py:1478-1490`).
 
-The review guard does **not** read steward holds (round 3: the controller's own failure row would read as one and break the retry). A steward hold before a review push is handled as today. `land` checks holds itself (§4).
+The review guard does **not** read steward holds (round 3: the controller's own failure row would read as one and break the retry). A steward hold before a review push is handled as today. (CUT: `land` would have checked holds itself, §4.)
 
 `remote_tip(root, branch) -> str | None`: `git ls-remote origin refs/heads/<branch>` (fully qualified, exact ref), the OID or None when absent or unreadable.
 
@@ -77,13 +77,14 @@ Reporting: read `remote_tip`; it must equal `oid` exactly. Then at commit point 
 | Stop/veto/hold written while Git is pushing | push lands, success row written | push lands on the **work branch** only; the success row is withheld if the check right before writing sees it |
 | Stop | push and row regardless | a completed stop is never followed by a push start or success row (slot lock commit points) |
 | Owner veto between the final check and the append (no common lock) | — | row may be written; the chain's veto row (`dispatch.py:7299`) still reads the veto at the worktree |
-| Steward hold before a **review** push | ignored | ignored as today (the review guard does not read holds); honoured by `land` |
-| Crash between `land`'s append and its `reported` flag | — | one duplicate identical `pushed` row on rerun |
+| Steward hold before a **review** push | ignored | ignored as today (the review guard does not read holds) |
 | Hook skipped because the local installation is broken | same as a manual push | same as a manual push (owner parity decision) |
+| `start` replaces the session between the final identity check and the row append | — | residual, pre-existing (the old code pushed with no lock at all), not made worse: the old run's row may be read by the replacement |
+| Attest OID read from the branch right after the attest subprocess returns | — | residual: a same-parent amendment in that window would be persisted as the attest commit; needs concurrent local tampering |
 
 ## 6. Acceptance
 
-Tests chosen by importer: `tests/test_publish_guard.py` (new), `tests/test_dispatch_codex.py` (handoff), `tests/test_dispatch.py` (handoff, land, stop, tick), `tests/test_dispatch_chain_table.py` (unchanged), `tests/test_tower.py` (`pushed` refusal unchanged). Full suite in CI.
+Tests chosen by importer: `tests/test_publish_guard.py` (new), `tests/test_dispatch_codex.py` (handoff), `tests/test_dispatch.py` (handoff, stop, tick), `tests/test_dispatch_chain_table.py` (unchanged), `tests/test_tower.py` (`pushed` refusal unchanged). Full suite in CI.
 
 - **AC-1.** Each guard check 1-3 failing before transport → no push, `pushed: false` with `revoked:` reason, attest commit retained. A hook refusal, then hook fixed → manual and autopilot retry publish the same attest commit (the controller's own `blocked` row does not stop it). A `stop` completed during the remote probe → zero push starts.
 - **AC-2.** A veto written after the push and before commit point (b) → `blocked` with the reason, never `review-pass`. A stop or replacement seen there (lead AC change, code round 2) → never `review-pass` and no branch row at all: the reason and the row the run would have written are audited in that invocation's `handoff.json` (`unreported`), so a replacement session never reads them as its own; the same holds for every handoff append (a stopped run's hook-failure `blocked` included). An attested block → `blocked` as today, live and after restart. Zero exit with an unreadable remote → retry re-reads and reports without a second push.
@@ -91,7 +92,7 @@ Tests chosen by importer: `tests/test_publish_guard.py` (new), `tests/test_dispa
 - **AC-4.** `PROCESS_SKIP=gates` and `SKIP=process-gates` inherited → the hook's gate still runs.
 - **AC-5. CUT (land, owner 2026-12-15).** `land` refuses with zero pushes and zero rows for: quick execute, review session, missing/failed/interrupted receipt, foreign invocation, missing identity, `completed` with nonzero exit, dirty at exit, live supervisor, head mismatch, detached `HEAD` at the same OID, dirty now, veto, steward hold (marked and unmarked), worker decision block, unreadable or missing phase base, no new commit, remote moved or advanced to a descendant, remote at `oid` without a `land` transport record. Concurrent callers → one push, one row. Crash after push before report → rerun reports without pushing. Hook failure → no row. `push.followTags=true` with an annotated tag → tag not published. Green → one push, one `pushed` row with the pinned head, review chain starts (`judge_pushed`, `dispatch.py:7612`). A worker's non-decision `blocked` row does not stop `land`.
 - **AC-6.** Existing handoff, retry and recovery tests pass unchanged except the push argv (`HEAD` → attest commit); manual fallback, `finish.py` and train tests unchanged; an in-flight legacy receipt (`attested`, `pushed: false`) retries through the guarded `_finish`.
-- **AC-7 (rendered projects, T5).** Two rendered synthetic projects — default modules with git hooks, and one without hooks, UI, device, train, test lane or telemetry — run the dispatcher entry points end to end with a scripted fake reviewer and worker: review pass, review block, `land`, chain consumption, and a copier update with an in-flight legacy receipt.
+- **AC-7 (rendered projects, T5).** Two rendered synthetic projects — default modules with git hooks, and one without hooks, UI, device, train, test lane or telemetry — run the dispatcher entry points end to end with a scripted fake reviewer and worker: review pass, review block, chain consumption, and a copier update with an in-flight legacy receipt (CUT: `land`; the execute phase is pushed and reported by hand in these tests).
 
 ## 7. Tasks
 
@@ -106,11 +107,11 @@ Tests chosen by importer: `tests/test_publish_guard.py` (new), `tests/test_dispa
 
 ## 8. Activation
 
-The guarded review push is a live correction of an existing path. `land` is a manual steward command. Automatic landing is **not** activated by this release; a later plan defines its baseline, denominator, minimum sample, window, rollback and decision owner, counting recovered stalled handoffs, false successes, duplicate reports and missed revocations.
+The guarded review push is a live correction of an existing path. (CUT: `land`, the manual steward command.) Automatic landing is **not** activated by this release; a later plan defines its baseline, denominator, minimum sample, window, rollback and decision owner, counting recovered stalled handoffs, false successes, duplicate reports and missed revocations.
 
 ## 9. Exit rule
 
-If the guarded review push leaks a BLOCKER in both code-review rounds, it is cut and `land` ships alone; if `land` leaks twice, the release does not ship.
+If the guarded review push leaks a BLOCKER in both code-review rounds, it is cut. (`land` leaked in every round and was CUT after code round 3, owner 2026-12-15.)
 
 ## 10. Sources
 
@@ -140,13 +141,13 @@ Earlier drafts of the remote release (2026-12-14) and two Codex Sol rounds; Sol 
 |---|---|
 | r3 #1, refute #1: own failure row read as steward hold | Review guard reads no holds; holds before a review push as today (§2, §5) |
 | r3 #2: stop during network wait | Network reads first; final check + spawn / append under the slot lock (§2 commit points) |
-| r3 #3, refute #4: `land` reports a different tip | Exact full-ref equality before the row; row written with pinned head, not `report.py pushed` (§4) |
-| r3 #4, refute #5: restart and concurrency | Per-invocation lock and `land.json`; restart reports without pushing; duplicate-after-crash residual stated |
+| (CUT) r3 #3, refute #4: `land` reports a different tip | Exact full-ref equality before the row; row written with pinned head, not `report.py pushed` (§4) |
+| (CUT) r3 #4, refute #5: restart and concurrency | Per-invocation lock and `land.json`; restart reports without pushing; duplicate-after-crash residual stated |
 | r3 #5: receipt validation | Existing `terminal(rec)` reader (§4.2) |
 | r3 #6: docs and phase base | Manual route kept; `phase_base_read` distinguishes absent/unreadable |
 | r3 #7: activation | §8: live correction + manual command; automation needs its own plan |
 | refute #2: transient remote read | `verify: unreadable` → retry re-reads, no second push |
-| refute #3: worker decision block | `land` refuses on a worker `blocked --class decision` row |
+| (CUT) refute #3: worker decision block | `land` refuses on a worker `blocked --class decision` row |
 | refute #6: detached HEAD | Symbolic `HEAD` check (§2.2) |
 | refute #7: follow tags | `--no-follow-tags --recurse-submodules=no` |
 
