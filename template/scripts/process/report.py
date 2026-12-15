@@ -209,10 +209,11 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
                  usage: dict | None = None, track: str | None = None, by: str | None = None,
                  blocked_class: str | None = None, class_given: str | None = None,
                  class_check: str | None = None, question: str | None = None,
-                 _checkout: tuple[str, str] | None = None) -> dict:
+                 _checkout: tuple[str, str] | None = None, _require_pin: bool = False) -> dict:
     """One report line into this host's file. `track` (or PROCESS_TRACK, which dispatch sets from the
     issue's phase history) names the issue's track of the mandate's `steering` block; absent when
-    neither says one (v2.97)."""
+    neither says one (v2.97). `_require_pin` (the dispatcher's `land`): nothing is written unless
+    the line carries the expected branch and head — `ReportPinError` instead."""
     checkout = _capture_checkout(root) if _checkout is None else _checkout
     branch, head = checkout
     worker = worker or os.environ.get("PROCESS_WORKER") or branch or default_worker(root)
@@ -262,6 +263,8 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
         raise SystemExit("report: not a git clone — nowhere shared to write")
     if pins and record["branch"] == branch and _capture_checkout(root) == checkout:
         record.update(pins)
+    elif _require_pin:
+        raise ReportPinError(f"the checkout is not {branch} at {head} — no line written")
     _append_report(p, record)
     return record
 
@@ -304,6 +307,10 @@ def _append_report(p: Path, record: dict) -> None:
     with p.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     _trim_reports(p)
+
+
+class ReportPinError(ValueError):
+    """A pinned report line cannot carry its expected branch and head."""
 
 
 class ReportReadError(ValueError):

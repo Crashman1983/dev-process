@@ -4987,6 +4987,7 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
 
 LAND_LOCK = "land.lock"  # in a run's evidence folder: one `land` at a time
 LAND_STATE = "land.json"  # {oid, transport: ok|failed|null, reported}: what `land` did, past report rotation
+LAND_PUSH_STATUS = "land-push.status"  # {oid, exit}: written by the push runner itself once git exits
 
 
 def land(root: Path, branch: str) -> int:
@@ -5023,18 +5024,25 @@ def _land_refused(branch: str, why: str, code: int = 3) -> int:
 
 
 def _land_hold(root: Path, rec: dict) -> str | None:
-    """A steward hold or a worker's owner-decision block on the session's newest row."""
+    """A steward hold or a worker's owner-decision block written since the session started.
+    A hold counts as released only as the train's branch hold is (`tower.train_holds`: a
+    later `pushed` or `review-pass`, never an `idle`); the worker's decision block is read
+    on the session's newest row. An unreadable snapshot (strict reader) refuses."""
     import tower  # noqa: PLC0415
     oq = _owner_questions()
     try:
-        rep = session_report(rec, [r for r in _report.read_reports(root, remote=True) if not tower._train_written(r)])
-    except (OSError, ValueError) as exc:
-        return f"the session's reports cannot be read ({exc})"
-    if isinstance(rep, dict) and rep.get("state") == "blocked":
-        if not oq.worker_wrote(rec, rep):
-            return "a steward hold (`blocked`) stands on the session"
-        if _report.blocked_class(rep) == "decision":
-            return "the worker is blocked on an owner decision"
+        rows = _report.read_reports(root, remote=True, strict=True)
+    except (_report.ReportReadError, OSError, ValueError) as exc:
+        return f"hold state unknown — the reports cannot be read ({exc})"
+    started = int(rec.get("started") or 0)
+    mine = [r for r in rows if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started]
+    held = tower.train_holds(root, rows=mine).get(rec.get("branch"))
+    for rep in (held, session_report(rec, [r for r in mine if not tower._train_written(r)])):
+        if isinstance(rep, dict) and rep.get("state") == "blocked":
+            if not oq.worker_wrote(rec, rep):
+                return "a steward hold (`blocked`) stands on the session"
+            if _report.blocked_class(rep) == "decision":
+                return "the worker is blocked on an owner decision"
     return None
 
 
@@ -5077,16 +5085,25 @@ def _land(root: Path, branch: str, rec: dict, evidence: Path) -> int:
         return _land_refused(branch, "origin cannot be read")
     if tip == (base if base_read == "ref" else None):
         with _review_slot_lock(root, branch):  # commit point (a): the final check and the push start
-            why = guard.revoked(root, rec, oid, d)
+            why = guard.revoked(root, rec, oid, d) or _land_hold(root, rec)
             if why:
                 return _land_refused(branch, why)
+            (evidence / LAND_PUSH_STATUS).unlink(missing_ok=True)
             process_git.atomic_write_json(state_path, {"oid": oid, "transport": None, "reported": False})
-            proc = guard.spawn_push(Path(rec["worktree"]), oid, branch)
+            proc = guard.spawn_push(Path(rec["worktree"]), oid, branch, evidence / LAND_PUSH_STATUS)
         code, output = guard.wait_push(proc)
         process_git.atomic_write_json(state_path, {"oid": oid, "transport": "ok" if code == 0 else "failed",
                                                    "reported": False})
         if code != 0:
             return _land_refused(branch, f"the push failed — nothing reported:\n{output.strip()[-1000:]}", 1)
+    elif tip == oid and state.get("oid") == oid and state.get("transport") is None:
+        # land stopped after its push started: the runner's own status says how git ended
+        ran = guard.read_push_status(evidence / LAND_PUSH_STATUS)
+        if not (ran and ran.get("oid") == oid and ran.get("exit") == 0):
+            return _land_refused(branch, f"the push's outcome is unknown (no exit status in "
+                                         f"{evidence / LAND_PUSH_STATUS}) — reconcile by hand: check origin "
+                                         "and the hooks' output, then report `pushed` yourself")
+        process_git.atomic_write_json(state_path, {"oid": oid, "transport": "ok", "reported": False})
     elif not (tip == oid and state.get("oid") == oid and state.get("transport") == "ok"):
         return _land_refused(branch, "origin moved or the branch was published outside land — verify and "
                                      "report by hand")
@@ -5101,7 +5118,9 @@ def _land(root: Path, branch: str, rec: dict, evidence: Path) -> int:
         try:
             _report.write_report(Path(rec["worktree"]), "pushed", issue=rec["issue"], worker=branch,
                                  note=f"landed {oid} (dispatch.py land)", model=rec.get("model"),
-                                 _checkout=(branch, oid))
+                                 _checkout=(branch, oid), _require_pin=True)
+        except _report.ReportPinError as exc:
+            return _land_refused(branch, f"{exc} — pushed, not reported", 1)
         finally:
             if prev_phase is None:
                 os.environ.pop("PROCESS_PHASE", None)
