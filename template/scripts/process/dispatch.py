@@ -4972,7 +4972,7 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
                     state, cls = "blocked", "other"
                     note += f"; revoked after push: {reason}"
                 _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
-                                     model=rec.get("model"), blocked_class=cls)
+                                     model=rec.get("model"), blocked_class=cls, by=DISPATCHER_BY)
         finally:
             if prev_phase is None:
                 os.environ.pop("PROCESS_PHASE", None)
@@ -4980,6 +4980,11 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
                 os.environ["PROCESS_PHASE"] = prev_phase
     print(f"dispatch: handoff {branch}: {state} — {note}")
     return 0 if state == "review-pass" or (attested and done.get("verdict") == "block") else 1
+
+
+# `by` on the rows the dispatcher derives itself from a review handoff (its verdict, a push not
+# made, a revocation, a refused handoff): never a steward hold for `land`
+DISPATCHER_BY = "dispatcher"
 
 
 def _session_gone(root: Path, rec: dict) -> str | None:
@@ -5037,7 +5042,8 @@ def _land_refused(branch: str, why: str, code: int = 3) -> int:
 
 def _land_hold(root: Path, rec: dict, cache: dict | None = None) -> str | None:
     """A standing steward hold over the branch's history, or the worker's own owner-decision
-    block on the session's newest row. The worker's own `blocked` rows are set aside first;
+    block on the session's newest row. The worker's own `blocked` rows and the ones the
+    dispatcher derived from a review handoff (`by: dispatcher`) are set aside first;
     a steward hold then stands until a later `pushed` or `review-pass` (`tower.train_holds`:
     `idle` releases nothing) — one written before this session too. An unreadable report
     snapshot (strict reader) refuses. `cache` parses each published blob once per `land`."""
@@ -5049,7 +5055,8 @@ def _land_hold(root: Path, rec: dict, cache: dict | None = None) -> str | None:
         return f"hold state unknown — the reports cannot be read ({exc})"
     branch = rec.get("branch")
     mine = [r for r in rows if r.get("worker") == branch]
-    others = [r for r in mine if not (r.get("state") == "blocked" and oq.worker_wrote(rec, r))]
+    others = [r for r in mine if not (r.get("state") == "blocked"
+                                      and (r.get("by") == DISPATCHER_BY or oq.worker_wrote(rec, r)))]
     if tower.train_holds(root, rows=others).get(branch) is not None:
         return "a steward hold (`blocked`) stands on the branch"
     started = int(rec.get("started") or 0)
@@ -7313,7 +7320,7 @@ def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
     os.environ["PROCESS_PHASE"] = "review"
     try:
         _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
-                             worker=rec["branch"], model=rec.get("model"), blocked_class="infra")
+                             worker=rec["branch"], model=rec.get("model"), blocked_class="infra", by=DISPATCHER_BY)
     except (OSError, SystemExit):
         pass
     finally:

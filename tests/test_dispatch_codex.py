@@ -2708,3 +2708,33 @@ def test_r2_a_steward_hold_published_between_the_checks_stops_land(landing, monk
     assert d.land(out, "7-widget") != 0
     assert "steward hold" in capsys.readouterr().err
     assert starts == [] and _pushed_rows(d, out) == []
+
+
+BLOCK = {"verdict": "block", "findings": [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-",
+                                          "class": "testable", "rule": "mutation", "at": "widget.py:2",
+                                          "origin": "draft", "title": "wrong"}],
+         "criteria": [], "refute": []}
+
+
+@pytest.mark.parametrize("steward", [False, True])
+def test_r3_a_fix_round_after_a_review_block_lands_unless_a_steward_holds(review_repo, monkeypatch, capsys,
+                                                                          steward):
+    """Lead ruling round 3: rows the dispatcher derives from a review (its `blocked` verdict
+    row) are no steward hold for land; a steward's hold stands, even under a later review row."""
+    out, d, codex = review_repo(BLOCK, mode="commit")
+    if steward:
+        _blocked(d, out, monkeypatch, by="steward")
+    _run_review(out, d, codex)
+    assert d.handoff(out, "7-widget") == 0
+    assert _last_row(d, out)["state"] == "blocked"  # the dispatcher's own verdict row
+    d._record_path(out, "7-widget").unlink()  # the review session ends; the fix round starts
+    rec = _run_execute(out, d, codex)
+    pushes = _git_push_log(monkeypatch, out.parent)
+    rc = d.land(out, "7-widget")
+    if steward:
+        assert rc != 0 and "steward hold" in capsys.readouterr().err
+        assert pushes == [] and _pushed_rows(d, out) == []
+    else:
+        assert rc == 0, capsys.readouterr().err
+        assert len(pushes) == 1 and len(_pushed_rows(d, out)) == 1
+        assert _remote(out) == _git(out, "rev-parse", "HEAD") != rec["phase_base"]

@@ -236,9 +236,11 @@ sandbox, does not stop it), when the reports cannot be read strictly ("hold
 state unknown"), when the phase's start on origin is unknown (recorded at
 `start` from an exact read of origin's branch — no origin there is unknown,
 not absent), without a new commit, when the exit commit does not descend from
-that start, or when origin is no longer there. A steward hold is any `blocked`
-on the branch the session's own worker did not write, also one from before
-the session; it stands until a later `pushed` or `review-pass` (as the train's
+that start, or when origin is no longer there. A steward hold is a `blocked`
+on the branch that neither the session's own worker nor the dispatcher wrote
+— the rows the dispatcher derives from a review handoff carry `by:
+dispatcher` and never hold `land`, so a fix round after a review block lands —
+also one from before the session; it stands until a later `pushed` or `review-pass` (as the train's
 branch hold — `idle` releases nothing). The push is one attempt with its own
 id (`land.json`): a runner process takes the slot lock `stop` holds, checks
 stop, veto and holds again, starts git and lets go; git's update is leased to
