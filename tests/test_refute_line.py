@@ -220,3 +220,93 @@ def test_r1_the_cli_rated_file_records_its_range_and_refuses_a_later_gate_change
     r = _rated(out, "--rate", "2 FAIL-OPEN: MAJOR NEW", "--base", "main")
     assert r.returncode == 1 and "never saw" in r.stderr, r.stderr
     assert not rated.exists()
+
+
+# --- code review round 2 (rulings 3, 4): the form path binds its record like the CLI path --
+RATED = ".process-work/reviews/2026-10-19-widget-refute-r1.rated.md"
+COUNTS = """
+import sys
+sys.path.insert(0, "scripts/process")
+from attest_evidence import _refute_counts
+from check_review import REFUTE_LINE, readable
+plan = open(sys.argv[1], encoding="utf-8").read()
+lines = [m.group("text") for m in REFUTE_LINE.finditer(readable(plan))]
+assert len(lines) == 1, lines
+print("counts" if _refute_counts(".", lines[0], "HEAD", "HEAD") else "no credit")
+"""
+
+
+def _counts(out: Path) -> str:
+    r = subprocess.run([sys.executable, "-c", COUNTS, PLAN], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def _form_route(render, tmp_path) -> Path:
+    """A gate change refuted on branch `7-widget`: the report committed, rated with `--base
+    main`, counted by `refute_line.py`, both riding a commit — the documented form route."""
+    from _helpers import commit, git, init_repo
+
+    out = _refuted(render, tmp_path)
+    (out / REFUTER).unlink()
+    init_repo(out)
+    git(out, "checkout", "-q", "-b", "7-widget")
+    commit(out, "scripts/process/extra_gate.py", "X = 1\n", "feat: gate")
+    commit(out, REFUTER, UNRATED, "refute")
+    r = _rated(out, "--rate", "2 FAIL-OPEN: MAJOR NEW", "--base", "main")
+    assert r.returncode == 0, r.stderr
+    r = _tool(out, "--summary", "the timeout fixed with a test", report=RATED)
+    assert r.returncode == 0, r.stderr
+    git(out, "add", "-A")
+    git(out, "commit", "-qm", "refute record")
+    return out
+
+
+def test_r2_the_form_route_binds_its_record_to_the_rated_file(render, tmp_path):
+    """Ruling 3: `refute_line.py` over a rated file names the report it was rated from, as
+    the supervised handoff's line does — so attest checks its freshness."""
+    out = _form_route(render, tmp_path)
+    assert f"rated from `{REFUTER}`" in (out / PLAN).read_text(encoding="utf-8")
+    assert _counts(out) == "counts"
+
+
+@pytest.mark.parametrize("change", ["content", "mode", "missing-rated-file"])
+def test_r2_a_bound_record_gives_no_credit_after_a_gate_change_or_without_its_rated_file(
+        render, tmp_path, change):
+    """Ruling 3: rate, then change the gate code (its bytes, or only its file mode), or drop
+    the rated file — the plan's record no longer counts at attest."""
+    from _helpers import git
+
+    out = _form_route(render, tmp_path)
+    gate = out / "scripts/process/extra_gate.py"
+    if change == "content":
+        gate.write_text("X = 2\n")
+    elif change == "mode":
+        gate.chmod(0o755)
+    else:
+        (out / RATED).unlink()
+    git(out, "add", "-A")
+    git(out, "commit", "-qm", change)
+    assert _counts(out) == "no credit"
+
+
+def test_r2_a_rated_file_away_from_its_report_is_refused(render, tmp_path):
+    """Ruling 3: attest reads the rated file beside its report; a copy elsewhere is refused."""
+    out = _refuted(render, tmp_path)
+    assert _rated(out, "--rate", "2 FAIL-OPEN: MAJOR NEW", "-o", "elsewhere.md").returncode == 0
+    r = _tool(out, "--summary", "fixed", report="elsewhere.md")
+    assert r.returncode == 1 and "beside its report" in r.stderr, r.stderr
+
+
+def test_r2_the_rated_base_is_a_commit_and_main_moving_on_keeps_the_reviewed_head_valid(render, tmp_path):
+    """Ruling 4: `--base main` is stored as its commit; main later taking the same gate change
+    leaves the reviewed head's record valid."""
+    from _helpers import commit, git, git_out
+
+    out = _form_route(render, tmp_path)
+    main = git_out(out, "rev-parse", "main")
+    assert f"refuted: base={main} " in (out / RATED).read_text(encoding="utf-8")
+    git(out, "checkout", "-q", "main")
+    commit(out, "scripts/process/extra_gate.py", "X = 1\n", "main takes the gate change")
+    git(out, "checkout", "-q", "7-widget")
+    assert _counts(out) == "counts"

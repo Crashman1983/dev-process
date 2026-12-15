@@ -644,26 +644,22 @@ def _refuted(texts: list[str], ids: set, keep=None) -> bool:
                for t in texts for m in REFUTE_LINE.finditer(t))
 
 
-# a previous release's reviewer-only refute, appended by the handoff of that receipt
-# (`_dispatch_codex._legacy_refute`): it counts for that invocation's report only (ruling 7)
-_LEGACY_RECEIPT = re.compile(r"\blegacy-receipt=(?P<inv>[0-9a-f]{8,64})\b")
 _RATED_FROM = re.compile(r"rated from `(?P<path>[^`]+)`")
 
 
-def _refute_counts(root: Path, text: str, at: str | None, head: str | None, invocations: set[str]) -> bool:
-    """Does this plan REFUTE line count for the attestation at hand? A legacy line only for
-    its own receipt; a line rated from a refuter report only while the gate delta at head is
-    the one the refuter saw (the rated file's `refuted:` range, ruling 6)."""
-    legacy = _LEGACY_RECEIPT.search(text)
-    if legacy and legacy.group("inv") not in invocations:
-        return False
+def _refute_counts(root: Path, text: str, at: str | None, head: str | None) -> bool:
+    """Does this plan REFUTE line count for the attestation at hand? A line rated from a
+    refuter report is bound to it (code review r2, ruling 3): it counts only with its rated
+    file readable at `at`, naming that report as it stands, and a refuted range whose gate
+    delta at head is still the one the refuter saw (`refute_rated.bound`)."""
     rated = _RATED_FROM.search(text)
-    if rated and at and head:
-        import refute_rated  # noqa: PLC0415
-        body = _show(root, at, refute_rated.rated_path(rated.group("path")))
-        if body and refute_rated.stale(root, body, head):
-            return False
-    return True
+    if rated is None:
+        return True
+    if not (at and head):
+        return False
+    import refute_rated  # noqa: PLC0415
+    source = rated.group("path")
+    return not refute_rated.bound(root, _show(root, at, refute_rated.rated_path(source)), source, at, head)
 
 
 def _root_caused(texts: list[str], ids: set) -> bool:
@@ -3144,8 +3140,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         gate_code=gate_code,
         cross_model="cross-model" in tokens, single_family="single-family" in tokens,
         skips=skips, refute=_refuted([own], plan_ids, keep=lambda text: _refute_counts(
-            root, text, snapshot.E if snapshot is not None else head, head,
-            {i for t in report_texts for i in re.findall(r"(?m)^invocation: (\S+)$", t)})),
+            root, text, snapshot.E if snapshot is not None else head, head)),
         report_refute=_refuted(report_texts, plan_ids),
         root_cause=_root_caused(mine, plan_ids),
         owner_decision=any(genuine_owner_line(ln) for ln in _unfenced(own).splitlines()),

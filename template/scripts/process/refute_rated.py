@@ -196,21 +196,26 @@ REFUTED = re.compile(r"^refuted: base=(?P<base>\S+) head=(?P<head>\S+) gate_sha2
 
 
 def gate_digest(root: Path, base: str, ref: str) -> str | None:
-    """The gate delta of base..ref: each gate-path file the range changes, with its blob at
-    `ref` (or `deleted`), hashed — a later gate change on the branch changes it. None: git
-    cannot tell."""
+    """The gate delta of base..ref, hashed: the canonical raw git delta (`git diff --raw
+    --no-abbrev --no-renames`: old and new mode, old and new object ID, status, path) of each
+    gate path the range changes — a later content or mode change of a gate file changes it.
+    The one digest the rated file records and attest recomputes. None: git cannot tell."""
     from check_review import is_gate_path  # noqa: PLC0415
 
-    r = subprocess.run(["git", "diff", "--name-only", "--no-renames", base, ref], cwd=root,
-                       capture_output=True, text=True, check=False)
+    r = subprocess.run(["git", "-c", "core.quotepath=off", "diff", "--raw", "--no-abbrev", "--no-renames",
+                        "--no-ext-diff", base, ref], cwd=root, capture_output=True, text=True, check=False)
     if r.returncode:
         return None
-    rows = []
-    for rel in sorted(p for p in r.stdout.splitlines() if p and is_gate_path(p)):
-        blob = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{ref}:{rel}"], cwd=root,
-                              capture_output=True, text=True, check=False)
-        rows.append(f"{rel} {blob.stdout.strip() if blob.returncode == 0 else 'deleted'}")
+    rows = sorted(line for line in r.stdout.splitlines()
+                  if line.startswith(":") and "\t" in line and is_gate_path(line.split("\t", 1)[1]))
     return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+
+def commit_of(root: Path, ref: str) -> str | None:
+    """`ref` resolved to its commit SHA (a moving branch name never stands in a record)."""
+    r = subprocess.run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=root,
+                       capture_output=True, text=True, check=False)
+    return r.stdout.strip() or None if r.returncode == 0 else None
 
 
 def refuted_head(root: Path, ref: str, report: str) -> str | None:
@@ -220,21 +225,38 @@ def refuted_head(root: Path, ref: str, report: str) -> str | None:
     return r.stdout.strip() or None if r.returncode == 0 else None
 
 
-def stale(root: Path, rated_text: str, head: str) -> bool:
-    """Does the rated file's refuted range no longer cover the gate delta at `head` (from the
-    same base)? A rated file without a `refuted:` line (before this check) is read as it was."""
-    m = REFUTED.search(rated_text)
-    if m is None:
-        return False
-    now = gate_digest(root, m.group("base"), head)
-    return now is None or now != m.group("gate")
+RATED_FROM = re.compile(r"^refute-rated: from `(?P<source>[^`]+)` sha256=(?P<digest>[0-9a-f]{64})$", re.M)
+
+
+def bound(root: Path, rated_text: str | None, source: str, at: str, head: str) -> str:
+    """Why a plan record rated from `source` does not count at `head`, or "" when it does
+    (code review r2, ruling 3): the rated file must be readable (`rated_text`, read at `at`),
+    name `source` with the digest of the report as it stands at `at`, and record the
+    refuted range whose gate digest from its base to `head` is still the one the refuter
+    saw. A missing file, a rated file without its range, or a changed gate delta: no credit."""
+    if not rated_text:
+        return f"the rated file of `{source}` is missing"
+    m = RATED_FROM.search(rated_text)
+    report = subprocess.run(["git", "show", f"{at}:{source}"], cwd=root, capture_output=True, check=False)
+    seen = report.stdout.decode("utf-8", errors="replace")
+    # the digest of the report as the rater read it: raw (the supervised handoff) or as a text read
+    digests = {hashlib.sha256(x.encode("utf-8")).hexdigest() for x in (seen, seen.replace("\r\n", "\n"))}
+    if m is None or m.group("source") != source or report.returncode or m.group("digest") not in digests:
+        return f"the rated file does not name `{source}` as it stands"
+    r = REFUTED.search(rated_text)
+    if r is None:
+        return f"the rated file of `{source}` records no refuted range"
+    now = gate_digest(root, r.group("base"), head)
+    if now is None or now != r.group("gate"):
+        return f"the gate code changed after `{source}` was refuted"
+    return ""
 
 
 def refuted_range(root: Path, report: str, base: str | None) -> tuple[str | None, str]:
     """(the `refuted:` line, refusal) for a committed report (code review r1, ruling 6): the
     range the refuter saw — base, the commit that last wrote the report, the gate digest. A
     gate change after it is a revision the refuter never saw: refused. An uncommitted report
-    or an unresolvable base gets no line (attest reads such a rated file as before)."""
+    or an unresolvable base gets no line — attest then gives the record no credit."""
     seen = refuted_head(root, "HEAD", report)
     if seen is None:
         return None, ""
@@ -246,6 +268,11 @@ def refuted_range(root: Path, report: str, base: str | None) -> tuple[str | None
             base = None
         if base is None:
             return None, ""
+    else:  # a branch name moves: the range is stored by its commit (code review r2, ruling 4)
+        sha = commit_of(root, base)
+        if sha is None:
+            return None, f"`--base {base}` names no commit"
+        base = sha
     then, now = gate_digest(root, base, seen), gate_digest(root, base, "HEAD")
     if then is None or then != now:
         return None, (f"the gate code changed after `{report}` was written ({seen[:12]}): it covers a "
@@ -278,6 +305,9 @@ def main(argv: list[str]) -> int:
     if why:
         print(f"refute_rated: {why}", file=sys.stderr)
         return 1
+    if refuted is None:
+        print(f"refute_rated: `{source}` is not committed on a branch with a base — the rated file records no "
+              "refuted range, and attest gives its plan record no credit until it does", file=sys.stderr)
     rated, problems = render(text, args.rate, source, refuted)
     if problems:
         for p in problems:

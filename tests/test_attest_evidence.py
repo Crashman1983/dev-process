@@ -689,13 +689,29 @@ def test_t5_the_reviewers_own_refute_is_no_separate_refute_on_the_form_path(repo
     r = subprocess.run([sys.executable, str(tools / "refute_rated.py"), str(refuter),
                         "--rate", "2 FAIL-OPEN: MAJOR NEW"], cwd=repo, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
-    plan = ".process-work/plans/2026-10-14-widget.md"
-    r = subprocess.run([sys.executable, str(tools / "refute_line.py"), r.stdout.strip(), "--plan", plan,
+    plan, rated = ".process-work/plans/2026-10-14-widget.md", r.stdout.strip()
+    r = subprocess.run([sys.executable, str(tools / "refute_line.py"), rated, "--plan", plan,
                         "--work", "widget", "--summary", "the missing tool fails closed now"],
                        cwd=repo, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+    # code review r2 (ruling 3): the record is bound to its rated file, which rides with it
     r = _attest(repo, "--with", own, "--with", plan)
+    assert r.returncode == 1 and "has no REFUTE line" in r.stderr, r.stderr
+    r = _attest(repo, "--with", own, "--with", plan, "--with", rated)
     assert r.returncode == 0, r.stderr
+    # rated, then the gate code changes — its bytes, or only its file mode: attest refuses
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "docs: refute record")
+    gate = repo / "scripts/process/extra_gate.py"
+    for change in ("mode", "content"):
+        if change == "mode":
+            gate.chmod(0o755)
+        else:
+            gate.chmod(0o644)
+            gate.write_text("X = 2\n")
+        _git(repo, "commit", "-q", "-am", f"fix: gate {change}")
+        r = _attest(repo, "--with", own)
+        assert r.returncode == 1 and "has no REFUTE line" in r.stderr, (change, r.stderr)
 
 
 def test_b2_a_skip_naming_another_repository_does_not_count(repo):
