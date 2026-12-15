@@ -2225,9 +2225,8 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
         # the train boards a branch without an archived plan on `review-pass` plus a
         # REVIEW pass covering its head (train.py): the self-check writes that pass
         test = ", with a test that fails first" if tier == 1 else ""
-        return (f"/quick issue #{issue} without a plan file: before the first edit state the mini-contract — "
-                f"goal, touched files, risk and the change as one observable sentence — from the issue's "
-                f"acceptance criteria; root cause before the fix{test}. Escalate instead of growing: once "
+        return (f"/quick issue #{issue} without a plan file: before the first edit answer /quick's questions "
+                f"from the issue's acceptance criteria; root cause before the fix{test}. Escalate instead of growing: once "
                 f"persistence, auth, a contract, an external integration or anything another component depends "
                 f"on comes into scope, or the fix needs a choice between valid designs, report `blocked` with "
                 f"the note \"needs /plan: <why>\" and stop — write no plan yourself. Finish with the tier-{tier} "

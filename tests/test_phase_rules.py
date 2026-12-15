@@ -19,13 +19,19 @@ RULES = REPO / "template/docs/process/rules"
 PHASES = ("phase-brainstorm", "phase-plan", "phase-implement", "phase-self-check", "phase-repair", "phase-quick")
 ALL = {"project_name": "demo", "harness": "claude+antigravity",
        "harnesses": {"claude": True, "antigravity": True, "copilot": True, "agents_md": True}}
-# which rules each rendered phase adapter carries (included at render, once)
+# how each rendered phase adapter delivers its rules: "inc" = included at render (once,
+# without the marker line), "read" = named as a read of the rule file. An adapter
+# includes a rule where its delivered words still drop (structural rebuild AC-2), else
+# names it; the Copilot prompts read the workflow.md section that names them.
 CARRIES = {
-    "brainstorm": ("phase-brainstorm",),
-    "plan": ("phase-plan",),
-    "execute": ("phase-implement", "phase-repair", "phase-self-check"),
-    "quick": ("phase-quick", "phase-self-check"),
+    "claude": {"brainstorm": {"phase-brainstorm": "inc"}, "plan": {"phase-plan": "inc"},
+               "execute": {"phase-implement": "inc", "phase-self-check": "inc", "phase-repair": "read"},
+               "quick": {"phase-quick": "inc", "phase-self-check": "read"}},
+    "antigravity": {"brainstorm": {"phase-brainstorm": "read"}, "plan": {"phase-plan": "read"},
+                    "execute": {"phase-implement": "inc", "phase-self-check": "inc", "phase-repair": "read"},
+                    "quick": {"phase-quick": "read", "phase-self-check": "read"}},
 }
+SECTIONS = {"brainstorm": "Brainstorm", "plan": "Plan", "execute": "Execute", "quick": "Quick"}
 ADAPTERS = {"claude": ".claude/commands/{}.md", "antigravity": ".agents/skills/{}/SKILL.md",
             "copilot": ".github/prompts/{}.prompt.md"}
 # the old directive wording the questions replaced: none survives in template source
@@ -62,22 +68,27 @@ def test_phase_rule_files_are_versioned_and_safe_to_include():
 
 
 @pytest.mark.parametrize("speckit", [True, False])
-def test_every_phase_adapter_carries_its_questions_once(render, tmp_path, speckit):
-    """Claude command, Antigravity skill and Copilot prompt of each phase include its rule
-    at render, exactly once and without the marker line; the tiny Copilot quick prompt
-    reaches it through the Quick section of workflow.md, which it reads."""
+def test_every_phase_adapter_delivers_its_questions_once(render, tmp_path, speckit):
+    """Each phase adapter on each harness delivers each of its rules exactly once: the
+    text included at render, or the rule file named as a read; the Copilot prompts read
+    the phase's section of workflow.md, which names the rule files."""
     out = render(tmp_path, {**ALL, "modules": {"speckit": speckit}})
-    for phase, names in CARRIES.items():
-        for harness, pattern in ADAPTERS.items():
-            rel = pattern.format(phase)
+    for harness, phases in CARRIES.items():
+        for phase, rules in phases.items():
+            rel = ADAPTERS[harness].format(phase)
             text = (out / rel).read_text(encoding="utf-8")
             assert "<!-- rule:" not in text and "{%" not in text, rel
             flat = _flat(text)
-            if (harness, phase) == ("copilot", "quick"):
-                assert '`docs/process/workflow.md` ("Quick")' in text, rel
-                continue
-            for name in names:
-                assert flat.count(_body(name, out)) == 1, (rel, name)
+            for name, how in rules.items():
+                body, pointer = _body(name, out), f"`docs/process/rules/{name}.md`"
+                if how == "inc":
+                    assert flat.count(body) == 1 and pointer not in text, (rel, name)
+                else:
+                    assert text.count(pointer) == 1 and body not in flat, (rel, name)
+    for phase, section in SECTIONS.items():
+        rel = ADAPTERS["copilot"].format(phase)
+        text = _flat((out / rel).read_text(encoding="utf-8"))
+        assert re.search(rf"`docs/process/workflow\.md`[^.`]{{0,20}}{section}", text), rel
 
 
 def test_workflow_phase_sections_point_to_their_questions(render, tmp_path):
