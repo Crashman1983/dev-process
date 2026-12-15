@@ -61,9 +61,15 @@ def test_each_standalone_harness_selection_is_rendered(measured):
 
 
 def test_the_pin_measures_the_same_rows_and_nothing_failed(measured):
+    """Every row has its pinned row; the pin's rows this render lacks are exactly the return
+    rows of the route the controller never returns (code review r3: a bound refuter report)."""
+    tool = _tool()
     values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
-    assert set(values) == set(old)
+    assert {tool.pinned(rid) for rid in values} <= set(old)
+    declined = {f"{project}/supervised:{harness}:gate-refuted/{variant}" for project in tool.PROJECTS
+                for harness in tool.SUPERVISED_HARNESSES for variant in tool.RETURN_VARIANTS}
+    assert set(old) - set(values) == declined
     assert [rid for rid, v in {**old, **values}.items() if v.get("failed")] == []
 
 
@@ -93,7 +99,8 @@ def test_the_return_turn_is_counted_per_model_call(measured):
     values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     rows = {rid: v for rid, v in values.items() if v["entry"].startswith("return:")}
-    assert len(rows) == len(tool.PROJECTS) * len(tool.SUPERVISED_HARNESSES) * len(tool.SUPERVISED_KINDS) * len(
+    # every supervised kind but the bound-report gate route, which the controller never returns
+    assert len(rows) == len(tool.PROJECTS) * len(tool.SUPERVISED_HARNESSES) * (len(tool.SUPERVISED_KINDS) - 1) * len(
         tool.RETURN_VARIANTS)
     for rid, new in rows.items():
         _which, firsts, backs = tool.RETURN_VARIANTS[rid.rsplit("/", 1)[1]]
@@ -227,3 +234,23 @@ def test_r1_an_agents_md_phase_follows_only_its_own_bullet(tmp_path):
     assert tool.reads(tmp_path, text, scope=phases["plan"]) == 3
     assert tool.reads(tmp_path, text, scope=phases["review"]) == 4
     assert tool.reads(tmp_path, text) == 7
+
+
+def test_r3_return_rows_follow_the_controllers_eligibility(measured):
+    """Code review r3 (lead ruling 4): return rows only where the controller's `returnable()`
+    allows a return — the bound-report gate route has none, in the rows and in the discovered
+    routes alike, and instead its first turn's schema retry (two first-turn calls) on both
+    providers, strictly below the previous release's same two calls."""
+    tool = _tool()
+    values, rows, found, _missed = measured
+    old = json.loads(PIN.read_text())["rows"]
+    for project in tool.PROJECTS:
+        for harness in tool.SUPERVISED_HARNESSES:
+            base = f"{project}/supervised:{harness}:gate-refuted"
+            impossible = {f"{base}/{v}" for v in tool.RETURN_VARIANTS}
+            assert not impossible & rows and not impossible & found, base
+            retry = values[f"{base}/{tool.SCHEMA_RETRY}"]
+            assert retry["calls"] == 2 and retry["words"] == 2 * values[base]["words"], base
+            was = old[tool.pinned(f"{base}/{tool.SCHEMA_RETRY}")]
+            assert was["calls"] == 2 and retry["words"] < was["words"], base
+            assert f"{project}/supervised:{harness}:gate/major-only" in rows, project

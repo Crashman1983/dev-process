@@ -223,7 +223,10 @@ def test_t5_debug_and_maintaining_use_the_one_fix_hierarchy(render, tmp_path):
 
 REPAIR_DUTIES = ("A changed shared function, or a rebuild of what another consumer reads, gets a differential "
                  "test: old and new reader, one input.",
-                 "fix in steps by failure class, each step tested before the next.")
+                 "fix in steps by failure class, each step tested before the next.",
+                 # code review r3 (lead ruling 5): the reader takes the first level that applies
+                 "Take the first applicable fix hierarchy level, in order: product, test, machine check, "
+                 "replaced instruction, new rule last.")
 QUICK_FINAL = ("Before the first edit and again on the finished diff: can untrusted input reach a sink? Does it "
                "copy a behaviour instead of changing its owner?")
 

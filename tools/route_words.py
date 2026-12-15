@@ -234,9 +234,14 @@ for key, (branch, kwargs) in spec["supervised"].items():
                                   "gate_code": review["gate_code"]}
         # B's return call, built by this render's own code from a MAJOR-only first answer; a
         # release without it has no return (its invocation ends after the block)
-        if hasattr(codex, "return_prompt"):
-            first = dict(spec["major_only"], criteria=[] if kwargs.get("plan_review") else
-                         spec["major_only"]["criteria"])
+        first = dict(spec["major_only"], criteria=[] if kwargs.get("plan_review") else
+                     spec["major_only"]["criteria"])
+        # the controller's own eligibility decision (code review r3): a route it never returns
+        # (a bound refuter report) gets no return rows; a release before it measured every route
+        eligible = codex.returnable(first, json.loads(Path(review["schema"]).read_text())) \
+            if hasattr(codex, "returnable") else True
+        out["supervised"][key]["returnable"] = eligible
+        if hasattr(codex, "return_prompt") and eligible:
             out["supervised"][key]["return"] = codex.return_prompt(first)
             # the worst case the cap admits: majors added until one more would cross it
             cap = getattr(codex, "RETURN_ANSWER_WORDS", None)
@@ -444,6 +449,9 @@ RETURN_VARIANTS = {"major-only": ("return", 1, 1), "major-only-retry": ("return"
                    "major-only-return-retry": ("return", 1, 2), "major-only-both-retry": ("return", 2, 2),
                    "major-cap": ("return_cap", 1, 1), "major-cap-retry": ("return_cap", 2, 1),
                    "major-cap-return-retry": ("return_cap", 1, 2), "major-cap-both-retry": ("return_cap", 2, 2)}
+# a route the controller never returns (code review r3): its first turn and that turn's schema
+# retry — the previous release measured the same two calls as its `major-only-retry` row
+SCHEMA_RETRY = "schema-retry"
 # a dispatched worker loads its own harness's command for the prompt's slash command
 WORKER_ADAPTERS = {"claude": ".claude/commands/{}.md", "antigravity": ".agents/skills/{}/SKILL.md"}
 AGENTS = "AGENTS.md"
@@ -546,6 +554,9 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
                     continue
                 call = [sup["prompt"], sup["bundle"], sup["schema"]]
                 row(f"{project}/{entry}", "review", entry, project, [call])
+                if not sup.get("returnable", True):
+                    row(f"{project}/{entry}/{SCHEMA_RETRY}", "review", f"retry:{harness}", project, [call] * 2)
+                    continue
                 # the return turn on a schema-valid, MAJOR-only first answer: the first turn, its retry,
                 # then (where the release has B) the return call — the continuation and the schema — and
                 # its retry; no replayed prompt, no required read
@@ -564,14 +575,14 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
 
 # rows compared with another pinned row: the gate review with its refuter's report against the
 # previous release's gate review (that release bound no report, so its row is the same input)
-PINNED_AS = {":gate-refuted": ":gate"}
+PINNED_AS = {":gate-refuted": ":gate", f"/{SCHEMA_RETRY}": "/major-only-retry"}
 
 
 def pinned(rid: str) -> str:
     """The pinned row a measured row is compared with."""
     for new, old in PINNED_AS.items():
         if new in rid:
-            return rid.replace(new, old)
+            rid = rid.replace(new, old)
     return rid
 
 
@@ -619,7 +630,11 @@ def discover(projects: dict[str, Path], probes: dict[str, dict]) -> tuple[set[st
             for harness in SUPERVISED_HARNESSES:
                 for kind in SUPERVISED_KINDS:
                     found.add(f"{project}/supervised:{harness}:{kind}")
-                    found.update(f"{project}/supervised:{harness}:{kind}/{v}" for v in RETURN_VARIANTS)
+                    # the return rows only where the controller's eligibility check allows a return
+                    if (probes[project]["supervised"].get(kind) or {}).get("returnable", True):
+                        found.update(f"{project}/supervised:{harness}:{kind}/{v}" for v in RETURN_VARIANTS)
+                    else:
+                        found.add(f"{project}/supervised:{harness}:{kind}/{SCHEMA_RETRY}")
         refute = _adapter(proj, "docs/process/refute.md")
         if "## Refuting a plan" in refute:
             found.add(f"{project}/refuter/plan")
