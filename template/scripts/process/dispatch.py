@@ -2240,16 +2240,12 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
         if fix_report:
             context_extra = (f"\n\nFix round: `{fix_report}`. Fix blockers first. Fix majors in scope or "
                              f"justify residuals." + context_extra)
+        # the repair questions: one source (docs/process/rules/phase-repair.md), read from the
+        # checkout whose dispatch.py runs, never a copy here; missing or mixed → RuleFileError
+        import process_rules  # noqa: PLC0415
         return (f"/execute the committed plan for issue #{issue}: report `pushed` at the first push; stop after "
                 f"the last task is committed and pushed. The duties before `pushed` are in /execute. Fixing a "
-                f"review round: per blocker compare the first differing effect before and after the repair, "
-                f"name the sibling sites and write a class test, recorded as "
-                f"`ROOT-CAUSE work=<id> round=<r>: <cause> — sites: <sites> — <tests>` (`red_evidence.py --cause "
-                f"… --sites …`; a block without a code defect: `sites: none — <reason>`); a fix to a shared "
-                f"function adds a differential test; from about 300 production lines or six findings to fix, "
-                f"work in steps by failure class; from the second blocked round write "
-                f"`REPLAN work=<id> round=<r>: increment|rebuild — <reason>` into the plan first, and a rebuild "
-                f"needs a new plan review. `attest.py --dry-run` names no missing record before you report."
+                f"review round: {process_rules.flat('phase-repair')}"
                 + tail + context_extra)
     if plan_review:
         verdict = ("attest each plan's pass with `attest.py --plan-review` and report `review-pass`, or report "
@@ -4083,9 +4079,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             if why:
                 print(f"dispatch: not starting — {why}", file=sys.stderr)
                 return 3
-    prompt = prompt_for(phase, issue, tier, branch, model, remote=remote, channel=channel, effort=effort,
-                        attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths,
-                        quick=quick, warm=warm, brief=clean_brief, refs=clean_refs, fix_report=fix_report)
+    try:
+        prompt = prompt_for(phase, issue, tier, branch, model, remote=remote, channel=channel, effort=effort,
+                            attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths,
+                            quick=quick, warm=warm, brief=clean_brief, refs=clean_refs, fix_report=fix_report)
+    except ValueError as exc:  # a rule file missing or from another release (process_rules.RuleFileError)
+        print(f"dispatch: not starting — {exc}", file=sys.stderr)
+        return 3
     if binding and phase != "review":
         prompt += (f"\n\nUmbrella `{binding.umbrella}`, part `{binding.id}`. Work on "
                    f"`{binding.plans[0]}` with the sole declaration `issue: #{issue}`. "

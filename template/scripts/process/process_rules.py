@@ -1,7 +1,7 @@
 """The process rule files, read from the checkout whose scripts run.
 
-One source per rule: `docs/process/rules/<name>.md` (structural rebuild). Bundles and
-the supervised review prompt read them here. The path comes from this module's own
+One source per rule: `docs/process/rules/<name>.md` (structural rebuild). Bundles, the
+supervised review prompt and the dispatched execute prompt read them here. The path comes from this module's own
 location — the controller's installed checkout — never from the working directory or
 a reviewed worktree, so a branch under review that edits a rule file changes no outer
 prompt (it shows up in the diff, as evidence).
@@ -18,7 +18,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 RULES_REL = "docs/process/rules"
 # the version each rule file must carry for these scripts
-VERSIONS = {"review-first-round": 1, "review-judgment": 1}
+VERSIONS = {"review-first-round": 1, "review-judgment": 1,
+            # the phase questions (structural rebuild T3); dispatch.py reads phase-repair
+            "phase-brainstorm": 1, "phase-plan": 1, "phase-implement": 1, "phase-self-check": 1,
+            "phase-repair": 1, "phase-quick": 1}
 
 
 class RuleFileError(ValueError):

@@ -5,21 +5,17 @@
 
 Overlay: read `docs/process/commands/brainstorm.local.md` first if present (`docs/process/overlays.md`).
 
-Turn an idea or problem into an approved specification before building.
+Turn an idea or problem into an approved specification before building. {% set r %}{% include "template/docs/process/rules/phase-brainstorm.md" %}{% endset %}{{ r.split("-->", 1)[1].strip() }}
 {% if modules.speckit %}Derive the tier first (`docs/process/risk-tiers.md`) — Tier 0/1 takes the
 quick flow, no spec artifacts. For Tier 2+: read `PRODUCT.md` and the
 decision records for the touched area as constraints, then run
-`/speckit-specify` and clarify in rounds until no
-`[NEEDS CLARIFICATION]` marker survives (the clarification gate blocks
-markers from reaching plan/tasks): every open decision whose prerequisites
-are settled in one numbered round, each with your recommended answer; facts
-you look up yourself; `/speckit-clarify` records the answers
-(`docs/process/workflow.md`, Brainstorm).
+`/speckit-specify` and clarify until no `[NEEDS CLARIFICATION]` marker
+survives (the clarification gate blocks markers from reaching plan/tasks);
+`/speckit-clarify` records the answers (`docs/process/workflow.md`, Brainstorm).
 
 **Issue at idea time, not at plan time.** Before specifying, create the
-tracking issue (title + one-paragraph idea) — the human's influence window
-is the spec/design stage, and an unpublished idea cannot be influenced. The
-spec records its `issue: #N` line (the issues gate enforces it), and once
+tracking issue (title + one-paragraph idea): an unpublished idea cannot be
+influenced. The spec records its `issue: #N` line (the issues gate enforces it), and once
 the spec stands (clarify done), publish it to the issue:
 `python scripts/process/publish_and_prune.py --stage <feature-dir>` — a
 read-only snapshot comment the human can react to. The spec's **Owner
@@ -32,18 +28,14 @@ before `/plan`: they are clarify input, not archaeology.
 See `docs/process/modules/speckit.md` for the full flow. Do not start
 implementation before approval.
 {% else %}Read `docs/process/workflow.md` and, for new or unclear projects, start with
-`docs/process/start-here.md`. Ask your questions in rounds — every open
-decision whose prerequisites are settled, numbered, each with your
-recommended answer; facts you look up yourself (`docs/process/workflow.md`,
-Brainstorm) — summarize assumptions, name trade-offs, and write the agreed design to a spec file using
-the scaffold in `docs/process/design-template.md`. Mark anything underspecified
-as `[NEEDS CLARIFICATION: <question>]` instead of guessing; resolve every
+`docs/process/start-here.md`. Write the agreed design to a spec file with the
+scaffold in `docs/process/design-template.md`; mark anything underspecified
+`[NEEDS CLARIFICATION: <question>]` instead of guessing and resolve every
 marker before approval. Do not start implementation before approval.
 {% endif %}
-**An open approach is a spike first.** Where the design cannot be settled
-without trying — whether it can be done, which library, what the interface
-really returns — split that question off as a spike first
-(`docs/process/workflow.md`, "Spike"): timeboxed, no review, no merge; its
+**An open approach is a spike first** (`docs/process/workflow.md`, "Spike"):
+what only trying can settle — feasibility, a library, what an interface
+really returns — is split off, timeboxed, without review or merge; its
 answer comes back into the design, its code does not.
 
 Next: `/plan`.
