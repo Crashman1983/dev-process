@@ -329,8 +329,7 @@ def test_usability_verdict_docs_v2119(render_ro):
     assert "For visual work, the intended reading order, grouping and emphasis as space changes" in design
     assert "the most revealing of these renders as soon as the intended state shows" in dod
     assert "it is the final AFTER only if nothing changed since" in dod
-    assert "`UX primary:` (the primary action sits where the eye starts — hierarchy, size and contrast" \
-        in checklist
+    assert "`UX primary:` (hierarchy, size and contrast lead the eye to the primary action)" in checklist
     assert "**`limited` and `not usable` block:**" in checklist
 
 
@@ -590,7 +589,7 @@ def test_v2133_q_wording_and_its_protections(render_ro):
     wf = flat("docs/process/workflow.md")
     # Q1: hits grouped by the decision they share; search quoted, every hit in a task
     assert "`## Consumers` holds only the search for its readers and writers (command and hits)" in wf
-    assert "every hit goes into a task, grouped by the decision the hits share" in wf
+    assert "the tasks take every hit, grouped by shared decision" in wf
     # Q2: exact code only in a [mechanical] task; anchors and proving command stay
     assert "tasks with exact files, code, and test commands" not in wf
     assert "`[mechanical]` where behaviour and interfaces are decided (exact files, code, contract, test, command)" in wf
@@ -606,8 +605,8 @@ def test_v2133_q_wording_and_its_protections(render_ro):
     assert "PATTERN: <shared cause and owner, or \"no common cause\">" in refute
     # Q4: closest permitted counterpart, contradicting assertion challenged, rendered layer
     testing = flat("docs/process/testing.md")
-    for token in ("the closest permitted counterpart", "is checked against the spec, not copied",
-                  "on the rendered geometry", "Expected values come from a source independent of the code"):
+    for token in ("the closest input the contract treats differently", "is checked against it, not copied",
+                  "for layout such as wrapping, the rendered geometry", "Expected values come from a source independent of the code"):
         assert token in testing, token
     # Q8: check against the strongest contrary evidence; scores and threshold stay
     vi = flat("docs/process/verification-independence.md")

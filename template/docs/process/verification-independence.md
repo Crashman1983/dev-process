@@ -257,8 +257,8 @@ A blocking finding names the input or state, the path through the change and
 the wrong outcome. Before attesting a block, a fresh process checks them
 against the strongest contrary evidence in the bundle. Score 0 when
 disproved, 25 when evidence is missing (name it), 50 when real but minor or
-rare, 75 when verified and reachable, and 100 when confirmed; a challenge
-alone lowers no substantiated score. A measured old/new
+rare, 75 when verified and reachable, 100 when confirmed; a challenge alone
+lowers no score. A measured old/new
 difference scores 100. The scorer can refute the measurement. Apply the same threshold to plan
 reviews and second-family verdicts. Route pre-existing findings through
 refute.md's “What happens with the findings.”

@@ -159,7 +159,8 @@ def test_doc_drift_scans_antigravity_skills_and_all_skills_ship(render, tmp_path
         text = " ".join((out / rel).read_text().split())
         assert "on any block" not in text, rel
         assert "If a chosen method fails, diagnose it and try a permitted equivalent within the task" in text, rel
-        assert "contradiction, an open question, a required test lane down or a hold, write `DECISION NEEDED" in text, rel
+        assert ("contradiction, an open question, no permitted equivalent left, a required test lane down or a hold, "
+                "write `DECISION NEEDED") in text, rel
     broken = out / ".agents/skills/broken/SKILL.md"
     broken.parent.mkdir(parents=True, exist_ok=True)
     broken.write_text("---\nname: broken\ndescription: x\n---\nSee `docs/process/does-not-exist.md`.\n")

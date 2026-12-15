@@ -377,13 +377,12 @@ never the stylesheet.
   - one line per key, each `ok`, `issue` or `n/a` with a reason:
     `UX purpose:` (each element has a distinct purpose; a new navigation
     surface says what it does that the existing one does not),
-    `UX primary:` (the primary action sits where the eye starts — hierarchy,
-    size and contrast lead to it), `UX controls:` (every control's effect
-    is clear from its label and grouping), `UX volume:` (the layout holds
-    with real lengths and volumes — the stress render: no clipped label, no
-    collapsed spacing), `UX states:` (each state is unambiguous and visibly
-    distinct: empty, error, focus, hover, selection where captured), `UX tasks:` (the screen serves the plan's
-    tasks, or its stated intent);
+    `UX primary:` (hierarchy, size and contrast lead the eye to the
+    primary action), `UX controls:` (each control's label and grouping make
+    its effect clear), `UX volume:` (the layout holds with real lengths and
+    volumes — the stress render), `UX states:` (each state is visibly
+    distinct: empty, error, focus, hover, selection where captured),
+    `UX tasks:` (the screen serves the plan's tasks, or its stated intent);
   - per pair `SCREEN <rest> @<id>: <the whole AFTER screen>` **above**
     `DELTA <rest> @<id>: <what changed, or none>` — the `@<id>` the bundle
     prints binds the verdict to these pixels;

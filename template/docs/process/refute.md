@@ -58,10 +58,9 @@ the change does not touch.
    test go red? Are the plan's red/green claims true?
 5. **Is there a pattern?** After the first confirmed failure, the next
    applicable scenario varies one causal condition across the other
-   consumers — the same kind of input read the same wrong way — then the
-   order resumes. A closing line names the shared cause and its one owner,
-   or "no common cause". Findings that share a cause, fixed one by one, come
-   back in another form (downstream: four review rounds on one guard, one
+   consumers, then the order resumes. A closing line names the shared cause
+   and its one owner, or "no common cause": findings that share a cause,
+   fixed one by one, come back (downstream: four rounds on one guard, one
    cause, the rewrite only in the fourth).
 
 Gate code adds, within the same run:
