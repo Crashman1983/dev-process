@@ -407,7 +407,8 @@ def review_repo(render, tmp_path, monkeypatch):
     sys.path[:] = [p for p in sys.path if not p.endswith("/r/scripts/process")]
 
 
-PASS = {"verdict": "pass", "findings": [], "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": []}
+PASS = {"verdict": "pass", "findings": [], "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": [],
+        "stop": "none"}
 
 
 def _run_review(out, d, codex, tier=2):
@@ -894,7 +895,7 @@ def test_tier_2_gate_code_carries_the_reviewers_refute_in_its_report(review_repo
 
 
 def test_a_codex_plan_review_attests_the_plan(review_repo):
-    plan_pass = {"verdict": "pass", "findings": [], "criteria": [], "refute": []}
+    plan_pass = {"verdict": "pass", "findings": [], "criteria": [], "refute": [], "stop": "none"}
     out, d, codex = review_repo(plan_pass, implementer=None)
     d._report.write_report(out, "planned", issue=7, note="", worker="7-widget", model="claude-opus-5")
     assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
@@ -969,7 +970,8 @@ def test_a_foreign_or_uncommitted_review_line_finishes_nothing(review_repo):
 def test_a_review_without_receipt_is_no_way_out(review_repo, capsys):
     block = {"verdict": "block", "findings": [{"sev": "major", "action": "fix", "kind": "implementation",
                                                "issue": "-", "class": "testable", "rule": "mutation",
-                                               "at": "src/widget.py:3", "origin": "draft", "title": "wrong"}], "criteria": [], "refute": []}
+                                               "at": "src/widget.py:3", "origin": "draft", "title": "wrong"}], "criteria": [], "refute": [],
+             "stop": "none"}
     out, d, codex = review_repo(block)
     rec = _run_review(out, d, codex)
     (Path(rec["evidence"]) / "terminal.json").unlink()
@@ -984,7 +986,7 @@ def test_a_codex_finding_names_its_reviewer(review_repo):
     block = {"verdict": "block", "findings": [{"sev": "major", "action": "fix", "kind": "implementation",
                                                "issue": "-", "class": "testable", "rule": "mutation",
                                                "at": "src/widget.py:3", "origin": "draft", "title": "wrong"}],
-             "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": []}
+             "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": [], "stop": "none"}
     out, d, codex = review_repo(block)
     _run_review(out, d, codex)
     d.handoff(out, "7-widget")
@@ -1004,7 +1006,7 @@ def test_a_codex_finding_says_where_it_came_from(review_repo):
     assert "origin" in spec["required"] and spec["properties"]["origin"]["enum"] == ["draft", "fix", "late", "-"]
     found = [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-", "class": "testable",
               "rule": "-", "at": "src/widget.py:3", "origin": o, "title": f"t{o}"} for o in ("fix", "-")]
-    block = {"verdict": "block", "findings": found, "criteria": [], "refute": []}
+    block = {"verdict": "block", "findings": found, "criteria": [], "refute": [], "stop": "none"}
     assert codex._validated(block, rec) is not None
     rec = {**rec, "result_sha256": "x", "invocation": "codex exec", "issue": 7}
     text = codex._report_text(rec, block, work="7", plan_review=False, refute_round=None, review_round=2)

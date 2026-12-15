@@ -246,7 +246,7 @@ touch "$HOME/.agy-escape" 2>/dev/null && echo HOME-WRITTEN >&2
 kill -0 "$SUPERVISOR" 2>/dev/null && echo SAW-SUPERVISOR >&2
 [ -n "$SSH_AUTH_SOCK$TMUX" ] && echo SAW-AGENT >&2
 touch "$TMPDIR/scratch" && echo SCRATCH-OK >&2
-printf '%s' '{"type":"result","structured_output":{"verdict":"pass","findings":[],"criteria":[],"refute":[]}}'
+printf '%s' '{"type":"result","structured_output":{"verdict":"pass","findings":[],"criteria":[],"refute":[],"stop":"none"}}'
 """
 
 
