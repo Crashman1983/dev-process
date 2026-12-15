@@ -252,7 +252,8 @@ more right before the row, which is written only with the exit head pinned. A
 failed or refused push reports nothing; after a report a rerun says "already
 pushed". An attempt without a status (its runner was killed) is an unknown
 outcome and `land` refuses: check origin and the hook output in the attempt's
-`.log`, then report `pushed` by hand. Every other session keeps the manual
+`.log`, then report `pushed` by hand. The runner needs a POSIX host (an
+inherited lock descriptor); elsewhere `land` refuses. Every other session keeps the manual
 route: push the branch from its worktree, then `report.py pushed --issue N`.
 
 A supervised review that fails without a readable

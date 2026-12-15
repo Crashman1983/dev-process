@@ -20,7 +20,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 
 **Wirkung.** Ein Stopp oder Veto, der bei der Prüfung besteht, wird beachtet, und eine Erfolgszeile braucht genau den Commit auf origin. Hängende Execute-Übergaben landen mit einem Befehl statt mit Handgriffen.
 
-**Bekannte Grenzen.** Ein laufender Push wird nicht zurückgeholt; ein Veto zwischen letzter Prüfung und Zeile kann die Zeile noch sehen (die Veto-Zeile der Kette liest es); ein Steward-Halt vor einem Review-Push wird nicht gelesen; ein Absturz zwischen der Zeile von `land` und seinem Vermerk kann beim erneuten Aufruf eine gleiche doppelte `pushed`-Zeile ergeben. Automatisches Landen ist nicht aktiviert.
+**Bekannte Grenzen.** Ein laufender Push wird nicht zurückgeholt; ein Veto zwischen letzter Prüfung und Zeile kann die Zeile noch sehen (die Veto-Zeile der Kette liest es); ein Steward-Halt vor einem Review-Push wird nicht gelesen; ein Absturz zwischen der Zeile von `land` und seinem Vermerk kann beim erneuten Aufruf eine gleiche doppelte `pushed`-Zeile ergeben; ein Push-Versuch, dessen Läufer beendet wurde, hat keinen Status und braucht den Abgleich von Hand; `land` läuft nur auf POSIX-Hosts (sonst verweigert er). Automatisches Landen ist nicht aktiviert.
 
 **Update.** Nichts zu tun; `land` gilt für Execute-Sitzungen, die nach dem Update starten (ältere Records werden verweigert und behalten den Weg von Hand).
 

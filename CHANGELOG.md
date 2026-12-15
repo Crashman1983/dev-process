@@ -21,7 +21,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 
 **Effect.** A stop or veto that exists at the check is honoured, and a success row needs the exact commit on origin. Stalled execute handoffs land with one command instead of hand steps.
 
-**Known limitations.** A push in flight is not recalled; a veto written between the last check and the row can still see the row (the chain's veto row reads it); a steward hold before a review push is not read; a crash between `land`'s row and its record can add one identical duplicate `pushed` row on rerun. Automatic landing is not activated.
+**Known limitations.** A push in flight is not recalled; a veto written between the last check and the row can still see the row (the chain's veto row reads it); a steward hold before a review push is not read; a crash between `land`'s row and its record can add one identical duplicate `pushed` row on rerun; a push attempt whose runner was killed has no status and needs reconciliation by hand; `land` runs on POSIX hosts only (elsewhere it refuses). Automatic landing is not activated.
 
 **Update.** Nothing to do; `land` works for execute sessions started after the update (older records are refused and keep the manual route).
 
