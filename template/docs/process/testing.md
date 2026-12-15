@@ -56,10 +56,10 @@ maintenance, not loss.
 
 ## What earns a test beyond the happy path
 
-Acceptance decomposition (Definition of Ready, R2) already names them: the
-**negative** case, the **edge** case, the **authorization** case, and the
-**invalidation/cleanup** case. The missing negative twin — the closest
-input the contract treats differently — is where a bug most often hides. For a change to approval or release, trust,
+Definition of Ready R2 already names them: the
+**negative**, **edge**, **authorization** and **invalidation/cleanup**
+cases. The missing negative twin, the closest input treated differently, is
+where a bug most often hides. For a change to approval or release, trust,
 deletion or concurrency, the first behaviour test covers the critical edge
 case — the refusal, the revoked grant, the competing write — through the
 path real callers take, at the cheapest level that reaches it. Two patterns worth reaching for:
@@ -95,15 +95,15 @@ Two tests that pass and prove nothing (adapted from Matt Pocock's `tdd`, MIT):
 - **Tautological:** the expected value is computed the way the code computes
   it (`assert add(a, b) == a + b`, a snapshot recorded from the code under
   test), so it can never disagree. Expected values come from a source
-  independent of the code: a literal worked out by hand, an example from the
-  spec, a known-good output. An old assertion contradicting the spec is
-  checked against it, not copied.
+  independent of the code — a literal worked out by hand, an example from
+  the spec, a known-good output — never from an old assertion the spec
+  contradicts.
 - **Coupled to internals:** it mocks the code's own collaborators, calls
   private functions, or checks a side channel (querying the table instead of
   reading through the interface), so it breaks on a refactor and survives a
   real regression. Mock only at the system's boundary — the network, the
-  clock, a third-party API — and assert what a caller can observe — for layout
-  such as wrapping, the rendered geometry.
+  clock, a third-party API — and assert what a caller can observe, layout on
+  the rendered geometry.
 
 ## Classes, not cases
 

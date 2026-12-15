@@ -1286,7 +1286,14 @@ def test_usability_problems_unit(text, ok, says):
 def test_usability_limited_ok_waives_only_limited():
     # v2.133 U4: six keys unchanged; meanings name the visible consequence, #498 clause kept
     assert ue.UX_KEYS == ("purpose", "primary", "controls", "volume", "states", "tasks")
-    assert ue.UX_MEANING["primary"] == "hierarchy, size and contrast lead the eye to the primary action"
+    assert ue.UX_MEANING["primary"] == "visual hierarchy leads to the primary action"
+    assert ue.UX_MEANING["controls"] == "each control's effect is clear from its label and grouping"
+    assert ue.UX_MEANING["states"] == ("captured states are visibly distinct and unambiguous "
+                                       "(empty, error, focus, hover, selection)")
+    # negative control: distinct badges whose meaning is unclear are a states issue, never usable
+    unclear = _ux(states="issue").replace("the states is clear here", "badges differ but their meaning is unclear")
+    assert ue.usability_problems(f"{unclear}\n{_S}\n{_D}\nUsability: usable — reads well", [_p()])
+    assert ue.usability_problems(f"{unclear}\n{_S}\n{_D}\nUsability: limited — state meaning unclear", [_p()])
     assert "a new navigation surface says what it does" in ue.UX_MEANING["purpose"]
     limited = f"{_ux(volume='issue')}\n{_S}\n{_D}\nUsability: limited — names cut at 40 characters"
     assert ue.usability_problems(limited, [_p()], limited_ok=True) == []

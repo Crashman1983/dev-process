@@ -56,12 +56,10 @@ the change does not touch.
    (`docs/process/failure-catalog.md`): only the classes the change touches.
 4. **Does the evidence hold?** Remove one branch of the new code: does a
    test go red? Are the plan's red/green claims true?
-5. **Is there a pattern?** After the first confirmed failure, the next
-   applicable scenario varies one causal condition across the other
-   consumers, then the order resumes. A closing line names the shared cause
-   and its one owner, or "no common cause": findings that share a cause,
-   fixed one by one, come back (downstream: four rounds on one guard, one
-   cause, the rewrite only in the fourth).
+5. **Is there a pattern?** After the first CONFIRMED failure, vary one
+   causal condition in the next applicable sibling scenario, then resume.
+   PATTERN names the cause and owner shared by confirmed findings, or "no
+   common cause": findings that share a cause, fixed one by one, come back.
 
 Gate code adds, within the same run:
 
@@ -107,9 +105,9 @@ Copy, fill in the angle brackets, hand it over:
        red/green claims true?
     <gate code only: 5. BYPASSES, FALSE REFUSALS and the ENVIRONMENT MATRIX
     as docs/process/refute.md lists them.>
-    After the first CONFIRMED, the next scenario varies one causal condition
-    across consumers; then resume the order. PATTERN — one line: the shared
-    cause and its one owner, or "no common cause".
+    After the first CONFIRMED failure, vary one causal condition in the next
+    applicable sibling scenario, then resume. PATTERN names the cause and
+    owner shared by confirmed findings, or "no common cause".
 
     Run every scenario against the change AND against the integration
     branch. Report each as CONFIRMED (with the failing test, its output, and

@@ -70,7 +70,8 @@ for a rename, removal, move, or a changed version, path, constant, default,
 timeout (also across a process or client boundary), file format or ledger
 line, file layout, environment variable or assumption about which process
 something runs in, every reader and writer — found by a search the plan
-quotes in `## Consumers` (command and hits), not by recall; the inventory
+quotes in `## Consumers` (command and hits), each hit in a task grouped by
+shared decision, with a case where outcomes differ; the inventory
 rows of the touched files (`inventory.py for-plan`, where the project keeps
 inventories) in the tasks that touch them; and for a change a user notices,
 the task that writes its news fragment (`news.md`).
@@ -377,11 +378,11 @@ never the stylesheet.
   - one line per key, each `ok`, `issue` or `n/a` with a reason:
     `UX purpose:` (each element has a distinct purpose; a new navigation
     surface says what it does that the existing one does not),
-    `UX primary:` (hierarchy, size and contrast lead the eye to the
-    primary action), `UX controls:` (each control's label and grouping make
-    its effect clear), `UX volume:` (the layout holds with real lengths and
-    volumes — the stress render), `UX states:` (each state is visibly
-    distinct: empty, error, focus, hover, selection where captured),
+    `UX primary:` (visual hierarchy leads to the primary action),
+    `UX controls:` (each control's effect is clear from its label and
+    grouping), `UX volume:` (the layout holds with real lengths and
+    volumes — the stress render), `UX states:` (captured states are visibly
+    distinct and unambiguous: empty, error, focus, hover, selection),
     `UX tasks:` (the screen serves the plan's tasks, or its stated intent);
   - per pair `SCREEN <rest> @<id>: <the whole AFTER screen>` **above**
     `DELTA <rest> @<id>: <what changed, or none>` — the `@<id>` the bundle
