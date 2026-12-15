@@ -1,0 +1,78 @@
+"""Structural rebuild T0/AC-2: the route manifest and the delivered words per route.
+
+`tools/route_words.py` renders this working tree, seeds `tests/fixtures/route-words/`
+and builds every bundle, prompt and adapter input with the render's own scripts. The
+previous release is pinned in `tests/fixtures/route-words/previous.json` (measured by the
+same tool from a `git archive` of its tag), so a shallow clone without the tag can run it."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+PIN = REPO / "tests/fixtures/route-words/previous.json"
+# the groups whose rows must already drop (T1: the review rows); later tasks add theirs
+ENFORCED = {"review"}
+
+
+def _tool():
+    spec = importlib.util.spec_from_file_location("route_words", REPO / "tools/route_words.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(scope="module")
+def measured(tmp_path_factory):
+    values, rows, found = _tool().run(None, tmp_path_factory.mktemp("route-words"))
+    return values, rows, found
+
+
+def test_the_manifest_covers_every_entry_point_both_ways(measured):
+    """Every entry point found in the renders has a row, and every row has an entry point."""
+    _values, rows, found = measured
+    assert rows - found == set(), "rows without an entry point"
+    assert found - rows == set(), "entry points without a row"
+
+
+def test_the_pin_measures_the_same_rows_and_nothing_failed(measured):
+    values, _rows, _found = measured
+    old = json.loads(PIN.read_text())["rows"]
+    assert set(values) == set(old)
+    assert [rid for rid, v in {**old, **values}.items() if v.get("failed")] == []
+
+
+def test_review_rows_drop_strictly_against_the_previous_release(measured):
+    """AC-2: per row, summed per call, delivered words and reads are strictly lower where
+    non-zero; equality only at zero reads; no row offsets another."""
+    values, _rows, _found = measured
+    old = json.loads(PIN.read_text())["rows"]
+    worse = []
+    for rid, new in sorted(values.items()):
+        if new["group"] not in ENFORCED:
+            continue
+        was = old[rid]
+        if not new["words"] < was["words"]:
+            worse.append(f"{rid}: words {was['words']} -> {new['words']}")
+        if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
+            worse.append(f"{rid}: reads {was['reads']} -> {new['reads']}")
+    assert worse == []
+
+
+def test_reads_follow_obligations_once_per_call(tmp_path):
+    """The counting convention: a read obligation counts its file or named section once;
+    a pointer to what the call already carries counts nothing; an absent overlay nothing."""
+    tool = _tool()
+    docs = tmp_path / "docs/process"
+    docs.mkdir(parents=True)
+    (docs / "a.md").write_text("# A\n\none two three\n\n## Part\n\nfour five\n")
+    (docs / "b.md").write_text("six seven. Read `docs/process/a.md` first.\n")
+    assert tool.reads(tmp_path, "Re-read `docs/process/b.md`.") == 5 + 9
+    assert tool.reads(tmp_path, 'Follow docs/process/a.md ("Part").') == 4
+    assert tool.reads(tmp_path, "Read `docs/process/a.md`. Read `docs/process/a.md` again.") == 9
+    assert tool.reads(tmp_path, "# A\n\none two three\n\n## Part\n\nfour five\n\nRead docs/process/a.md.") == 0
+    assert tool.reads(tmp_path, "Read `docs/process/review.local.md` first if present.") == 0
+    assert tool.reads(tmp_path, "See docs/process/a.md for more.") == 0
