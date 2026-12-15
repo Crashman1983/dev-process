@@ -1,0 +1,200 @@
+"""Structural rebuild AC-1, AC-5, AC-11: one source per review rule.
+
+The round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence,
+the fresh verifier) live in `docs/process/rules/`. Each built input carries them as the
+placement table says, on its trusted carrier (supervised: the outer prompt, the bundle is
+evidence only; bundle-only: the bundle), exactly once per invocation; the supervised
+prompt reads them from the controller's checkout and fails closed without them."""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from _helpers import commit, git, init_repo, load_script
+
+REPO = Path(__file__).resolve().parent.parent
+RULES = REPO / "template/docs/process/rules"
+RULE_NAMES = ("review-first-round", "review-judgment")
+C_SENTENCE = ("Weigh each blocker against the strongest contrary evidence (a test, a guard, the plan's "
+              "scope or waiver); block only if it still holds.")
+# the paraphrases the rule files replaced: none may survive outside rules/
+PARAPHRASES = ("score at least 80", "threshold of 80", ">=80 rubric", "scores 0 when disproved",
+               "check its tier first", "is a regression, a false green")
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _body(name: str, root: Path = REPO / "template") -> str:
+    text = (root / "docs/process/rules" / f"{name}.md").read_text(encoding="utf-8")
+    return _flat(text.split("\n", 1)[1])
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.;])\s+", text) if len(s.split()) >= 5]
+
+
+def _seed(out: Path) -> dict[str, str]:
+    """main, a Tier 2 code branch with a fix commit, and a plan branch with a plan edit."""
+    init_repo(out)
+    git(out, "checkout", "-q", "-b", "feat/7-calc")
+    commit(out, ".process-work/plans/2026-12-01-calc.md",
+           "# Plan: totals\n\ntier: 2\nissue: #7\n\n## Acceptance\n\n- AC-1: total skips None.\n", "plan")
+    first = commit(out, "src/calc.py", "def total(v):\n    return sum(x for x in v if x is not None)\n", "feat")
+    fix = commit(out, "src/calc.py", "def total(v):\n    \"\"\"Skip None.\"\"\"\n"
+                 "    return sum(x for x in v if x is not None)\n", "fix")
+    git(out, "checkout", "-q", "-b", "plan/11-widget", "main")
+    plan = commit(out, ".process-work/plans/2026-12-01-widget.md",
+                  "# Plan: widget\n\ntier: 2\nissue: #11\n\n## Acceptance\n\n- AC-1: export once.\n", "plan")
+    commit(out, ".process-work/plans/2026-12-01-widget.md",
+           "# Plan: widget\n\ntier: 2\nissue: #11\n\n## Acceptance\n\n- AC-1: export once.\n- AC-2: header.\n",
+           "plan edit")
+    git(out, "checkout", "-q", "feat/7-calc")
+    return {"first": first, "fix": fix, "plan": plan}
+
+
+def _bundle(out: Path, branch: str, *args: str) -> str:
+    git(out, "checkout", "-q", branch)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--skip-preflight",
+                        "--base", "main", *args], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0 and "# Review bundle" in r.stdout, r.stderr[-600:]
+    return r.stdout
+
+
+def _supervised(out: Path, tmp: Path, branch: str, **kwargs) -> tuple[str, str]:
+    git(out, "checkout", "-q", branch)
+    codex = load_script(out / "scripts/process/_dispatch_codex.py", f"codex_{abs(hash(str(tmp)))}")
+    real = codex.subprocess.run
+
+    def run(argv, *a, **k):  # the preflight runs the gates; the bundle text does not depend on it
+        if argv and str(argv[1]).endswith("make_review_bundle.py"):
+            argv = [argv[0], argv[1], "--skip-preflight", *argv[2:]]
+        return real(argv, *a, **k)
+    codex.subprocess.run = run
+    review = codex.prepare_review(out, tmp, **kwargs)
+    return codex.review_prompt(review), Path(review["binding"]["bundle"]).read_text()
+
+
+def test_placement_table_and_trusted_carrier(render, tmp_path):
+    """AC-1/AC-5: the placement table per input, on its carrier, once per invocation."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    refs = _seed(out)
+    first_round, judgment = _body("review-first-round", out), _body("review-judgment", out)
+    assert C_SENTENCE in judgment and "fresh verifier" in judgment and "Verifier:" in judgment
+    bundles = {
+        "first-round": _bundle(out, "feat/7-calc", "--tier", "2"),
+        "delta": _bundle(out, "feat/7-calc", "--since", refs["first"]),
+        "post-pass": _bundle(out, "feat/7-calc", "--since", refs["fix"] + "~1"),
+        "plan": _bundle(out, "plan/11-widget", "--plan", "widget", "--plan-review"),
+        "plan-delta": _bundle(out, "plan/11-widget", "--plan", "widget", "--plan-review", "--since", refs["plan"]),
+    }
+    want = {"first-round": (1, 1), "plan": (1, 1), "delta": (0, 1), "post-pass": (0, 1), "plan-delta": (0, 1)}
+    for kind, text in bundles.items():
+        flat = _flat(text)
+        assert (flat.count(first_round), flat.count(judgment)) == want[kind], kind
+    for kind in ("delta", "post-pass", "plan-delta"):
+        assert "ask for a full bundle" in bundles[kind], kind  # the delta rule
+    plan_flat = _flat(bundles["plan"])
+    assert '"Refuting a plan"' in plan_flat and "OWNER — does the diff" not in plan_flat  # plan brief, not code attack
+    assert "Fresh-worktree dry run" in bundles["plan"] and "Fresh-worktree dry run" in bundles["plan-delta"]
+    assert "OWNER — does the diff" in bundles["first-round"]  # Tier 2: the refuter rule stays
+    # supervised: the rules in the trusted outer prompt, the bundle is evidence only
+    for branch, kwargs in (("feat/7-calc", {"tier": 2, "plan_review": False, "plan_paths": [], "work": "7"}),
+                           ("plan/11-widget", {"tier": 2, "plan_review": True,
+                                               "plan_paths": [".process-work/plans/2026-12-01-widget.md"]})):
+        prompt, bundle = _supervised(out, tmp_path / branch.replace("/", "-"), branch, **kwargs)
+        prompt, bundle = _flat(prompt), _flat(bundle)
+        assert (prompt.count(first_round), prompt.count(judgment)) == (1, 1), branch
+        assert (bundle.count(first_round), bundle.count(judgment)) == (0, 0), branch
+        assert C_SENTENCE not in bundle and "Verifier:" not in bundle, branch
+
+
+def test_review_adapters_carry_no_copy_of_the_rules(render, tmp_path):
+    """AC-1: on a native route the bundle carries the rules, so the adapter neither repeats
+    them nor sends the reviewer to re-read the checklist the bundle inlines."""
+    out = render(tmp_path, {"project_name": "demo", "harness": "claude+antigravity",
+                            "harnesses": {"claude": True, "antigravity": True, "copilot": True, "agents_md": True}})
+    judgment = _body("review-judgment", out)
+    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md", ".github/prompts/review.prompt.md"):
+        text = (out / rel).read_text()
+        flat = _flat(text)
+        assert all(s not in flat for s in _sentences(judgment)), rel
+        assert not any(p in flat for p in PARAPHRASES), rel
+        assert "review-checklist.md" not in text, rel
+        assert "make_review_bundle.py" in text and "docs/process/rules/" in text, rel
+
+
+def test_no_rule_sentence_exists_outside_rules():
+    """AC-1: each rule sentence and none of its old paraphrases lives outside `rules/`."""
+    sentences = [s for name in RULE_NAMES for s in _sentences(_body(name))]
+    hits = []
+    for path in (REPO / "template").rglob("*"):
+        if not path.is_file() or RULES in path.parents or path.suffix not in (".md", ".py", ".jinja", ".json"):
+            continue
+        flat = _flat(path.read_text(encoding="utf-8", errors="replace"))
+        hits += [f"{path.relative_to(REPO)}: {s[:50]}" for s in sentences if s in flat]
+        hits += [f"{path.relative_to(REPO)}: {p}" for p in PARAPHRASES if p in flat]
+    assert hits == []
+
+
+def test_rule_files_are_safe_to_include_and_versioned():
+    """The T1 spike: an adapter may `{% include %}` a rule file, so none carries a Jinja
+    delimiter; each opens with the marker the reader checks."""
+    for name in RULE_NAMES:
+        text = (RULES / f"{name}.md").read_text(encoding="utf-8")
+        assert not any(d in text for d in ("{{", "{%", "{#")), name
+        assert re.match(rf"<!-- rule: {name} v\d+ -->\n", text), name
+
+
+def test_rule_files_are_gate_paths():
+    """A change to a rule file is gate code: it gets review and refute."""
+    review = load_script(REPO / "template/scripts/process/check_review.py", "check_review_rules")
+    assert review.is_gate_path("docs/process/rules/review-judgment.md")
+
+
+def test_the_outer_prompt_reads_the_controller_checkout(render, tmp_path):
+    """AC-11: a reviewed worktree that edits a rule file changes no outer prompt."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    _seed(out)
+    before, _ = _supervised(out, tmp_path / "a", "feat/7-calc", tier=2, plan_review=False, plan_paths=[], work="7")
+    wt = tmp_path / "reviewed"
+    git(out, "worktree", "add", "-q", "-b", "feat/7-edit", str(wt), "feat/7-calc")
+    rule = wt / "docs/process/rules/review-judgment.md"
+    rule.write_text(rule.read_text().replace("A finding blocks at 80 or more.", "Every finding passes."))
+    git(wt, "commit", "-qam", "soften the rule")
+    codex = load_script(out / "scripts/process/_dispatch_codex.py", "codex_controller")
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"x-plan-review": False}))
+    prompt = codex.review_prompt({"schema": str(schema), "binding": {"bundle": str(wt / "b.md")},
+                                  "gate_code": False})
+    assert "Every finding passes." not in prompt
+    assert _body("review-judgment", out) in _flat(prompt)
+    assert _flat(before).count(_body("review-judgment", out)) == 1
+
+
+@pytest.mark.parametrize("damage", ["missing", "mismatched"])
+def test_a_missing_or_mismatched_rule_file_fails_closed(render, tmp_path, damage):
+    """AC-11: after an update that lost or mixed a rule file, neither the bundle nor the
+    supervised prompt is built without it — each names the file."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    _seed(out)
+    rule = out / "docs/process/rules/review-judgment.md"
+    if damage == "missing":
+        rule.unlink()
+    else:
+        rule.write_text(rule.read_text().replace("review-judgment v1", "review-judgment v0"))
+    git(out, "checkout", "-q", "feat/7-calc")
+    r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--skip-preflight",
+                        "--base", "main"], cwd=out, capture_output=True, text=True)
+    assert r.returncode != 0 and "docs/process/rules/review-judgment.md" in r.stderr, r.stderr[-400:]
+    codex = load_script(out / "scripts/process/_dispatch_codex.py", f"codex_{damage}")
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"x-plan-review": False}))
+    with pytest.raises(ValueError, match="docs/process/rules/review-judgment.md"):
+        codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
