@@ -84,13 +84,13 @@ def test_the_return_turn_is_counted_per_model_call(measured):
         assert 0 < new["words"] - first["words"] * (2 if retry else 1) < 400, rid
 
 
-def test_only_the_return_rows_wait_for_t4_and_only_on_words(measured):
-    """The one pending mark: return rows, words only, until T4 flips `RETURN_WORDS_PENDING`."""
+def test_no_row_waits_any_more(measured):
+    """T4 flipped `RETURN_WORDS_PENDING`: no row is exempt from the word drop."""
     values, _rows, _found = measured
     pending = {rid for rid, v in values.items() if v.get("words_pending")}
     flag = _tool().RETURN_WORDS_PENDING
     assert pending == ({rid for rid, v in values.items() if v["entry"].startswith("return:")} if flag else set())
-    assert flag in (None, "T4")
+    assert flag is None
 
 
 def test_reads_follow_obligations_once_per_call(tmp_path):
@@ -113,18 +113,10 @@ def test_reads_follow_obligations_once_per_call(tmp_path):
     assert tool.reads(tmp_path, "Block at eighty. Read `docs/process/rules/r.md`.") == 0
 
 
-# T3 rows whose reads rose because a phase rule became a read where including it would
-# break the word drop (plan, Decisions): the cap is the measured value, so they cannot grow.
-READS_ROSE = {"all/adapter:antigravity:brainstorm": 805, "all/adapter:antigravity:plan": 1755,
-              "all/adapter:antigravity:quick": 864, "all/adapter:antigravity:execute": 2161,
-              "all/adapter:claude:execute": 2161, "defaults/adapter:claude:execute": 2161,
-              "module-off/adapter:claude:execute": 2161}
-
-
 def test_phase_rows_drop_strictly_against_the_previous_release(measured):
     """AC-2 for T3: every brainstorm, plan, execute and quick adapter and every non-review
-    start prompt delivers strictly fewer words than the previous release, and reads no more
-    (the named rows: no more than their measured cap)."""
+    start prompt delivers strictly fewer words and reads than the previous release (T4:
+    strict; equality only at zero reads)."""
     values, _rows, _found = measured
     old = json.loads(PIN.read_text())["rows"]
     rows = sorted(rid for rid in values if PHASE_ROWS.search(rid))
@@ -134,6 +126,6 @@ def test_phase_rows_drop_strictly_against_the_previous_release(measured):
         was, new = old[rid], values[rid]
         if not new["words"] < was["words"]:
             worse.append(f"{rid}: words {was['words']} -> {new['words']}")
-        if new["reads"] > READS_ROSE.get(rid, was["reads"]):
+        if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
             worse.append(f"{rid}: reads {was['reads']} -> {new['reads']}")
     assert worse == []

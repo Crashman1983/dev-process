@@ -224,9 +224,9 @@ print(json.dumps(out))
 '''
 
 
-# AC-2 for the B return rows (first call + return call) is enforced from T4 (trimming): until
-# then their words may not yet drop (their reads must). T4 sets this to None — every row strict.
-RETURN_WORDS_PENDING = "T4"
+# AC-2 for the B return rows (first call + return call): pending until T4's trimming, which
+# set it to None — every row strict on words and reads.
+RETURN_WORDS_PENDING = None
 
 # the one schema-valid, MAJOR-only first answer both tags replay through the return turn
 MAJOR_ONLY = {"verdict": "block", "stop": "none", "criteria": ["AC-1: tests/test_calc.py::test_add"], "refute": [],
