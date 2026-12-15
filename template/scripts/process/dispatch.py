@@ -4372,7 +4372,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return codex_refused(exc)
     log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
     bind_phase_base = supervised and phase == "review" and not plan_review and not lens
-    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base else phase_base(root, branch)}
+    # an execute session keeps what origin held at its start, and whether that could be read
+    # (`land` refuses an unreadable start: absent and unreadable are not one, #556 plan §4.5)
+    execute_base = _remote_head_or_none(root, branch) if phase == "execute" else None
+    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base else (
+        execute_base or "" if phase == "execute" else phase_base(root, branch))}
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
@@ -4387,6 +4391,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
            **({"grants": grants_mode} if grants_mode == "own-settings" else {})}
     rec["started"] = started_at
+    if phase == "execute":
+        rec.update(phase_base=execute_base or "",
+                   phase_base_read="unreadable" if execute_base is None else "ref" if execute_base else "absent")
     if _fallback:
         rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
     # Q: the commit the session starts on — the rework session of an owner veto is the one
@@ -4964,6 +4971,133 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
                 os.environ["PROCESS_PHASE"] = prev_phase
     print(f"dispatch: handoff {branch}: {state} — {note}")
     return 0 if state == "review-pass" or (attested and done.get("verdict") == "block") else 1
+
+
+LAND_LOCK = "land.lock"  # in a run's evidence folder: one `land` at a time
+LAND_STATE = "land.json"  # {oid, transport: ok|failed|null, reported}: what `land` did, past report rotation
+
+
+def land(root: Path, branch: str) -> int:
+    """The execute handoff (#556): what the steward does by hand for a finished supervised
+    execute run — push its branch, then report `pushed` — behind refuse-only preconditions.
+    The project's pre-push hook runs as on a manual push. Any other session keeps the
+    manual route (`docs/process/tower.md`, "Codex workers")."""
+    try:
+        found = _load_record(root, branch)
+    except (OSError, ValueError) as exc:
+        return _land_refused(branch, f"the session record cannot be read ({exc})")
+    if found is None:
+        return _land_refused(branch, "no session record here — push and report by hand")
+    rec = found[1]
+    issue = rec.get("issue")
+    if (rec.get("launch_refusal") or not supervised_run(rec) or rec.get("phase") != "execute"
+            or rec.get("quick") or rec.get("remote")):
+        return _land_refused(branch, "not a supervised (non-quick, local) execute session — push and report by hand")
+    if not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0 or rec.get("branch") != branch:
+        return _land_refused(branch, "the session names no valid issue and branch")
+    if not all(rec.get(k) for k in ("invocation", "pid", "pid_start", "evidence", "worktree")):
+        return _land_refused(branch, "the session record lacks its run identity")
+    evidence = Path(rec["evidence"])
+    try:
+        with _FileLock(evidence / LAND_LOCK):
+            return _land(root, branch, rec, evidence)
+    except OSError as exc:
+        return _land_refused(branch, f"cannot take the land lock ({exc})")
+
+
+def _land_refused(branch: str, why: str, code: int = 3) -> int:
+    print(f"dispatch: land {branch} refused — {why}", file=sys.stderr)
+    return code
+
+
+def _land_hold(root: Path, rec: dict) -> str | None:
+    """A steward hold or a worker's owner-decision block on the session's newest row."""
+    import tower  # noqa: PLC0415
+    oq = _owner_questions()
+    try:
+        rep = session_report(rec, [r for r in _report.read_reports(root, remote=True) if not tower._train_written(r)])
+    except (OSError, ValueError) as exc:
+        return f"the session's reports cannot be read ({exc})"
+    if isinstance(rep, dict) and rep.get("state") == "blocked":
+        if not oq.worker_wrote(rec, rep):
+            return "a steward hold (`blocked`) stands on the session"
+        if _report.blocked_class(rep) == "decision":
+            return "the worker is blocked on an owner decision"
+    return None
+
+
+def _land(root: Path, branch: str, rec: dict, evidence: Path) -> int:
+    import _dispatch_codex as codex_run  # noqa: PLC0415
+    import publish_guard as guard  # noqa: PLC0415
+    d = _this()
+    state_path = evidence / LAND_STATE
+    state = _load_json_dict(state_path)
+    try:
+        row = codex_run.terminal(rec)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return _land_refused(branch, f"no valid exit receipt ({exc})")
+    if _same_process(rec):
+        return _land_refused(branch, "the supervisor is still running")
+    if row.get("outcome") != "completed":
+        return _land_refused(branch, f"the run ended {row.get('outcome')}, not completed")
+    if row.get("dirty_at_exit") != []:
+        return _land_refused(branch, "the worker left uncommitted changes at its exit")
+    oid = row.get("head_at_exit")
+    if not isinstance(oid, str) or not _review.GIT_SHA.fullmatch(oid):
+        return _land_refused(branch, "the exit receipt names no head")
+    if state.get("oid") == oid and state.get("reported") is True:
+        if guard.remote_tip(root, branch) == oid:
+            print(f"dispatch: land {branch}: already pushed ({oid[:12]}) and reported")
+            return 0
+        return _land_refused(branch, f"land reported {oid[:12]}, but origin no longer holds it — verify by hand")
+    why = guard.revoked(root, rec, oid, d) or _land_hold(root, rec)
+    if why:
+        return _land_refused(branch, why)
+    base_read, base = rec.get("phase_base_read"), rec.get("phase_base")
+    if base_read not in ("ref", "absent") or (base_read == "ref" and not (
+            isinstance(base, str) and _review.GIT_SHA.fullmatch(base))):
+        return _land_refused(branch, "the phase's start on origin is unknown (unreadable or an older record) "
+                                     "— push and report by hand")
+    if oid == base:
+        return _land_refused(branch, "no new commit since the phase started")
+    read, tip = guard.remote_read(root, branch)
+    if read == "unreadable":
+        return _land_refused(branch, "origin cannot be read")
+    if tip == (base if base_read == "ref" else None):
+        with _review_slot_lock(root, branch):  # commit point (a): the final check and the push start
+            why = guard.revoked(root, rec, oid, d)
+            if why:
+                return _land_refused(branch, why)
+            process_git.atomic_write_json(state_path, {"oid": oid, "transport": None, "reported": False})
+            proc = guard.spawn_push(Path(rec["worktree"]), oid, branch)
+        code, output = guard.wait_push(proc)
+        process_git.atomic_write_json(state_path, {"oid": oid, "transport": "ok" if code == 0 else "failed",
+                                                   "reported": False})
+        if code != 0:
+            return _land_refused(branch, f"the push failed — nothing reported:\n{output.strip()[-1000:]}", 1)
+    elif not (tip == oid and state.get("oid") == oid and state.get("transport") == "ok"):
+        return _land_refused(branch, "origin moved or the branch was published outside land — verify and "
+                                     "report by hand")
+    if guard.remote_tip(root, branch) != oid:
+        return _land_refused(branch, f"origin's branch is not {oid[:12]} after the push — nothing reported", 1)
+    with _review_slot_lock(root, branch):  # commit point (b): the final check and the row
+        why = guard.revoked(root, rec, oid, d) or _land_hold(root, rec)
+        if why:
+            return _land_refused(branch, f"{why} — pushed, not reported", 1)
+        prev_phase = os.environ.get("PROCESS_PHASE")
+        os.environ["PROCESS_PHASE"] = "execute"
+        try:
+            _report.write_report(Path(rec["worktree"]), "pushed", issue=rec["issue"], worker=branch,
+                                 note=f"landed {oid} (dispatch.py land)", model=rec.get("model"),
+                                 _checkout=(branch, oid))
+        finally:
+            if prev_phase is None:
+                os.environ.pop("PROCESS_PHASE", None)
+            else:
+                os.environ["PROCESS_PHASE"] = prev_phase
+        process_git.atomic_write_json(state_path, {"oid": oid, "transport": "ok", "reported": True})
+    print(f"dispatch: land {branch}: pushed {oid[:12]} and reported `pushed`")
+    return 0
 
 
 def _codex_env(extra: dict[str, str]) -> dict[str, str]:
@@ -8211,6 +8345,8 @@ def main(argv: list[str]) -> int:
     ho = sub.add_parser("handoff", help="verify a finished Codex review, attest it and push")
     ho.add_argument("branch")
     ho.add_argument("--implementer", help="the model that wrote what was reviewed, when no report names it")
+    la = sub.add_parser("land", help="push a finished supervised execute run's branch and report `pushed`")
+    la.add_argument("branch")
     fb = sub.add_parser("fallback", help="publish a bound skip and start a same-family review")
     fb.add_argument("--work", required=True)
     fb.add_argument("--plan-review", action="store_true")
@@ -8294,6 +8430,8 @@ def main(argv: list[str]) -> int:
         return set_track(root, a.issue, a.track)
     if a.command == "handoff":
         return handoff(root, a.branch, a.implementer)
+    if a.command == "land":
+        return land(root, a.branch)
     if a.command == "fallback":
         return fallback(root, a.work, plan_review=a.plan_review)
     if a.command == "state":

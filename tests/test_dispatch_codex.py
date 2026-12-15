@@ -56,6 +56,11 @@ def fake_codex(where: Path, mode: str = "ok", result: dict | None = None, models
 MODE, RESULT, ROWS = {mode!r}, {json.dumps(json.dumps(result))}, {rows!r}
 if len(sys.argv) > 1 and sys.argv[1] == 'exec':
     assert sys.stdin.read() == ''
+    if MODE == 'commit':  # an execute worker: one commit in its worktree
+        import subprocess
+        pathlib.Path('landed.txt').write_text('work')
+        subprocess.run(['git', 'add', 'landed.txt'], check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'feat: the work'], check=True)
     if '-o' in sys.argv and json.loads(RESULT) is not None:
         pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(RESULT)
     print('reviewer stdout', flush=True)
@@ -359,7 +364,7 @@ def review_repo(render, tmp_path, monkeypatch):
     """A rendered project on branch 7-widget (plan, code, test) with a bare origin, an
     implementer report, and the Codex variant pointing at a fake CLI."""
     def build(result: dict, *, implementer="claude-opus-5", tier=2, gate=False, sibling=False,
-              shape="claude", telemetry=True):
+              shape="claude", telemetry=True, mode="ok"):
         out = render(tmp_path / "r", {"project_name": "d", "harness": shape,
                                       "modules": {"telemetry": telemetry}})
         origin = tmp_path / "origin.git"
@@ -368,7 +373,7 @@ def review_repo(render, tmp_path, monkeypatch):
         _git(out, "config", "user.email", "t@t")
         _git(out, "config", "user.name", "t")
         _git(out, "remote", "add", "origin", str(origin))
-        _variant(out, fake_codex(tmp_path / "bin", result=result))
+        _variant(out, fake_codex(tmp_path / "bin", mode=mode, result=result))
         if sibling:  # an earlier plan of the same issue, already on main
             (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)
             (out / ".process-work/plans/2026-10-01-widget-part-1.md").write_text(PLAN)
@@ -2046,3 +2051,211 @@ def test_ac6_a_legacy_unpushed_receipt_retries_through_the_guard(review_repo, mo
     assert json.loads(path.read_text())["push_error"].startswith("revoked: ")
     (out / "stray.txt").unlink()
     assert d.handoff(out, "7-widget") == 0
+
+
+# --- the execute handoff: `dispatch.py land` (#556 plan, §4) ------------------------------
+
+def _run_execute(out, d, codex):
+    assert d.start(out, issue=7, phase="execute", tier=2, branch="7-widget", title=None, dry_run=False,
+                   harness="codex") == 0
+    rec = d._load_record(out, "7-widget")[1]
+    _wait(codex, d, rec, "completed")
+    return rec
+
+
+@pytest.fixture
+def landing(review_repo, monkeypatch):
+    out, d, codex = review_repo(PASS, mode="commit")
+    base = _git(out, "rev-parse", "HEAD")
+    rec = _run_execute(out, d, codex)
+    assert rec["phase_base"] == base and rec["phase_base_read"] == "ref"
+    oid = _git(out, "rev-parse", "HEAD")
+    assert oid != base
+    starts = _count_pushes(monkeypatch, _guard(out))
+    return out, d, codex, rec, oid, starts
+
+
+def _pushed_rows(d, out):
+    # the fixture's implementer row is the plan phase's, not this session's
+    return [r for r in d._report.read_reports(out) if r.get("worker") == "7-widget" and r.get("state") == "pushed"
+            and "(dispatch.py land)" in r.get("note", "")]
+
+
+def _terminal(rec, **change):
+    path = Path(rec["evidence"]) / "terminal.json"
+    row = json.loads(path.read_text())
+    row.update(change)
+    for k in [k for k, v in change.items() if v is None and k in ("invocation",)]:
+        row.pop(k)
+    path.write_text(json.dumps(row))
+
+
+def _blocked(d, out, monkeypatch, *, by=None, cls="other", phase="execute"):
+    monkeypatch.setenv("PROCESS_PHASE", phase)
+    d._report.write_report(out, "blocked", issue=7, note="hold", worker="7-widget", model="m", by=by,
+                           blocked_class=cls)
+    monkeypatch.setenv("PROCESS_PHASE", "execute")
+
+
+LAND_REFUSALS = {"quick": "not a supervised", "review-session": "not a supervised",
+                 "no-receipt": "no valid exit receipt", "failed": "ended failed", "interrupted": "ended interrupted",
+                 "foreign": "no valid exit receipt", "no-identity": "lacks its run identity",
+                 "completed-nonzero": "no valid exit receipt", "dirty-at-exit": "uncommitted changes at its exit",
+                 "live": "still running", "head-moved": "moved off", "detached": "not on 7-widget",
+                 "dirty-now": "has uncommitted changes", "veto": "owner veto", "steward-marked": "steward hold",
+                 "steward-unmarked": "steward hold", "decision": "owner decision",
+                 "base-unreadable": "start on origin is unknown", "base-missing": "start on origin is unknown",
+                 "no-new-commit": "no new commit", "remote-moved": "outside land",
+                 "remote-descendant": "outside land", "remote-at-oid": "outside land"}
+
+
+@pytest.mark.parametrize("case", LAND_REFUSALS)
+def test_ac5_land_refuses_without_a_push_or_a_row(landing, monkeypatch, capsys, case):
+    out, d, codex, rec, oid, starts = landing
+    oq = importlib.import_module("owner_questions")
+    before = _remote(out)
+    if case in ("quick", "review-session", "base-unreadable", "base-missing", "no-new-commit", "no-identity"):
+        changed = dict(rec)
+        if case == "quick":
+            changed["quick"] = True
+        elif case == "review-session":
+            changed["phase"] = "review"
+        elif case == "base-unreadable":
+            changed["phase_base_read"] = "unreadable"
+        elif case == "base-missing":
+            changed.pop("phase_base_read")
+            changed.pop("phase_base")
+        elif case == "no-new-commit":
+            changed["phase_base"] = oid
+        else:
+            changed.pop("pid_start")
+        d._write_record(out, "7-widget", changed)
+    elif case == "no-receipt":
+        (Path(rec["evidence"]) / "terminal.json").unlink()
+    elif case in ("failed", "interrupted"):
+        _terminal(rec, outcome=case, exit_code=1)
+    elif case == "foreign":
+        _terminal(rec, invocation="someone-else")
+    elif case == "completed-nonzero":
+        _terminal(rec, exit_code=3)
+    elif case == "dirty-at-exit":
+        _terminal(rec, dirty_at_exit=["stray.txt"])
+    elif case == "live":
+        monkeypatch.setattr(d, "_same_process", lambda r: True)
+    elif case == "head-moved":
+        (out / "later.txt").write_text("x\n")
+        _git(out, "add", "later.txt")
+        _git(out, "commit", "-q", "-m", "later")
+    elif case == "detached":
+        _git(out, "checkout", "-q", "--detach", oid)
+    elif case == "dirty-now":
+        (out / "stray.txt").write_text("x\n")
+    elif case == "veto":
+        monkeypatch.setattr(oq, "veto_state", lambda *a: oq.VetoState("execute", (), False, True))
+    elif case == "steward-marked":
+        _blocked(d, out, monkeypatch, by="steward")
+    elif case == "steward-unmarked":
+        _blocked(d, out, monkeypatch, phase="")  # `report.py blocked --worker <b>` from the steward's shell
+    elif case == "decision":
+        _blocked(d, out, monkeypatch, cls="decision")
+    elif case == "remote-moved":
+        side = _git(out, "commit-tree", f"{before}^{{tree}}", "-p", before, "-m", "elsewhere")
+        _git(out, "push", "-q", "origin", f"{side}:refs/heads/7-widget")
+    elif case == "remote-descendant":
+        child = _git(out, "commit-tree", f"{oid}^{{tree}}", "-p", oid, "-m", "after")
+        _git(out, "push", "-q", "origin", f"{child}:refs/heads/7-widget")
+    elif case == "remote-at-oid":
+        _git(out, "push", "-q", "origin", f"{oid}:refs/heads/7-widget")
+    remote = _remote(out)
+    assert d.land(out, "7-widget") != 0
+    err = capsys.readouterr().err
+    assert "refused" in err and LAND_REFUSALS[case] in err, err
+    assert starts == [] and _pushed_rows(d, out) == [] and _remote(out) == remote
+
+
+def test_ac5_land_pushes_once_and_reports_the_pinned_head(landing, monkeypatch, capsys):
+    out, d, codex, rec, oid, starts = landing
+    _blocked(d, out, monkeypatch, cls="red")  # the worker's own non-decision block (#556: red in its sandbox)
+    _git(out, "config", "push.followTags", "true")
+    _git(out, "tag", "-a", "v9.9.9", "-m", "tag", oid)
+    assert d.land(out, "7-widget") == 0
+    assert len(starts) == 1 and _remote(out) == oid
+    row, = _pushed_rows(d, out)
+    assert row["head"] == oid and row["issue"] == 7 and row["phase"] == "execute" and row["branch"] == "7-widget"
+    assert _git(out, "ls-remote", "origin", "refs/tags/v9.9.9") == ""  # the tag stays local
+    assert json.loads((Path(rec["evidence"]) / "land.json").read_text()) == {
+        "oid": oid, "transport": "ok", "reported": True}
+    # a rerun says so and does nothing (#556 Ask 5)
+    assert d.land(out, "7-widget") == 0
+    assert "already pushed" in capsys.readouterr().out
+    assert len(starts) == 1 and len(_pushed_rows(d, out)) == 1
+
+
+def test_ac5_the_landed_row_starts_the_review_chain(landing, monkeypatch):
+    out, d, codex, rec, oid, starts = landing
+    assert d.land(out, "7-widget") == 0
+    row = _pushed_rows(d, out)[-1]
+    seen = d.session_report(rec, d._report.read_reports(out))
+    assert seen == row
+    # the chain's row for the session: execute.pushed, judged by judge_pushed
+    row_decl = d._chain_select("local", "execute", row["state"], False, False, True, when=lambda r: False)
+    assert row_decl.name == "execute.pushed" and row_decl.judge == "judge_pushed"
+    monkeypatch.setattr(d, "work_complete_on_origin", lambda *a, **k: True)
+    monkeypatch.setattr(d, "new_code_on_origin", lambda *a, **k: True)
+    monkeypatch.setattr(d, "rebuild_needs_plan_review", lambda *a, **k: [])
+    monkeypatch.setattr(d, "review_conflict", lambda *a, **k: None)
+    ctx = d.ChainContext(root=out, record=rec, report=row, issue=7, worktree=out, dry_run=False)
+    verdict = d.judge_pushed(ctx)
+    assert isinstance(verdict, d.Advance) and verdict.phase == "review"
+
+
+def test_ac5_a_hook_failure_reports_nothing(landing):
+    out, d, codex, rec, oid, starts = landing
+    hook = out / ".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    assert d.land(out, "7-widget") == 1
+    assert len(starts) == 1 and _pushed_rows(d, out) == [] and _remote(out) != oid
+    assert json.loads((Path(rec["evidence"]) / "land.json").read_text())["transport"] == "failed"
+    hook.unlink()
+    assert d.land(out, "7-widget") == 0 and len(_pushed_rows(d, out)) == 1
+
+
+def test_ac5_a_crash_after_the_push_reports_on_rerun_without_pushing(landing, monkeypatch):
+    out, d, codex, rec, oid, starts = landing
+    real = d._report.write_report
+
+    def crash(*a, **k):
+        raise RuntimeError("crashed before the row")
+
+    monkeypatch.setattr(d._report, "write_report", crash)
+    with pytest.raises(RuntimeError):
+        d.land(out, "7-widget")
+    assert _remote(out) == oid and _pushed_rows(d, out) == []
+    monkeypatch.setattr(d._report, "write_report", real)
+    assert d.land(out, "7-widget") == 0
+    assert len(starts) == 1 and len(_pushed_rows(d, out)) == 1
+
+
+def test_ac5_concurrent_land_calls_push_once_and_report_once(landing):
+    import threading
+    out, d, codex, rec, oid, starts = landing
+    codes: list = []
+    threads = [threading.Thread(target=lambda: codes.append(d.land(out, "7-widget"))) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    assert sorted(codes) == [0, 0] and len(starts) == 1 and len(_pushed_rows(d, out)) == 1
+
+
+def test_ac5_start_records_an_absent_branch_as_absent(review_repo):
+    """An unreadable origin already refuses the start ("origin cannot be asked"); a record that
+    says `unreadable` (a race) or nothing (an older record) is refused by `land` (above)."""
+    out, d, codex = review_repo(PASS, mode="commit")
+    _git(out, "push", "-q", "origin", "--delete", "7-widget")
+    rec = _run_execute(out, d, codex)
+    assert rec["phase_base_read"] == "absent" and rec["phase_base"] == ""
+    assert d.land(out, "7-widget") == 0  # a branch new on origin lands too
+    assert _remote(out) == _git(out, "rev-parse", "HEAD") and len(_pushed_rows(d, out)) == 1
