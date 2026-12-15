@@ -235,3 +235,24 @@ def test_the_reviewer_checks_its_verdict_against_its_severities_before_submittin
     for word in ("block", "blocker", "stop", "pass"):
         assert word in question.group(0), word
     assert len(question.group(0).split()) <= 25
+
+
+def test_the_supervised_bundle_carries_no_report_grammar_and_the_prompt_the_field_meanings(render, tmp_path):
+    """T4: the supervised reviewer answers in JSON and the handoff writes the report and
+    attests, so its evidence bundle carries no form/attest grammar; the trusted prompt keeps
+    what the schema's fields mean (the schema enforces their shapes), the work binding stays."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    _seed(out)
+    prompt, bundle = _supervised(out, tmp_path / "code", "feat/7-calc",
+                                 tier=2, plan_review=False, plan_paths=[], work="7")
+    assert not re.search(r"(?m)^## Required output grammar$", bundle)
+    assert "form.py report new --bundle" not in bundle and "attest.py --bundle" not in bundle
+    assert "exact grammar at the end" not in bundle
+    assert "This review is for work `7`" in bundle
+    flat = _flat(prompt)
+    for meaning in ("`origin`: draft", "`kind` knowledge-gap", "`class`: what could have caught it",
+                    "`rule` names that check", "`at`: the place at the reviewed head", "`stop`: the stop"):
+        assert meaning in flat, meaning
+    assert "pass|block" not in flat and "(`tier-mismatch`, `veto`, `other`)" not in flat
+    # a bundle-only bundle still ends with its one executable example
+    assert re.search(r"(?m)^## Required output grammar$", _bundle(out, "feat/7-calc", "--tier", "2"))

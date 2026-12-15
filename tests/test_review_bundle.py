@@ -105,14 +105,9 @@ def test_bundle_assembles_all_sections(render, tmp_path):
     assert "2026-07-09-widget.md" in t and "Build the widget." in t
     assert "def widget():" in t                         # the diff itself
     assert "```diff" in t
-    # grammar imported from the gate — fields, verdicts, independence tokens
-    assert (
-        "REVIEW independence=… model=… reviewer=… "
-        "round=… tier=… verdict=… work=…"
-    ) in t
+    # independence tokens from the gate; attest writes the REVIEW line (T4: not restated)
     assert "attest.py" in t  # the digest is computed by the writer, never typed
     assert "VERBATIM" not in t  # the retired "copy base=… diff=… verbatim" instruction
-    assert "['block', 'pass']" in t
     assert "'cross-model'" in t and "'single-family'" in t
     assert "FINDING sev=<blocker|major|minor|nit>" in t
 
@@ -2229,6 +2224,54 @@ def test_without_a_map_or_with_a_bad_one_every_section_stays(render, tmp_path):
     _seed_with_map(out2, {"classes": {"code": ["*.py"]}, "sections": {"Surfaces": ["nope"]}})
     part = _checklist_part(_run(out2, "--skip-preflight", "--base", "main").stdout)
     assert "## Surfaces" in part and "every section kept" in part
+
+
+def _surfaces(text: str) -> str | None:
+    part = _checklist_part(text)
+    return part.split("## Surfaces", 1)[1].split("\n## ", 1)[0] if "## Surfaces" in part else None
+
+
+def test_ac7_without_a_map_an_indirect_ui_consumer_keeps_surfaces_and_may_skip_it_in_one_line(render, tmp_path):
+    """T4 AC-7: no path heuristic leaves Surfaces out — a formatter a UI view reads, changed
+    alone, keeps it without a section map; the section itself lets the reviewer skip it in one
+    line where the change's effects establish that no UI surface is touched."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    init_repo(out)
+    (out / "app/ui").mkdir(parents=True)
+    (out / "app/ui/view.py").write_text("from fmt import label\n\ndef view(x):\n    return label(x)\n")
+    (out / "fmt.py").write_text("def label(x):\n    return str(x)\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base: view")
+    _git(out, "checkout", "-q", "-b", "feat")
+    (out / "fmt.py").write_text("def label(x):\n    return f'{x:,}'\n")
+    _git(out, "commit", "-qam", "feat: thousands")
+    surfaces = _surfaces(_run(out, "--skip-preflight", "--base", "main").stdout)
+    assert surfaces is not None
+    assert "establish that none is touched, say so in one line and skip this section" in " ".join(surfaces.split())
+
+
+def test_ac7_a_ui_change_with_screenshots_keeps_surfaces_and_the_d9_block(render, tmp_path):
+    """T4 AC-7: seeded screenshots without a section map: Surfaces and the usability block ride."""
+    out = _visual_repo(render, tmp_path)
+    t = _run(out, "--skip-preflight", "--base", "main").stdout
+    assert _surfaces(t) is not None and "Judge usability, do not only describe" in _surfaces(t)
+    assert "USABILITY — judge each screen, do not only describe it" in t
+
+
+def test_t4_the_output_grammar_is_one_compact_executable_example(render, tmp_path):
+    """T4: each command once, the judgment the evidence needs, no restatement of the checks
+    form.py and attest.py make (the REVIEW field list, the verdict and integer rules)."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    grammar = _run(out, "--skip-preflight", "--base", "main").stdout.split("## Required output grammar", 1)[1]
+    for command in ("form.py report new", "form.py evidence add", "form.py report verdict",
+                    "attest.py --bundle", "FINDING sev="):
+        assert command in grammar, command
+    assert grammar.count("form.py report new") == 1
+    assert "REVIEW independence=…" not in grammar and "one of ['block', 'pass']" not in grammar
+    assert "`tier`/`round`: integers" not in grammar
+    assert "'cross-model'" in grammar and "'single-family'" in grammar  # tokens from the gate
+    assert len(grammar.split()) < 450, len(grammar.split())
 
 
 def test_an_empty_path_list_keeps_every_section(render, tmp_path):

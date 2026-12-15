@@ -381,18 +381,15 @@ def _fenced(body: str, info: str = "") -> str:
 
 def _grammar_section(plan_review: bool = False, review_round: int | None = None,
                      lens: bool = False, *, work: str | None = None) -> str:
-    # REVIEW fields/enums come from the gate that parses them (import above).
-    # The FINDING line's owner is check_issues.py (github-issues module — not
-    # importable here, it renders conditionally); its sev/action tokens are
-    # duplicated below and pinned to that gate's enums by a template test.
-    fields = " ".join(f"{k}=…" for k in sorted(_review_gate.REQUIRED))
-    plan_note = ("\n\nPass `--plan-review` to attest too. The writer puts `phase: plan` in "
-                 "the report so plan and code rounds count separately."
+    # One executable example per output route (structural rebuild T4): the commands, and
+    # the judgment the evidence needs; what form.py and attest.py check is not restated.
+    # The FINDING line's owner is check_issues.py (github-issues module — not importable
+    # here, it renders conditionally); its tokens are pinned to that gate's enums by a test.
+    plan_note = (" Pass `--plan-review` to attest too. The writer puts `phase: plan` in the report."
                  if plan_review else "")
     round_note = ""
     if review_round is not None:
-        round_note = (f"The writer records `round: {review_round}` in the report header block "
-                      "so findings count toward the round this bundle covers. ")
+        round_note = f"The writer puts `round: {review_round}` in the report header block. "
         if lens:
             round_note += (f"This head already carries a block of this round. For another lens "
                            f"of that round, pass `attest.py --round {review_round}`.\n\n")
@@ -407,79 +404,42 @@ def _grammar_section(plan_review: bool = False, review_round: int | None = None,
                   f'--verdict "<pass or block>" --with "<report>"{phase_arg}{round_arg}')
     # #225: attest.py refuses a Tier 2+ code-review pass whose report misses this
     ac_note = ("" if plan_review else
-               "One line per acceptance criterion the plan names — the test that goes red "
-               "when that behaviour breaks, or `unproven`:\n\n"
+               "One line per acceptance criterion the plan names, the test that goes red when it breaks "
+               "(`form.py evidence set` replaces the rows; `--struck` or `--unproven` instead of `--test`):\n\n"
                '    python scripts/process/form.py evidence add --report "<report>" --ac "<id>" '
-               '--test "<path>::<test>"\n\n'
-               "Use `form.py evidence set` with the same arguments to replace the criterion's rows.\n\n"
-               "Use `--struck` to confirm a strike or `--unproven` to record missing proof.\n\n"
-               "Ask of each named test: would it fail if the behaviour were deleted, or does it "
-               "pass on a stub, a mocked-away call, state outside its temp dir? An `unproven` "
-               "criterion is a `kind=test-gap` finding and refuses a pass.\n\n")
-    return f"""Attest writes a REVIEW record with these fields:
-
-    REVIEW {fields}
-
-Create the report from this bundle's pinned range and use the plain work id.
+               '--test "<path>::<test>"\n\n')
+    return f"""Create the report from this bundle's pinned range; write findings above `## Acceptance`.{plan_note}
 
     python scripts/process/form.py report new --bundle "<this file>" --work {work_arg} --reviewer "<name>" --model "<model>"{phase_arg}{round_arg}
 
-Write findings and observations above `## Acceptance`.
+{ac_note}Record the verdict (`pass` or `block`), probe with it and every record you carry
+(`--with`), fix what the probe names and rerun it; when it accepts, commit with the same arguments:
 
-{ac_note}Record the verdict
-with `python scripts/process/form.py report verdict --report "<report>" pass`
-or use `block`. Probe those bytes, using the verdict you wrote and including
-the report and any other records you intend to carry with `--with`.
+    python scripts/process/form.py report verdict --report "<report>" pass
 
     {attest_cmd} --dry-run
 
-Apply the fixes the probe names and rerun it after each edit. When it
-accepts, use the same arguments and `--with` files to commit.
-
     {attest_cmd} --commit
 
-Attest takes the reviewed range from the `REVIEW_ARTIFACT` line above. Use
-`--bundle` and do NOT type `base=… head=…` yourself.
-Code committed after that head is unreviewed for the gate.
+`--bundle` binds the reviewed range: do NOT type `base=… head=…` yourself; code committed
+after that head is unreviewed. `--independence`: tokens from {sorted(_review_gate.INDEP_TOKENS)} —
+`bundle,non-implementing` in a fresh context, plus `cross-model` if your model family differs
+from the implementer's, else `single-family`. `--model`: your own model id, verbatim.
 
-- `verdict`: one of {sorted(_review_gate.VERDICTS)}.
-- `independence`: comma-joined tokens from {sorted(_review_gate.INDEP_TOKENS)} —
-  attest honestly what you are: reading this bundle in a fresh context is
-  `bundle,non-implementing`; add `cross-model` only if you are a different
-  model family than the implementer, else declare `single-family`.
-- `tier`/`round`: integers; `work`: the issue number or plan slug under review.
-- `model`: your own model's id, verbatim — the *relation* to the implementer is
-  what `independence` records, so `same`/`cross` there says nothing new.
-
-For each finding, one line:
+One line per finding:
 
     FINDING sev=<blocker|major|minor|nit> action=<fix|accept|follow-up> issue=<ref|-> gate=<judgement|possible|name> [origin=<draft|fix|late>] [kind=<knowledge-gap|requirement|implementation|test-gap|process|environment>] [by=<your family: claude|codex|…>] [class=<mechanical|testable|judgment>] [rule=<check-name>] [at=<path>:<line>|<path>:<first>-<last>|<path>|->] <title>
 
-- `gate`: could a linter, type checker or gate rule have produced this finding?
-  `judgement` = no, it needed a reader; `possible` = yes, but no rule exists
-  yet; otherwise the name of the rule that now catches it. `possible` is the
-  one that matters: it marks a finding every future change will pay a reader
-  to rediscover until somebody writes the rule.
-- `origin` (optional): `draft` = in the change as first reviewed, `fix` =
-  introduced by a fix round, `late` = in the draft but found only now.
-- `kind` (optional): what sort of defect — `knowledge-gap` = the author did not
-  know something that already existed (a note, a story, an ADR, a module);
-  `requirement`, `implementation`, `test-gap`, `process`, `environment` as named.
-- `class`: required on every `blocker` and `major` finding (the report gate refuses
-  one without it), optional below — what could have caught it: `mechanical` = a
-  static rule over files or the diff, `testable` = a deterministic test
-  technique (property, mutation, fault injection, contract), `judgment` = only a
-  reader. For `mechanical` and `testable`, `rule` names the check in one token
-  (`rule=mutation-of-changed-lines`); a class that keeps coming back is the next
-  gate to write (`process_kpis.py findings`).
-- `at`: required on every `blocker` and `major` finding, like `class` — where the
-  defect is at the reviewed head: `<path>:<line>`, `<path>:<first>-<last>`, the file
-  `<path>`, or `-` when there is no single place (something missing, the design).
-  Lines count from 1; write a space in a path as `%20`. `process_kpis.py rounds`
-  reads it to tell a block on code round 1 already saw from one on new code.
+`gate`: the checklist's "could a check have found it?" — `judgement` (a reader), `possible`
+(no rule yet) or the rule's name. `origin`: `draft` as first reviewed, `fix` brought in by a
+fix round, `late` in the draft but found only now. `kind`: `knowledge-gap` = the author
+did not know something that already existed (a note, a story, an ADR, a module). `class`: required on every
+`blocker` and `major`, like `at` — `mechanical` (a static rule), `testable` (a deterministic
+test technique) or `judgment` (only a reader); for the first two, `rule` names the check in
+one token. `at`: the place at the reviewed head, or `-`; a space in a path is `%20`.
 
 {round_note}Judge against the checklist and the rules above; cite file:line evidence; a
-`pass` with unfixed blockers is a false green — verdict `block` instead.{plan_note}"""
+`pass` with unfixed blockers is a false green — verdict `block` instead."""
 
 
 def _review_round(root: Path, work: set[str], plan_review: bool,
@@ -1134,11 +1094,13 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
     touches = _delta_files(root, since) if since else None
 
     add("# Review bundle — read-only\nform: required\n")
+    # evidence only: the supervised reviewer answers in the trusted prompt's JSON schema and
+    # the handoff writes the report and attests, so the bundle carries no output grammar (T4)
     add("You are an INDEPENDENT reviewer. This bundle is your complete input: "
         "do not consult the implementing agent's context, do not edit anything, "
-        "and do not trust claims you can check in the diff. Your deliverable is "
-        "a verdict plus findings in the exact grammar at the end. The edge cases to try are "
-        "the classes of `docs/process/failure-catalog.md` the change touches.\n")
+        "and do not trust claims you can check in the diff. "
+        + ("" if evidence_only else "Your deliverable is a verdict plus findings in the exact grammar at the end. ")
+        + "The edge cases to try are the classes of `docs/process/failure-catalog.md` the change touches.\n")
     if since:
         add("**Delta re-review.** The diff below is limited to changes since "
             f"`{since}`. Previous findings and the full branch file surface are "
@@ -1454,10 +1416,13 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         add("## UI evidence (open the files — a bundle cannot carry pixels)\n")
         add(_ui_evidence(root, resolved, plans, work_rel=work_rel, work_note=work_note) + "\n")
 
-    add("## Required output grammar\n")
+    if not evidence_only:
+        add("## Required output grammar\n")
     if work_rel:
         add(f"This review is for work `{_shown(work)}`: plan `{_label(root, root / work_rel)}`. "
             "Write the AC lines and the usability block for this plan only.\n")
+    if evidence_only:
+        return "\n".join(out), plans
     review_round, lens = _review_round(root, round_work, plan_review,
                                        head=artifact.head if artifact else None)
     report_plan = prior_work or (_rel(root, plans[0]) if work is None and len(plans) == 1 else None)
