@@ -18,13 +18,23 @@ Counting convention (one convention, applied identically to both renders):
 - Required reads: every document a read obligation in the call's input names
   (a sentence with re-read / read / consult / work through / follow / per / attack …
   and a path ending in `.md`), as a whole file, or only the named section when a
-  heading is quoted or linked by anchor; transitively through the read texts, each
-  document (section) once per call. A pointer to a rule file whose text the call
-  already carries is the same delivery and counts nothing. A file that does not
-  exist in the render (an absent `.local` overlay) counts nothing.
-- Return turn and schema retry: a schema retry is one more call with the same input;
-  the return turn (B) is a further call with its continuation. Where a release has no
-  return, its invocation ends after the first answer.
+  heading is quoted, named after a comma, or linked by anchor; transitively through the
+  read texts, each document (section) once per call. A negated pointer ("need not
+  read", "do not read") is no obligation. An implicit one is: a path in a parenthesis —
+  `(docs/process/workflow.md, Review; docs/process/risk-tiers.md)` beside a phase or a
+  command — names what that entry reads, without a verb. A pointer to a
+  rule file whose text the call already carries is the same delivery and counts
+  nothing. A file that does not exist in the render (an absent `.local` overlay)
+  counts nothing.
+- Supervised calls: the output schema handed to each attempt is part of its input.
+- Return turn and schema retry: a schema retry is one more call with the same input, on
+  either turn; the return turn (B) is a further call with its continuation and the
+  schema. Where a release has no return, its invocation ends after the first answer.
+- Entries: each standalone harness selection is rendered; a phase is entered through
+  that harness's own adapter (a dispatched worker loads its harness's command), and a
+  document-only harness (`agents_md`) enters a phase by `AGENTS.md` and the process
+  file its bullet names. Coverage is compared by full route ID (project, entry,
+  variant), both ways.
 """
 from __future__ import annotations
 
@@ -57,6 +67,10 @@ PROJECTS = {
     "module-off": {"project_name": "demo", "harness": "claude",
                    "harnesses": {"claude": True, "antigravity": False, "copilot": False, "agents_md": False},
                    "modules": dict.fromkeys(_ALL_MODULES, False)},
+    # each standalone harness selection besides Claude (copier's defaults otherwise)
+    "antigravity": {"project_name": "demo", "harness": "antigravity"},
+    "copilot": {"project_name": "demo", "harness": "copilot"},
+    "agents-md": {"project_name": "demo", "harness": "agents_md"},
     # every module and every harness
     "all": {"project_name": "demo", "harness": "claude+antigravity",
             "harnesses": {"claude": True, "antigravity": True, "copilot": True, "agents_md": True},
@@ -216,22 +230,33 @@ for key, (branch, kwargs) in spec["supervised"].items():
         prompt = codex.review_prompt(review)
         out["supervised"][key] = {"prompt": prompt,
                                   "bundle": Path(review["binding"]["bundle"]).read_text(),
+                                  # the output schema every attempt is handed (--output-schema / --json-schema)
+                                  "schema": Path(review["schema"]).read_text(),
                                   "gate_code": review["gate_code"]}
-        # B's return call, built by this render's own code from the same MAJOR-only first answer;
-        # a release without it has no return (its invocation ends after the block)
+        # B's return call, built by this render's own code from a MAJOR-only first answer; a
+        # release without it has no return (its invocation ends after the block)
         if hasattr(codex, "return_prompt"):
-            out["supervised"][key]["return"] = codex.return_prompt(
-                spec["major_only"], Path(review["schema"]).parent / "answer.1.json")
+            first = dict(spec["major_only"], criteria=[] if kwargs.get("plan_review") else
+                         spec["major_only"]["criteria"])
+            out["supervised"][key]["return"] = codex.return_prompt(first)
+            # the worst case the cap admits: majors added until one more would cross it
+            cap = getattr(codex, "RETURN_ANSWER_WORDS", None)
+            if cap:
+                big = dict(first, findings=[])
+                for n in range(1, 400):
+                    more = dict(big, findings=[*big["findings"], dict(
+                        spec["major_only"]["findings"][0],
+                        title=f"M{n}: " + " ".join(["the carry is dropped on a negative operand"] * 3))])
+                    if len(codex.return_answer(more).split()) > cap:
+                        break
+                    big = more
+                out["supervised"][key]["return_cap"] = codex.return_prompt(big)
     except Exception as exc:  # measured as a failure, never as zero words
         out["supervised"][key] = {"error": f"{type(exc).__name__}: {exc}"}
 git("checkout", "-q", "main")
 print(json.dumps(out))
 '''
 
-
-# AC-2 for the B return rows (first call + return call): pending until T4's trimming, which
-# set it to None — every row strict on words and reads.
-RETURN_WORDS_PENDING = None
 
 # the one schema-valid, MAJOR-only first answer both tags replay through the return turn
 MAJOR_ONLY = {"verdict": "block", "stop": "none", "criteria": ["AC-1: tests/test_calc.py::test_add"], "refute": [],
@@ -295,8 +320,40 @@ def probe(proj: Path) -> dict:
 
 _SENTENCE = re.compile(r"(?<=[.!?:;])\s+(?=[A-Z`*\[(])|\n\s*\n|\n[-*] ")
 _VERB = re.compile(r"\b(re-read|read|reads|consult|work(?:ing)? through|follow|per|attack)\b", re.I)
+# a negated pointer is no obligation ("you need not read", "do not re-read")
+_NEGATED = re.compile(r"\b(?:need not|do not|does not|don't|never|no need to|without)\s+(?:re-read|read|reading|"
+                      r"consult|follow|work through)\b|\bno further read", re.I)
 _PATH = re.compile(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.md)(#[\w-]+)?")
 _SECTION = re.compile(r'^\s*(?:\)|`)?\s*(?:,|\(|—)?\s*[("“]+([^"”)]{3,80})["”]')
+# an implicit pointer: a path inside a parenthesis; a section may follow it after a comma
+_PAREN = re.compile(r"\(([^()]*\.md\b[^()]*)\)")
+_BARE_SECTION = re.compile(r"^`?\s*,\s*([A-Z][\w -]{2,40}?)\s*(?=[;)]|$)")
+
+
+def pointers(text: str) -> list[tuple[str, str | None, str | None]]:
+    """(path, section name, anchor) of every read obligation in `text`."""
+    found = []
+
+    def take(m: re.Match, rest: str) -> None:
+        rel, anchor = m.group(1), (m.group(2) or "")[1:] or None
+        if rel.startswith((".process-work", "/")) or "<" in rel:
+            return
+        after = _SECTION.match(rest) or _BARE_SECTION.match(rest)
+        found.append((rel, after.group(1) if after else None, anchor))
+
+    # implicit: the paths in a parenthesis (no verb needed); the
+    # sentences below no longer see them
+    for paren in _PAREN.finditer(text):
+        body = paren.group(1)
+        for m in _PATH.finditer(body):
+            take(m, body[m.end():])
+    text = _PAREN.sub(lambda m: " " * len(m.group(0)), text)
+    for sentence in _SENTENCE.split(text):
+        if not sentence or not _VERB.search(_NEGATED.sub(" ", sentence)):
+            continue
+        for m in _PATH.finditer(sentence):
+            take(m, sentence[m.end():])
+    return found
 
 
 def _resolve(proj: Path, rel: str) -> Path | None:
@@ -331,28 +388,15 @@ def _section(text: str, name: str | None, anchor: str | None) -> str | None:
     return None
 
 
-def pointers(text: str) -> list[tuple[str, str | None, str | None]]:
-    """(path, section name, anchor) of every read obligation in `text`."""
-    found = []
-    for sentence in _SENTENCE.split(text):
-        if not sentence or not _VERB.search(sentence):
-            continue
-        for m in _PATH.finditer(sentence):
-            rel, anchor = m.group(1), (m.group(2) or "")[1:] or None
-            if rel.startswith((".process-work", "/")) or "<" in rel:
-                continue
-            after = _SECTION.match(sentence[m.end():])
-            found.append((rel, after.group(1) if after else None, anchor))
-    return found
-
-
-def reads(proj: Path, delivered: str, trace: list | None = None) -> int:
-    """Words of every required read reached from `delivered`, each once (see the docstring)."""
+def reads(proj: Path, delivered: str, trace: list | None = None, scope: str | None = None) -> int:
+    """Words of every required read reached from `delivered`, each once (see the docstring).
+    `scope`: the part of `delivered` whose pointers this entry follows (a document-only
+    harness's phase bullet and its shared text), when that is not all of it."""
     flat = " ".join(delivered.split())
     seen: set[tuple[str, str]] = set()
     sections: dict[str, int] = {}  # words counted per file for its sections, until the whole file comes
     total = 0
-    queue = [delivered]
+    queue = [delivered if scope is None else scope]
     while queue:
         text = queue.pop()
         for rel, name, anchor in pointers(text):
@@ -388,74 +432,127 @@ def _adapter(proj: Path, rel: str) -> str:
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
+# the review inputs an adapter review row is measured with (a bundle each), and the bundle-only set
+REVIEW_KINDS = ("code-non-ui", "code-ui-indirect", "code-ui-screens", "code-gate", "code-delta", "plan", "plan-delta")
+BUNDLE_KINDS = ("code-non-ui", "code-ui-indirect", "code-ui-screens", "code-gate", "code-delta",
+                "code-post-pass", "plan", "plan-delta")
+SUPERVISED_KINDS = ("code", "plan", "gate", "gate-refuted")
+SUPERVISED_HARNESSES = ("codex", "antigravity")
+# B, replayed on both tags: (which continuation, first-turn attempts, return-turn attempts); a
+# release without the return ends after the first turn
+RETURN_VARIANTS = {"major-only": ("return", 1, 1), "major-only-retry": ("return", 2, 1),
+                   "major-only-return-retry": ("return", 1, 2), "major-only-both-retry": ("return", 2, 2),
+                   "major-cap": ("return_cap", 1, 1), "major-cap-retry": ("return_cap", 2, 1),
+                   "major-cap-return-retry": ("return_cap", 1, 2), "major-cap-both-retry": ("return_cap", 2, 2)}
+# a dispatched worker loads its own harness's command for the prompt's slash command
+WORKER_ADAPTERS = {"claude": ".claude/commands/{}.md", "antigravity": ".agents/skills/{}/SKILL.md"}
+AGENTS = "AGENTS.md"
+DOCUMENT_ONLY = "invoke a phase by reading the named process file"
+_BULLET = re.compile(r"^- \*\*(\w+)\*\* — ", re.M)
+
+
+def agents_phases(text: str) -> dict[str, str]:
+    """A document-only `AGENTS.md`'s phase entries: {phase: the text that entry follows —
+    the file without the other phases' bullets}. {} where the harness has native commands."""
+    if DOCUMENT_ONLY not in " ".join(text.split()):
+        return {}
+    marks = list(_BULLET.finditer(text))
+    spans = {}
+    for i, m in enumerate(marks):
+        blank = text.find("\n\n", m.start())
+        end = marks[i + 1].start() if i + 1 < len(marks) else (blank if blank != -1 else len(text))
+        spans[m.group(1)] = (m.start(), end)
+    out = {}
+    for name in spans:
+        scope = text
+        for other, (a, b) in sorted(spans.items(), key=lambda kv: -kv[1][0]):
+            if other != name:
+                scope = scope[:a] + scope[b:]
+        out[name] = scope
+    return out
+
+
+def _review_rows(row, project: str, entry: str, text: str, b: dict, scope: str | None = None) -> None:
+    sc = None if scope is None else [scope]
+    for kind in REVIEW_KINDS:
+        row(f"{project}/{entry}/{kind}", "review", entry, project, [[text, b[kind]]], sc)
+    # the P..H report-and-attest flow (no bundle): its own row where the adapter documents it
+    if "P..H" in text:
+        row(f"{project}/{entry}/post-pass-no-bundle", "review", entry, project, [[text]], sc)
+    row(f"{project}/{entry}/post-pass-bundle", "review", entry, project, [[text, b["code-post-pass"]]], sc)
+
+
 def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
     """Every row: id, group, entry (the entry point it measures), project, calls (each a
-    list of delivered texts)."""
+    list of delivered texts) and, where an entry follows only part of its input, scopes."""
     rows: list[dict] = []
 
-    def row(rid: str, group: str, entry: str, project: str, calls: list[list[str]]) -> None:
-        rows.append({"id": rid, "group": group, "entry": entry, "project": project, "calls": calls})
+    def row(rid: str, group: str, entry: str, project: str, calls: list[list[str]],
+            scopes: list | None = None) -> None:
+        rows.append({"id": rid, "group": group, "entry": entry, "project": project, "calls": calls,
+                     **({"scopes": scopes} if scopes else {})})
 
     for project, proj in projects.items():
         p = probes[project]
         b = p["bundles"]
         # native adapters: every rendered adapter is an entry point
         for harness, pattern in ADAPTER_GLOBS.items():
+            if harness == "agents_md":
+                continue
             for path in sorted(proj.glob(pattern)):
                 rel = path.relative_to(proj).as_posix()
                 name = path.parent.name if harness == "antigravity" else path.name.split(".")[0]
                 entry = f"adapter:{harness}:{name}"
                 if rel == REVIEW_ADAPTERS.get(harness):
-                    text = _adapter(proj, rel)
-                    for kind in ("code-non-ui", "code-ui-indirect", "code-ui-screens", "code-gate",
-                                 "code-delta", "plan", "plan-delta"):
-                        row(f"{project}/{entry}/{kind}", "review", entry, project, [[text, b[kind]]])
-                    # the P..H report-and-attest flow (no bundle): its own row where the adapter documents it
-                    if "P..H" in text:
-                        row(f"{project}/{entry}/post-pass-no-bundle", "review", entry, project, [[text]])
-                    row(f"{project}/{entry}/post-pass-bundle", "review", entry, project,
-                        [[text, b["code-post-pass"]]])
+                    _review_rows(row, project, entry, _adapter(proj, rel), b)
                 else:
                     row(f"{project}/{entry}", "phase", entry, project, [[_adapter(proj, rel)]])
+        # the document-only harness: each phase bullet of AGENTS.md, which names the process file it reads
+        agents = _adapter(proj, AGENTS)
+        for name, scope in agents_phases(agents).items():
+            entry = f"adapter:agents_md:{name}"
+            if name == "review":
+                _review_rows(row, project, entry, agents, b, scope)
+            else:
+                row(f"{project}/{entry}", "phase", entry, project, [[agents]], [scope])
         # bundle-only dispatches: the bundle is the whole input
         for label, key in BUNDLE_ONLY.items():
             entry = f"bundle-only:{key}"
-            for kind in ("code-non-ui", "code-ui-indirect", "code-ui-screens", "code-gate", "code-delta",
-                         "code-post-pass", "plan", "plan-delta"):
+            for kind in BUNDLE_KINDS:
                 row(f"{project}/{entry}/{kind}", "review", entry, project, [[b[kind]]])
-        # dispatched start prompts: every prompt_for branch; a slash command loads its adapter
-        claude = ".claude/commands/{}.md"
-        for key, prompt in p["prompts"].items():
-            text = prompt["text"]
-            entry = "prompt_for:" + ",".join(str(n) for n in prompt["returns"])
-            command = re.match(r"/(\w+)", text)
-            adapter = _adapter(proj, claude.format(command.group(1))) if command else ""
-            if key.startswith("review"):
-                kind = "plan" if "plan" in key else "code-non-ui"
-                row(f"{project}/prompt/{key}", "review", entry, project, [[text, adapter, b[kind]]])
-            elif key == "execute-warm-t2":
-                # the session, then the fresh plan check it runs on the plan bundle
-                row(f"{project}/prompt/{key}", "phase", entry, project, [[text, adapter]])
-                row(f"{project}/warm-plan-review", "review", "warm-plan-review", project, [[b["plan"]]])
-            else:
-                row(f"{project}/prompt/{key}", "phase", entry, project, [[text, adapter]])
-        # supervised Codex and Antigravity: the same prompt and bundle on both
-        for harness in ("codex", "antigravity"):
+        # dispatched start prompts: every prompt_for branch; the worker's harness loads its own command
+        for harness, pattern in WORKER_ADAPTERS.items():
+            if not (proj / pattern.format("x")).parent.parent.is_dir():
+                continue
+            for key, prompt in p["prompts"].items():
+                text = prompt["text"]
+                entry = "prompt_for:" + ",".join(str(n) for n in prompt["returns"])
+                command = re.match(r"/(\w+)", text)
+                adapter = _adapter(proj, pattern.format(command.group(1))) if command else ""
+                rid = f"{project}/prompt/{harness}/{key}"
+                if key.startswith("review"):
+                    kind = "plan" if "plan" in key else "code-non-ui"
+                    row(rid, "review", entry, project, [[text, adapter, b[kind]]])
+                else:
+                    row(rid, "phase", entry, project, [[text, adapter]])
+        # the warm Tier 2 execute's fresh plan check runs on the plan bundle
+        row(f"{project}/warm-plan-review", "review", "warm-plan-review", project, [[b["plan"]]])
+        # supervised Codex and Antigravity: the same prompt, bundle and schema on both
+        for harness in SUPERVISED_HARNESSES:
             for kind, sup in p["supervised"].items():
                 entry = f"supervised:{harness}:{kind}"
                 if "error" in sup:
                     row(f"{project}/{entry}", "review", entry, project, [["SUPERVISED FAILED " + sup["error"]]])
                     continue
-                call = [sup["prompt"], sup["bundle"]]
+                call = [sup["prompt"], sup["bundle"], sup["schema"]]
                 row(f"{project}/{entry}", "review", entry, project, [call])
-                # the return turn: a schema-valid, MAJOR-only first answer, without and with a schema
-                # retry, then (where the release has B) the return call: the continuation alone (rule,
-                # majors, first answer) — no replayed prompt, no required read
-                if kind == "code":
-                    back = [[sup["return"]]] if sup.get("return") else []
-                    for retry in (False, True):
-                        rid = f"{project}/{entry}/major-only{'-retry' if retry else ''}"
-                        row(rid, "review", f"return:{harness}", project, [call] * (2 if retry else 1) + back)
+                # the return turn on a schema-valid, MAJOR-only first answer: the first turn, its retry,
+                # then (where the release has B) the return call — the continuation and the schema — and
+                # its retry; no replayed prompt, no required read
+                for variant, (which, firsts, backs) in RETURN_VARIANTS.items():
+                    back = [[sup[which], sup["schema"]]] * backs if sup.get(which) else []
+                    row(f"{project}/{entry}/{variant}", "review", f"return:{harness}", project,
+                        [call] * firsts + back)
         # the standalone refuter: its brief beside the change
         refute = _adapter(proj, "docs/process/refute.md")
         row(f"{project}/refuter/code", "refute", "refuter:code", project, [[refute, b["code-non-ui"]]])
@@ -472,74 +569,115 @@ PINNED_AS = {":gate-refuted": ":gate"}
 def pinned(rid: str) -> str:
     """The pinned row a measured row is compared with."""
     for new, old in PINNED_AS.items():
-        if rid.endswith(new):
-            return rid[: -len(new)] + old
+        if new in rid:
+            return rid.replace(new, old)
     return rid
 
 
-def discover(projects: dict[str, Path], probes: dict[str, dict]) -> set[str]:
-    """The entry points, found from the renders themselves (not from the manifest)."""
+def discover(projects: dict[str, Path], probes: dict[str, dict]) -> tuple[set[str], set[str]]:
+    """(the full route IDs, the `prompt_for` branches), found from the renders themselves:
+    the adapter files present, AGENTS.md's phase bullets, the documented bundle-only
+    dispatches, the supervised runner, the refuter's brief — each with its variants."""
     found: set[str] = set()
+    branches: set[str] = set()
+    kinds_for = {"review": [*REVIEW_KINDS, "post-pass-bundle"]}
     for project, proj in projects.items():
         for harness, pattern in ADAPTER_GLOBS.items():
+            if harness == "agents_md":
+                continue
             for path in proj.glob(pattern):
                 name = path.parent.name if harness == "antigravity" else path.name.split(".")[0]
-                found.add(f"adapter:{harness}:{name}")
+                base = f"{project}/adapter:{harness}:{name}"
+                if path.relative_to(proj).as_posix() == REVIEW_ADAPTERS[harness]:
+                    found.update(f"{base}/{k}" for k in kinds_for["review"])
+                    if "P..H" in path.read_text(encoding="utf-8"):
+                        found.add(f"{base}/post-pass-no-bundle")
+                else:
+                    found.add(base)
+        agents = _adapter(proj, AGENTS)
+        for name in re.findall(_BULLET, agents) if DOCUMENT_ONLY in " ".join(agents.split()) else []:
+            base = f"{project}/adapter:agents_md:{name}"
+            if name == "review":
+                found.update(f"{base}/{k}" for k in kinds_for["review"])
+                if "P..H" in agents:
+                    found.add(f"{base}/post-pass-no-bundle")
+            else:
+                found.add(base)
         doc = _adapter(proj, "docs/process/verification-independence.md")
         for label in re.findall(r"^- \*\*([^*]+?):?\*\*", doc.split("Dispatching is harness-plumbing", 1)[-1]
                                 .split("\n\n**", 1)[0], re.M):
-            found.add(f"bundle-only:{BUNDLE_ONLY.get(label, label)}")
-        returns = probes[project]["returns"]
-        found.update(f"prompt_for:{n}" for n in returns)
-        for harness in ("codex", "antigravity"):
-            for kind in ("code", "plan", "gate", "gate-refuted"):
-                found.add(f"supervised:{harness}:{kind}")
-            found.add(f"return:{harness}")
+            found.update(f"{project}/bundle-only:{BUNDLE_ONLY.get(label, label)}/{k}" for k in BUNDLE_KINDS)
+        dispatch = _adapter(proj, "scripts/process/dispatch.py")
+        branches.update(f"prompt_for:{n}" for n in probes[project]["returns"])
+        for harness, pattern in WORKER_ADAPTERS.items():
+            if (proj / pattern.format("x")).parent.parent.is_dir():
+                found.update(f"{project}/prompt/{harness}/{key}" for key in probe_spec()["prompts"])
+        if "warm" in dispatch and "plan check" in dispatch:
+            found.add(f"{project}/warm-plan-review")
+        if (proj / "scripts/process/_dispatch_codex.py").is_file():
+            for harness in SUPERVISED_HARNESSES:
+                for kind in SUPERVISED_KINDS:
+                    found.add(f"{project}/supervised:{harness}:{kind}")
+                    found.update(f"{project}/supervised:{harness}:{kind}/{v}" for v in RETURN_VARIANTS)
         refute = _adapter(proj, "docs/process/refute.md")
         if "## Refuting a plan" in refute:
-            found.add("refuter:plan")
+            found.add(f"{project}/refuter/plan")
         if "Gate code needs it" in refute:
-            found.update({"refuter:code", "refuter:gate-fix"})
-        if "warm" in Path(proj / "scripts/process/dispatch.py").read_text() and "plan check" in \
-                Path(proj / "scripts/process/dispatch.py").read_text():
-            found.add("warm-plan-review")
-    return found
+            found.update({f"{project}/refuter/code", f"{project}/refuter/gate-fix"})
+    return found, branches
 
 
 def entries(rows: list[dict]) -> set[str]:
+    """The `prompt_for` branches the rows reach."""
     out = set()
     for r in rows:
         if r["entry"].startswith("prompt_for:"):
             out.update(f"prompt_for:{n}" for n in r["entry"].split(":", 1)[1].split(",") if n)
-        else:
-            out.add(r["entry"])
     return out
 
 
 def measure(projects: dict[str, Path], rows: list[dict]) -> dict[str, dict]:
     out = {}
+    memo: dict[tuple, int] = {}
     for r in rows:
         proj = projects[r["project"]]
         words = sum(len(part.split()) for call in r["calls"] for part in call)
-        read = sum(reads(proj, "\n\n".join(call)) for call in r["calls"])
+        read = 0
+        for i, call in enumerate(r["calls"]):
+            text, scope = "\n\n".join(call), (r.get("scopes") or [None] * len(r["calls"]))[i]
+            key = (r["project"], text, scope)
+            if key not in memo:
+                memo[key] = reads(proj, text, scope=None if scope is None else scope + "\n\n" + "\n\n".join(call[1:]))
+            read += memo[key]
         failed = any("FAILED" in part[:40] for call in r["calls"] for part in call)
-        pending = RETURN_WORDS_PENDING if r["entry"].startswith("return:") and RETURN_WORDS_PENDING else None
         out[r["id"]] = {"group": r["group"], "entry": r["entry"], "words": words, "reads": read,
-                        "calls": len(r["calls"]), **({"failed": True} if failed else {}),
-                        **({"words_pending": pending} if pending else {})}
+                        "calls": len(r["calls"]), **({"failed": True} if failed else {})}
     return out
 
 
-def run(ref: str | None, work: Path | None = None, keep: bool = False) -> tuple[dict, set[str], set[str]]:
-    """(values per row, entry points of the rows, discovered entry points) for one render;
-    `keep` leaves the renders in place (printed) to inspect a row."""
+def _render_probe(name: str, src: str, dest: str) -> tuple[str, dict]:
+    proj = render(Path(src), Path(dest), PROJECTS[name])
+    return name, probe(proj)
+
+
+def run(ref: str | None, work: Path | None = None, keep: bool = False) -> tuple[dict, set[str], set[str], set[str]]:
+    """(values per row, the rows' IDs, the discovered route IDs, the `prompt_for` branches
+    the rows miss) for one render; `keep` leaves the renders in place (printed)."""
+    import multiprocessing  # noqa: PLC0415
+    from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
+
     tmp = Path(tempfile.mkdtemp(prefix="route-words-", dir=work))
     try:
         src = snapshot(ref, tmp / "src")
-        projects = {name: render(src, tmp / name, data) for name, data in PROJECTS.items()}
-        probes = {name: probe(proj) for name, proj in projects.items()}
+        projects = {name: tmp / name for name in PROJECTS}
+        # fork where the platform has it: the workers inherit this module however it was loaded
+        ctx = multiprocessing.get_context("fork") if "fork" in multiprocessing.get_all_start_methods() else None
+        with ProcessPoolExecutor(max_workers=min(4, len(PROJECTS)), mp_context=ctx) as pool:
+            probes = dict(pool.map(_render_probe, PROJECTS, [str(src)] * len(PROJECTS),
+                                   [str(p) for p in projects.values()]))
         rows = manifest(projects, probes)
-        return measure(projects, rows), entries(rows), discover(projects, probes)
+        found, branches = discover(projects, probes)
+        return measure(projects, rows), {r["id"] for r in rows}, found, branches - entries(rows)
     finally:
         if keep:
             print(f"renders kept in {tmp}", file=sys.stderr)
@@ -556,10 +694,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--compare", help="a pinned file to compare against")
     ap.add_argument("--keep", action="store_true", help="keep the rendered projects to inspect")
     args = ap.parse_args(argv)
-    values, rows, found = run(None if args.worktree else args.ref, keep=args.keep)
-    if rows != found:
-        print(f"manifest/entry mismatch: rows only {sorted(rows - found)}; entries only {sorted(found - rows)}",
-              file=sys.stderr)
+    values, rows, found, missed = run(None if args.worktree else args.ref, keep=args.keep)
+    if rows != found or missed:
+        print(f"manifest/route mismatch: rows only {sorted(rows - found)}; routes only {sorted(found - rows)}; "
+              f"prompt_for branches without a row {sorted(missed)}", file=sys.stderr)
     payload = {"ref": args.ref or "worktree", "rows": values}
     if args.json:
         Path(args.json).write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
@@ -568,7 +706,7 @@ def main(argv: list[str]) -> int:
         o = old.get(rid)
         prev = f"{o['words']:>6} {o['reads']:>6} → " if o else ""
         print(f"{rid:<72} {prev}{v['words']:>6} {v['reads']:>6}{'  FAILED' if v.get('failed') else ''}")
-    return 0 if rows == found else 1
+    return 0 if rows == found and not missed else 1
 
 
 if __name__ == "__main__":

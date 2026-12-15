@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,47 +19,64 @@ PIN = REPO / "tests/fixtures/route-words/previous.json"
 # the groups whose rows must drop (T1: the review rows; T4: every group — every row strict)
 ENFORCED = {"review", "phase", "refute"}
 # T3: the phase rows whose adapters and prompts carry the phase questions
-PHASE_ROWS = re.compile(r"/(adapter:(claude|antigravity|copilot):(brainstorm|plan|execute|quick)"
-                        r"|prompt/(brainstorm|plan|execute|execute-fix|execute-quick|execute-warm-t1|execute-warm-t2))$")
+PHASE_ROWS = re.compile(r"/(adapter:(claude|antigravity|copilot|agents_md):(brainstorm|plan|execute|quick)"
+                        r"|prompt/(claude|antigravity)/(brainstorm|plan|execute|execute-fix|execute-quick"
+                        r"|execute-warm-t1|execute-warm-t2))$")
 
 
 def _tool():
     spec = importlib.util.spec_from_file_location("route_words", REPO / "tools/route_words.py")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["route_words"] = mod  # the render pool pickles its worker function by module name
     spec.loader.exec_module(mod)
     return mod
 
 
 @pytest.fixture(scope="module")
 def measured(tmp_path_factory):
-    values, rows, found = _tool().run(None, tmp_path_factory.mktemp("route-words"))
-    return values, rows, found
+    values, rows, found, missed = _tool().run(None, tmp_path_factory.mktemp("route-words"))
+    return values, rows, found, missed
 
 
 def test_the_manifest_covers_every_entry_point_both_ways(measured):
-    """Every entry point found in the renders has a row, and every row has an entry point."""
-    _values, rows, found = measured
+    """Code review r1 (ruling 1): coverage by the full route ID — harness, phase, variant —
+    both ways; and every `prompt_for` branch the renders reach has a row."""
+    _values, rows, found, missed = measured
     assert rows - found == set(), "rows without an entry point"
     assert found - rows == set(), "entry points without a row"
+    assert missed == set(), "prompt_for branches without a row"
+
+
+def test_each_standalone_harness_selection_is_rendered(measured):
+    """Ruling 1: each harness selection is its own render — `agents_md` alone measures the
+    document-only AGENTS.md phase entries, one row per entry."""
+    values, _rows, _found, _missed = measured
+    agents = {rid for rid in values if rid.startswith("agents-md/adapter:agents_md:")}
+    assert {"agents-md/adapter:agents_md:" + p for p in ("brainstorm", "plan", "execute", "quick")} <= agents
+    assert any(rid.startswith("agents-md/adapter:agents_md:review/") for rid in agents)
+    for project, harness in (("antigravity", "antigravity"), ("copilot", "copilot")):
+        assert any(rid.startswith(f"{project}/adapter:{harness}:") for rid in values), project
+    # a dispatched prompt is measured once per worker harness that loads its command
+    assert {"defaults/prompt/claude/execute", "antigravity/prompt/antigravity/execute"} <= set(values)
 
 
 def test_the_pin_measures_the_same_rows_and_nothing_failed(measured):
-    values, _rows, _found = measured
+    values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
-    assert {_tool().pinned(rid) for rid in values} == set(old)
+    assert set(values) == set(old)
     assert [rid for rid, v in {**old, **values}.items() if v.get("failed")] == []
 
 
 def test_every_row_drops_strictly_against_the_previous_release(measured):
     """AC-2: per row, summed per call, delivered words and reads are strictly lower where
     non-zero; equality only at zero reads; no row offsets another."""
-    values, _rows, _found = measured
+    values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     assert {v["group"] for v in values.values()} == ENFORCED
     worse = []
     for rid, new in sorted(values.items()):
         was = old[_tool().pinned(rid)]
-        if not new["words"] < was["words"] and not new.get("words_pending"):
+        if not new["words"] < was["words"]:
             worse.append(f"{rid}: words {was['words']} -> {new['words']}")
         if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
             worse.append(f"{rid}: reads {was['reads']} -> {new['reads']}")
@@ -66,29 +84,40 @@ def test_every_row_drops_strictly_against_the_previous_release(measured):
 
 
 def test_the_return_turn_is_counted_per_model_call(measured):
-    """B (T2): the complete invocation of a MAJOR-only first answer — the first call, its
-    schema retry where there is one, and the slim return call (the return rule, the majors,
-    the first answer; no replayed prompt, no bundle, no required read) — counted per call
-    against the previous release, which ended after the block."""
-    values, _rows, _found = measured
+    """B (T2), code review r1 rulings 1-2: the complete invocation of a MAJOR-only first
+    answer — each first-turn attempt with the schema, and each return attempt (the bounded
+    continuation and the schema; no replayed prompt, no bundle, no required read) — against
+    the previous release, which ended after the block. The `major-cap` rows carry the
+    largest first answer the cap admits."""
+    tool = _tool()
+    values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     rows = {rid: v for rid, v in values.items() if v["entry"].startswith("return:")}
-    assert rows and all(v["group"] == "review" for v in rows.values())
+    assert len(rows) == len(tool.PROJECTS) * len(tool.SUPERVISED_HARNESSES) * len(tool.SUPERVISED_KINDS) * len(
+        tool.RETURN_VARIANTS)
     for rid, new in rows.items():
+        _which, firsts, backs = tool.RETURN_VARIANTS[rid.rsplit("/", 1)[1]]
         first = values[rid.rsplit("/", 1)[0]]
-        retry = rid.endswith("-retry")
-        assert new["calls"] == old[rid]["calls"] + 1 == (3 if retry else 2), rid
-        assert new["reads"] == first["reads"] * (2 if retry else 1), f"{rid}: the return call requires no read"
-        assert 0 < new["words"] - first["words"] * (2 if retry else 1) < 400, rid
+        assert old[rid]["calls"] == firsts and new["calls"] == firsts + backs, rid
+        assert new["reads"] == first["reads"] * firsts, f"{rid}: the return call requires no read"
+        assert old[rid]["words"] == old[rid.rsplit("/", 1)[0]]["words"] * firsts, rid  # the schema each attempt
+        assert 0 < new["words"] - first["words"] * firsts, rid
 
 
-def test_no_row_waits_any_more(measured):
-    """T4 flipped `RETURN_WORDS_PENDING`: no row is exempt from the word drop."""
-    values, _rows, _found = measured
-    pending = {rid for rid, v in values.items() if v.get("words_pending")}
-    flag = _tool().RETURN_WORDS_PENDING
-    assert pending == ({rid for rid, v in values.items() if v["entry"].startswith("return:")} if flag else set())
-    assert flag is None
+def test_the_bounded_return_answer_stays_under_its_cap(measured):
+    """Ruling 2: the cap rows' continuation (rule, bounded answer, schema) is within the
+    cap's reach — at most the cap above the small return's continuation."""
+    tool = _tool()
+    values, _rows, _found, _missed = measured
+    codex = REPO / "template/scripts/process/_dispatch_codex.py"
+    cap = int(re.search(r"^RETURN_ANSWER_WORDS = (\d+)", codex.read_text(), re.M).group(1))
+    assert cap <= 400
+    for rid, v in values.items():
+        if rid.endswith("/major-cap"):
+            first = values[rid.rsplit("/", 1)[0]]["words"]
+            small = values[rid.replace("/major-cap", "/major-only")]["words"] - first
+            assert small < v["words"] - first <= small + cap, rid
+    assert tool.RETURN_VARIANTS["major-cap-both-retry"] == ("return_cap", 2, 2)
 
 
 def test_reads_follow_obligations_once_per_call(tmp_path):
@@ -111,14 +140,31 @@ def test_reads_follow_obligations_once_per_call(tmp_path):
     assert tool.reads(tmp_path, "Block at eighty. Read `docs/process/rules/r.md`.") == 0
 
 
+def test_r1_negated_pointers_are_no_obligation_and_implicit_ones_are(tmp_path):
+    """Code review r1 (ruling 1): "need not read" names no obligation; a workflow or tier
+    reference in parentheses without a recognized verb is one — with its section."""
+    tool = _tool()
+    docs = tmp_path / "docs/process"
+    docs.mkdir(parents=True)
+    (docs / "a.md").write_text("# A\n\none two three\n\n## Part\n\nfour five\n")
+    for negated in ("You need not read `docs/process/a.md`.", "Do not re-read docs/process/a.md.",
+                    "Never consult `docs/process/a.md` here."):
+        assert tool.reads(tmp_path, negated) == 0, negated
+    assert tool.reads(tmp_path, "Plan the change (`docs/process/a.md`).") == 9
+    assert tool.reads(tmp_path, "Plan the change (docs/process/a.md, Part).") == 4
+    assert tool.reads(tmp_path, "Plan the change (/speckit-plan, docs/process/a.md).") == 9
+
+
 def test_phase_rows_drop_strictly_against_the_previous_release(measured):
     """AC-2 for T3: every brainstorm, plan, execute and quick adapter and every non-review
     start prompt delivers strictly fewer words and reads than the previous release (T4:
     strict; equality only at zero reads)."""
-    values, _rows, _found = measured
+    values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     rows = sorted(rid for rid in values if PHASE_ROWS.search(rid))
-    assert len(rows) == 3 * 4 + 4 + 4 + 3 * 7  # claude in 3 projects, agy and copilot in `all`, 7 prompts in 3
+    # claude in 3 projects, agy in `all` and alone, copilot in `all` and alone, agents_md alone;
+    # 7 prompts per worker harness: claude in 3 projects, agy in `all` and alone
+    assert len(rows) == 3 * 4 + 2 * 4 + 2 * 4 + 4 + 5 * 7
     worse = []
     for rid in rows:
         was, new = old[rid], values[rid]
@@ -132,10 +178,10 @@ def test_phase_rows_drop_strictly_against_the_previous_release(measured):
 def test_t5_the_supervised_gate_review_with_its_refuter_report_drops_too(measured):
     """Lead ruling (T5): the real supervised gate route — a separate refuter's report bound, the
     reviewer told to rate it — counted per call, strictly below the previous release's gate row."""
-    values, _rows, _found = measured
+    values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     rows = [rid for rid in values if rid.endswith(":gate-refuted")]
-    assert len(rows) == 2 * 3
+    assert len(rows) == 2 * len(_tool().PROJECTS)
     for rid in rows:
         was, new = old[_tool().pinned(rid)], values[rid]
         assert new["words"] < was["words"] and new["reads"] < was["reads"], (rid, was, new)

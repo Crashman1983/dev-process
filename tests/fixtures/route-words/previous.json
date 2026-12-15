@@ -1,1894 +1,5905 @@
 {
  "ref": "v2.133.1",
  "rows": {
-  "all/adapter:agents_md:AGENTS/code-delta": {
+  "agents-md/adapter:agents_md:brainstorm": {
    "calls": 1,
-   "entry": "adapter:agents_md:AGENTS",
-   "group": "review",
-   "reads": 42439,
-   "words": 7000
+   "entry": "adapter:agents_md:brainstorm",
+   "group": "phase",
+   "reads": 69733,
+   "words": 676
   },
-  "all/adapter:agents_md:AGENTS/code-gate": {
+  "agents-md/adapter:agents_md:commit": {
    "calls": 1,
-   "entry": "adapter:agents_md:AGENTS",
-   "group": "review",
-   "reads": 42439,
-   "words": 6883
+   "entry": "adapter:agents_md:commit",
+   "group": "phase",
+   "reads": 69733,
+   "words": 676
   },
-  "all/adapter:agents_md:AGENTS/code-non-ui": {
+  "agents-md/adapter:agents_md:debug": {
    "calls": 1,
-   "entry": "adapter:agents_md:AGENTS",
-   "group": "review",
-   "reads": 42439,
-   "words": 6891
+   "entry": "adapter:agents_md:debug",
+   "group": "phase",
+   "reads": 69733,
+   "words": 676
   },
-  "all/adapter:agents_md:AGENTS/code-ui-indirect": {
+  "agents-md/adapter:agents_md:execute": {
    "calls": 1,
-   "entry": "adapter:agents_md:AGENTS",
-   "group": "review",
-   "reads": 42439,
-   "words": 6831
+   "entry": "adapter:agents_md:execute",
+   "group": "phase",
+   "reads": 69733,
+   "words": 676
   },
-  "all/adapter:agents_md:AGENTS/code-ui-screens": {
+  "agents-md/adapter:agents_md:plan": {
    "calls": 1,
-   "entry": "adapter:agents_md:AGENTS",
-   "group": "review",
-   "reads": 42439,
-   "words": 7270
+   "entry": "adapter:agents_md:plan",
+   "group": "phase",
+   "reads": 69733,
+   "words": 676
   },
-  "all/adapter:agents_md:AGENTS/plan": {
+  "agents-md/adapter:agents_md:prime": {
    "calls": 1,
-   "entry": "adapter:agents_md:AGENTS",
-   "group": "review",
-   "reads": 46894,
-   "words": 3998
+   "entry": "adapter:agents_md:prime",
+   "group": "phase",
+   "reads": 69733,
+   "words": 676
   },
-  "all/adapter:agents_md:AGENTS/plan-delta": {
+  "agents-md/adapter:agents_md:quick": {
    "calls": 1,
-   "entry": "adapter:agents_md:AGENTS",
-   "group": "review",
-   "reads": 46894,
-   "words": 4142
+   "entry": "adapter:agents_md:quick",
+   "group": "phase",
+   "reads": 69733,
+   "words": 676
   },
-  "all/adapter:agents_md:AGENTS/post-pass-bundle": {
+  "agents-md/adapter:agents_md:review/code-delta": {
    "calls": 1,
-   "entry": "adapter:agents_md:AGENTS",
+   "entry": "adapter:agents_md:review",
    "group": "review",
-   "reads": 42439,
+   "reads": 65021,
    "words": 6988
+  },
+  "agents-md/adapter:agents_md:review/code-gate": {
+   "calls": 1,
+   "entry": "adapter:agents_md:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6871
+  },
+  "agents-md/adapter:agents_md:review/code-non-ui": {
+   "calls": 1,
+   "entry": "adapter:agents_md:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6879
+  },
+  "agents-md/adapter:agents_md:review/code-ui-indirect": {
+   "calls": 1,
+   "entry": "adapter:agents_md:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6819
+  },
+  "agents-md/adapter:agents_md:review/code-ui-screens": {
+   "calls": 1,
+   "entry": "adapter:agents_md:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 7258
+  },
+  "agents-md/adapter:agents_md:review/plan": {
+   "calls": 1,
+   "entry": "adapter:agents_md:review",
+   "group": "review",
+   "reads": 69476,
+   "words": 3986
+  },
+  "agents-md/adapter:agents_md:review/plan-delta": {
+   "calls": 1,
+   "entry": "adapter:agents_md:review",
+   "group": "review",
+   "reads": 69476,
+   "words": 4130
+  },
+  "agents-md/adapter:agents_md:review/post-pass-bundle": {
+   "calls": 1,
+   "entry": "adapter:agents_md:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6976
+  },
+  "agents-md/bundle-only:chat/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65697,
+   "words": 6312
+  },
+  "agents-md/bundle-only:chat/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65697,
+   "words": 6195
+  },
+  "agents-md/bundle-only:chat/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65697,
+   "words": 6203
+  },
+  "agents-md/bundle-only:chat/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65697,
+   "words": 6300
+  },
+  "agents-md/bundle-only:chat/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65697,
+   "words": 6143
+  },
+  "agents-md/bundle-only:chat/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65697,
+   "words": 6582
+  },
+  "agents-md/bundle-only:chat/plan": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 70152,
+   "words": 3310
+  },
+  "agents-md/bundle-only:chat/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 70152,
+   "words": 3454
+  },
+  "agents-md/bundle-only:claude-p/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65697,
+   "words": 6312
+  },
+  "agents-md/bundle-only:claude-p/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65697,
+   "words": 6195
+  },
+  "agents-md/bundle-only:claude-p/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65697,
+   "words": 6203
+  },
+  "agents-md/bundle-only:claude-p/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65697,
+   "words": 6300
+  },
+  "agents-md/bundle-only:claude-p/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65697,
+   "words": 6143
+  },
+  "agents-md/bundle-only:claude-p/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65697,
+   "words": 6582
+  },
+  "agents-md/bundle-only:claude-p/plan": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 70152,
+   "words": 3310
+  },
+  "agents-md/bundle-only:claude-p/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 70152,
+   "words": 3454
+  },
+  "agents-md/bundle-only:codex-exec/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65697,
+   "words": 6312
+  },
+  "agents-md/bundle-only:codex-exec/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65697,
+   "words": 6195
+  },
+  "agents-md/bundle-only:codex-exec/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65697,
+   "words": 6203
+  },
+  "agents-md/bundle-only:codex-exec/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65697,
+   "words": 6300
+  },
+  "agents-md/bundle-only:codex-exec/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65697,
+   "words": 6143
+  },
+  "agents-md/bundle-only:codex-exec/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65697,
+   "words": 6582
+  },
+  "agents-md/bundle-only:codex-exec/plan": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 70152,
+   "words": 3310
+  },
+  "agents-md/bundle-only:codex-exec/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 70152,
+   "words": 3454
+  },
+  "agents-md/bundle-only:opencode/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65697,
+   "words": 6312
+  },
+  "agents-md/bundle-only:opencode/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65697,
+   "words": 6195
+  },
+  "agents-md/bundle-only:opencode/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65697,
+   "words": 6203
+  },
+  "agents-md/bundle-only:opencode/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65697,
+   "words": 6300
+  },
+  "agents-md/bundle-only:opencode/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65697,
+   "words": 6143
+  },
+  "agents-md/bundle-only:opencode/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65697,
+   "words": 6582
+  },
+  "agents-md/bundle-only:opencode/plan": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 70152,
+   "words": 3310
+  },
+  "agents-md/bundle-only:opencode/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 70152,
+   "words": 3454
+  },
+  "agents-md/refuter/code": {
+   "calls": 1,
+   "entry": "refuter:code",
+   "group": "refute",
+   "reads": 63497,
+   "words": 8403
+  },
+  "agents-md/refuter/gate-fix": {
+   "calls": 1,
+   "entry": "refuter:gate-fix",
+   "group": "refute",
+   "reads": 63497,
+   "words": 8395
+  },
+  "agents-md/refuter/plan": {
+   "calls": 1,
+   "entry": "refuter:plan",
+   "group": "refute",
+   "reads": 67952,
+   "words": 5510
+  },
+  "agents-md/supervised:antigravity:code": {
+   "calls": 1,
+   "entry": "supervised:antigravity:code",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:antigravity:code/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:antigravity:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13168
+  },
+  "agents-md/supervised:antigravity:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13168
+  },
+  "agents-md/supervised:antigravity:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:antigravity:code/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:antigravity:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13168
+  },
+  "agents-md/supervised:antigravity:code/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13168
+  },
+  "agents-md/supervised:antigravity:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:antigravity:gate": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:antigravity:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate-refuted",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:antigravity:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:antigravity:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13318
+  },
+  "agents-md/supervised:antigravity:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13318
+  },
+  "agents-md/supervised:antigravity:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:antigravity:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:antigravity:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13318
+  },
+  "agents-md/supervised:antigravity:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13318
+  },
+  "agents-md/supervised:antigravity:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:antigravity:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:antigravity:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13198
+  },
+  "agents-md/supervised:antigravity:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13198
+  },
+  "agents-md/supervised:antigravity:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:antigravity:gate/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:antigravity:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13198
+  },
+  "agents-md/supervised:antigravity:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131394,
+   "words": 13198
+  },
+  "agents-md/supervised:antigravity:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:antigravity:plan": {
+   "calls": 1,
+   "entry": "supervised:antigravity:plan",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:antigravity:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:antigravity:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 140304,
+   "words": 7266
+  },
+  "agents-md/supervised:antigravity:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 140304,
+   "words": 7266
+  },
+  "agents-md/supervised:antigravity:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:antigravity:plan/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:antigravity:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 140304,
+   "words": 7266
+  },
+  "agents-md/supervised:antigravity:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 140304,
+   "words": 7266
+  },
+  "agents-md/supervised:antigravity:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:codex:code": {
+   "calls": 1,
+   "entry": "supervised:codex:code",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:codex:code/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:codex:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13168
+  },
+  "agents-md/supervised:codex:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13168
+  },
+  "agents-md/supervised:codex:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:codex:code/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:codex:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13168
+  },
+  "agents-md/supervised:codex:code/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13168
+  },
+  "agents-md/supervised:codex:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6584
+  },
+  "agents-md/supervised:codex:gate": {
+   "calls": 1,
+   "entry": "supervised:codex:gate",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:codex:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:codex:gate-refuted",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:codex:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:codex:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13318
+  },
+  "agents-md/supervised:codex:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13318
+  },
+  "agents-md/supervised:codex:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:codex:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:codex:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13318
+  },
+  "agents-md/supervised:codex:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13318
+  },
+  "agents-md/supervised:codex:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6659
+  },
+  "agents-md/supervised:codex:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:codex:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13198
+  },
+  "agents-md/supervised:codex:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13198
+  },
+  "agents-md/supervised:codex:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:codex:gate/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:codex:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13198
+  },
+  "agents-md/supervised:codex:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131394,
+   "words": 13198
+  },
+  "agents-md/supervised:codex:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65697,
+   "words": 6599
+  },
+  "agents-md/supervised:codex:plan": {
+   "calls": 1,
+   "entry": "supervised:codex:plan",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:codex:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:codex:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 140304,
+   "words": 7266
+  },
+  "agents-md/supervised:codex:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 140304,
+   "words": 7266
+  },
+  "agents-md/supervised:codex:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:codex:plan/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/supervised:codex:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 140304,
+   "words": 7266
+  },
+  "agents-md/supervised:codex:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 140304,
+   "words": 7266
+  },
+  "agents-md/supervised:codex:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 70152,
+   "words": 3633
+  },
+  "agents-md/warm-plan-review": {
+   "calls": 1,
+   "entry": "warm-plan-review",
+   "group": "review",
+   "reads": 70152,
+   "words": 3310
   },
   "all/adapter:antigravity:brainstorm": {
    "calls": 1,
    "entry": "adapter:antigravity:brainstorm",
    "group": "phase",
-   "reads": 761,
+   "reads": 73681,
    "words": 85
   },
   "all/adapter:antigravity:commit": {
    "calls": 1,
    "entry": "adapter:antigravity:commit",
    "group": "phase",
-   "reads": 761,
+   "reads": 72539,
    "words": 65
   },
   "all/adapter:antigravity:debug": {
    "calls": 1,
    "entry": "adapter:antigravity:debug",
    "group": "phase",
-   "reads": 49855,
+   "reads": 72539,
    "words": 78
   },
   "all/adapter:antigravity:execute": {
    "calls": 1,
    "entry": "adapter:antigravity:execute",
    "group": "phase",
-   "reads": 2041,
+   "reads": 72539,
    "words": 457
   },
   "all/adapter:antigravity:finish": {
    "calls": 1,
    "entry": "adapter:antigravity:finish",
    "group": "phase",
-   "reads": 761,
+   "reads": 72539,
    "words": 117
   },
   "all/adapter:antigravity:plan": {
    "calls": 1,
    "entry": "adapter:antigravity:plan",
    "group": "phase",
-   "reads": 1704,
+   "reads": 73681,
    "words": 486
   },
   "all/adapter:antigravity:prime": {
    "calls": 1,
    "entry": "adapter:antigravity:prime",
    "group": "phase",
-   "reads": 2041,
+   "reads": 72539,
    "words": 113
   },
   "all/adapter:antigravity:quick": {
    "calls": 1,
    "entry": "adapter:antigravity:quick",
    "group": "phase",
-   "reads": 761,
+   "reads": 72539,
    "words": 157
   },
   "all/adapter:antigravity:report": {
    "calls": 1,
    "entry": "adapter:antigravity:report",
    "group": "phase",
-   "reads": 761,
+   "reads": 72539,
    "words": 127
   },
   "all/adapter:antigravity:review/code-delta": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6839
   },
   "all/adapter:antigravity:review/code-gate": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6722
   },
   "all/adapter:antigravity:review/code-non-ui": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6730
   },
   "all/adapter:antigravity:review/code-ui-indirect": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6670
   },
   "all/adapter:antigravity:review/code-ui-screens": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 7109
   },
   "all/adapter:antigravity:review/plan": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 48343,
+   "reads": 72282,
    "words": 3837
   },
   "all/adapter:antigravity:review/plan-delta": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 48343,
+   "reads": 72282,
    "words": 3981
   },
   "all/adapter:antigravity:review/post-pass-bundle": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6827
   },
   "all/adapter:antigravity:review/post-pass-no-bundle": {
    "calls": 1,
    "entry": "adapter:antigravity:review",
    "group": "review",
-   "reads": 48600,
+   "reads": 72539,
    "words": 527
   },
   "all/adapter:antigravity:tower": {
    "calls": 1,
    "entry": "adapter:antigravity:tower",
    "group": "phase",
-   "reads": 48600,
+   "reads": 72539,
    "words": 913
   },
   "all/adapter:claude:brainstorm": {
    "calls": 1,
    "entry": "adapter:claude:brainstorm",
    "group": "phase",
-   "reads": 1018,
+   "reads": 72539,
    "words": 295
   },
   "all/adapter:claude:commit": {
    "calls": 1,
    "entry": "adapter:claude:commit",
    "group": "phase",
-   "reads": 48600,
+   "reads": 72539,
    "words": 65
   },
   "all/adapter:claude:debug": {
    "calls": 1,
    "entry": "adapter:claude:debug",
    "group": "phase",
-   "reads": 48600,
+   "reads": 72539,
    "words": 172
   },
   "all/adapter:claude:execute": {
    "calls": 1,
    "entry": "adapter:claude:execute",
    "group": "phase",
-   "reads": 2041,
+   "reads": 72539,
    "words": 562
   },
   "all/adapter:claude:finish": {
    "calls": 1,
    "entry": "adapter:claude:finish",
    "group": "phase",
-   "reads": 761,
+   "reads": 72539,
    "words": 623
   },
   "all/adapter:claude:plan": {
    "calls": 1,
    "entry": "adapter:claude:plan",
    "group": "phase",
-   "reads": 2330,
+   "reads": 73681,
    "words": 835
   },
   "all/adapter:claude:prime": {
    "calls": 1,
    "entry": "adapter:claude:prime",
    "group": "phase",
-   "reads": 2298,
+   "reads": 72539,
    "words": 281
   },
   "all/adapter:claude:quick": {
    "calls": 1,
    "entry": "adapter:claude:quick",
    "group": "phase",
-   "reads": 48600,
+   "reads": 72539,
    "words": 241
   },
   "all/adapter:claude:report": {
    "calls": 1,
    "entry": "adapter:claude:report",
    "group": "phase",
-   "reads": 18919,
+   "reads": 72539,
    "words": 344
   },
   "all/adapter:claude:review/code-delta": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6994
   },
   "all/adapter:claude:review/code-gate": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6877
   },
   "all/adapter:claude:review/code-non-ui": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6885
   },
   "all/adapter:claude:review/code-ui-indirect": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6825
   },
   "all/adapter:claude:review/code-ui-screens": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 7264
   },
   "all/adapter:claude:review/plan": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 48343,
+   "reads": 72282,
    "words": 3992
   },
   "all/adapter:claude:review/plan-delta": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 48343,
+   "reads": 72282,
    "words": 4136
   },
   "all/adapter:claude:review/post-pass-bundle": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6982
   },
   "all/adapter:claude:review/post-pass-no-bundle": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 48600,
+   "reads": 72539,
    "words": 682
   },
   "all/adapter:claude:tower": {
    "calls": 1,
    "entry": "adapter:claude:tower",
    "group": "phase",
-   "reads": 49073,
+   "reads": 72539,
    "words": 1286
   },
   "all/adapter:copilot:brainstorm": {
    "calls": 1,
    "entry": "adapter:copilot:brainstorm",
    "group": "phase",
-   "reads": 48600,
+   "reads": 73681,
    "words": 70
   },
   "all/adapter:copilot:commit": {
    "calls": 1,
    "entry": "adapter:copilot:commit",
    "group": "phase",
-   "reads": 761,
+   "reads": 72539,
    "words": 36
   },
   "all/adapter:copilot:debug": {
    "calls": 1,
    "entry": "adapter:copilot:debug",
    "group": "phase",
-   "reads": 48600,
+   "reads": 72539,
    "words": 64
   },
   "all/adapter:copilot:execute": {
    "calls": 1,
    "entry": "adapter:copilot:execute",
    "group": "phase",
-   "reads": 48600,
+   "reads": 72539,
    "words": 178
   },
   "all/adapter:copilot:plan": {
    "calls": 1,
    "entry": "adapter:copilot:plan",
    "group": "phase",
-   "reads": 48600,
+   "reads": 73681,
    "words": 235
   },
   "all/adapter:copilot:prime": {
    "calls": 1,
    "entry": "adapter:copilot:prime",
    "group": "phase",
-   "reads": 2298,
+   "reads": 72539,
    "words": 132
   },
   "all/adapter:copilot:quick": {
    "calls": 1,
    "entry": "adapter:copilot:quick",
    "group": "phase",
-   "reads": 48600,
+   "reads": 72539,
    "words": 34
   },
   "all/adapter:copilot:review/code-delta": {
    "calls": 1,
    "entry": "adapter:copilot:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6738
   },
   "all/adapter:copilot:review/code-gate": {
    "calls": 1,
    "entry": "adapter:copilot:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6621
   },
   "all/adapter:copilot:review/code-non-ui": {
    "calls": 1,
    "entry": "adapter:copilot:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6629
   },
   "all/adapter:copilot:review/code-ui-indirect": {
    "calls": 1,
    "entry": "adapter:copilot:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6569
   },
   "all/adapter:copilot:review/code-ui-screens": {
    "calls": 1,
    "entry": "adapter:copilot:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 7008
   },
   "all/adapter:copilot:review/plan": {
    "calls": 1,
    "entry": "adapter:copilot:review",
    "group": "review",
-   "reads": 48343,
+   "reads": 72282,
    "words": 3736
   },
   "all/adapter:copilot:review/plan-delta": {
    "calls": 1,
    "entry": "adapter:copilot:review",
    "group": "review",
-   "reads": 48343,
+   "reads": 72282,
    "words": 3880
   },
   "all/adapter:copilot:review/post-pass-bundle": {
    "calls": 1,
    "entry": "adapter:copilot:review",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
    "words": 6726
   },
   "all/bundle-only:chat/code-delta": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6312
   },
   "all/bundle-only:chat/code-gate": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6195
   },
   "all/bundle-only:chat/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6203
   },
   "all/bundle-only:chat/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6300
   },
   "all/bundle-only:chat/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6143
   },
   "all/bundle-only:chat/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6582
   },
   "all/bundle-only:chat/plan": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
    "words": 3310
   },
   "all/bundle-only:chat/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
    "words": 3454
   },
   "all/bundle-only:claude-p/code-delta": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6312
   },
   "all/bundle-only:claude-p/code-gate": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6195
   },
   "all/bundle-only:claude-p/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6203
   },
   "all/bundle-only:claude-p/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6300
   },
   "all/bundle-only:claude-p/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6143
   },
   "all/bundle-only:claude-p/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6582
   },
   "all/bundle-only:claude-p/plan": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
    "words": 3310
   },
   "all/bundle-only:claude-p/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
    "words": 3454
   },
   "all/bundle-only:codex-exec/code-delta": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6312
   },
   "all/bundle-only:codex-exec/code-gate": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6195
   },
   "all/bundle-only:codex-exec/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6203
   },
   "all/bundle-only:codex-exec/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6300
   },
   "all/bundle-only:codex-exec/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6143
   },
   "all/bundle-only:codex-exec/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6582
   },
   "all/bundle-only:codex-exec/plan": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
    "words": 3310
   },
   "all/bundle-only:codex-exec/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
    "words": 3454
   },
   "all/bundle-only:opencode/code-delta": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6312
   },
   "all/bundle-only:opencode/code-gate": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6195
   },
   "all/bundle-only:opencode/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6203
   },
   "all/bundle-only:opencode/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6300
   },
   "all/bundle-only:opencode/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6143
   },
   "all/bundle-only:opencode/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 43127,
+   "reads": 67827,
    "words": 6582
   },
   "all/bundle-only:opencode/plan": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
    "words": 3310
   },
   "all/bundle-only:opencode/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
    "words": 3454
   },
-  "all/prompt/brainstorm": {
+  "all/prompt/antigravity/brainstorm": {
    "calls": 1,
    "entry": "prompt_for:2201",
    "group": "phase",
-   "reads": 1961,
-   "words": 571
+   "reads": 73681,
+   "words": 361
   },
-  "all/prompt/execute": {
+  "all/prompt/antigravity/execute": {
    "calls": 1,
    "entry": "prompt_for:2243",
    "group": "phase",
-   "reads": 2041,
-   "words": 919
+   "reads": 72539,
+   "words": 814
   },
-  "all/prompt/execute-fix": {
+  "all/prompt/antigravity/execute-fix": {
    "calls": 1,
    "entry": "prompt_for:2243",
    "group": "phase",
-   "reads": 2041,
-   "words": 932
+   "reads": 72539,
+   "words": 827
   },
-  "all/prompt/execute-quick": {
+  "all/prompt/antigravity/execute-quick": {
    "calls": 1,
    "entry": "prompt_for:2228",
    "group": "phase",
-   "reads": 48600,
-   "words": 579
+   "reads": 72539,
+   "words": 495
   },
-  "all/prompt/execute-warm-t1": {
+  "all/prompt/antigravity/execute-warm-t1": {
    "calls": 1,
    "entry": "prompt_for:2217",
    "group": "phase",
-   "reads": 2330,
-   "words": 1136
+   "reads": 73681,
+   "words": 787
   },
-  "all/prompt/execute-warm-t2": {
+  "all/prompt/antigravity/execute-warm-t2": {
    "calls": 1,
    "entry": "prompt_for:2217",
    "group": "phase",
-   "reads": 2330,
-   "words": 1200
+   "reads": 73681,
+   "words": 851
   },
-  "all/prompt/plan": {
+  "all/prompt/antigravity/plan": {
    "calls": 1,
    "entry": "prompt_for:2205",
    "group": "phase",
-   "reads": 2330,
-   "words": 1113
+   "reads": 73681,
+   "words": 764
   },
-  "all/prompt/review": {
+  "all/prompt/antigravity/review": {
    "calls": 1,
    "entry": "prompt_for:2273",
    "group": "review",
-   "reads": 43888,
-   "words": 7109
+   "reads": 67827,
+   "words": 6954
   },
-  "all/prompt/review-plan": {
+  "all/prompt/antigravity/review-plan": {
    "calls": 1,
    "entry": "prompt_for:2263",
    "group": "review",
-   "reads": 48343,
-   "words": 4226
+   "reads": 72282,
+   "words": 4071
   },
-  "all/prompt/review-plan-text": {
+  "all/prompt/antigravity/review-plan-text": {
    "calls": 1,
    "entry": "prompt_for:2263",
    "group": "review",
-   "reads": 48343,
-   "words": 4240
+   "reads": 72282,
+   "words": 4085
   },
-  "all/prompt/review-text": {
+  "all/prompt/antigravity/review-text": {
    "calls": 1,
    "entry": "prompt_for:2267",
    "group": "review",
-   "reads": 43888,
+   "reads": 67827,
+   "words": 6988
+  },
+  "all/prompt/claude/brainstorm": {
+   "calls": 1,
+   "entry": "prompt_for:2201",
+   "group": "phase",
+   "reads": 72539,
+   "words": 571
+  },
+  "all/prompt/claude/execute": {
+   "calls": 1,
+   "entry": "prompt_for:2243",
+   "group": "phase",
+   "reads": 72539,
+   "words": 919
+  },
+  "all/prompt/claude/execute-fix": {
+   "calls": 1,
+   "entry": "prompt_for:2243",
+   "group": "phase",
+   "reads": 72539,
+   "words": 932
+  },
+  "all/prompt/claude/execute-quick": {
+   "calls": 1,
+   "entry": "prompt_for:2228",
+   "group": "phase",
+   "reads": 72539,
+   "words": 579
+  },
+  "all/prompt/claude/execute-warm-t1": {
+   "calls": 1,
+   "entry": "prompt_for:2217",
+   "group": "phase",
+   "reads": 73681,
+   "words": 1136
+  },
+  "all/prompt/claude/execute-warm-t2": {
+   "calls": 1,
+   "entry": "prompt_for:2217",
+   "group": "phase",
+   "reads": 73681,
+   "words": 1200
+  },
+  "all/prompt/claude/plan": {
+   "calls": 1,
+   "entry": "prompt_for:2205",
+   "group": "phase",
+   "reads": 73681,
+   "words": 1113
+  },
+  "all/prompt/claude/review": {
+   "calls": 1,
+   "entry": "prompt_for:2273",
+   "group": "review",
+   "reads": 67827,
+   "words": 7109
+  },
+  "all/prompt/claude/review-plan": {
+   "calls": 1,
+   "entry": "prompt_for:2263",
+   "group": "review",
+   "reads": 72282,
+   "words": 4226
+  },
+  "all/prompt/claude/review-plan-text": {
+   "calls": 1,
+   "entry": "prompt_for:2263",
+   "group": "review",
+   "reads": 72282,
+   "words": 4240
+  },
+  "all/prompt/claude/review-text": {
+   "calls": 1,
+   "entry": "prompt_for:2267",
+   "group": "review",
+   "reads": 67827,
    "words": 7143
   },
   "all/refuter/code": {
    "calls": 1,
    "entry": "refuter:code",
    "group": "refute",
-   "reads": 40927,
+   "reads": 65627,
    "words": 8403
   },
   "all/refuter/gate-fix": {
    "calls": 1,
    "entry": "refuter:gate-fix",
    "group": "refute",
-   "reads": 40927,
+   "reads": 65627,
    "words": 8395
   },
   "all/refuter/plan": {
    "calls": 1,
    "entry": "refuter:plan",
    "group": "refute",
-   "reads": 45382,
+   "reads": 70082,
    "words": 5510
   },
   "all/supervised:antigravity:code": {
    "calls": 1,
    "entry": "supervised:antigravity:code",
    "group": "review",
-   "reads": 43127,
-   "words": 6421
+   "reads": 67827,
+   "words": 6584
+  },
+  "all/supervised:antigravity:code/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6584
+  },
+  "all/supervised:antigravity:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13168
+  },
+  "all/supervised:antigravity:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13168
+  },
+  "all/supervised:antigravity:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6584
   },
   "all/supervised:antigravity:code/major-only": {
    "calls": 1,
    "entry": "return:antigravity",
    "group": "review",
-   "reads": 43127,
-   "words": 6421
+   "reads": 67827,
+   "words": 6584
+  },
+  "all/supervised:antigravity:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13168
   },
   "all/supervised:antigravity:code/major-only-retry": {
    "calls": 2,
    "entry": "return:antigravity",
    "group": "review",
-   "reads": 86254,
-   "words": 12842
+   "reads": 135654,
+   "words": 13168
+  },
+  "all/supervised:antigravity:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6584
   },
   "all/supervised:antigravity:gate": {
    "calls": 1,
    "entry": "supervised:antigravity:gate",
    "group": "review",
-   "reads": 43127,
-   "words": 6436
+   "reads": 67827,
+   "words": 6599
+  },
+  "all/supervised:antigravity:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate-refuted",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:antigravity:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:antigravity:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13318
+  },
+  "all/supervised:antigravity:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13318
+  },
+  "all/supervised:antigravity:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:antigravity:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:antigravity:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13318
+  },
+  "all/supervised:antigravity:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13318
+  },
+  "all/supervised:antigravity:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:antigravity:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6599
+  },
+  "all/supervised:antigravity:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13198
+  },
+  "all/supervised:antigravity:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13198
+  },
+  "all/supervised:antigravity:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6599
+  },
+  "all/supervised:antigravity:gate/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6599
+  },
+  "all/supervised:antigravity:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13198
+  },
+  "all/supervised:antigravity:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 135654,
+   "words": 13198
+  },
+  "all/supervised:antigravity:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 67827,
+   "words": 6599
   },
   "all/supervised:antigravity:plan": {
    "calls": 1,
    "entry": "supervised:antigravity:plan",
    "group": "review",
-   "reads": 47582,
-   "words": 3470
+   "reads": 72282,
+   "words": 3633
+  },
+  "all/supervised:antigravity:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 72282,
+   "words": 3633
+  },
+  "all/supervised:antigravity:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 144564,
+   "words": 7266
+  },
+  "all/supervised:antigravity:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 144564,
+   "words": 7266
+  },
+  "all/supervised:antigravity:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 72282,
+   "words": 3633
+  },
+  "all/supervised:antigravity:plan/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 72282,
+   "words": 3633
+  },
+  "all/supervised:antigravity:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 144564,
+   "words": 7266
+  },
+  "all/supervised:antigravity:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 144564,
+   "words": 7266
+  },
+  "all/supervised:antigravity:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 72282,
+   "words": 3633
   },
   "all/supervised:codex:code": {
    "calls": 1,
    "entry": "supervised:codex:code",
    "group": "review",
-   "reads": 43127,
-   "words": 6421
+   "reads": 67827,
+   "words": 6584
+  },
+  "all/supervised:codex:code/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6584
+  },
+  "all/supervised:codex:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13168
+  },
+  "all/supervised:codex:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13168
+  },
+  "all/supervised:codex:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6584
   },
   "all/supervised:codex:code/major-only": {
    "calls": 1,
    "entry": "return:codex",
    "group": "review",
-   "reads": 43127,
-   "words": 6421
+   "reads": 67827,
+   "words": 6584
+  },
+  "all/supervised:codex:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13168
   },
   "all/supervised:codex:code/major-only-retry": {
    "calls": 2,
    "entry": "return:codex",
    "group": "review",
-   "reads": 86254,
-   "words": 12842
+   "reads": 135654,
+   "words": 13168
+  },
+  "all/supervised:codex:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6584
   },
   "all/supervised:codex:gate": {
    "calls": 1,
    "entry": "supervised:codex:gate",
    "group": "review",
-   "reads": 43127,
-   "words": 6436
+   "reads": 67827,
+   "words": 6599
+  },
+  "all/supervised:codex:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:codex:gate-refuted",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:codex:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:codex:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13318
+  },
+  "all/supervised:codex:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13318
+  },
+  "all/supervised:codex:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:codex:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:codex:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13318
+  },
+  "all/supervised:codex:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13318
+  },
+  "all/supervised:codex:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6659
+  },
+  "all/supervised:codex:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6599
+  },
+  "all/supervised:codex:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13198
+  },
+  "all/supervised:codex:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13198
+  },
+  "all/supervised:codex:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6599
+  },
+  "all/supervised:codex:gate/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6599
+  },
+  "all/supervised:codex:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13198
+  },
+  "all/supervised:codex:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 135654,
+   "words": 13198
+  },
+  "all/supervised:codex:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 67827,
+   "words": 6599
   },
   "all/supervised:codex:plan": {
    "calls": 1,
    "entry": "supervised:codex:plan",
    "group": "review",
-   "reads": 47582,
-   "words": 3470
+   "reads": 72282,
+   "words": 3633
+  },
+  "all/supervised:codex:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 72282,
+   "words": 3633
+  },
+  "all/supervised:codex:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 144564,
+   "words": 7266
+  },
+  "all/supervised:codex:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 144564,
+   "words": 7266
+  },
+  "all/supervised:codex:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 72282,
+   "words": 3633
+  },
+  "all/supervised:codex:plan/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 72282,
+   "words": 3633
+  },
+  "all/supervised:codex:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 144564,
+   "words": 7266
+  },
+  "all/supervised:codex:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 144564,
+   "words": 7266
+  },
+  "all/supervised:codex:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 72282,
+   "words": 3633
   },
   "all/warm-plan-review": {
    "calls": 1,
    "entry": "warm-plan-review",
    "group": "review",
-   "reads": 47582,
+   "reads": 72282,
+   "words": 3310
+  },
+  "antigravity/adapter:antigravity:brainstorm": {
+   "calls": 1,
+   "entry": "adapter:antigravity:brainstorm",
+   "group": "phase",
+   "reads": 71561,
+   "words": 85
+  },
+  "antigravity/adapter:antigravity:commit": {
+   "calls": 1,
+   "entry": "adapter:antigravity:commit",
+   "group": "phase",
+   "reads": 70419,
+   "words": 65
+  },
+  "antigravity/adapter:antigravity:debug": {
+   "calls": 1,
+   "entry": "adapter:antigravity:debug",
+   "group": "phase",
+   "reads": 70419,
+   "words": 78
+  },
+  "antigravity/adapter:antigravity:execute": {
+   "calls": 1,
+   "entry": "adapter:antigravity:execute",
+   "group": "phase",
+   "reads": 70419,
+   "words": 457
+  },
+  "antigravity/adapter:antigravity:finish": {
+   "calls": 1,
+   "entry": "adapter:antigravity:finish",
+   "group": "phase",
+   "reads": 70419,
+   "words": 117
+  },
+  "antigravity/adapter:antigravity:plan": {
+   "calls": 1,
+   "entry": "adapter:antigravity:plan",
+   "group": "phase",
+   "reads": 71561,
+   "words": 486
+  },
+  "antigravity/adapter:antigravity:prime": {
+   "calls": 1,
+   "entry": "adapter:antigravity:prime",
+   "group": "phase",
+   "reads": 70419,
+   "words": 113
+  },
+  "antigravity/adapter:antigravity:quick": {
+   "calls": 1,
+   "entry": "adapter:antigravity:quick",
+   "group": "phase",
+   "reads": 70419,
+   "words": 157
+  },
+  "antigravity/adapter:antigravity:report": {
+   "calls": 1,
+   "entry": "adapter:antigravity:report",
+   "group": "phase",
+   "reads": 70419,
+   "words": 127
+  },
+  "antigravity/adapter:antigravity:review/code-delta": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 65707,
+   "words": 6839
+  },
+  "antigravity/adapter:antigravity:review/code-gate": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 65707,
+   "words": 6722
+  },
+  "antigravity/adapter:antigravity:review/code-non-ui": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 65707,
+   "words": 6730
+  },
+  "antigravity/adapter:antigravity:review/code-ui-indirect": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 65707,
+   "words": 6670
+  },
+  "antigravity/adapter:antigravity:review/code-ui-screens": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 65707,
+   "words": 7109
+  },
+  "antigravity/adapter:antigravity:review/plan": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 70162,
+   "words": 3837
+  },
+  "antigravity/adapter:antigravity:review/plan-delta": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 70162,
+   "words": 3981
+  },
+  "antigravity/adapter:antigravity:review/post-pass-bundle": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 65707,
+   "words": 6827
+  },
+  "antigravity/adapter:antigravity:review/post-pass-no-bundle": {
+   "calls": 1,
+   "entry": "adapter:antigravity:review",
+   "group": "review",
+   "reads": 70419,
+   "words": 527
+  },
+  "antigravity/adapter:antigravity:tower": {
+   "calls": 1,
+   "entry": "adapter:antigravity:tower",
+   "group": "phase",
+   "reads": 70419,
+   "words": 913
+  },
+  "antigravity/bundle-only:chat/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65707,
+   "words": 6312
+  },
+  "antigravity/bundle-only:chat/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65707,
+   "words": 6195
+  },
+  "antigravity/bundle-only:chat/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65707,
+   "words": 6203
+  },
+  "antigravity/bundle-only:chat/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65707,
+   "words": 6300
+  },
+  "antigravity/bundle-only:chat/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65707,
+   "words": 6143
+  },
+  "antigravity/bundle-only:chat/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65707,
+   "words": 6582
+  },
+  "antigravity/bundle-only:chat/plan": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 70162,
+   "words": 3310
+  },
+  "antigravity/bundle-only:chat/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 70162,
+   "words": 3454
+  },
+  "antigravity/bundle-only:claude-p/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65707,
+   "words": 6312
+  },
+  "antigravity/bundle-only:claude-p/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65707,
+   "words": 6195
+  },
+  "antigravity/bundle-only:claude-p/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65707,
+   "words": 6203
+  },
+  "antigravity/bundle-only:claude-p/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65707,
+   "words": 6300
+  },
+  "antigravity/bundle-only:claude-p/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65707,
+   "words": 6143
+  },
+  "antigravity/bundle-only:claude-p/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65707,
+   "words": 6582
+  },
+  "antigravity/bundle-only:claude-p/plan": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 70162,
+   "words": 3310
+  },
+  "antigravity/bundle-only:claude-p/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 70162,
+   "words": 3454
+  },
+  "antigravity/bundle-only:codex-exec/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65707,
+   "words": 6312
+  },
+  "antigravity/bundle-only:codex-exec/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65707,
+   "words": 6195
+  },
+  "antigravity/bundle-only:codex-exec/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65707,
+   "words": 6203
+  },
+  "antigravity/bundle-only:codex-exec/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65707,
+   "words": 6300
+  },
+  "antigravity/bundle-only:codex-exec/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65707,
+   "words": 6143
+  },
+  "antigravity/bundle-only:codex-exec/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65707,
+   "words": 6582
+  },
+  "antigravity/bundle-only:codex-exec/plan": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 70162,
+   "words": 3310
+  },
+  "antigravity/bundle-only:codex-exec/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 70162,
+   "words": 3454
+  },
+  "antigravity/bundle-only:opencode/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65707,
+   "words": 6312
+  },
+  "antigravity/bundle-only:opencode/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65707,
+   "words": 6195
+  },
+  "antigravity/bundle-only:opencode/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65707,
+   "words": 6203
+  },
+  "antigravity/bundle-only:opencode/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65707,
+   "words": 6300
+  },
+  "antigravity/bundle-only:opencode/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65707,
+   "words": 6143
+  },
+  "antigravity/bundle-only:opencode/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65707,
+   "words": 6582
+  },
+  "antigravity/bundle-only:opencode/plan": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 70162,
+   "words": 3310
+  },
+  "antigravity/bundle-only:opencode/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 70162,
+   "words": 3454
+  },
+  "antigravity/prompt/antigravity/brainstorm": {
+   "calls": 1,
+   "entry": "prompt_for:2201",
+   "group": "phase",
+   "reads": 71561,
+   "words": 361
+  },
+  "antigravity/prompt/antigravity/execute": {
+   "calls": 1,
+   "entry": "prompt_for:2243",
+   "group": "phase",
+   "reads": 70419,
+   "words": 814
+  },
+  "antigravity/prompt/antigravity/execute-fix": {
+   "calls": 1,
+   "entry": "prompt_for:2243",
+   "group": "phase",
+   "reads": 70419,
+   "words": 827
+  },
+  "antigravity/prompt/antigravity/execute-quick": {
+   "calls": 1,
+   "entry": "prompt_for:2228",
+   "group": "phase",
+   "reads": 70419,
+   "words": 495
+  },
+  "antigravity/prompt/antigravity/execute-warm-t1": {
+   "calls": 1,
+   "entry": "prompt_for:2217",
+   "group": "phase",
+   "reads": 71561,
+   "words": 787
+  },
+  "antigravity/prompt/antigravity/execute-warm-t2": {
+   "calls": 1,
+   "entry": "prompt_for:2217",
+   "group": "phase",
+   "reads": 71561,
+   "words": 851
+  },
+  "antigravity/prompt/antigravity/plan": {
+   "calls": 1,
+   "entry": "prompt_for:2205",
+   "group": "phase",
+   "reads": 71561,
+   "words": 764
+  },
+  "antigravity/prompt/antigravity/review": {
+   "calls": 1,
+   "entry": "prompt_for:2273",
+   "group": "review",
+   "reads": 65707,
+   "words": 6954
+  },
+  "antigravity/prompt/antigravity/review-plan": {
+   "calls": 1,
+   "entry": "prompt_for:2263",
+   "group": "review",
+   "reads": 70162,
+   "words": 4071
+  },
+  "antigravity/prompt/antigravity/review-plan-text": {
+   "calls": 1,
+   "entry": "prompt_for:2263",
+   "group": "review",
+   "reads": 70162,
+   "words": 4085
+  },
+  "antigravity/prompt/antigravity/review-text": {
+   "calls": 1,
+   "entry": "prompt_for:2267",
+   "group": "review",
+   "reads": 65707,
+   "words": 6988
+  },
+  "antigravity/refuter/code": {
+   "calls": 1,
+   "entry": "refuter:code",
+   "group": "refute",
+   "reads": 63507,
+   "words": 8403
+  },
+  "antigravity/refuter/gate-fix": {
+   "calls": 1,
+   "entry": "refuter:gate-fix",
+   "group": "refute",
+   "reads": 63507,
+   "words": 8395
+  },
+  "antigravity/refuter/plan": {
+   "calls": 1,
+   "entry": "refuter:plan",
+   "group": "refute",
+   "reads": 67962,
+   "words": 5510
+  },
+  "antigravity/supervised:antigravity:code": {
+   "calls": 1,
+   "entry": "supervised:antigravity:code",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:antigravity:code/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:antigravity:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13168
+  },
+  "antigravity/supervised:antigravity:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13168
+  },
+  "antigravity/supervised:antigravity:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:antigravity:code/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:antigravity:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13168
+  },
+  "antigravity/supervised:antigravity:code/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13168
+  },
+  "antigravity/supervised:antigravity:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:antigravity:gate": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:antigravity:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate-refuted",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:antigravity:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:antigravity:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13318
+  },
+  "antigravity/supervised:antigravity:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13318
+  },
+  "antigravity/supervised:antigravity:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:antigravity:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:antigravity:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13318
+  },
+  "antigravity/supervised:antigravity:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13318
+  },
+  "antigravity/supervised:antigravity:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:antigravity:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:antigravity:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13198
+  },
+  "antigravity/supervised:antigravity:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13198
+  },
+  "antigravity/supervised:antigravity:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:antigravity:gate/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:antigravity:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13198
+  },
+  "antigravity/supervised:antigravity:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 131414,
+   "words": 13198
+  },
+  "antigravity/supervised:antigravity:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:antigravity:plan": {
+   "calls": 1,
+   "entry": "supervised:antigravity:plan",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:antigravity:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:antigravity:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 140324,
+   "words": 7266
+  },
+  "antigravity/supervised:antigravity:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 140324,
+   "words": 7266
+  },
+  "antigravity/supervised:antigravity:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:antigravity:plan/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:antigravity:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 140324,
+   "words": 7266
+  },
+  "antigravity/supervised:antigravity:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 140324,
+   "words": 7266
+  },
+  "antigravity/supervised:antigravity:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:codex:code": {
+   "calls": 1,
+   "entry": "supervised:codex:code",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:codex:code/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:codex:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13168
+  },
+  "antigravity/supervised:codex:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13168
+  },
+  "antigravity/supervised:codex:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:codex:code/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:codex:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13168
+  },
+  "antigravity/supervised:codex:code/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13168
+  },
+  "antigravity/supervised:codex:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6584
+  },
+  "antigravity/supervised:codex:gate": {
+   "calls": 1,
+   "entry": "supervised:codex:gate",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:codex:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:codex:gate-refuted",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:codex:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:codex:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13318
+  },
+  "antigravity/supervised:codex:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13318
+  },
+  "antigravity/supervised:codex:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:codex:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:codex:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13318
+  },
+  "antigravity/supervised:codex:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13318
+  },
+  "antigravity/supervised:codex:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6659
+  },
+  "antigravity/supervised:codex:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:codex:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13198
+  },
+  "antigravity/supervised:codex:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13198
+  },
+  "antigravity/supervised:codex:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:codex:gate/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:codex:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13198
+  },
+  "antigravity/supervised:codex:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 131414,
+   "words": 13198
+  },
+  "antigravity/supervised:codex:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65707,
+   "words": 6599
+  },
+  "antigravity/supervised:codex:plan": {
+   "calls": 1,
+   "entry": "supervised:codex:plan",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:codex:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:codex:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 140324,
+   "words": 7266
+  },
+  "antigravity/supervised:codex:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 140324,
+   "words": 7266
+  },
+  "antigravity/supervised:codex:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:codex:plan/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/supervised:codex:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 140324,
+   "words": 7266
+  },
+  "antigravity/supervised:codex:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 140324,
+   "words": 7266
+  },
+  "antigravity/supervised:codex:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 70162,
+   "words": 3633
+  },
+  "antigravity/warm-plan-review": {
+   "calls": 1,
+   "entry": "warm-plan-review",
+   "group": "review",
+   "reads": 70162,
+   "words": 3310
+  },
+  "copilot/adapter:copilot:brainstorm": {
+   "calls": 1,
+   "entry": "adapter:copilot:brainstorm",
+   "group": "phase",
+   "reads": 70875,
+   "words": 70
+  },
+  "copilot/adapter:copilot:commit": {
+   "calls": 1,
+   "entry": "adapter:copilot:commit",
+   "group": "phase",
+   "reads": 69733,
+   "words": 36
+  },
+  "copilot/adapter:copilot:debug": {
+   "calls": 1,
+   "entry": "adapter:copilot:debug",
+   "group": "phase",
+   "reads": 69733,
+   "words": 64
+  },
+  "copilot/adapter:copilot:execute": {
+   "calls": 1,
+   "entry": "adapter:copilot:execute",
+   "group": "phase",
+   "reads": 69733,
+   "words": 178
+  },
+  "copilot/adapter:copilot:plan": {
+   "calls": 1,
+   "entry": "adapter:copilot:plan",
+   "group": "phase",
+   "reads": 70875,
+   "words": 235
+  },
+  "copilot/adapter:copilot:prime": {
+   "calls": 1,
+   "entry": "adapter:copilot:prime",
+   "group": "phase",
+   "reads": 69733,
+   "words": 132
+  },
+  "copilot/adapter:copilot:quick": {
+   "calls": 1,
+   "entry": "adapter:copilot:quick",
+   "group": "phase",
+   "reads": 69733,
+   "words": 34
+  },
+  "copilot/adapter:copilot:review/code-delta": {
+   "calls": 1,
+   "entry": "adapter:copilot:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6738
+  },
+  "copilot/adapter:copilot:review/code-gate": {
+   "calls": 1,
+   "entry": "adapter:copilot:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6621
+  },
+  "copilot/adapter:copilot:review/code-non-ui": {
+   "calls": 1,
+   "entry": "adapter:copilot:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6629
+  },
+  "copilot/adapter:copilot:review/code-ui-indirect": {
+   "calls": 1,
+   "entry": "adapter:copilot:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6569
+  },
+  "copilot/adapter:copilot:review/code-ui-screens": {
+   "calls": 1,
+   "entry": "adapter:copilot:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 7008
+  },
+  "copilot/adapter:copilot:review/plan": {
+   "calls": 1,
+   "entry": "adapter:copilot:review",
+   "group": "review",
+   "reads": 69476,
+   "words": 3736
+  },
+  "copilot/adapter:copilot:review/plan-delta": {
+   "calls": 1,
+   "entry": "adapter:copilot:review",
+   "group": "review",
+   "reads": 69476,
+   "words": 3880
+  },
+  "copilot/adapter:copilot:review/post-pass-bundle": {
+   "calls": 1,
+   "entry": "adapter:copilot:review",
+   "group": "review",
+   "reads": 65021,
+   "words": 6726
+  },
+  "copilot/bundle-only:chat/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65021,
+   "words": 6312
+  },
+  "copilot/bundle-only:chat/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65021,
+   "words": 6195
+  },
+  "copilot/bundle-only:chat/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65021,
+   "words": 6203
+  },
+  "copilot/bundle-only:chat/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65021,
+   "words": 6300
+  },
+  "copilot/bundle-only:chat/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65021,
+   "words": 6143
+  },
+  "copilot/bundle-only:chat/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 65021,
+   "words": 6582
+  },
+  "copilot/bundle-only:chat/plan": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 69476,
+   "words": 3310
+  },
+  "copilot/bundle-only:chat/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:chat",
+   "group": "review",
+   "reads": 69476,
+   "words": 3454
+  },
+  "copilot/bundle-only:claude-p/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65021,
+   "words": 6312
+  },
+  "copilot/bundle-only:claude-p/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65021,
+   "words": 6195
+  },
+  "copilot/bundle-only:claude-p/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65021,
+   "words": 6203
+  },
+  "copilot/bundle-only:claude-p/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65021,
+   "words": 6300
+  },
+  "copilot/bundle-only:claude-p/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65021,
+   "words": 6143
+  },
+  "copilot/bundle-only:claude-p/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 65021,
+   "words": 6582
+  },
+  "copilot/bundle-only:claude-p/plan": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 69476,
+   "words": 3310
+  },
+  "copilot/bundle-only:claude-p/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:claude-p",
+   "group": "review",
+   "reads": 69476,
+   "words": 3454
+  },
+  "copilot/bundle-only:codex-exec/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65021,
+   "words": 6312
+  },
+  "copilot/bundle-only:codex-exec/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65021,
+   "words": 6195
+  },
+  "copilot/bundle-only:codex-exec/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65021,
+   "words": 6203
+  },
+  "copilot/bundle-only:codex-exec/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65021,
+   "words": 6300
+  },
+  "copilot/bundle-only:codex-exec/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65021,
+   "words": 6143
+  },
+  "copilot/bundle-only:codex-exec/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 65021,
+   "words": 6582
+  },
+  "copilot/bundle-only:codex-exec/plan": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 69476,
+   "words": 3310
+  },
+  "copilot/bundle-only:codex-exec/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:codex-exec",
+   "group": "review",
+   "reads": 69476,
+   "words": 3454
+  },
+  "copilot/bundle-only:opencode/code-delta": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65021,
+   "words": 6312
+  },
+  "copilot/bundle-only:opencode/code-gate": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65021,
+   "words": 6195
+  },
+  "copilot/bundle-only:opencode/code-non-ui": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65021,
+   "words": 6203
+  },
+  "copilot/bundle-only:opencode/code-post-pass": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65021,
+   "words": 6300
+  },
+  "copilot/bundle-only:opencode/code-ui-indirect": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65021,
+   "words": 6143
+  },
+  "copilot/bundle-only:opencode/code-ui-screens": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 65021,
+   "words": 6582
+  },
+  "copilot/bundle-only:opencode/plan": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 69476,
+   "words": 3310
+  },
+  "copilot/bundle-only:opencode/plan-delta": {
+   "calls": 1,
+   "entry": "bundle-only:opencode",
+   "group": "review",
+   "reads": 69476,
+   "words": 3454
+  },
+  "copilot/refuter/code": {
+   "calls": 1,
+   "entry": "refuter:code",
+   "group": "refute",
+   "reads": 62821,
+   "words": 8403
+  },
+  "copilot/refuter/gate-fix": {
+   "calls": 1,
+   "entry": "refuter:gate-fix",
+   "group": "refute",
+   "reads": 62821,
+   "words": 8395
+  },
+  "copilot/refuter/plan": {
+   "calls": 1,
+   "entry": "refuter:plan",
+   "group": "refute",
+   "reads": 67276,
+   "words": 5510
+  },
+  "copilot/supervised:antigravity:code": {
+   "calls": 1,
+   "entry": "supervised:antigravity:code",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:antigravity:code/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:antigravity:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13168
+  },
+  "copilot/supervised:antigravity:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13168
+  },
+  "copilot/supervised:antigravity:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:antigravity:code/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:antigravity:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13168
+  },
+  "copilot/supervised:antigravity:code/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13168
+  },
+  "copilot/supervised:antigravity:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:antigravity:gate": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:antigravity:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate-refuted",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:antigravity:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:antigravity:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13318
+  },
+  "copilot/supervised:antigravity:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13318
+  },
+  "copilot/supervised:antigravity:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:antigravity:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:antigravity:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13318
+  },
+  "copilot/supervised:antigravity:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13318
+  },
+  "copilot/supervised:antigravity:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:antigravity:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:antigravity:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13198
+  },
+  "copilot/supervised:antigravity:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13198
+  },
+  "copilot/supervised:antigravity:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:antigravity:gate/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:antigravity:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13198
+  },
+  "copilot/supervised:antigravity:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130042,
+   "words": 13198
+  },
+  "copilot/supervised:antigravity:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:antigravity:plan": {
+   "calls": 1,
+   "entry": "supervised:antigravity:plan",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:antigravity:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:antigravity:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 138952,
+   "words": 7266
+  },
+  "copilot/supervised:antigravity:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 138952,
+   "words": 7266
+  },
+  "copilot/supervised:antigravity:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:antigravity:plan/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:antigravity:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 138952,
+   "words": 7266
+  },
+  "copilot/supervised:antigravity:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 138952,
+   "words": 7266
+  },
+  "copilot/supervised:antigravity:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:codex:code": {
+   "calls": 1,
+   "entry": "supervised:codex:code",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:codex:code/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:codex:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13168
+  },
+  "copilot/supervised:codex:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13168
+  },
+  "copilot/supervised:codex:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:codex:code/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:codex:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13168
+  },
+  "copilot/supervised:codex:code/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13168
+  },
+  "copilot/supervised:codex:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6584
+  },
+  "copilot/supervised:codex:gate": {
+   "calls": 1,
+   "entry": "supervised:codex:gate",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:codex:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:codex:gate-refuted",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:codex:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:codex:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13318
+  },
+  "copilot/supervised:codex:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13318
+  },
+  "copilot/supervised:codex:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:codex:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:codex:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13318
+  },
+  "copilot/supervised:codex:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13318
+  },
+  "copilot/supervised:codex:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6659
+  },
+  "copilot/supervised:codex:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:codex:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13198
+  },
+  "copilot/supervised:codex:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13198
+  },
+  "copilot/supervised:codex:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:codex:gate/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:codex:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13198
+  },
+  "copilot/supervised:codex:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130042,
+   "words": 13198
+  },
+  "copilot/supervised:codex:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65021,
+   "words": 6599
+  },
+  "copilot/supervised:codex:plan": {
+   "calls": 1,
+   "entry": "supervised:codex:plan",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:codex:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:codex:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 138952,
+   "words": 7266
+  },
+  "copilot/supervised:codex:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 138952,
+   "words": 7266
+  },
+  "copilot/supervised:codex:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:codex:plan/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/supervised:codex:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 138952,
+   "words": 7266
+  },
+  "copilot/supervised:codex:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 138952,
+   "words": 7266
+  },
+  "copilot/supervised:codex:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 69476,
+   "words": 3633
+  },
+  "copilot/warm-plan-review": {
+   "calls": 1,
+   "entry": "warm-plan-review",
+   "group": "review",
+   "reads": 69476,
    "words": 3310
   },
   "defaults/adapter:claude:brainstorm": {
    "calls": 1,
    "entry": "adapter:claude:brainstorm",
    "group": "phase",
-   "reads": 1018,
+   "reads": 70044,
    "words": 295
   },
   "defaults/adapter:claude:commit": {
    "calls": 1,
    "entry": "adapter:claude:commit",
    "group": "phase",
-   "reads": 35427,
+   "reads": 70044,
    "words": 65
   },
   "defaults/adapter:claude:debug": {
    "calls": 1,
    "entry": "adapter:claude:debug",
    "group": "phase",
-   "reads": 35427,
+   "reads": 70044,
    "words": 172
   },
   "defaults/adapter:claude:execute": {
    "calls": 1,
    "entry": "adapter:claude:execute",
    "group": "phase",
-   "reads": 2041,
+   "reads": 70044,
    "words": 562
   },
   "defaults/adapter:claude:finish": {
    "calls": 1,
    "entry": "adapter:claude:finish",
    "group": "phase",
-   "reads": 761,
+   "reads": 70044,
    "words": 623
   },
   "defaults/adapter:claude:plan": {
    "calls": 1,
    "entry": "adapter:claude:plan",
    "group": "phase",
-   "reads": 2330,
+   "reads": 71186,
    "words": 835
   },
   "defaults/adapter:claude:prime": {
    "calls": 1,
    "entry": "adapter:claude:prime",
    "group": "phase",
-   "reads": 2298,
+   "reads": 70044,
    "words": 281
   },
   "defaults/adapter:claude:quick": {
    "calls": 1,
    "entry": "adapter:claude:quick",
    "group": "phase",
-   "reads": 35427,
+   "reads": 70044,
    "words": 241
   },
   "defaults/adapter:claude:report": {
    "calls": 1,
    "entry": "adapter:claude:report",
    "group": "phase",
-   "reads": 18919,
+   "reads": 70044,
    "words": 344
   },
   "defaults/adapter:claude:review/code-delta": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 30715,
+   "reads": 65332,
    "words": 6994
   },
   "defaults/adapter:claude:review/code-gate": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 30715,
+   "reads": 65332,
    "words": 6877
   },
   "defaults/adapter:claude:review/code-non-ui": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 30715,
+   "reads": 65332,
    "words": 6885
   },
   "defaults/adapter:claude:review/code-ui-indirect": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 30715,
+   "reads": 65332,
    "words": 6825
   },
   "defaults/adapter:claude:review/code-ui-screens": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 30715,
+   "reads": 65332,
    "words": 7264
   },
   "defaults/adapter:claude:review/plan": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 35170,
+   "reads": 69787,
    "words": 3992
   },
   "defaults/adapter:claude:review/plan-delta": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 35170,
+   "reads": 69787,
    "words": 4136
   },
   "defaults/adapter:claude:review/post-pass-bundle": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 30715,
+   "reads": 65332,
    "words": 6982
   },
   "defaults/adapter:claude:review/post-pass-no-bundle": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 35427,
+   "reads": 70044,
    "words": 682
   },
   "defaults/adapter:claude:tower": {
    "calls": 1,
    "entry": "adapter:claude:tower",
    "group": "phase",
-   "reads": 46580,
+   "reads": 70044,
    "words": 1286
   },
   "defaults/bundle-only:chat/code-delta": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6312
   },
   "defaults/bundle-only:chat/code-gate": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6195
   },
   "defaults/bundle-only:chat/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6203
   },
   "defaults/bundle-only:chat/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6300
   },
   "defaults/bundle-only:chat/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6143
   },
   "defaults/bundle-only:chat/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6582
   },
   "defaults/bundle-only:chat/plan": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3310
   },
   "defaults/bundle-only:chat/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3454
   },
   "defaults/bundle-only:claude-p/code-delta": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6312
   },
   "defaults/bundle-only:claude-p/code-gate": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6195
   },
   "defaults/bundle-only:claude-p/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6203
   },
   "defaults/bundle-only:claude-p/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6300
   },
   "defaults/bundle-only:claude-p/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6143
   },
   "defaults/bundle-only:claude-p/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6582
   },
   "defaults/bundle-only:claude-p/plan": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3310
   },
   "defaults/bundle-only:claude-p/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3454
   },
   "defaults/bundle-only:codex-exec/code-delta": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6312
   },
   "defaults/bundle-only:codex-exec/code-gate": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6195
   },
   "defaults/bundle-only:codex-exec/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6203
   },
   "defaults/bundle-only:codex-exec/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6300
   },
   "defaults/bundle-only:codex-exec/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6143
   },
   "defaults/bundle-only:codex-exec/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6582
   },
   "defaults/bundle-only:codex-exec/plan": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3310
   },
   "defaults/bundle-only:codex-exec/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3454
   },
   "defaults/bundle-only:opencode/code-delta": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6312
   },
   "defaults/bundle-only:opencode/code-gate": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6195
   },
   "defaults/bundle-only:opencode/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6203
   },
   "defaults/bundle-only:opencode/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6300
   },
   "defaults/bundle-only:opencode/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6143
   },
   "defaults/bundle-only:opencode/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 29954,
+   "reads": 65332,
    "words": 6582
   },
   "defaults/bundle-only:opencode/plan": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3310
   },
   "defaults/bundle-only:opencode/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3454
   },
-  "defaults/prompt/brainstorm": {
+  "defaults/prompt/claude/brainstorm": {
    "calls": 1,
    "entry": "prompt_for:2201",
    "group": "phase",
-   "reads": 1961,
+   "reads": 70044,
    "words": 571
   },
-  "defaults/prompt/execute": {
+  "defaults/prompt/claude/execute": {
    "calls": 1,
    "entry": "prompt_for:2243",
    "group": "phase",
-   "reads": 2041,
+   "reads": 70044,
    "words": 919
   },
-  "defaults/prompt/execute-fix": {
+  "defaults/prompt/claude/execute-fix": {
    "calls": 1,
    "entry": "prompt_for:2243",
    "group": "phase",
-   "reads": 2041,
+   "reads": 70044,
    "words": 932
   },
-  "defaults/prompt/execute-quick": {
+  "defaults/prompt/claude/execute-quick": {
    "calls": 1,
    "entry": "prompt_for:2228",
    "group": "phase",
-   "reads": 35427,
+   "reads": 70044,
    "words": 579
   },
-  "defaults/prompt/execute-warm-t1": {
+  "defaults/prompt/claude/execute-warm-t1": {
    "calls": 1,
    "entry": "prompt_for:2217",
    "group": "phase",
-   "reads": 2330,
+   "reads": 71186,
    "words": 1136
   },
-  "defaults/prompt/execute-warm-t2": {
+  "defaults/prompt/claude/execute-warm-t2": {
    "calls": 1,
    "entry": "prompt_for:2217",
    "group": "phase",
-   "reads": 2330,
+   "reads": 71186,
    "words": 1200
   },
-  "defaults/prompt/plan": {
+  "defaults/prompt/claude/plan": {
    "calls": 1,
    "entry": "prompt_for:2205",
    "group": "phase",
-   "reads": 2330,
+   "reads": 71186,
    "words": 1113
   },
-  "defaults/prompt/review": {
+  "defaults/prompt/claude/review": {
    "calls": 1,
    "entry": "prompt_for:2273",
    "group": "review",
-   "reads": 30715,
+   "reads": 65332,
    "words": 7109
   },
-  "defaults/prompt/review-plan": {
+  "defaults/prompt/claude/review-plan": {
    "calls": 1,
    "entry": "prompt_for:2263",
    "group": "review",
-   "reads": 35170,
+   "reads": 69787,
    "words": 4226
   },
-  "defaults/prompt/review-plan-text": {
+  "defaults/prompt/claude/review-plan-text": {
    "calls": 1,
    "entry": "prompt_for:2263",
    "group": "review",
-   "reads": 35170,
+   "reads": 69787,
    "words": 4240
   },
-  "defaults/prompt/review-text": {
+  "defaults/prompt/claude/review-text": {
    "calls": 1,
    "entry": "prompt_for:2267",
    "group": "review",
-   "reads": 30715,
+   "reads": 65332,
    "words": 7143
   },
   "defaults/refuter/code": {
    "calls": 1,
    "entry": "refuter:code",
    "group": "refute",
-   "reads": 27754,
+   "reads": 63132,
    "words": 8403
   },
   "defaults/refuter/gate-fix": {
    "calls": 1,
    "entry": "refuter:gate-fix",
    "group": "refute",
-   "reads": 27754,
+   "reads": 63132,
    "words": 8395
   },
   "defaults/refuter/plan": {
    "calls": 1,
    "entry": "refuter:plan",
    "group": "refute",
-   "reads": 32209,
+   "reads": 67587,
    "words": 5510
   },
   "defaults/supervised:antigravity:code": {
    "calls": 1,
    "entry": "supervised:antigravity:code",
    "group": "review",
-   "reads": 29954,
-   "words": 6421
+   "reads": 65332,
+   "words": 6584
+  },
+  "defaults/supervised:antigravity:code/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6584
+  },
+  "defaults/supervised:antigravity:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13168
+  },
+  "defaults/supervised:antigravity:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13168
+  },
+  "defaults/supervised:antigravity:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6584
   },
   "defaults/supervised:antigravity:code/major-only": {
    "calls": 1,
    "entry": "return:antigravity",
    "group": "review",
-   "reads": 29954,
-   "words": 6421
+   "reads": 65332,
+   "words": 6584
+  },
+  "defaults/supervised:antigravity:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13168
   },
   "defaults/supervised:antigravity:code/major-only-retry": {
    "calls": 2,
    "entry": "return:antigravity",
    "group": "review",
-   "reads": 59908,
-   "words": 12842
+   "reads": 130664,
+   "words": 13168
+  },
+  "defaults/supervised:antigravity:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6584
   },
   "defaults/supervised:antigravity:gate": {
    "calls": 1,
    "entry": "supervised:antigravity:gate",
    "group": "review",
-   "reads": 29954,
-   "words": 6436
+   "reads": 65332,
+   "words": 6599
+  },
+  "defaults/supervised:antigravity:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate-refuted",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:antigravity:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:antigravity:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13318
+  },
+  "defaults/supervised:antigravity:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13318
+  },
+  "defaults/supervised:antigravity:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:antigravity:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:antigravity:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13318
+  },
+  "defaults/supervised:antigravity:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13318
+  },
+  "defaults/supervised:antigravity:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:antigravity:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6599
+  },
+  "defaults/supervised:antigravity:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13198
+  },
+  "defaults/supervised:antigravity:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13198
+  },
+  "defaults/supervised:antigravity:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6599
+  },
+  "defaults/supervised:antigravity:gate/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6599
+  },
+  "defaults/supervised:antigravity:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13198
+  },
+  "defaults/supervised:antigravity:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 130664,
+   "words": 13198
+  },
+  "defaults/supervised:antigravity:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 65332,
+   "words": 6599
   },
   "defaults/supervised:antigravity:plan": {
    "calls": 1,
    "entry": "supervised:antigravity:plan",
    "group": "review",
-   "reads": 34409,
-   "words": 3470
+   "reads": 69787,
+   "words": 3633
+  },
+  "defaults/supervised:antigravity:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 69787,
+   "words": 3633
+  },
+  "defaults/supervised:antigravity:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 139574,
+   "words": 7266
+  },
+  "defaults/supervised:antigravity:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 139574,
+   "words": 7266
+  },
+  "defaults/supervised:antigravity:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 69787,
+   "words": 3633
+  },
+  "defaults/supervised:antigravity:plan/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 69787,
+   "words": 3633
+  },
+  "defaults/supervised:antigravity:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 139574,
+   "words": 7266
+  },
+  "defaults/supervised:antigravity:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 139574,
+   "words": 7266
+  },
+  "defaults/supervised:antigravity:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 69787,
+   "words": 3633
   },
   "defaults/supervised:codex:code": {
    "calls": 1,
    "entry": "supervised:codex:code",
    "group": "review",
-   "reads": 29954,
-   "words": 6421
+   "reads": 65332,
+   "words": 6584
+  },
+  "defaults/supervised:codex:code/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6584
+  },
+  "defaults/supervised:codex:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13168
+  },
+  "defaults/supervised:codex:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13168
+  },
+  "defaults/supervised:codex:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6584
   },
   "defaults/supervised:codex:code/major-only": {
    "calls": 1,
    "entry": "return:codex",
    "group": "review",
-   "reads": 29954,
-   "words": 6421
+   "reads": 65332,
+   "words": 6584
+  },
+  "defaults/supervised:codex:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13168
   },
   "defaults/supervised:codex:code/major-only-retry": {
    "calls": 2,
    "entry": "return:codex",
    "group": "review",
-   "reads": 59908,
-   "words": 12842
+   "reads": 130664,
+   "words": 13168
+  },
+  "defaults/supervised:codex:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6584
   },
   "defaults/supervised:codex:gate": {
    "calls": 1,
    "entry": "supervised:codex:gate",
    "group": "review",
-   "reads": 29954,
-   "words": 6436
+   "reads": 65332,
+   "words": 6599
+  },
+  "defaults/supervised:codex:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:codex:gate-refuted",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:codex:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:codex:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13318
+  },
+  "defaults/supervised:codex:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13318
+  },
+  "defaults/supervised:codex:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:codex:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:codex:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13318
+  },
+  "defaults/supervised:codex:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13318
+  },
+  "defaults/supervised:codex:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6659
+  },
+  "defaults/supervised:codex:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6599
+  },
+  "defaults/supervised:codex:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13198
+  },
+  "defaults/supervised:codex:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13198
+  },
+  "defaults/supervised:codex:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6599
+  },
+  "defaults/supervised:codex:gate/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6599
+  },
+  "defaults/supervised:codex:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13198
+  },
+  "defaults/supervised:codex:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 130664,
+   "words": 13198
+  },
+  "defaults/supervised:codex:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 65332,
+   "words": 6599
   },
   "defaults/supervised:codex:plan": {
    "calls": 1,
    "entry": "supervised:codex:plan",
    "group": "review",
-   "reads": 34409,
-   "words": 3470
+   "reads": 69787,
+   "words": 3633
+  },
+  "defaults/supervised:codex:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 69787,
+   "words": 3633
+  },
+  "defaults/supervised:codex:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 139574,
+   "words": 7266
+  },
+  "defaults/supervised:codex:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 139574,
+   "words": 7266
+  },
+  "defaults/supervised:codex:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 69787,
+   "words": 3633
+  },
+  "defaults/supervised:codex:plan/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 69787,
+   "words": 3633
+  },
+  "defaults/supervised:codex:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 139574,
+   "words": 7266
+  },
+  "defaults/supervised:codex:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 139574,
+   "words": 7266
+  },
+  "defaults/supervised:codex:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 69787,
+   "words": 3633
   },
   "defaults/warm-plan-review": {
    "calls": 1,
    "entry": "warm-plan-review",
    "group": "review",
-   "reads": 34409,
+   "reads": 69787,
    "words": 3310
   },
   "module-off/adapter:claude:brainstorm": {
    "calls": 1,
    "entry": "adapter:claude:brainstorm",
    "group": "phase",
-   "reads": 33714,
+   "reads": 68883,
    "words": 156
   },
   "module-off/adapter:claude:commit": {
    "calls": 1,
    "entry": "adapter:claude:commit",
    "group": "phase",
-   "reads": 33714,
+   "reads": 68883,
    "words": 65
   },
   "module-off/adapter:claude:debug": {
    "calls": 1,
    "entry": "adapter:claude:debug",
    "group": "phase",
-   "reads": 33714,
+   "reads": 68883,
    "words": 172
   },
   "module-off/adapter:claude:execute": {
    "calls": 1,
    "entry": "adapter:claude:execute",
    "group": "phase",
-   "reads": 2041,
+   "reads": 68883,
    "words": 562
   },
   "module-off/adapter:claude:finish": {
    "calls": 1,
    "entry": "adapter:claude:finish",
    "group": "phase",
-   "reads": 761,
+   "reads": 68883,
    "words": 623
   },
   "module-off/adapter:claude:plan": {
    "calls": 1,
    "entry": "adapter:claude:plan",
    "group": "phase",
-   "reads": 2330,
+   "reads": 68883,
    "words": 810
   },
   "module-off/adapter:claude:prime": {
    "calls": 1,
    "entry": "adapter:claude:prime",
    "group": "phase",
-   "reads": 2298,
+   "reads": 68883,
    "words": 281
   },
   "module-off/adapter:claude:quick": {
    "calls": 1,
    "entry": "adapter:claude:quick",
    "group": "phase",
-   "reads": 33714,
+   "reads": 68883,
    "words": 241
   },
   "module-off/adapter:claude:report": {
    "calls": 1,
    "entry": "adapter:claude:report",
    "group": "phase",
-   "reads": 18919,
+   "reads": 68883,
    "words": 344
   },
   "module-off/adapter:claude:review/code-delta": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 29002,
+   "reads": 64171,
    "words": 6994
   },
   "module-off/adapter:claude:review/code-gate": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 29002,
+   "reads": 64171,
    "words": 6877
   },
   "module-off/adapter:claude:review/code-non-ui": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 29002,
+   "reads": 64171,
    "words": 6885
   },
   "module-off/adapter:claude:review/code-ui-indirect": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 29002,
+   "reads": 64171,
    "words": 6825
   },
   "module-off/adapter:claude:review/code-ui-screens": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 29002,
+   "reads": 64171,
    "words": 7264
   },
   "module-off/adapter:claude:review/plan": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 33457,
+   "reads": 68626,
    "words": 3992
   },
   "module-off/adapter:claude:review/plan-delta": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 33457,
+   "reads": 68626,
    "words": 4136
   },
   "module-off/adapter:claude:review/post-pass-bundle": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 29002,
+   "reads": 64171,
    "words": 6982
   },
   "module-off/adapter:claude:review/post-pass-no-bundle": {
    "calls": 1,
    "entry": "adapter:claude:review",
    "group": "review",
-   "reads": 33714,
+   "reads": 68883,
    "words": 682
   },
   "module-off/adapter:claude:tower": {
    "calls": 1,
    "entry": "adapter:claude:tower",
    "group": "phase",
-   "reads": 44867,
+   "reads": 68883,
    "words": 1286
   },
   "module-off/bundle-only:chat/code-delta": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6312
   },
   "module-off/bundle-only:chat/code-gate": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6195
   },
   "module-off/bundle-only:chat/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6203
   },
   "module-off/bundle-only:chat/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6300
   },
   "module-off/bundle-only:chat/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6143
   },
   "module-off/bundle-only:chat/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6582
   },
   "module-off/bundle-only:chat/plan": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3310
   },
   "module-off/bundle-only:chat/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:chat",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3454
   },
   "module-off/bundle-only:claude-p/code-delta": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6312
   },
   "module-off/bundle-only:claude-p/code-gate": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6195
   },
   "module-off/bundle-only:claude-p/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6203
   },
   "module-off/bundle-only:claude-p/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6300
   },
   "module-off/bundle-only:claude-p/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6143
   },
   "module-off/bundle-only:claude-p/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6582
   },
   "module-off/bundle-only:claude-p/plan": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3310
   },
   "module-off/bundle-only:claude-p/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:claude-p",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3454
   },
   "module-off/bundle-only:codex-exec/code-delta": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6312
   },
   "module-off/bundle-only:codex-exec/code-gate": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6195
   },
   "module-off/bundle-only:codex-exec/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6203
   },
   "module-off/bundle-only:codex-exec/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6300
   },
   "module-off/bundle-only:codex-exec/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6143
   },
   "module-off/bundle-only:codex-exec/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6582
   },
   "module-off/bundle-only:codex-exec/plan": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3310
   },
   "module-off/bundle-only:codex-exec/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:codex-exec",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3454
   },
   "module-off/bundle-only:opencode/code-delta": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6312
   },
   "module-off/bundle-only:opencode/code-gate": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6195
   },
   "module-off/bundle-only:opencode/code-non-ui": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6203
   },
   "module-off/bundle-only:opencode/code-post-pass": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6300
   },
   "module-off/bundle-only:opencode/code-ui-indirect": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6143
   },
   "module-off/bundle-only:opencode/code-ui-screens": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 28241,
+   "reads": 64171,
    "words": 6582
   },
   "module-off/bundle-only:opencode/plan": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3310
   },
   "module-off/bundle-only:opencode/plan-delta": {
    "calls": 1,
    "entry": "bundle-only:opencode",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3454
   },
-  "module-off/prompt/brainstorm": {
+  "module-off/prompt/claude/brainstorm": {
    "calls": 1,
    "entry": "prompt_for:2201",
    "group": "phase",
-   "reads": 33714,
+   "reads": 68883,
    "words": 432
   },
-  "module-off/prompt/execute": {
+  "module-off/prompt/claude/execute": {
    "calls": 1,
    "entry": "prompt_for:2243",
    "group": "phase",
-   "reads": 2041,
+   "reads": 68883,
    "words": 919
   },
-  "module-off/prompt/execute-fix": {
+  "module-off/prompt/claude/execute-fix": {
    "calls": 1,
    "entry": "prompt_for:2243",
    "group": "phase",
-   "reads": 2041,
+   "reads": 68883,
    "words": 932
   },
-  "module-off/prompt/execute-quick": {
+  "module-off/prompt/claude/execute-quick": {
    "calls": 1,
    "entry": "prompt_for:2228",
    "group": "phase",
-   "reads": 33714,
+   "reads": 68883,
    "words": 579
   },
-  "module-off/prompt/execute-warm-t1": {
+  "module-off/prompt/claude/execute-warm-t1": {
    "calls": 1,
    "entry": "prompt_for:2217",
    "group": "phase",
-   "reads": 2330,
+   "reads": 68883,
    "words": 1111
   },
-  "module-off/prompt/execute-warm-t2": {
+  "module-off/prompt/claude/execute-warm-t2": {
    "calls": 1,
    "entry": "prompt_for:2217",
    "group": "phase",
-   "reads": 2330,
+   "reads": 68883,
    "words": 1175
   },
-  "module-off/prompt/plan": {
+  "module-off/prompt/claude/plan": {
    "calls": 1,
    "entry": "prompt_for:2205",
    "group": "phase",
-   "reads": 2330,
+   "reads": 68883,
    "words": 1088
   },
-  "module-off/prompt/review": {
+  "module-off/prompt/claude/review": {
    "calls": 1,
    "entry": "prompt_for:2273",
    "group": "review",
-   "reads": 29002,
+   "reads": 64171,
    "words": 7109
   },
-  "module-off/prompt/review-plan": {
+  "module-off/prompt/claude/review-plan": {
    "calls": 1,
    "entry": "prompt_for:2263",
    "group": "review",
-   "reads": 33457,
+   "reads": 68626,
    "words": 4226
   },
-  "module-off/prompt/review-plan-text": {
+  "module-off/prompt/claude/review-plan-text": {
    "calls": 1,
    "entry": "prompt_for:2263",
    "group": "review",
-   "reads": 33457,
+   "reads": 68626,
    "words": 4240
   },
-  "module-off/prompt/review-text": {
+  "module-off/prompt/claude/review-text": {
    "calls": 1,
    "entry": "prompt_for:2267",
    "group": "review",
-   "reads": 29002,
+   "reads": 64171,
    "words": 7143
   },
   "module-off/refuter/code": {
    "calls": 1,
    "entry": "refuter:code",
    "group": "refute",
-   "reads": 26041,
+   "reads": 61971,
    "words": 8403
   },
   "module-off/refuter/gate-fix": {
    "calls": 1,
    "entry": "refuter:gate-fix",
    "group": "refute",
-   "reads": 26041,
+   "reads": 61971,
    "words": 8395
   },
   "module-off/refuter/plan": {
    "calls": 1,
    "entry": "refuter:plan",
    "group": "refute",
-   "reads": 30496,
+   "reads": 66426,
    "words": 5510
   },
   "module-off/supervised:antigravity:code": {
    "calls": 1,
    "entry": "supervised:antigravity:code",
    "group": "review",
-   "reads": 28241,
-   "words": 6421
+   "reads": 64171,
+   "words": 6584
+  },
+  "module-off/supervised:antigravity:code/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6584
+  },
+  "module-off/supervised:antigravity:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13168
+  },
+  "module-off/supervised:antigravity:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13168
+  },
+  "module-off/supervised:antigravity:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6584
   },
   "module-off/supervised:antigravity:code/major-only": {
    "calls": 1,
    "entry": "return:antigravity",
    "group": "review",
-   "reads": 28241,
-   "words": 6421
+   "reads": 64171,
+   "words": 6584
+  },
+  "module-off/supervised:antigravity:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13168
   },
   "module-off/supervised:antigravity:code/major-only-retry": {
    "calls": 2,
    "entry": "return:antigravity",
    "group": "review",
-   "reads": 56482,
-   "words": 12842
+   "reads": 128342,
+   "words": 13168
+  },
+  "module-off/supervised:antigravity:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6584
   },
   "module-off/supervised:antigravity:gate": {
    "calls": 1,
    "entry": "supervised:antigravity:gate",
    "group": "review",
-   "reads": 28241,
-   "words": 6436
+   "reads": 64171,
+   "words": 6599
+  },
+  "module-off/supervised:antigravity:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:antigravity:gate-refuted",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:antigravity:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:antigravity:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13318
+  },
+  "module-off/supervised:antigravity:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13318
+  },
+  "module-off/supervised:antigravity:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:antigravity:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:antigravity:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13318
+  },
+  "module-off/supervised:antigravity:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13318
+  },
+  "module-off/supervised:antigravity:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:antigravity:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6599
+  },
+  "module-off/supervised:antigravity:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13198
+  },
+  "module-off/supervised:antigravity:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13198
+  },
+  "module-off/supervised:antigravity:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6599
+  },
+  "module-off/supervised:antigravity:gate/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6599
+  },
+  "module-off/supervised:antigravity:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13198
+  },
+  "module-off/supervised:antigravity:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 128342,
+   "words": 13198
+  },
+  "module-off/supervised:antigravity:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 64171,
+   "words": 6599
   },
   "module-off/supervised:antigravity:plan": {
    "calls": 1,
    "entry": "supervised:antigravity:plan",
    "group": "review",
-   "reads": 32696,
-   "words": 3470
+   "reads": 68626,
+   "words": 3633
+  },
+  "module-off/supervised:antigravity:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 68626,
+   "words": 3633
+  },
+  "module-off/supervised:antigravity:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 137252,
+   "words": 7266
+  },
+  "module-off/supervised:antigravity:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 137252,
+   "words": 7266
+  },
+  "module-off/supervised:antigravity:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 68626,
+   "words": 3633
+  },
+  "module-off/supervised:antigravity:plan/major-only": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 68626,
+   "words": 3633
+  },
+  "module-off/supervised:antigravity:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 137252,
+   "words": 7266
+  },
+  "module-off/supervised:antigravity:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 137252,
+   "words": 7266
+  },
+  "module-off/supervised:antigravity:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:antigravity",
+   "group": "review",
+   "reads": 68626,
+   "words": 3633
   },
   "module-off/supervised:codex:code": {
    "calls": 1,
    "entry": "supervised:codex:code",
    "group": "review",
-   "reads": 28241,
-   "words": 6421
+   "reads": 64171,
+   "words": 6584
+  },
+  "module-off/supervised:codex:code/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6584
+  },
+  "module-off/supervised:codex:code/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13168
+  },
+  "module-off/supervised:codex:code/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13168
+  },
+  "module-off/supervised:codex:code/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6584
   },
   "module-off/supervised:codex:code/major-only": {
    "calls": 1,
    "entry": "return:codex",
    "group": "review",
-   "reads": 28241,
-   "words": 6421
+   "reads": 64171,
+   "words": 6584
+  },
+  "module-off/supervised:codex:code/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13168
   },
   "module-off/supervised:codex:code/major-only-retry": {
    "calls": 2,
    "entry": "return:codex",
    "group": "review",
-   "reads": 56482,
-   "words": 12842
+   "reads": 128342,
+   "words": 13168
+  },
+  "module-off/supervised:codex:code/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6584
   },
   "module-off/supervised:codex:gate": {
    "calls": 1,
    "entry": "supervised:codex:gate",
    "group": "review",
-   "reads": 28241,
-   "words": 6436
+   "reads": 64171,
+   "words": 6599
+  },
+  "module-off/supervised:codex:gate-refuted": {
+   "calls": 1,
+   "entry": "supervised:codex:gate-refuted",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:codex:gate-refuted/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:codex:gate-refuted/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13318
+  },
+  "module-off/supervised:codex:gate-refuted/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13318
+  },
+  "module-off/supervised:codex:gate-refuted/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:codex:gate-refuted/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:codex:gate-refuted/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13318
+  },
+  "module-off/supervised:codex:gate-refuted/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13318
+  },
+  "module-off/supervised:codex:gate-refuted/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6659
+  },
+  "module-off/supervised:codex:gate/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6599
+  },
+  "module-off/supervised:codex:gate/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13198
+  },
+  "module-off/supervised:codex:gate/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13198
+  },
+  "module-off/supervised:codex:gate/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6599
+  },
+  "module-off/supervised:codex:gate/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6599
+  },
+  "module-off/supervised:codex:gate/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13198
+  },
+  "module-off/supervised:codex:gate/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 128342,
+   "words": 13198
+  },
+  "module-off/supervised:codex:gate/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 64171,
+   "words": 6599
   },
   "module-off/supervised:codex:plan": {
    "calls": 1,
    "entry": "supervised:codex:plan",
    "group": "review",
-   "reads": 32696,
-   "words": 3470
+   "reads": 68626,
+   "words": 3633
+  },
+  "module-off/supervised:codex:plan/major-cap": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 68626,
+   "words": 3633
+  },
+  "module-off/supervised:codex:plan/major-cap-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 137252,
+   "words": 7266
+  },
+  "module-off/supervised:codex:plan/major-cap-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 137252,
+   "words": 7266
+  },
+  "module-off/supervised:codex:plan/major-cap-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 68626,
+   "words": 3633
+  },
+  "module-off/supervised:codex:plan/major-only": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 68626,
+   "words": 3633
+  },
+  "module-off/supervised:codex:plan/major-only-both-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 137252,
+   "words": 7266
+  },
+  "module-off/supervised:codex:plan/major-only-retry": {
+   "calls": 2,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 137252,
+   "words": 7266
+  },
+  "module-off/supervised:codex:plan/major-only-return-retry": {
+   "calls": 1,
+   "entry": "return:codex",
+   "group": "review",
+   "reads": 68626,
+   "words": 3633
   },
   "module-off/warm-plan-review": {
    "calls": 1,
    "entry": "warm-plan-review",
    "group": "review",
-   "reads": 32696,
+   "reads": 68626,
    "words": 3310
   }
  }
