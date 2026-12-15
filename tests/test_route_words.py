@@ -15,8 +15,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 PIN = REPO / "tests/fixtures/route-words/previous.json"
-# the groups whose rows must already drop (T1: the review rows); later tasks add theirs
-ENFORCED = {"review"}
+# the groups whose rows must drop (T1: the review rows; T4: every group — every row strict)
+ENFORCED = {"review", "phase", "refute"}
 # T3: the phase rows whose adapters and prompts carry the phase questions
 PHASE_ROWS = re.compile(r"/(adapter:(claude|antigravity|copilot):(brainstorm|plan|execute|quick)"
                         r"|prompt/(brainstorm|plan|execute|execute-fix|execute-quick|execute-warm-t1|execute-warm-t2))$")
@@ -49,17 +49,15 @@ def test_the_pin_measures_the_same_rows_and_nothing_failed(measured):
     assert [rid for rid, v in {**old, **values}.items() if v.get("failed")] == []
 
 
-def test_review_rows_drop_strictly_against_the_previous_release(measured):
+def test_every_row_drops_strictly_against_the_previous_release(measured):
     """AC-2: per row, summed per call, delivered words and reads are strictly lower where
     non-zero; equality only at zero reads; no row offsets another."""
     values, _rows, _found = measured
     old = json.loads(PIN.read_text())["rows"]
+    assert {v["group"] for v in values.values()} == ENFORCED
     worse = []
     for rid, new in sorted(values.items()):
-        if new["group"] not in ENFORCED:
-            continue
         was = old[rid]
-        # B's return rows: words enforced from T4 (`RETURN_WORDS_PENDING`); reads already
         if not new["words"] < was["words"] and not new.get("words_pending"):
             worse.append(f"{rid}: words {was['words']} -> {new['words']}")
         if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
