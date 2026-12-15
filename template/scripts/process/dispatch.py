@@ -4375,7 +4375,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # an execute session keeps what origin held at its start, and whether that could be read
     # (`land` refuses an unreadable start: absent and unreadable are not one, #556 plan §4.5)
     extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base else phase_base(root, branch)}
-    if phase == "execute":  # `land`'s baseline: `absent` only from a successful exact-ref query
+    if phase == "execute" and not quick:  # `land`'s baseline: `absent` only from an exact-ref query
         import publish_guard  # noqa: PLC0415
         execute_read = publish_guard.remote_read(root, branch)
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
@@ -4392,7 +4392,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
            **({"grants": grants_mode} if grants_mode == "own-settings" else {})}
     rec["started"] = started_at
-    if phase == "execute":
+    if phase == "execute" and not quick:  # a quick execute never lands; its record stays as it was
         rec.update(phase_base=execute_read[1] or "", phase_base_read=execute_read[0])
     if _fallback:
         rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
