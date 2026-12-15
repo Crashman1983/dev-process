@@ -7,11 +7,11 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
-## Unreleased — Publication through the dispatcher
+## Unreleased — Guarded review push
 
-When the dispatcher publishes a passed review, a stop or owner veto that is already there now prevents the push, and success is reported only once the exact commit is on the server. A finished worker whose own push got stuck can now be landed with one steward command, `dispatch.py land` (Codex workers), which refuses whenever something is off instead of guessing and never pushes over a server branch that moved meanwhile.
+When the dispatcher publishes a passed review, a stop or owner veto that is already there now prevents the push, and success is reported only once the exact reviewed attestation is on the server. A stopped or replaced run no longer leaves a report its successor would read as its own.
 
-Known limits: a push already running is not called back, and automatic landing is not switched on yet.
+Known limits: a push already running is not called back, and a worker whose own push got stuck is still pushed by hand.
 
 ## v2.133.0 — Clearer instructions for first solutions
 

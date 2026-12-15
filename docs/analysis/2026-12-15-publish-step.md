@@ -9,6 +9,7 @@ Gate code: `_dispatch_codex.py`, `dispatch.py`, new `publish_guard.py`.
 
 ## Decisions and boundaries
 
+- DECISION 2026-12-15 owner: "#556 streichen, Rest fertig" — land (#556) cut after code round 3 (early-cut rule); guarded review push ships; fixes re-checked by Codex without a full round.
 - DECISION 2026-12-15 owner: the plan-review cap is lifted once for a third round ("Dritte Planrunde erlauben", against the lead's recommendation to narrow to #556 only).
 - DECISION 2026-12-15 owner: the SSH remote hosts leave this release and come later, after automatic landing has run qualified; the release is "publication through the dispatcher" (roadmap deviation). Supersedes the 2026-12-11 decision placing SSH workers in this release.
 - DECISION 2026-12-15 owner: #551 (same-round block clearing) and residual R9 (critical hold) leave this release; each gets its own later attempt. Supersedes the 2026-12-14 decision that this release takes the #551 fix.
@@ -50,7 +51,7 @@ In `dispatch.handoff` (`dispatch.py:4918-4955`), the row is derived from the ver
 
 Recovery and retry run through the same `_finish` and `handoff`, so they apply the same checks.
 
-## 4. Execute handoff — `dispatch.py land <branch>` (CLI only)
+## 4. Execute handoff — `dispatch.py land <branch>` (CLI only) — CUT (owner 2026-12-15, after code round 3)
 
 The steward's manual sequence today is: push the finished branch from its worktree, then `report.py pushed`. `land` does the same for an eligible session; the manual route stays documented and valid for every other session (legacy records, non-supervised execute, quick execute).
 
@@ -88,7 +89,7 @@ Tests chosen by importer: `tests/test_publish_guard.py` (new), `tests/test_dispa
 - **AC-2.** A veto written after the push and before commit point (b) → `blocked` with the reason, never `review-pass`. A stop or replacement seen there (lead AC change, code round 2) → never `review-pass` and no branch row at all: the reason and the row the run would have written are audited in that invocation's `handoff.json` (`unreported`), so a replacement session never reads them as its own; the same holds for every handoff append (a stopped run's hook-failure `blocked` included). An attested block → `blocked` as today, live and after restart. Zero exit with an unreadable remote → retry re-reads and reports without a second push.
 - **AC-3.** Nonzero push exit with the remote already at the commit → `pushed: false`. Remote unreadable after push → `pushed: false`.
 - **AC-4.** `PROCESS_SKIP=gates` and `SKIP=process-gates` inherited → the hook's gate still runs.
-- **AC-5.** `land` refuses with zero pushes and zero rows for: quick execute, review session, missing/failed/interrupted receipt, foreign invocation, missing identity, `completed` with nonzero exit, dirty at exit, live supervisor, head mismatch, detached `HEAD` at the same OID, dirty now, veto, steward hold (marked and unmarked), worker decision block, unreadable or missing phase base, no new commit, remote moved or advanced to a descendant, remote at `oid` without a `land` transport record. Concurrent callers → one push, one row. Crash after push before report → rerun reports without pushing. Hook failure → no row. `push.followTags=true` with an annotated tag → tag not published. Green → one push, one `pushed` row with the pinned head, review chain starts (`judge_pushed`, `dispatch.py:7612`). A worker's non-decision `blocked` row does not stop `land`.
+- **AC-5. CUT (land, owner 2026-12-15).** `land` refuses with zero pushes and zero rows for: quick execute, review session, missing/failed/interrupted receipt, foreign invocation, missing identity, `completed` with nonzero exit, dirty at exit, live supervisor, head mismatch, detached `HEAD` at the same OID, dirty now, veto, steward hold (marked and unmarked), worker decision block, unreadable or missing phase base, no new commit, remote moved or advanced to a descendant, remote at `oid` without a `land` transport record. Concurrent callers → one push, one row. Crash after push before report → rerun reports without pushing. Hook failure → no row. `push.followTags=true` with an annotated tag → tag not published. Green → one push, one `pushed` row with the pinned head, review chain starts (`judge_pushed`, `dispatch.py:7612`). A worker's non-decision `blocked` row does not stop `land`.
 - **AC-6.** Existing handoff, retry and recovery tests pass unchanged except the push argv (`HEAD` → attest commit); manual fallback, `finish.py` and train tests unchanged; an in-flight legacy receipt (`attested`, `pushed: false`) retries through the guarded `_finish`.
 - **AC-7 (rendered projects, T5).** Two rendered synthetic projects — default modules with git hooks, and one without hooks, UI, device, train, test lane or telemetry — run the dispatcher entry points end to end with a scripted fake reviewer and worker: review pass, review block, `land`, chain consumption, and a copier update with an in-flight legacy receipt.
 
@@ -99,9 +100,9 @@ Tests chosen by importer: `tests/test_publish_guard.py` (new), `tests/test_dispa
 | T1 | `publish_guard.py`: `revoked`, `remote_holds`, environment filter | new | AC-1, AC-4 |
 | T2 | `_finish`: guard before, exact-commit push, exit-and-remote rule after | `_dispatch_codex.py:1140-1150` | AC-1, AC-3, AC-6 |
 | T3 | `handoff`: guard before `review-pass` | `dispatch.py:4918-4955` | AC-2 |
-| T4 | `start` records `phase_base`/`phase_base_known`; `land` command | `dispatch.py` | AC-5 |
+| T4 | CUT (owner 2026-12-15): `start` records `phase_base`/`phase_base_known`; `land` command | `dispatch.py` | AC-5 |
 | T5 | Rendered-project end-to-end script (two shapes) | `tests/` | AC-7 |
-| T6 | Docs: `tower.md` handoff paragraph; `land` added as the steward action for eligible sessions, the manual route kept for the rest; release notes | template docs | review |
+| T6 | Docs: `tower.md` handoff paragraph; (CUT: `land` added as the steward action for eligible sessions, the manual route kept for the rest); release notes | template docs | review |
 
 ## 8. Activation
 

@@ -4372,12 +4372,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return codex_refused(exc)
     log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
     bind_phase_base = supervised and phase == "review" and not plan_review and not lens
-    # an execute session keeps what origin held at its start, and whether that could be read
-    # (`land` refuses an unreadable start: absent and unreadable are not one, #556 plan §4.5)
     extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base else phase_base(root, branch)}
-    if phase == "execute" and not quick:  # `land`'s baseline: `absent` only from an exact-ref query
-        import publish_guard  # noqa: PLC0415
-        execute_read = publish_guard.remote_read(root, branch)
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
@@ -4392,8 +4387,6 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
            **({"grants": grants_mode} if grants_mode == "own-settings" else {})}
     rec["started"] = started_at
-    if phase == "execute" and not quick:  # a quick execute never lands; its record stays as it was
-        rec.update(phase_base=execute_read[1] or "", phase_base_read=execute_read[0])
     if _fallback:
         rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
     # Q: the commit the session starts on — the rework session of an owner veto is the one
@@ -4972,7 +4965,7 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
                     state, cls = "blocked", "other"
                     note += f"; revoked after push: {reason}"
                 _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
-                                     model=rec.get("model"), blocked_class=cls, by=DISPATCHER_BY)
+                                     model=rec.get("model"), blocked_class=cls)
         finally:
             if prev_phase is None:
                 os.environ.pop("PROCESS_PHASE", None)
@@ -4980,11 +4973,6 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
                 os.environ["PROCESS_PHASE"] = prev_phase
     print(f"dispatch: handoff {branch}: {state} — {note}")
     return 0 if state == "review-pass" or (attested and done.get("verdict") == "block") else 1
-
-
-# `by` on the rows the dispatcher derives itself from a review handoff (its verdict, a push not
-# made, a revocation, a refused handoff): never a steward hold for `land`
-DISPATCHER_BY = "dispatcher"
 
 
 def _session_gone(root: Path, rec: dict) -> str | None:
@@ -4998,178 +4986,6 @@ def _session_gone(root: Path, rec: dict) -> str | None:
     if not rec.get("invocation") or found[1].get("invocation") != rec.get("invocation"):
         return "the session record names another run"
     return None
-
-
-LAND_LOCK = "land.lock"  # in a run's evidence folder: one `land` at a time
-LAND_STATE = "land.json"  # {oid, transport: ok|failed|null, reported}: what `land` did, past report rotation
-
-
-def land(root: Path, branch: str) -> int:
-    """The execute handoff (#556): what the steward does by hand for a finished supervised
-    execute run — push its branch, then report `pushed` — behind refuse-only preconditions.
-    The project's pre-push hook runs as on a manual push. Any other session keeps the
-    manual route (`docs/process/tower.md`, "Codex workers")."""
-    try:
-        found = _load_record(root, branch)
-    except (OSError, ValueError) as exc:
-        return _land_refused(branch, f"the session record cannot be read ({exc})")
-    if found is None:
-        return _land_refused(branch, "no session record here — push and report by hand")
-    rec = found[1]
-    issue = rec.get("issue")
-    if (rec.get("launch_refusal") or not supervised_run(rec) or rec.get("harness") != "codex"
-            or rec.get("phase") != "execute" or rec.get("quick") or rec.get("remote")):
-        return _land_refused(branch, "not a supervised Codex (non-quick, local) execute session — push and "
-                                     "report by hand")
-    if os.name != "posix":
-        return _land_refused(branch, "land's push runner needs a POSIX host — push and report by hand")
-    if not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0 or rec.get("branch") != branch:
-        return _land_refused(branch, "the session names no valid issue and branch")
-    if not all(rec.get(k) for k in ("invocation", "pid", "pid_start", "evidence", "worktree")):
-        return _land_refused(branch, "the session record lacks its run identity")
-    evidence = Path(rec["evidence"])
-    try:
-        with _FileLock(evidence / LAND_LOCK):
-            return _land(root, branch, rec, evidence)
-    except OSError as exc:
-        return _land_refused(branch, f"cannot take the land lock ({exc})")
-
-
-def _land_refused(branch: str, why: str, code: int = 3) -> int:
-    print(f"dispatch: land {branch} refused — {why}", file=sys.stderr)
-    return code
-
-
-def _land_hold(root: Path, rec: dict, cache: dict | None = None) -> str | None:
-    """A standing steward hold over the branch's history, or the worker's own owner-decision
-    block on the session's newest row. The worker's own `blocked` rows and the ones the
-    dispatcher derived from a review handoff (`by: dispatcher`) are set aside first;
-    a steward hold then stands until a later `pushed` or `review-pass` (`tower.train_holds`:
-    `idle` releases nothing) — one written before this session too. An unreadable report
-    snapshot (strict reader) refuses. `cache` parses each published blob once per `land`."""
-    import tower  # noqa: PLC0415
-    oq = _owner_questions()
-    try:
-        rows = _report.read_reports(root, remote=True, strict=True, cache=cache)
-    except (_report.ReportReadError, OSError, ValueError) as exc:
-        return f"hold state unknown — the reports cannot be read ({exc})"
-    branch = rec.get("branch")
-    mine = [r for r in rows if r.get("worker") == branch]
-    others = [r for r in mine if not (r.get("state") == "blocked"
-                                      and (r.get("by") == DISPATCHER_BY or oq.worker_wrote(rec, r)))]
-    if tower.train_holds(root, rows=others).get(branch) is not None:
-        return "a steward hold (`blocked`) stands on the branch"
-    started = int(rec.get("started") or 0)
-    rep = session_report(rec, [r for r in mine if int(r.get("epoch") or 0) >= started
-                               and not tower._train_written(r)])
-    if isinstance(rep, dict) and rep.get("state") == "blocked" and oq.worker_wrote(rec, rep) \
-            and _report.blocked_class(rep) == "decision":
-        return "the worker is blocked on an owner decision"
-    return None
-
-
-def _land_ancestor(rec: dict, base: str, oid: str) -> bool:
-    r = _git(Path(rec["worktree"]), "merge-base", "--is-ancestor", base, oid)
-    return r.returncode == 0
-
-
-def _land(root: Path, branch: str, rec: dict, evidence: Path) -> int:
-    import _dispatch_codex as codex_run  # noqa: PLC0415
-    import publish_guard as guard  # noqa: PLC0415
-    d = _this()
-    state_path = evidence / LAND_STATE
-    state = _load_json_dict(state_path)
-    try:
-        row = codex_run.terminal(rec)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        return _land_refused(branch, f"no valid exit receipt ({exc})")
-    if _same_process(rec):
-        return _land_refused(branch, "the supervisor is still running")
-    if row.get("outcome") != "completed":
-        return _land_refused(branch, f"the run ended {row.get('outcome')}, not completed")
-    if row.get("dirty_at_exit") != []:
-        return _land_refused(branch, "the worker left uncommitted changes at its exit")
-    oid = row.get("head_at_exit")
-    if not isinstance(oid, str) or not _review.GIT_SHA.fullmatch(oid):
-        return _land_refused(branch, "the exit receipt names no head")
-    if state.get("oid") == oid and state.get("reported") is True:
-        if guard.remote_tip(root, branch) == oid:
-            print(f"dispatch: land {branch}: already pushed ({oid[:12]}) and reported")
-            return 0
-        return _land_refused(branch, f"land reported {oid[:12]}, but origin no longer holds it — verify by hand")
-    attempt = state.get("attempt")
-    pending = state.get("oid") == oid and isinstance(attempt, str) and state.get("transport") is None
-    cache: dict = {}  # published report blobs, parsed once per call
-    if not pending:
-        why = guard.revoked(root, rec, oid, d) or _land_hold(root, rec, cache)
-        if why:
-            return _land_refused(branch, why)
-        base_read, base = rec.get("phase_base_read"), rec.get("phase_base")
-        if base_read not in ("ref", "absent") or (base_read == "ref" and not (
-                isinstance(base, str) and _review.GIT_SHA.fullmatch(base))):
-            return _land_refused(branch, "the phase's start on origin is unknown (unreadable or an older record) "
-                                         "— push and report by hand")
-        if oid == base:
-            return _land_refused(branch, "no new commit since the phase started")
-        read, tip = guard.remote_read(root, branch)
-        if read == "unreadable":
-            return _land_refused(branch, "origin cannot be read")
-        lease = base if base_read == "ref" else ""
-        if tip == (lease or None):
-            if lease and not _land_ancestor(rec, lease, oid):
-                return _land_refused(branch, "the exit commit does not descend from the phase's start on origin")
-            # commit point (a) is the runner's: the final check and git's start under the slot lock
-            attempt = uuid.uuid4().hex[:16]
-            process_git.atomic_write_json(state_path, {"oid": oid, "attempt": attempt, "transport": None,
-                                                       "reported": False})
-            guard.start_land_attempt(root, rec, oid, lease, attempt, cache).wait()
-            pending = True
-        elif not (tip == oid and state.get("oid") == oid and state.get("transport") == "ok"):
-            return _land_refused(branch, "origin moved or the branch was published outside land — verify and "
-                                         "report by hand")
-    if pending:
-        # one attempt at a time: a started attempt is consumed, never pushed over
-        ran = guard.await_attempt(evidence, attempt, guard.PUSH_TIMEOUT_S + 60)
-        if ran == "busy":
-            return _land_refused(branch, f"push attempt {attempt} is still running — rerun land when it ends", 1)
-        if ran is None or ran.get("oid") != oid:
-            return _land_refused(branch, f"the outcome of push attempt {attempt} is unknown (no exit status in "
-                                         f"{guard.attempt_paths(evidence, attempt)['status']}) — reconcile by hand: "
-                                         "check origin and the hooks' output, then report `pushed` yourself", 1)
-        if ran.get("refused"):
-            process_git.atomic_write_json(state_path, {"oid": oid, "attempt": attempt, "transport": "refused",
-                                                       "reported": False})
-            return _land_refused(branch, f"{ran['refused']} (checked before git started; nothing pushed)", 1)
-        if ran.get("exit") != 0:
-            process_git.atomic_write_json(state_path, {"oid": oid, "attempt": attempt, "transport": "failed",
-                                                       "reported": False})
-            output = guard.attempt_output(evidence, attempt)
-            return _land_refused(branch, f"the push failed — nothing reported:\n{output.strip()[-1000:]}", 1)
-        process_git.atomic_write_json(state_path, {"oid": oid, "attempt": attempt, "transport": "ok",
-                                                   "reported": False})
-    if guard.remote_tip(root, branch) != oid:
-        return _land_refused(branch, f"origin's branch is not {oid[:12]} after the push — nothing reported", 1)
-    with _review_slot_lock(root, branch):  # commit point (b): the final check and the row
-        why = guard.revoked(root, rec, oid, d) or _land_hold(root, rec, cache)
-        if why:
-            return _land_refused(branch, f"{why} — pushed, not reported", 1)
-        prev_phase = os.environ.get("PROCESS_PHASE")
-        os.environ["PROCESS_PHASE"] = "execute"
-        try:
-            _report.write_report(Path(rec["worktree"]), "pushed", issue=rec["issue"], worker=branch,
-                                 note=f"landed {oid} (dispatch.py land)", model=rec.get("model"),
-                                 _checkout=(branch, oid), _require_pin=True)
-        except _report.ReportPinError as exc:
-            return _land_refused(branch, f"{exc} — pushed, not reported", 1)
-        finally:
-            if prev_phase is None:
-                os.environ.pop("PROCESS_PHASE", None)
-            else:
-                os.environ["PROCESS_PHASE"] = prev_phase
-        process_git.atomic_write_json(state_path, {**_load_json_dict(state_path), "oid": oid, "transport": "ok",
-                                                   "reported": True})
-    print(f"dispatch: land {branch}: pushed {oid[:12]} and reported `pushed`")
-    return 0
 
 
 def _codex_env(extra: dict[str, str]) -> dict[str, str]:
@@ -7320,7 +7136,7 @@ def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
     os.environ["PROCESS_PHASE"] = "review"
     try:
         _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
-                             worker=rec["branch"], model=rec.get("model"), blocked_class="infra", by=DISPATCHER_BY)
+                             worker=rec["branch"], model=rec.get("model"), blocked_class="infra")
     except (OSError, SystemExit):
         pass
     finally:
@@ -8417,8 +8233,6 @@ def main(argv: list[str]) -> int:
     ho = sub.add_parser("handoff", help="verify a finished Codex review, attest it and push")
     ho.add_argument("branch")
     ho.add_argument("--implementer", help="the model that wrote what was reviewed, when no report names it")
-    la = sub.add_parser("land", help="push a finished supervised execute run's branch and report `pushed`")
-    la.add_argument("branch")
     fb = sub.add_parser("fallback", help="publish a bound skip and start a same-family review")
     fb.add_argument("--work", required=True)
     fb.add_argument("--plan-review", action="store_true")
@@ -8502,8 +8316,6 @@ def main(argv: list[str]) -> int:
         return set_track(root, a.issue, a.track)
     if a.command == "handoff":
         return handoff(root, a.branch, a.implementer)
-    if a.command == "land":
-        return land(root, a.branch)
     if a.command == "fallback":
         return fallback(root, a.work, plan_review=a.plan_review)
     if a.command == "state":

@@ -223,41 +223,6 @@ claimed: a push in flight is not recalled, and a veto written between the last
 check and the row may still see the row (the chain's veto row reads it). A
 steward hold before a review push is not read.
 
-`dispatch.py land <branch>` is the steward's execute handoff for a finished
-supervised Codex, non-quick execute run whose push stalled: it pushes the exit
-commit from the worktree (no tags, no submodules) and appends `pushed` with
-that head pinned. An Antigravity execute session has no supervisor receipt and
-keeps the manual route. `land` refuses — nothing pushed, nothing reported —
-without a valid completed exit receipt on a clean head, while the supervisor
-lives, when the worktree moved, is detached or dirty, on an open veto, a
-standing steward hold or a worker's `blocked --class decision` on the
-session's newest row (a worker's other `blocked`, such as a red check in its
-sandbox, does not stop it), when the reports cannot be read strictly ("hold
-state unknown"), when the phase's start on origin is unknown (recorded at
-`start` from an exact read of origin's branch — no origin there is unknown,
-not absent), without a new commit, when the exit commit does not descend from
-that start, or when origin is no longer there. A steward hold is a `blocked`
-on the branch that neither the session's own worker nor the dispatcher wrote
-— the rows the dispatcher derives from a review handoff carry `by:
-dispatcher` and never hold `land`, so a fix round after a review block lands —
-also one from before the session; it stands until a later `pushed` or `review-pass` (as the train's
-branch hold — `idle` releases nothing). The push is one attempt with its own
-id (`land.json`): a runner process takes the slot lock `stop` holds, checks
-stop, veto and holds again, starts git and lets go; git's update is leased to
-the phase start (`--force-with-lease=refs/heads/<branch>:<start>`, a
-fast-forward from it), so an origin that moved meanwhile refuses it. The
-runner holds the attempt's lock until it has written git's exit status
-(`land-push.<attempt>.status`, output in `.log`) in the run's evidence folder;
-a rerun never starts a second push while an attempt is unreconciled — it waits
-for that attempt and uses its status. Stop, veto and holds are checked once
-more right before the row, which is written only with the exit head pinned. A
-failed or refused push reports nothing; after a report a rerun says "already
-pushed". An attempt without a status (its runner was killed) is an unknown
-outcome and `land` refuses: check origin and the hook output in the attempt's
-`.log`, then report `pushed` by hand. The runner needs a POSIX host (an
-inherited lock descriptor); elsewhere `land` refuses. Every other session keeps the manual
-route: push the branch from its worktree, then `report.py pushed --issue N`.
-
 A supervised review that fails without a readable
 result records its invocation, work, round and reviewed head in
 `<records>/codex/unavailable.jsonl`. Eligible launch refusals include a

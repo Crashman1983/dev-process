@@ -209,11 +209,10 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
                  usage: dict | None = None, track: str | None = None, by: str | None = None,
                  blocked_class: str | None = None, class_given: str | None = None,
                  class_check: str | None = None, question: str | None = None,
-                 _checkout: tuple[str, str] | None = None, _require_pin: bool = False) -> dict:
+                 _checkout: tuple[str, str] | None = None) -> dict:
     """One report line into this host's file. `track` (or PROCESS_TRACK, which dispatch sets from the
     issue's phase history) names the issue's track of the mandate's `steering` block; absent when
-    neither says one (v2.97). `_require_pin` (the dispatcher's `land`): nothing is written unless
-    the line carries the expected branch and head — `ReportPinError` instead."""
+    neither says one (v2.97)."""
     checkout = _capture_checkout(root) if _checkout is None else _checkout
     branch, head = checkout
     worker = worker or os.environ.get("PROCESS_WORKER") or branch or default_worker(root)
@@ -263,8 +262,6 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
         raise SystemExit("report: not a git clone — nowhere shared to write")
     if pins and record["branch"] == branch and _capture_checkout(root) == checkout:
         record.update(pins)
-    elif _require_pin:
-        raise ReportPinError(f"the checkout is not {branch} at {head} — no line written")
     _append_report(p, record)
     return record
 
@@ -309,10 +306,6 @@ def _append_report(p: Path, record: dict) -> None:
     _trim_reports(p)
 
 
-class ReportPinError(ValueError):
-    """A pinned report line cannot carry its expected branch and head."""
-
-
 class ReportReadError(ValueError):
     """A report snapshot cannot be used for a decision."""
 
@@ -355,11 +348,8 @@ def _checked_git(root: Path, *args: str) -> str:
         raise ReportReadError(f"git {args[0]}: {exc}") from exc
 
 
-def strict_report_sources(root: Path, *, remote: bool = False,
-                          cache: dict[str, list[dict]] | None = None) -> dict[str, list[dict]]:
-    """Read ordered rows per source, with the local file taking precedence for this host.
-    `cache` ({blob id: parsed rows}) parses each published blob once across calls: the ref
-    listing and the local file are always read again; a changed ref is a new blob."""
+def strict_report_sources(root: Path, *, remote: bool = False) -> dict[str, list[dict]]:
+    """Read ordered rows per source, with the local file taking precedence for this host."""
     common = _checked_git(root, "rev-parse", "--git-common-dir").removesuffix("\n")
     if not common or "\0" in common:
         raise ReportReadError("cannot resolve the Git common directory for reports")
@@ -388,23 +378,17 @@ def strict_report_sources(root: Path, *, remote: bool = False,
             raise ReportReadError("invalid published report ref listing")
         if host == local_host:
             continue
-        if cache is not None and isinstance(cache.get(oid), list):
-            sources[ref] = [dict(r) for r in cache[oid]]
-            continue
         try:
             sources[ref] = _parse(_checked_git(root, "cat-file", "blob", oid), host, strict=True)
         except ReportReadError as exc:
             raise ReportReadError(f"{ref}: {exc}") from exc
-        if cache is not None:
-            cache[oid] = [dict(r) for r in sources[ref]]
     return sources
 
 
-def read_reports(root: Path, *, remote: bool = False, strict: bool = False,
-                 cache: dict[str, list[dict]] | None = None) -> list[dict]:
+def read_reports(root: Path, *, remote: bool = False, strict: bool = False) -> list[dict]:
     """Read local and optionally published reports, in their usual precedence order."""
     if strict:
-        return [r for source in strict_report_sources(root, remote=remote, cache=cache).values() for r in source]
+        return [r for source in strict_report_sources(root, remote=remote).values() for r in source]
     p = reports_path(root)
     out: list[dict] = []
     if p is not None and p.is_file():

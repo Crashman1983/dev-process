@@ -147,9 +147,3 @@ def test_only_a_noninteractive_push_drops_the_terminal_and_session(repo, monkeyp
     else:
         assert seen["stdin"] == subprocess.DEVNULL and seen["start_new_session"] is True
 
-
-def test_the_land_push_is_leased_to_the_phase_base(repo):
-    """Refute r2 #3: land's update applies only while origin is where the phase started."""
-    out, _d, g, _rec = repo
-    assert "--force-with-lease=refs/heads/7-x:" + "b" * 40 in g.push_argv(out, "a" * 40, "7-x", "b" * 40)
-    assert "--force-with-lease=refs/heads/7-x:" in g.push_argv(out, "a" * 40, "7-x", "")

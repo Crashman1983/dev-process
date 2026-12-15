@@ -2,7 +2,8 @@
 project runs them (`dispatch.py` on the command line, real worktrees, a bare origin), in
 two rendered shapes — the default modules with the git hooks installed, and one without
 hooks, UI, device pool, telemetry or any optional module. A scripted Codex CLI is the
-worker (one commit) and the reviewer (a pass or a block). Synthetic data only."""
+worker (one commit, pushed and reported by hand — `land` was cut) and the reviewer (a
+pass or a block). Synthetic data only."""
 import json
 import os
 import shutil
@@ -128,21 +129,20 @@ def project(request, render, tmp_path):
     return build
 
 
-def _execute_and_land(out: Path) -> str:
+def _execute_and_push_by_hand(out: Path, *, verify: bool = True) -> str:
+    """The execute phase's manual route: the steward pushes the worker's branch and reports."""
     r = _dispatch(out, "start", "--issue", "7", "--phase", "execute", "--tier", "2", "--branch", "7-widget",
                   "--harness", "codex")
     assert r.returncode == 0, r.stdout + r.stderr
     row = _wait(out)
     assert row["outcome"] == "completed", row
-    oid = row["head_at_exit"]
-    r = _dispatch(out, "land", "7-widget")
+    wt = Path(_record(out)["worktree"])
+    _git(wt, "push", "-q", *(() if verify else ("--no-verify",)), "origin", "HEAD:refs/heads/7-widget")
+    r = subprocess.run([sys.executable, str(out / "scripts/process/report.py"), "pushed", "--issue", "7",
+                        "--model", "claude-opus-5", "--note", "pushed by hand"], cwd=wt, capture_output=True,
+                       text=True, env={**_env(), "PROCESS_PHASE": "execute"})
     assert r.returncode == 0, r.stdout + r.stderr
-    assert _remote(out) == oid
-    pushed = [x for x in _rows(out) if x.get("state") == "pushed" and x.get("worker") == "7-widget"]
-    assert len(pushed) == 1 and pushed[0]["head"] == oid
-    r = _dispatch(out, "land", "7-widget")
-    assert r.returncode == 0 and "already pushed" in r.stdout
-    return oid
+    return row["head_at_exit"]
 
 
 def _review_via_chain(out: Path) -> subprocess.CompletedProcess:
@@ -154,9 +154,9 @@ def _review_via_chain(out: Path) -> subprocess.CompletedProcess:
     return _dispatch(out, "handoff", "7-widget")
 
 
-def test_ac7_execute_land_chain_and_a_review_pass(project):
+def test_ac7_execute_chain_and_a_review_pass(project):
     out = project(PASS)
-    _execute_and_land(out)
+    _execute_and_push_by_hand(out)
     r = _review_via_chain(out)
     assert r.returncode == 0, r.stdout + r.stderr
     wt = Path(_record(out)["worktree"])
@@ -166,7 +166,7 @@ def test_ac7_execute_land_chain_and_a_review_pass(project):
 
 def test_ac7_a_review_block_is_blocked(project):
     out = project(BLOCK)
-    _execute_and_land(out)
+    _execute_and_push_by_hand(out)
     r = _review_via_chain(out)
     assert r.returncode == 0, r.stdout + r.stderr
     row = _rows(out)[-1]
@@ -178,7 +178,7 @@ def test_ac7_an_in_flight_legacy_receipt_retries_through_the_guard(project):
     retried by the updated scripts through the guard: refused while the worktree is dirty,
     published once it is clean."""
     out = project(PASS)
-    _execute_and_land(out)
+    _execute_and_push_by_hand(out)
     hookless = out / ".git/hooks/pre-push"
     saved = hookless.read_bytes() if hookless.exists() else None
     hookless.parent.mkdir(exist_ok=True)
@@ -207,20 +207,26 @@ def test_ac7_an_in_flight_legacy_receipt_retries_through_the_guard(project):
 
 def test_ac4_the_installed_gate_runs_despite_an_inherited_skip(project):
     """Review r1 #8: the real pre-push frame, not a stand-in hook — with `PROCESS_SKIP=gates`
-    and `SKIP=process-gates` in the caller's environment the gates still run and refuse."""
+    and `SKIP=process-gates` in the caller's environment the review push still runs the
+    installed gates (their output is teed from the real hook)."""
     if project.shape != "default-hooks":
         pytest.skip("the bare shape has no installed gate")
-    out = project(PASS, waived=False)
-    r = _dispatch(out, "start", "--issue", "7", "--phase", "execute", "--tier", "2", "--branch", "7-widget",
-                  "--harness", "codex")
+    out = project(PASS)
+    _execute_and_push_by_hand(out)
+    r = _dispatch(out, "chain")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert _wait(out)["outcome"] == "completed"
-    before = _remote(out)
+    assert _record(out)["phase"] == "review"
+    _wait(out)
+    hook, seen = out / ".git/hooks/pre-push", out.parent / "gate-output.txt"
+    hook.rename(hook.with_name("pre-push.real"))
+    hook.write_text(f"#!/bin/sh\n\"$(dirname \"$0\")/pre-push.real\" \"$@\" > '{seen}' 2>&1\n"
+                    f"code=$?\ncat '{seen}' >&2\nexit $code\n")
+    hook.chmod(0o755)
     skip = {"PROCESS_SKIP": "gates", "PROCESS_SKIP_REASON": "inherited", "SKIP": "process-gates,merge-route"}
-    r = _dispatch(out, "land", "7-widget", env=skip)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAILED gates: speckit" in r.stderr and _remote(out) == before
-    assert not [x for x in _rows(out) if x.get("state") == "pushed"]
+    r = _dispatch(out, "handoff", "7-widget", env=skip)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "== running speckit ==" in seen.read_text(), seen.read_text()
+    assert _rows(out)[-1]["state"] == "review-pass"
 
 
 REPO = Path(__file__).resolve().parents[1]
