@@ -7,9 +7,9 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
-## Unreleased — Guarded review push
+## v2.133.1 — Guarded review push
 
-When the dispatcher publishes a passed review, a stop or owner veto that is already there now prevents the push, and success is reported only once the exact reviewed attestation is on the server. A stopped or replaced run no longer leaves a report its successor would read as its own.
+When the dispatcher publishes a passed review, a stop or owner veto that is already there now prevents the push, and success is reported only once the exact reviewed attestation is on the server. A stopped run no longer leaves a review row behind.
 
 Known limits: a push already running is not called back, and a worker whose own push got stuck is still pushed by hand.
 

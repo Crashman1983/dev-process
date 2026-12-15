@@ -7,9 +7,9 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
-## Unreleased — Abgesicherter Review-Push
+## v2.133.1 — Abgesicherter Review-Push
 
-Wenn der Dispatcher ein bestandenes Review veröffentlicht, verhindert ein bereits bestehender Stopp oder ein Veto des Owners jetzt den Push, und Erfolg wird erst gemeldet, wenn genau die geprüfte Attestierung auf dem Server liegt. Ein gestoppter oder ersetzter Lauf hinterlässt keine Meldung mehr, die sein Nachfolger als eigene lesen würde.
+Wenn der Dispatcher ein bestandenes Review veröffentlicht, verhindert ein bereits bestehender Stopp oder ein Veto des Owners jetzt den Push, und Erfolg wird erst gemeldet, wenn genau die geprüfte Attestierung auf dem Server liegt. Ein gestoppter Lauf hinterlässt keine Review-Zeile mehr.
 
 Bekannte Grenzen: ein bereits laufender Push wird nicht zurückgeholt, und einen Worker, dessen eigener Push hängen blieb, pusht der Steward weiter von Hand.
 

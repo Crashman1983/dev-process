@@ -10,15 +10,15 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
-## Unreleased — Guarded review push
+## v2.133.1 — Guarded review push · 2026-12-15
 
-**Why.** A stop, an owner veto or a steward hold that existed before the dispatcher's review push did not prevent the push or the `review-pass` row, and the push sent `HEAD` and reported success on git's exit code alone (#556).
+**Why.** A stop, an owner veto or a steward hold that existed before the dispatcher's review push did not prevent the push or the `review-pass` row, and the push sent `HEAD` and reported success on git's exit code alone.
 
 **What changes.**
 - [recommended] `dispatch.py handoff` pushes the attest commit itself (no tags, no submodules, no force) through the project's pre-push hook, with any inherited `PROCESS_SKIP*` and gate-hook `SKIP` dropped. Right before the push and right before `review-pass` it checks, under the slot lock that `stop` holds while it removes the record, that the session is still this run, the worktree is on the branch at that commit and clean (untracked files and submodules included; index flags that hide edits refuse), and no owner veto is open (unreadable counts as open).
-- The pushed commit is the exact commit the attest made, recorded right after it — never a later, amended or merged HEAD. A handoff that stopped before recording it leaves the attestation unpublished; one the v2.133 scripts left after their attest commit is finished when its plans only gained records. A revocation keeps the attest commit and writes `blocked`.
-- Every row the handoff or the autopilot appends is written only while the session still names the run; a stopped or replaced run's outcome stays in its own receipt (`unreported`).
-- The push counts only when git exits 0 and origin's branch is exactly that commit; an unreadable origin is re-read on the next handoff without a second push, and a saved success is replayed only while origin still holds that commit. A foreground handoff keeps the terminal for the push; the autopilot's push has no stdin and is killed with its hook children past its timeout.
+- [recommended] The pushed commit is the exact commit the attest made, recorded right after it — never a later, amended or merged HEAD. A handoff that stopped before recording it leaves the attestation unpublished; one the v2.133 scripts left after their attest commit is finished when its plans only gained records. A revocation keeps the attest commit and writes `blocked`.
+- [recommended] Every row the handoff or the autopilot appends is written only while the session still names the run; a stopped or replaced run's outcome stays in its own receipt (`unreported`).
+- [recommended] The push counts only when git exits 0 and origin's branch is exactly that commit; an unreadable origin is re-read on the next handoff without a second push, and a saved success is replayed only while origin still holds that commit. A foreground handoff keeps the terminal for the push; the autopilot's push has no stdin and is killed with its hook children past its timeout.
 
 **Effect.** A stop or veto that exists at the check is honoured, and a success row needs the exact commit on origin.
 
@@ -26,7 +26,10 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 
 **Update.** Nothing to do. A review handoff in flight from the previous version is retried through the guard.
 
-**Details.** Plan `docs/analysis/2026-12-15-publish-step.md`; #556.
+**Details.** Plan `docs/analysis/2026-12-15-publish-step.md`; the execute handoff (#556) stays open.
+
+**Changed sections.**
+- `scripts/process/dispatch.py`, `scripts/process/_dispatch_codex.py`, `scripts/process/publish_guard.py` (new), `docs/process/tower.md` (# The tower — situation table for parallel work; ## Dispatch and the model policy)
 
 ## v2.133.0 — Clearer instructions: worked invariants, observable-result review wording, intended visual hierarchy · 2026-12-15
 
