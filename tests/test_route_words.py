@@ -62,6 +62,23 @@ def test_review_rows_drop_strictly_against_the_previous_release(measured):
     assert worse == []
 
 
+def test_the_return_turn_is_counted_per_model_call(measured):
+    """B (T2): the complete invocation of a MAJOR-only first answer — the first call, its
+    schema retry where there is one, and the return call with its continuation — is
+    counted per call; the previous release ended after the block. The return rows are the
+    measured excess recorded in the plan's Decisions (T2), not enforced against the pin."""
+    values, _rows, _found = measured
+    old = json.loads(PIN.read_text())["rows"]
+    rows = {rid: v for rid, v in values.items() if v["entry"].startswith("return:")}
+    assert rows and all(v["group"] == "return" for v in rows.values())
+    for rid, new in rows.items():
+        first = values[rid.rsplit("/", 1)[0]]
+        retry = rid.endswith("-retry")
+        assert new["calls"] == old[rid]["calls"] + 1 == (3 if retry else 2), rid
+        back = new["words"] - first["words"] * (2 if retry else 1)
+        assert back > first["words"], f"{rid}: the return call replays the prompt and re-reads the bundle"
+
+
 def test_reads_follow_obligations_once_per_call(tmp_path):
     """The counting convention: a read obligation counts its file or named section once;
     a pointer to what the call already carries counts nothing; an absent overlay nothing."""
