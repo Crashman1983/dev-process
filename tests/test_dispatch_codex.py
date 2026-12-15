@@ -1859,6 +1859,11 @@ def _sequence(out, d, answers) -> Path:
     answers = json.loads({json.dumps(json.dumps(answers))})
     a = answers[min(n, len(answers) - 1)]
     target = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+    if isinstance(a, dict) and '__write__' in a:
+        target.write_text(json.dumps(a['__write__']))
+        if a['__then__'] == 'sleep':
+            time.sleep(60)
+        raise SystemExit(a['__then__'])
     if isinstance(a, dict) and '__sleep__' in a:
         time.sleep(a['__sleep__'])
     elif isinstance(a, dict):
@@ -1985,6 +1990,10 @@ def test_b_a_first_answer_usability_veto_is_never_returned(review_repo, line):
     out, d, codex, rec, calls = _b_run(review_repo, [first, _answer("pass")])
     assert len(_prompts(calls)) == 1
     assert codex.answer_vetoes(first)
+    assert d.handoff(out, "7-widget") == 0
+    assert "verdict=block" in _attested(out)
+    report = next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
+    assert f"\n{line}\n" in report
 
 
 def test_b_a_veto_in_the_return_keeps_the_block_and_the_veto_in_the_report(review_repo):
@@ -2013,6 +2022,9 @@ def test_b_an_unattestable_return_pass_hands_off_the_saved_block(review_repo, se
     assert d.handoff(out, "7-widget") == 0
     journal = _attested(out)
     assert "verdict=block" in journal and "verdict=pass" not in journal
+    blocked = [r for r in d._report.read_reports(out) if r.get("state") == "blocked"]
+    assert blocked and "block attested" in blocked[-1]["note"]
+    assert not [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
     done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
     assert done["state"] == "attested" and done["verdict"] == "block"
     assert done["result_sha256"] == codex.terminal(rec)["answers"]["first"]
@@ -2056,7 +2068,9 @@ def test_b_a_journalled_return_is_never_launched_twice(review_repo):
     assert len(prompts) == 3 and sum(CONTRADICTION in p for p in prompts) == 1
 
 
-def test_b_the_return_gets_only_the_remaining_deadline(mods, tmp_path):
+@pytest.mark.parametrize("second", [{"__sleep__": 60}, {"__write__": B_PASS, "__then__": "sleep"}],
+                         ids=["silent", "wrote-a-pass-then-hung"])
+def test_b_the_return_gets_only_the_remaining_deadline(mods, tmp_path, second):
     """A return that outlives the invocation's deadline is killed; the saved block stands."""
     mod, _out = mods
     d, codex = mod("dispatch"), mod("_dispatch_codex")
@@ -2069,7 +2083,7 @@ def test_b_the_return_gets_only_the_remaining_deadline(mods, tmp_path):
     (out / "docs/process/model-policy.codex.json").write_text(json.dumps(
         {"phases": {"review": {"command": f"{binary} exec"}}}))
     calls = _sequence(out, argparse.Namespace(CODEX_POLICY="docs/process/model-policy.codex.json"),
-                      [MAJOR_ONLY, {"__sleep__": 60}])
+                      [MAJOR_ONLY, second])
     argv = [str(binary), "exec", "--model", "m", "--sandbox", "read-only", "--output-schema", str(schema),
             "-o", str(result), "review it"]
     rec = codex.launch(tmp_path / "ev", argv, tmp_path, os.environ.copy(),
@@ -2148,3 +2162,13 @@ def test_b_agy_unusable_first_attempt_then_major_only_block_goes_back_exactly_on
     assert d.handoff(out, "7-widget") == 0
     journal = _journal(out)
     assert "reviewer=antigravity" in journal and "verdict=pass" in journal
+
+
+def test_b_a_return_pass_from_a_failed_worker_never_counts(review_repo):
+    """A return whose worker writes a PASS and exits non-zero is no answer: the block stands."""
+    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, {"__write__": B_PASS, "__then__": 7}])
+    assert len(_prompts(calls)) == 2
+    row = codex.terminal(rec)
+    assert row["outcome"] == "completed" and row["answers"]["selected"] == "first"
+    assert d.handoff(out, "7-widget") == 0
+    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)

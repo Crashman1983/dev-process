@@ -643,7 +643,7 @@ def supervise(evidence: Path) -> int:
         used = turn(config["argv"], 1)
         if (not interrupted and code == 0 and rec.get("phase") == "review" and _result_ok(rec)
                 and config.get("prompt_index") is not None):
-            answers = _return_turn(evidence, config, rec, turn, lambda: interrupted)
+            answers = _return_turn(evidence, config, rec, turn, lambda: (interrupted, expired, code))
             if answers is not None and not interrupted:
                 code = 0  # the invocation completed: its first turn did, and an answer is selected
         status = "interrupted" if interrupted or (code is not None and code < 0) else (
@@ -675,7 +675,7 @@ def supervise(evidence: Path) -> int:
                       file=sys.stderr)
 
 
-def _return_turn(evidence: Path, config: dict, rec: dict, turn, stopped) -> dict | None:
+def _return_turn(evidence: Path, config: dict, rec: dict, turn, state) -> dict | None:
     """B inside the supervisor, after a usable first answer: None when it is not returned;
     else the answers record for the receipt (`selected` None while stopped)."""
     result = Path(rec["result"])
@@ -711,13 +711,18 @@ def _return_turn(evidence: Path, config: dict, rec: dict, turn, stopped) -> dict
         _atomic_bytes(evidence / SECOND_ANSWER, second_raw)
     answers = {"first": first_sha, "return": hashlib.sha256(second_raw).hexdigest() if second_raw else None,
                "return_attempts": ran}
-    if stopped := stopped():
+    stopped, expired, exit_code = state()
+    if stopped:
         answers.update(selected=None, reason="stopped during the return; both answers kept, nothing attested",
                        vetoes=[])
     else:
         selected, why, vetoes = select_answer(second_raw, rec)
         if launch_error:
             selected, why, vetoes = "first", launch_error, []
+        elif expired:  # an answer only counts from a return that ended inside the deadline
+            selected, why, vetoes = "first", "the return ran out of the invocation's deadline", []
+        elif exit_code != 0:
+            selected, why, vetoes = "first", f"the return exited {exit_code}", []
         if selected == "first":
             _atomic_bytes(result, first_raw)
         answers.update(selected=selected, reason=why, vetoes=vetoes)

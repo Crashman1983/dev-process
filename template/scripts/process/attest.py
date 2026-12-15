@@ -1205,7 +1205,8 @@ def _main() -> int:
         if data is not None:
             carried_problems += form_findings(rel, data)
             # the pre-submit check: a mismatch is named, never refused (a block always stands)
-            if rel.endswith(".md") and (note := verdict_mismatch(data.decode("utf-8", "replace"), args.verdict)):
+            if (rel.endswith(".md") and record_kind(rel) is None  # a review report, never a plan or shard
+                    and (note := verdict_mismatch(data.decode("utf-8", "replace"), args.verdict))):
                 print(f"attest: note — verdict mismatch in {rel}: {note}", file=sys.stderr)
     origin_problems, origin_notes = _report_origin_findings(root, args, carried, resolved_head or None)
     carried_problems += origin_problems
