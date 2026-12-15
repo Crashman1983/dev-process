@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## Unreleased — Veröffentlichen über den Dispatcher
+
+Wenn der Dispatcher ein bestandenes Review veröffentlicht, verhindert ein bereits bestehender Stopp oder ein Veto des Owners jetzt den Push, und Erfolg wird erst gemeldet, wenn genau der Commit auf dem Server liegt. Einen fertigen Worker, dessen eigener Push hängen blieb, landet der Steward jetzt mit einem Befehl, `dispatch.py land`, der verweigert, sobald etwas nicht stimmt, statt zu raten.
+
+Bekannte Grenzen: ein bereits laufender Push wird nicht zurückgeholt, und automatisches Landen ist noch nicht eingeschaltet.
+
 ## v2.133.0 — Klarere Anweisungen für die erste Lösung
 
 Der Prozess sagt Modellen jetzt auf jedem Weg, welches Ergebnis sie zeigen sollen, statt wie sie arbeiten sollen, ohne dass ein Schutz wegfällt. Reviews prüfen zuerst Weg und Stufe, dann Wirkungen und Gegenbeispiele. Fix-Runden vergleichen, was sich vor und nach der Reparatur ändert. Invarianten-Entscheidungen bekommen ein Beispiel für ihre Wiederverwendung. UI-Arbeit nennt ihre beabsichtigte Hierarchie, und wer umsetzt, schaut früh auf das Rendering.

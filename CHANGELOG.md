@@ -10,6 +10,23 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## Unreleased — Publication through the dispatcher: guarded review push and `land`
+
+**Why.** A stop, an owner veto or a steward hold that existed before the dispatcher's review push did not prevent the push or the `review-pass` row, and the push sent `HEAD` and reported success on git's exit code alone. A finished supervised execute run whose own push stalled was pushed and reported `pushed` by hand (#556).
+
+**What changes.**
+- [recommended] `dispatch.py handoff` pushes the attest commit itself (no tags, no submodules, no force) through the project's pre-push hook, with any inherited `PROCESS_SKIP*` and gate-hook `SKIP` dropped. Right before the push and right before `review-pass` it checks, under the slot lock `stop` holds, that the session is still this run, the worktree is on the branch at that commit and clean, and no owner veto is open (unreadable counts as open). A revocation keeps the attest commit and writes `blocked`. The push counts only when git exits 0 and origin's branch is exactly that commit; an unreadable origin is re-read on the next handoff without a second push.
+- [recommended] New `dispatch.py land <branch>`: the steward's execute handoff for a finished supervised, non-quick execute run. It pushes the run's exit commit and appends `pushed` with that head pinned, and refuses (nothing pushed, nothing reported) on a missing or failed receipt, a live supervisor, a moved, detached or dirty worktree, an open veto, a steward hold, a worker's owner-decision block, an unknown phase start, no new commit, or an origin that moved. Restarts resume from `land.json`; a rerun after the report says "already pushed". Every other session keeps the manual route.
+- `start` records an execute session's start on origin (`phase_base`, `phase_base_read`: `ref`, `absent` or `unreadable`).
+
+**Effect.** A stop or veto that exists at the check is honoured, and a success row needs the exact commit on origin. Stalled execute handoffs land with one command instead of hand steps.
+
+**Known limitations.** A push in flight is not recalled; a veto written between the last check and the row can still see the row (the chain's veto row reads it); a steward hold before a review push is not read; a crash between `land`'s row and its record can add one identical duplicate `pushed` row on rerun. Automatic landing is not activated.
+
+**Update.** Nothing to do; `land` works for execute sessions started after the update (older records are refused and keep the manual route).
+
+**Details.** Plan `docs/analysis/2026-12-15-publish-step.md`; #556.
+
 ## v2.133.0 — Clearer instructions: worked invariants, observable-result review wording, intended visual hierarchy · 2026-12-15
 
 **Why.** The third roadmap release, about first-solution quality. Several process instructions told models *how* to work instead of *what result to show*. Some repeated a rule on the same route, and some were blanket directives ("fix every major") that cost rounds without catching more. Invariant decisions had no worked example of reuse, so two plans could pin the same rule with different tests. Visual work had no stated hierarchy, and the implementer saw the render only at review.

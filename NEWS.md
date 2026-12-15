@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## Unreleased — Publication through the dispatcher
+
+When the dispatcher publishes a passed review, a stop or owner veto that is already there now prevents the push, and success is reported only once the exact commit is on the server. A finished worker whose own push got stuck can now be landed with one steward command, `dispatch.py land`, which refuses whenever something is off instead of guessing.
+
+Known limits: a push already running is not called back, and automatic landing is not switched on yet.
+
 ## v2.133.0 — Clearer instructions for first solutions
 
 The process now tells models which result to show instead of how to work, on every route and without dropping a protection. Reviews check the route and tier first, then effects and counterexamples. Fix rounds compare what changed before and after the repair. Invariant decisions come with a worked example of reuse. UI work states its intended hierarchy, and the implementer looks at the render early.

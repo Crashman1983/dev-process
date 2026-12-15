@@ -9,6 +9,23 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## Unreleased — Veröffentlichen über den Dispatcher: abgesicherter Review-Push und `land`
+
+**Warum.** Ein Stopp, ein Veto des Owners oder ein Halt des Stewards, der schon vor dem Review-Push des Dispatchers bestand, verhinderte weder den Push noch die `review-pass`-Zeile, und der Push schickte `HEAD` und meldete Erfolg allein nach dem Exit-Code von git. Einen beendeten überwachten Execute-Lauf, dessen eigener Push hängen blieb, pushte der Steward von Hand und meldete `pushed` (#556).
+
+**Was sich ändert.**
+- [empfohlen] `dispatch.py handoff` pusht den Attest-Commit selbst (ohne Tags, ohne Submodule, ohne Force) durch den Pre-Push-Hook des Projekts; geerbte `PROCESS_SKIP*` und Gate-Hooks in `SKIP` fallen dabei weg. Direkt vor dem Push und direkt vor `review-pass` prüft er unter dem Slot-Lock, den auch `stop` hält, dass die Sitzung noch dieser Lauf ist, der Worktree sauber auf dem Branch bei diesem Commit steht und kein Veto offen ist (unlesbar zählt als offen). Ein Widerruf behält den Attest-Commit und schreibt `blocked`. Der Push zählt nur, wenn git mit 0 endet und der Branch auf origin genau dieser Commit ist; ein unlesbares origin wird beim nächsten Handoff ohne zweiten Push erneut gelesen.
+- [empfohlen] Neu `dispatch.py land <branch>`: die Execute-Übergabe des Stewards für einen beendeten überwachten Execute-Lauf (nicht quick). Er pusht den Exit-Commit des Laufs und hängt `pushed` mit diesem Head an; er verweigert (nichts gepusht, nichts gemeldet) bei fehlendem oder gescheitertem Beleg, laufendem Supervisor, verschobenem, abgekoppeltem oder verändertem Worktree, offenem Veto, Steward-Halt, Owner-Entscheidungsblock des Workers, unbekanntem Phasenstart, fehlendem neuem Commit oder bewegtem origin. Ein Neustart setzt bei `land.json` fort; ein erneuter Aufruf nach der Meldung sagt "already pushed". Alle anderen Sitzungen behalten den Weg von Hand.
+- `start` hält für Execute-Sitzungen den Stand auf origin beim Start fest (`phase_base`, `phase_base_read`: `ref`, `absent` oder `unreadable`).
+
+**Wirkung.** Ein Stopp oder Veto, der bei der Prüfung besteht, wird beachtet, und eine Erfolgszeile braucht genau den Commit auf origin. Hängende Execute-Übergaben landen mit einem Befehl statt mit Handgriffen.
+
+**Bekannte Grenzen.** Ein laufender Push wird nicht zurückgeholt; ein Veto zwischen letzter Prüfung und Zeile kann die Zeile noch sehen (die Veto-Zeile der Kette liest es); ein Steward-Halt vor einem Review-Push wird nicht gelesen; ein Absturz zwischen der Zeile von `land` und seinem Vermerk kann beim erneuten Aufruf eine gleiche doppelte `pushed`-Zeile ergeben. Automatisches Landen ist nicht aktiviert.
+
+**Update.** Nichts zu tun; `land` gilt für Execute-Sitzungen, die nach dem Update starten (ältere Records werden verweigert und behalten den Weg von Hand).
+
+**Details.** Plan `docs/analysis/2026-12-15-publish-step.md`; #556.
+
 ## v2.133.0 — Klarere Anweisungen: Invarianten mit Beispiel, Review-Formulierungen nach beobachtbarem Ergebnis, beabsichtigte visuelle Hierarchie · 2026-12-15
 
 **Warum.** Das dritte Release der Roadmap, zur Qualität der ersten Lösung. Mehrere Prozessanweisungen sagten Modellen, *wie* sie arbeiten sollen, statt *welches Ergebnis* zu zeigen ist. Manche wiederholten eine Regel auf demselben Weg. Andere waren Pauschalvorgaben („jedes Major beheben“), die Runden kosteten, ohne mehr zu finden. Für Invarianten-Entscheidungen fehlte ein Beispiel für die Wiederverwendung, sodass zwei Pläne dieselbe Regel mit verschiedenen Tests festhalten konnten. Visuelle Arbeit hatte keine festgelegte Hierarchie, und wer umsetzte, sah das Rendering erst im Review.
