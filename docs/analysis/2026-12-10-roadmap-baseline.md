@@ -134,10 +134,20 @@ Floors that hold in every release: no tier lowering, no lower review independenc
 |---|---|---|
 | v2.131 | Truth | passive capture first; mandatory forms for new reports and plans; reality-first as plan fields; judge shadow fields (product property and release effect per finding); weekly product report; review yield and test-waste KPIs |
 | v2.132 | Real world | Critical holds, measurement of independence and existing lanes, observation of project invariant runs, and the one-command availability fallback. The first product invariant remains a project responsibility with four checks on the device host. |
-| Remote release (paused) | Transport and review handoff | Remote execution with leases, fencing, stop, restart and enforced trust boundaries. Invocation binding, supervised JSON reviews, eligible automatic fallback and the supervised execute handoff (#556). Paused by the owner on 2026-12-14 after two not-ready review rounds; v2.133 comes first and this part is re-planned afterwards. |
-| v2.133 | Product invariants | [Release plan](2026-12-14-v2.133-first-pass.md) for the existing property and its evidence, first-draft quality and visual composition, part H (critical-hold residual R9 and the #551 fix) was cut by the lead's early-cut rule (H2 at plan review, H1 at code review 2026-12-15) and stays open; #551 ships as a release note. Reviewer independence (#554) is deferred while the invocation binding is missing (roadmap deviation). |
-| v2.134 | Convergence | only with prerequisites: reviewer writes the red test (evidence by defect class for plan blockers), one report per round, release by product property, evidence reuse |
-| v2.135 | Prove or remove | removal report with cost and catch per duty; owner decides; empirical model and process choice |
+| v2.133 | Product invariants | [Released](2026-12-14-v2.133-first-pass.md#decisions-and-boundaries) with I, Q and U wording. Comparative effect remains open. Both hold changes were cut. |
+| Publication (separate draft) | Dispatcher | Branch publication and #556. Automatic fallback, SSH workers, #551 and R9 remain separate. |
+| v2.134 | Instructions and review decisions | [One source per rule, rendered per adapter, a common JSON response and the first effect measurement](2026-12-15-v2.134-convergence.md). Earlier convergence candidates remain conditional backlog. |
+| v2.135 | Prove or remove | Compare results against §§3–5. Keep empirical model choice and the cost and benefit of each duty here. Only the owner retires duties. |
+
+### v2.134 planning update · 2026-12-15
+
+**Handoff.** The [plan for Claude](2026-12-15-v2.134-convergence.md#release-boundaries) starts at v2.133.0. The sequence above reflects the December 15 publication draft at `plan/publish-step@7fc3ee27`. Verify its actual release and activation decisions at integration. This redirects .134 and supersedes the separate text release proposal. The December 14 queue below is historical. JSON reviews take the former strict-forms slot. Strict forms remain in shadow. No shadow result can grant a pass. #554 remains deferred until trustworthy invocation binding exists. No new live slot or change to §§4–6.
+
+**What remains.** The [v2.133 protection map](2026-12-14-v2.133-protection-map.md) records accepted growth and one earlier D8 inspection. Repeat measurements on the delivered paths. [#483](https://github.com/Crashman1983/dev-process/issues/483) owns consolidation. [#552](https://github.com/Crashman1983/dev-process/issues/552) owns justified decisions and repair evidence. [#553](https://github.com/Crashman1983/dev-process/issues/553) owns the first solution and matched invariant proof. [#372](https://github.com/Crashman1983/dev-process/issues/372) owns rendered quality. Preserve independent reviews and refutation. Keep an inconsistent block visible for clarification without silently releasing it or starting a routine repair.
+
+**Proposed evidence.** The [three studies](2026-12-15-v2.134-convergence.md#three-independent-studies) compare .133 with the frozen .134 instruction candidate separately for first review, first solution and UI. Hold transport fixed and test JSON independently. Budget at most 48 + 48 + 24 primary calls, 30 scoring calls and 10 reserve calls within 72 hours total. The visual comparison is optional again for this proposal. No partial samples, pooled verdict or automatic adoption. Dedicated refuter and repair comparisons remain open. Project adoption and live outcomes are measured separately.
+
+**Earlier convergence scope.** Reviewer-written red tests (evidence by defect class for plans), one report per round, release by product property and evidence reuse still depend on their [specific prerequisites](2026-12-15-v2.134-convergence.md#release-boundaries). [#558](https://github.com/Crashman1983/dev-process/issues/558) remains an independent candidate. Hold session continuity constant during the studies.
 
 ### v2.133 planning update · 2026-12-14
 
