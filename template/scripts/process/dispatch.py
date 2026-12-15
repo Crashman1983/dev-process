@@ -2238,12 +2238,12 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                 f"covering its head; stop." + tail + context_extra)
     if phase == "execute":
         if fix_report:
-            context_extra = (f"\n\nThis is a fix round: the blocking review's findings are in "
-                             f"{fix_report}; fix every blocker there first; fix an in-scope major or record it as a residual "
-                             f"(verification-independence.md)." + context_extra)
+            context_extra = (f"\n\nFix round: `{fix_report}`. Fix blockers first. Fix majors in scope or "
+                             f"justify residuals." + context_extra)
         return (f"/execute the committed plan for issue #{issue}: report `pushed` at the first push; stop after "
                 f"the last task is committed and pushed. The duties before `pushed` are in /execute. Fixing a "
-                f"review round: per blocker name the sibling sites and write a class test, recorded as "
+                f"review round: per blocker compare the first differing effect before and after the repair, "
+                f"name the sibling sites and write a class test, recorded as "
                 f"`ROOT-CAUSE work=<id> round=<r>: <cause> — sites: <sites> — <tests>` (`red_evidence.py --cause "
                 f"… --sites …`; a block without a code defect: `sites: none — <reason>`); a fix to a shared "
                 f"function adds a differential test; from about 300 production lines or six findings to fix, "

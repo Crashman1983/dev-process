@@ -158,9 +158,16 @@ def test_doc_drift_scans_antigravity_skills_and_all_skills_ship(render, tmp_path
     for rel in (".claude/commands/execute.md", ".agents/skills/execute/SKILL.md"):
         text = " ".join((out / rel).read_text().split())
         assert "on any block" not in text, rel
-        assert "If a chosen method fails, diagnose it and try a permitted equivalent within the task" in text, rel
-        assert ("contradiction, an open question, no permitted equivalent left, a required test lane down or a hold, "
-                "write `DECISION NEEDED") in text, rel
+        # a recoverable tool error: diagnose and try an equivalent; only a block or hold that stops
+        # THIS work is a stop — a global stop is one, an integration-only hold is not
+        assert ("Diagnose failed methods; try permitted equivalents. Continue only authorized independent "
+                "work. On a block or a hold that stops this work, or a") in text, rel
+        assert "write `DECISION NEEDED <date> <you>: <question> — options: A …, B …; recommendation: …`" in text, rel
+        assert "report.py blocked --class decision" in text, rel
+        assert "a required test lane down or a hold," not in text, rel
+    assert "Never report `pushed` with an open contradiction" in (out / ".claude/commands/execute.md").read_text()
+    workflow = " ".join((out / "docs/process/workflow.md").read_text().split())
+    assert "Build and review can proceed while owner confirmation is pending." in workflow  # integration-only
     broken = out / ".agents/skills/broken/SKILL.md"
     broken.parent.mkdir(parents=True, exist_ok=True)
     broken.write_text("---\nname: broken\ndescription: x\n---\nSee `docs/process/does-not-exist.md`.\n")

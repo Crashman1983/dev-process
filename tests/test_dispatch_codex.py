@@ -1304,6 +1304,9 @@ def test_review_prompt_names_ux_lines_in_criteria(mods, tmp_path):
     schema.write_text("{}")
     text = codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
     assert "`UX`/`SCREEN`/`DELTA`/`Usability` lines, put them in `criteria` after the AC lines" in text
+    # v2.133 Q7: the first-round order is a trusted instruction, not bundle evidence
+    assert ("Tier first; stop on mismatch. Follow the review route, then effects and "
+            "counterexamples. Name every blocker.") in text
     schema.write_text(json.dumps({"x-plan-review": True}))
     assert "`UX`/`SCREEN`" not in codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
 
