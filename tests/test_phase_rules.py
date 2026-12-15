@@ -187,3 +187,7 @@ def test_t6_the_implementer_meets_the_first_render_question_only_behind_the_ui_c
         before, after = text.split(condition)
         assert "first render" not in before, harness
         assert "what does your first render show against the intent, and what did you improve?" in after, harness
+    dod = _flat((out / "docs/process/definition-of-ready-and-done.md").read_text(encoding="utf-8"))
+    d8 = dod.split("| D8 | A UI story carries", 1)[1].split("| D9 |", 1)[0]
+    assert "Inspect the most revealing required AFTER early; correct in scope" in d8
+    assert "The reviewer judges the AFTER's design quality **against the intent**" in d8

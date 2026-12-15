@@ -315,12 +315,15 @@ contract IDs the surface follows — and for a new navigation surface, what it
 does that the existing one does not.
 
 For any change with a UI surface; where the change's effects establish that
-none is touched, say so in one line and skip this section. Evidence is the
-rendered state (a browser, a screenshot, an in-page check), never the
+none is touched, say so in one line and skip this section. Judge three
+dimensions — technical, usability, design quality — each by the judgment
+rule: a miss that defeats a core goal's intent or reference blocks. Evidence
+is the rendered state (a browser, a screenshot, an in-page check), never the
 stylesheet.
 
-- Is **nothing clipped or pushed past the viewport** — at a narrow width, with
-  long labels, dense content, a wrapped toolbar, an open menu, and 200% text?
+- *Technical:* is **nothing clipped or pushed past the viewport** — at a
+  narrow width, with long labels, dense content, a wrapped toolbar, an open
+  menu, and 200% text?
 - Do **independent controls have separate, unobscured hit areas** — at least
   24 × 24 CSS px per target (WCAG 2.5.8) or a named, reviewed exception — and
   does firing one never trigger its neighbour?
@@ -339,17 +342,12 @@ stylesheet.
 - Does the **UI reuse map** (DoR R5) trace to what was actually mounted —
   the existing owner reused or extended, or a new one with its reason —
   rather than a copied style or a local override on a shared control?
+- Were the screenshots rendered from the project's **stress fixture**
+  (`ui_fixture`, real name lengths and volumes, synthetic data) — the bundle
+  shows each directory's `ui-fixture.json` — and does a story that touches
+  **focus, hover or error states** capture them (`…-<state>.png`), and an
+  empty state where the screen has one (`…-empty`)?
 
-- Does the **AFTER picture match the intent**? Open the before/after pair
-  the story carries (DoD D8, `.process-work/reviews/<slug>/`) beside the
-  spec's Owner brief and four-state table: is what was asked for what is
-  on screen — and is each state the picture of *that* state? A story
-  without the pair is not done; a pair whose images are byte-identical
-  under different names is evidence of nothing, and so is
-  a pair that shows only a loading state. The review bundle names such
-  images as VOID; a project puts screenshots of its known void states (a
-  loading placeholder) under `docs/process/void-evidence/`, and any
-  evidence image identical to one is void too.
 - **When the bundle shows `LIVE-ACCEPT`.** The owner judged the listed pixels
   live. Skip the usability block for that work and judge the invisible side.
   Question whether the record reflects the owner's words and whether its
@@ -382,11 +380,12 @@ stylesheet.
   An **INVISIBLE** pair (before and after byte-identical) says "nothing
   visible changed": a finding when the plan promises a visible change, right
   for a refactor — it is judged all the same (`DELTA … none`).
-- Were the screenshots rendered from the project's **stress fixture**
-  (`ui_fixture`, real name lengths and volumes, synthetic data) — the bundle
-  shows each directory's `ui-fixture.json` — and does a story that touches
-  **focus, hover or error states** capture them (`…-<state>.png`), and an
-  empty state where the screen has one (`…-empty`)?
+- **Design quality:** does the AFTER match the intent (the spec's Owner
+  brief and four-state table, or the reference) in hierarchy, spacing,
+  grouping and typography, and is each state the picture of *that* state?
+  Open the pair the story carries (DoD D8). An image the bundle names VOID
+  proves nothing; a project keeps screenshots of its known void states (a
+  loading placeholder) under `docs/process/void-evidence/`.
 - Where the surface has a **design contract** (the `design-contracts` module):
   does the AFTER picture match the **sealed reference board** for each ID
   the plan cites, do the tests and snapshots cite those IDs, and is every
