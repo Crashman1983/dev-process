@@ -293,8 +293,8 @@ not the answers. The reviewer judges them against the board.
 5. fine-tuning during implementation, each deviation recorded in the
    contract's amendment log with provenance (who, when, which issue)
 
-A lower norm never silently overrides a higher one; the conflict is resolved
-in the same piece of work and the loser is corrected.
+A lower norm never silently overrides a higher one: correct it in the same
+piece of work. Repository values govern; exports illustrate approved targets.
 
 ## The lifecycle
 

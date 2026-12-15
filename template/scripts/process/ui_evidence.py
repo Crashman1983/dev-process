@@ -1595,10 +1595,10 @@ UX_KEYS = ("purpose", "primary", "controls", "volume", "states", "tasks")
 UX_MEANING = {
     "purpose": "each element has a distinct purpose; a new navigation surface says what it does "
                "that the existing one does not",
-    "primary": "the primary action sits where the eye starts",
-    "controls": "every control's effect is clear",
+    "primary": "visual hierarchy leads to the primary action",
+    "controls": "each control's effect is clear, with labels and grouping where needed",
     "volume": "the layout holds with real lengths and volumes (the stress render)",
-    "states": "each state is unambiguous (empty, error, focus, hover where captured)",
+    "states": "captured states are visibly distinct and unambiguous (empty, error, focus, hover, selection)",
     "tasks": "the screen serves the plan's tasks, or its stated intent when it names no tasks",
 }
 VERDICTS = ("usable", "limited", "not usable")

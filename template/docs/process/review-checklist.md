@@ -35,11 +35,9 @@ resolution, `docs/process/` included, does.
 
 ## Does the declared tier hold?
 
-Asked first, from Tier 2 up, by the plan review and the code review alike:
-everything below scales with the tier, so a tier set too low skips exactly the
-checks that would have caught it (downstream: a Tier 2 plan rewrote the
-redirect path that held the only SSRF guard; nobody recomputed the tier, and
-the threat question below is asked at Tier 3 only).
+Check first at Tier 2 and above, in plan and code review, under the route
+that applies (the frontend lane's provisional tier included). The verified
+tier determines the remaining checks.
 
 **Plan decides:** the tier with its reason, naming the boundary the change
 touches (auth, persistence, a contract, a security surface — `risk-tiers.md`)
@@ -70,7 +68,8 @@ for a rename, removal, move, or a changed version, path, constant, default,
 timeout (also across a process or client boundary), file format or ledger
 line, file layout, environment variable or assumption about which process
 something runs in, every reader and writer — found by a search the plan
-quotes in `## Consumers` (command and hits), not by recall; the inventory
+quotes in `## Consumers` (command and hits), each hit in a task grouped by
+shared decision, with a case where outcomes differ; the inventory
 rows of the touched files (`inventory.py for-plan`, where the project keeps
 inventories) in the tasks that touch them; and for a change a user notices,
 the task that writes its news fragment (`news.md`).
@@ -377,12 +376,12 @@ never the stylesheet.
   - one line per key, each `ok`, `issue` or `n/a` with a reason:
     `UX purpose:` (each element has a distinct purpose; a new navigation
     surface says what it does that the existing one does not),
-    `UX primary:` (the primary action sits where the eye starts),
-    `UX controls:` (every control's effect is clear),
-    `UX volume:` (the layout holds with real lengths and volumes — the
-    stress render), `UX states:` (each state is unambiguous: empty, error,
-    focus, hover where captured), `UX tasks:` (the screen serves the plan's
-    tasks, or its stated intent);
+    `UX primary:` (visual hierarchy leads to the primary action),
+    `UX controls:` (each control's effect is clear, with labels and
+    grouping where needed), `UX volume:` (the layout holds with real lengths and
+    volumes — the stress render), `UX states:` (captured states are visibly
+    distinct and unambiguous: empty, error, focus, hover, selection),
+    `UX tasks:` (the screen serves the plan's tasks, or its stated intent);
   - per pair `SCREEN <rest> @<id>: <the whole AFTER screen>` **above**
     `DELTA <rest> @<id>: <what changed, or none>` — the `@<id>` the bundle
     prints binds the verdict to these pixels;

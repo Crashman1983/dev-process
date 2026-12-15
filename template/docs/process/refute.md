@@ -56,12 +56,10 @@ the change does not touch.
    (`docs/process/failure-catalog.md`): only the classes the change touches.
 4. **Does the evidence hold?** Remove one branch of the new code: does a
    test go red? Are the plan's red/green claims true?
-5. **Is there a pattern?** After the findings, one line: do they share a
-   cause — the same kind of input read the same wrong way — that one owner
-   would close? Name that owner, or write "no common cause". Findings that
-   share a cause, fixed one by one, come back in the next round in another
-   form (downstream: four review rounds on one guard, one cause, and the
-   rewrite came only in the fourth).
+5. **Is there a pattern?** After the first CONFIRMED failure, vary one
+   causal condition in the next applicable sibling scenario, then resume.
+   PATTERN names the cause and owner shared by confirmed findings, or "no
+   common cause": findings that share a cause, fixed one by one, come back.
 
 Gate code adds, within the same run:
 
@@ -107,8 +105,9 @@ Copy, fill in the angle brackets, hand it over:
        red/green claims true?
     <gate code only: 5. BYPASSES, FALSE REFUSALS and the ENVIRONMENT MATRIX
     as docs/process/refute.md lists them.>
-    Then PATTERN — one line: the cause the confirmed findings share and the
-    one owner that would close them all, or "no common cause".
+    After the first CONFIRMED failure, vary one causal condition in the next
+    applicable sibling scenario, then resume. PATTERN names the cause and
+    owner shared by confirmed findings, or "no common cause".
 
     Run every scenario against the change AND against the integration
     branch. Report each as CONFIRMED (with the failing test, its output, and
@@ -152,9 +151,9 @@ attack is on the plan's claims and gaps, each answered from the repository:
        plan decide fail closed, with a bound and a deadline?
     4. EDGE CASES — which classes of docs/process/failure-catalog.md does
        the change touch, and does the plan name a test for each?
-    5. GAPS — the Plan decides lines of docs/process/review-checklist.md
-       for the dimensions the change touches: which is left undecided? Each
-       spec risk without a countermeasure and a test is one.
+    5. GAPS — which plausible implementation passes the checks the plan
+       names yet breaks a promise? Show it reachable in the supplied source.
+       Each spec risk without a countermeasure and a test is one.
     6. EXECUTABLE — could a small model run each `[mechanical]` task
        without deciding anything? A task that hides a judgment is either
        decided in the plan or marked `[design]` with that judgment named.

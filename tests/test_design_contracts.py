@@ -390,6 +390,11 @@ def test_dor_dod_and_checklist_bind_the_contract(render, tmp_path):
     out = _render(render, tmp_path)
     dor = (out / "docs/process/definition-of-ready-and-done.md").read_text()
     assert "contract IDs" in dor and "design-contracts" in dor
+    # v2.133 U2: one map per affected platform; trace IDs and per-surface ui-check rules both stay
+    flat = " ".join(dor.split())
+    assert "recorded a **UI reuse map** per affected platform before implementation" in flat
+    assert "and cites applicable rule files in each due `ui-check.rules`" in flat
+    assert "each surface's `ui-check` block names its `rules` files" not in flat  # `rules: n/a` stays valid
     assert "sealed reference board" in dor
     rc = (out / "docs/process/review-checklist.md").read_text()
     assert "sealed reference board" in rc
@@ -2018,6 +2023,11 @@ def test_the_docs_state_the_coverage(render, tmp_path):
     out = _render(render, tmp_path)
     doc = (out / "docs/process/modules/design-contracts.md").read_text(encoding="utf-8")
     assert "--coverage <surface>" in doc and "lost its coverage" in doc and "owner <round>/<ID>" in doc
+    # v2.133 U5: repository files own values and rules; an export never redefines the target
+    flat = " ".join(doc.split())
+    assert "A lower norm never silently overrides a higher one" in flat
+    assert ("A lower norm never silently overrides a higher one: correct it in the same piece of work. "
+            "Repository values govern; exports illustrate approved targets.") in flat
     review = (out / f"{REG}/templates/independent-review.md").read_text(encoding="utf-8")
     assert "--coverage <surface>" in review
 

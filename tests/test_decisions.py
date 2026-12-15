@@ -265,6 +265,13 @@ def test_invariant_is_a_valid_type(render, tmp_path):
     r = _run(out)
     # valid type; missing Test on an accepted invariant is the only new hard
     assert "is not one of" not in r.stdout
+    # v2.133 I: the template names the observable result and the case that separates it
+    tpl = " ".join((out / ADR / "template.md").read_text().split())
+    assert "An invariant names its result, owner and distinguishing case" in tpl
+    assert ("the delivery writer leaves one write after a same-ID retry, two after two IDs with "
+            "identical bytes") in tpl
+    assert "criteria and transitions that touch the rule cite this record and reuse that test" in tpl
+    assert "## Test" in tpl and "Record an invariant on the third fix of the same behaviour" in tpl
 
 
 # --- v2.102 (#443): an axis heading is one a reader sees --------------------------------

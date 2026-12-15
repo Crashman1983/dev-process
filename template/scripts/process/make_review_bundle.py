@@ -732,7 +732,9 @@ def _refute_owed(rows: list[dict], tier: int | None, gate_code: bool | None) -> 
 
 # at Tier 2 the review itself answers the refuter's brief (`docs/process/refute.md`)
 TIER_TWO_BRIEF = (
-    "**Tier 2: the review is also the attack.** Answer each in your report, with evidence: "
+    "**Tier 2: the review is also the attack.** After tier and route, answer each in your report, with "
+    "evidence (after the first confirmed failure, vary one causal condition in the next applicable "
+    "sibling): "
     "OWNER — does the diff re-implement a fact or rule existing code already owns (a second "
     "reader)? Prove it with an input on which both judge differently. FAIL-OPEN — what does a "
     "missing, failing or unresolved input read as? It must not read as the OK state. EDGE "
@@ -741,8 +743,8 @@ TIER_TWO_BRIEF = (
 
 # what each round judges — owned by verification-independence.md ("What each
 # round judges"); a template test pins these to that paragraph
-FIRST_ROUND_RULE = ("Name every blocker you find, not the first — a blocker held back is "
-                    "a round.")
+FIRST_ROUND_RULE = ("Follow the review route; check its tier first and stop on mismatch. Then effects and "
+                    "counterexamples. Name every blocker.")
 BLOCK_RULE = ('**BLOCKER** is a regression, a false green, a false certificate, data loss, or a missed '
               'core goal. A finding must score at least 80 to block. **MAJOR** is another defect '
               'introduced by the change. Fix it in scope or record it as a residual. It cannot alone '
@@ -1148,8 +1150,7 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             "included so fixes are judged in their original scope. " + DELTA_ROUND_RULE + "\n")
         add(BLOCK_RULE + "\n")
         add("Your verdict binds the whole branch (the `REVIEW_ARTIFACT` line): the delta is "
-            "where to look, not the limit of what you vouch for. If the fix changed a contract, "
-            "the architecture or the risk scope, ask for a full bundle instead.\n")
+            "where to look, not the limit of what you vouch for.\n")
         add("DELTA_TOUCHES files=" + (",".join(_shown(p) for p in touches)
                                       if touches is not None else "(unknown)") + "\n")
         pin = _regression_pin_note(touches or [])
