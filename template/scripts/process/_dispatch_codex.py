@@ -1350,6 +1350,8 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     # T5: the reviewer's ratings of the independent refuter's report become the plan's
     # REFUTE record (rated file + the unchanged `refute_line.py`); its own attack never does
     rated, undo_rated = _rate_refute(wt, rec, result, who)
+    if rated is None:  # lead ruling: an invocation launched before T5 hands off as it did
+        undo_rated = _legacy_refute(wt, rec, result, work, review_round, token, plan_review)
     rel = f"{REVIEWS}/{_dt.date.today().isoformat()}-{work}{'-plan' if plan_review else ''}-{who}-{rec['invocation'][:8]}.md"
     report = wt / rel
     made = [d for d in (report.parent, *report.parent.parents) if d != wt and wt in d.parents and not d.exists()]
@@ -1392,6 +1394,30 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None) -> dict:
     if notes.strip():
         record["attest_notes"] = notes.strip()[-1500:]  # what attest said beside its pass (#292)
     return _finish(rec, wt, done, record)
+
+
+def _legacy_refute(wt: Path, rec: dict, result: dict, work: str, review_round: int, token: str,
+                   plan_review: bool):
+    """An invocation launched under the previous release (its stored schema has no `x-refute`)
+    keeps that release's rule: on gate code below Tier 3, a cross-model reviewer's JSON `refute`
+    lines count. Since attest counts only the plan's record, they are appended to the plan as
+    that record (the requirement follows the stored schema, as B's does). Returns the undo."""
+    plan = rec.get("plan")
+    try:
+        schema = json.loads(Path(rec["schema"]).read_text())
+    except (OSError, ValueError, KeyError):
+        return lambda: None
+    if ("x-refute" in schema or plan_review or not plan or not rec.get("gate_code") or token != "cross-model"
+            or int(rec.get("tier") or 3) >= 3 or not result.get("refute")):
+        return lambda: None
+    path = wt / plan
+    before = path.read_bytes()
+    text = before.decode("utf-8", errors="replace")
+    lines = "".join(f"REFUTE work={work} round={review_round}: {x}\n" for x in result["refute"])
+    if lines.splitlines()[0] in text:  # a handoff that stopped after appending them
+        return lambda: None
+    path.write_text(text + ("" if text.endswith("\n") or not text else "\n") + "\n" + lines, encoding="utf-8")
+    return lambda: path.write_bytes(before)
 
 
 def _rate_refute(wt: Path, rec: dict, result: dict, who: str) -> tuple[str | None, object]:

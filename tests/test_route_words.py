@@ -45,7 +45,7 @@ def test_the_manifest_covers_every_entry_point_both_ways(measured):
 def test_the_pin_measures_the_same_rows_and_nothing_failed(measured):
     values, _rows, _found = measured
     old = json.loads(PIN.read_text())["rows"]
-    assert set(values) == set(old)
+    assert {_tool().pinned(rid) for rid in values} == set(old)
     assert [rid for rid, v in {**old, **values}.items() if v.get("failed")] == []
 
 
@@ -57,7 +57,7 @@ def test_every_row_drops_strictly_against_the_previous_release(measured):
     assert {v["group"] for v in values.values()} == ENFORCED
     worse = []
     for rid, new in sorted(values.items()):
-        was = old[rid]
+        was = old[_tool().pinned(rid)]
         if not new["words"] < was["words"] and not new.get("words_pending"):
             worse.append(f"{rid}: words {was['words']} -> {new['words']}")
         if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
@@ -127,3 +127,16 @@ def test_phase_rows_drop_strictly_against_the_previous_release(measured):
         if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
             worse.append(f"{rid}: reads {was['reads']} -> {new['reads']}")
     assert worse == []
+
+
+def test_t5_the_supervised_gate_review_with_its_refuter_report_drops_too(measured):
+    """Lead ruling (T5): the real supervised gate route — a separate refuter's report bound, the
+    reviewer told to rate it — counted per call, strictly below the previous release's gate row."""
+    values, _rows, _found = measured
+    old = json.loads(PIN.read_text())["rows"]
+    rows = [rid for rid in values if rid.endswith(":gate-refuted")]
+    assert len(rows) == 2 * 3
+    for rid in rows:
+        was, new = old[_tool().pinned(rid)], values[rid]
+        assert new["words"] < was["words"] and new["reads"] < was["reads"], (rid, was, new)
+        assert new["words"] > values[rid.replace(":gate-refuted", ":gate")]["words"], rid  # the rating duty

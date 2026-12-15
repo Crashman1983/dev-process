@@ -898,6 +898,22 @@ def test_t5_the_supervised_reviewers_own_refute_is_no_separate_refute(review_rep
     assert "REFUTE" not in plan and not list((out / ".process-work/reviews").glob("*-7-codex-*.md"))
 
 
+def test_t5_a_previous_release_gate_code_receipt_hands_off_unchanged(review_repo):
+    """Lead ruling: the requirement follows the invocation's stored schema. A gate-code pass
+    launched before T5 (no `x-refute`) counts its cross-model JSON `refute` as it did; the
+    same answer under the new schema owes the rated refuter report (test above)."""
+    refuted = {**PASS, "refute": ["survives: a stale stamp cannot reach the gate"]}
+    out, d, codex = review_repo(refuted, gate=True)
+    rec = _run_review(out, d, codex)
+    schema = json.loads(Path(rec["schema"]).read_text())
+    schema.pop("x-refute")
+    Path(rec["schema"]).write_text(json.dumps(schema))
+    assert d.handoff(out, "7-widget") == 0
+    plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+    assert "REFUTE work=7 round=1: survives: a stale stamp cannot reach the gate" in plan
+    assert "verdict=pass" in _journal(out)
+
+
 REFUTER = ("# Refute of the widget gate\n\n- SCENARIO 1 OWNER: HELD — one stamp reader\n"
            "- SCENARIO 2 FAIL-OPEN: CONFIRMED — a missing stamp file reads as a fresh stamp\n\n"
            "PATTERN: no common cause\n")
