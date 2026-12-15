@@ -267,8 +267,10 @@ def test_invariant_is_a_valid_type(render, tmp_path):
     assert "is not one of" not in r.stdout
     # v2.133 I: the template names the observable result and the case that separates it
     tpl = " ".join((out / ADR / "template.md").read_text().split())
-    assert "the observable result, its owner and the case that distinguishes it" in tpl
-    assert "a second delivery with identical bytes writes twice" in tpl
+    assert "states the observable result, its owner and the distinguishing case" in tpl
+    assert ("the delivery writer (owner) leaves one write in total for a retry with the same delivery ID "
+            "and two in total for a new ID with identical bytes") in tpl
+    assert "## Test" in tpl and "The third fix on the same behaviour is the signal to write one" in tpl
 
 
 # --- v2.102 (#443): an axis heading is one a reader sees --------------------------------

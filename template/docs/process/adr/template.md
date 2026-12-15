@@ -10,15 +10,14 @@ architecture | product | process | invariant
 
 Which kind of decision this is. `architecture` = structure, boundaries,
 technology; `product` = scope, positioning, a deliberate non-goal; `process` =
-how the team works; `invariant` = a behavioural rule that spans features and
-so has no single spec to live in. One type per record. An `invariant` record
-states the observable result, its owner and the case that distinguishes it,
-not an implementation: a CLI move keeps a file's identity, a replace at the
-same path does not; a retried delivery writes once, a second delivery with
-identical bytes writes twice. Its `## Test` section names the table/property
-test that pins the whole rule, not one path; the decision-records gate
-requires it once the record is Accepted. The third fix on the same behaviour
-is the signal to write one (`workflow.md`, Debug).
+how the team works; `invariant` = a behavioural rule spanning features, with no
+single spec. One type per record. An `invariant` record states the observable
+result, its owner and the distinguishing case — the delivery writer (owner)
+leaves one write in total for a retry with the same delivery ID and two in
+total for a new ID with identical bytes; the move command (owner) keeps a
+file's identity, a replace does not — and its `## Test` names the
+table/property test pinning the whole rule, required once Accepted. The third
+fix on the same behaviour is the signal to write one (`workflow.md`, Debug).
 
 ## Intent
 
