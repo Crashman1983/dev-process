@@ -127,7 +127,8 @@ def test_tasks_template_teaches_one_task_per_behaviour(render, tmp_path):
 def test_parallel_marker_has_one_owner_with_both_examples(render, tmp_path):
     out = _render(render, tmp_path)
     plan = " ".join((out / ".claude/commands/plan.md").read_text().split())
-    assert "Disjoint files are necessary, not sufficient." in plan
+    # disjoint files alone are not enough (T3: one sentence carries both conditions)
+    assert "Mark `[P]` only for tasks with disjoint files and a fixed shared contract" in plan
     assert "the file format is still open — no `[P]`" in plan  # unsettled contract
     assert "no shared port — `[P]`" in plan  # fixed contract, conflict-free resources
     execute = (out / ".claude/commands/execute.md").read_text()
