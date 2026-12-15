@@ -303,3 +303,44 @@ def test_ac7_a_copier_update_retries_an_in_flight_receipt_through_the_guard(_tem
     r = _dispatch(out, "handoff", "7-widget")
     assert r.returncode == 0, r.stdout + r.stderr
     assert _remote(out) == legacy["attest_commit"] and _rows(out)[-1]["state"] == "review-pass"
+
+
+@pytest.mark.skipif(not _HAVE_BASE and not os.environ.get("CI"), reason=f"{BASE_TAG} is not in this clone")
+def test_r3_a_copier_update_finishes_a_handoff_killed_after_its_attest_commit(_template_src, tmp_path):
+    """Review r3 #6: the released scripts' handoff dies after its attest commit — the plan
+    records appended after a refusal rode it, and its intent names no plans. The updated
+    dispatcher recovers it: the plan only gained records, so the commit is published."""
+    import copier
+    repo = _template_repo(_template_src, tmp_path)
+    out = tmp_path / "p"
+    copier.run_copy(str(repo), str(out), vcs_ref="v9.0.0", defaults=True, unsafe=True, quiet=True,
+                    data={"project_name": "d", "modules": BARE})
+    _setup(out, tmp_path, "bare", PASS)
+    r = _dispatch(out, "start", "--issue", "7", "--phase", "review", "--tier", "2", "--branch", "7-widget",
+                  "--harness", "codex")
+    assert r.returncode == 0, r.stdout + r.stderr
+    _wait(out)
+    rec = _record(out)
+    receipt, wt = Path(rec["evidence"]) / "handoff.json", Path(rec["worktree"])
+    receipt.write_text(json.dumps({"invocation": rec["invocation"], "state": "refused"}))  # an earlier refusal
+    plan = wt / ".process-work/plans/2026-10-15-widget.md"
+    plan.write_text(plan.read_text() + "\nskipped ac-trace work=7: checked by hand\n")
+    hook = out / ".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    # the released handoff dies at its push: kill the dispatcher that runs `git push`
+    hook.write_text("#!/bin/sh\nkill -9 $(ps -o ppid= -p $PPID)\nexit 1\n")
+    hook.chmod(0o755)
+    r = _dispatch(out, "handoff", "7-widget", "--implementer", "claude-opus-5")
+    assert r.returncode == -9, r.stdout + r.stderr
+    hook.unlink()
+    intent = json.loads((Path(rec["evidence"]) / "intent.json").read_text())
+    assert "plans" not in intent and json.loads(receipt.read_text())["state"] == "refused"
+    head = _git(wt, "rev-parse", "HEAD")
+    assert "skipped ac-trace" in _git(wt, "show", f"{head}:.process-work/plans/2026-10-15-widget.md")
+    copier.run_update(str(out), vcs_ref="v9.0.1", defaults=True, unsafe=True, quiet=True, overwrite=True,
+                      conflict="inline")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "process: update the template")
+    r = _dispatch(out, "handoff", "7-widget")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _remote(out) == head and _rows(out)[-1]["state"] == "review-pass"

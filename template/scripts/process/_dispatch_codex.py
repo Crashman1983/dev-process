@@ -622,10 +622,9 @@ def supervise(evidence: Path) -> int:
         # what the worktree looked like when the reviewer ended, seen from outside the sandbox:
         # a review that moved HEAD or left files is never attested (round-1 refute 1)
         cwd = Path(config["cwd"])
-        try:
-            at_exit = {"head_at_exit": _head(cwd), "dirty_at_exit": dirty(cwd)}
-        except ValueError:
-            at_exit = {"head_at_exit": None, "dirty_at_exit": ["<unreadable>"]}
+        import publish_guard  # noqa: PLC0415  (every untracked file, hidden edits too)
+        seen = publish_guard.unclean(cwd)
+        at_exit = {"head_at_exit": _head(cwd), "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
         atomic_json(evidence / "terminal.json", {
             **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
@@ -881,41 +880,72 @@ def _attest_oid(wt: Path, rec: dict) -> str | None:
     return line[0] if line else None
 
 
-def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool, commit: str = "HEAD") -> dict | None:
-    """This run's own attest commit `commit` (default HEAD): a commit straight on the reviewed
-    head that changes exactly the announced attestation (this run's report, one journal shard,
-    the announced plans) and whose journal change adds a `reviewer=<harness>` REVIEW line of this work,
-    model and head — and that this handoff announced (`intent.json`, written before it
-    commits). Only then does a handoff that stopped after its commit finish — an
-    unannounced, uncommitted or foreign line finishes nothing."""
-    from check_review import parse_review_lines  # noqa: PLC0415
-    b = rec["binding"]
-    who = reviewer_of(rec)
+# machine-readable diff output, whatever the user's config says (color, external diff, textconv)
+_PLAIN_DIFF = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames")
+
+
+def _read_intent(rec: dict) -> dict | None:
     try:
         intent = json.loads((Path(rec["evidence"]) / INTENT).read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(intent, dict) or intent.get("invocation") != rec["invocation"] \
-            or intent.get("state") != "committing" or intent.get("reviewed_head") != b["head"]:
+    return intent if isinstance(intent, dict) else None
+
+
+def _legacy_plans_ok(wt: Path, commit: str, paths: set[str]) -> bool:
+    """A v2.133 intent named no plans: each other path must be a plan whose text in `commit`
+    is its parent's text plus records (`check_review.records_only`)."""
+    from check_review import records_only  # noqa: PLC0415
+    for rel in paths:
+        if not _is_plan(rel):
+            return False
+        try:
+            before = _git(wt, "cat-file", "blob", f"{commit}^:{rel}").decode("utf-8")
+            after = _git(wt, "cat-file", "blob", f"{commit}:{rel}").decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return False
+        if not records_only(before, after):
+            return False
+    return True
+
+
+def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool, commit: str = "HEAD") -> dict | None:
+    """This run's own attest commit `commit` (default HEAD): a single-parent commit straight on
+    the reviewed head that changes exactly the announced attestation (this run's report, one
+    journal shard, the announced plans — or, for an intent from before plans were announced,
+    plans that only gained records) and whose journal change adds a `reviewer=<harness>` REVIEW
+    line of this work, model and head — and that this handoff announced (`intent.json`, written
+    before it commits). Only then does a handoff that stopped after its commit finish — an
+    unannounced, uncommitted or foreign line finishes nothing."""
+    from check_review import parse_review_lines  # noqa: PLC0415
+    b = rec["binding"]
+    who = reviewer_of(rec)
+    intent = _read_intent(rec)
+    if intent is None or intent.get("invocation") != rec["invocation"] \
+            or intent.get("state") not in ("committing", "committed") or intent.get("reviewed_head") != b["head"]:
         return None
-    plans = intent.get("plans") if isinstance(intent.get("plans"), list) else []  # older intent: none
+    legacy = "plans" not in intent
+    plans = intent.get("plans") if isinstance(intent.get("plans"), list) else []
     report = intent.get("report")
     if not isinstance(report, str):
         return None
     try:
-        if _git(wt, "rev-parse", f"{commit}^").decode().strip() != b["head"]:
+        parents = _git(wt, "rev-list", "--parents", "-n", "1", commit).decode().split()[1:]
+        if parents != [b["head"]]:
             return None
-        changed = _git(wt, "diff", "--no-renames", "--name-only", f"{commit}^", commit).decode().splitlines()
+        changed = [p for p in _git(wt, *_PLAIN_DIFF, "-z", "--name-only", f"{commit}^", commit)
+                   .decode("utf-8", errors="surrogateescape").split("\0") if p]
     except ValueError:
         return None
     # exactly the announced attestation: the report, the announced plans, one journal shard
     journals = [p for p in changed if p.startswith(".process-work/journal/")]
+    rest = set(changed) - {report, *journals}
     if report not in changed or not report.startswith(f"{REVIEWS}/") \
             or not report.endswith(f"-{who}-{rec['invocation'][:8]}.md") or len(journals) != 1 \
-            or set(changed) - {report, *journals, *plans}:
+            or (not _legacy_plans_ok(wt, commit, rest) if legacy else rest - set(plans)):
         return None
     try:
-        diff = _git(wt, "diff", "--no-renames", "-U0", f"{commit}^", commit, "--", journals[0]).decode(
+        diff = _git(wt, *_PLAIN_DIFF, "-U0", f"{commit}^", commit, "--", journals[0]).decode(
             "utf-8", errors="replace")
     except ValueError:
         return None
@@ -926,6 +956,20 @@ def _committed_attest(wt: Path, rec: dict, work: str, plan_review: bool, commit:
                 and r.get("reviewer") == who):
             return r
     return None
+
+
+def _recovery_oid(wt: Path, rec: dict) -> str | None:
+    """The commit a stopped handoff may finish: exactly the one it recorded right after attest
+    made it (`intent.json`, `attest_commit`). An intent from before that record (no `plans`,
+    the v2.133 scripts) falls back to the first-parent child of the reviewed head; a current
+    intent without a recorded commit finishes nothing."""
+    intent = _read_intent(rec)
+    if intent is None:
+        return None
+    if "plans" not in intent:
+        return _attest_oid(wt, rec)
+    oid = intent.get("attest_commit")
+    return oid if intent.get("state") == "committed" and isinstance(oid, str) and oid else None
 
 
 def _announced(rec: dict, previous: dict) -> bool:
@@ -1034,7 +1078,7 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None, interactiv
         if ended == "failed":
             check_failed_review(rec)
             raise CodexUnavailable("the review run failed without a readable result")
-        oid = _attest_oid(wt, rec)
+        oid = _recovery_oid(wt, rec)
         line = _committed_attest(wt, rec, work, plan_review, oid) if oid else None
         if line:
             # a handoff that stopped after its own attest commit: finish it, never attest again
@@ -1136,7 +1180,12 @@ def handoff(root: Path, rec: dict, *, implementer: str | None = None, interactiv
     record["state"] = "attested"
     # the commit attest made, proven by its intent and content — not whatever HEAD is by now
     oid = _attest_oid(wt, rec)
-    record["attest_commit"] = oid if oid and _committed_attest(wt, rec, work, plan_review, oid) else None
+    oid = oid if oid and _committed_attest(wt, rec, work, plan_review, oid) else None
+    if oid:  # recorded right after attest made it: a stopped handoff finishes only this commit
+        atomic_json(evidence / INTENT, {"invocation": rec["invocation"], "state": "committed",
+                                        "reviewed_head": b["head"], "report": rel, "plans": plans,
+                                        "attest_commit": oid})
+    record["attest_commit"] = oid
     notes = (r.stdout or "").strip() + ("\n" if r.stdout and r.stderr else "") + (r.stderr or "").strip()
     if notes.strip():
         record["attest_notes"] = notes.strip()[-1500:]  # what attest said beside its pass (#292)

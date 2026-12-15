@@ -202,17 +202,22 @@ and pushes the attest commit itself (`<commit>:refs/heads/<branch>`, no tags,
 no submodules, no force) through the project's pre-push hook; an inherited
 `PROCESS_SKIP*` or a gate hook in `SKIP` is dropped for that push. Right
 before the push and again right before `review-pass` it checks, under the
-slot lock `stop` holds, that the session record is still this run, the
-worktree is on the branch at that commit and clean, and no owner veto is open
+slot lock `stop` and `start` hold while they remove or replace the record,
+that the session record is still this run, the worktree is on the branch at
+that commit and clean (every untracked file and submodule counted; an
+assume-unchanged or skip-worktree flag refuses), and no owner veto is open
 (unreadable counts as open); a revocation leaves the attest commit on the
 branch (`push_error: revoked: …`) and turns the row into `blocked`. Every row
 the handoff appends is written only while the session record still names this
 run: a stopped or replaced run's outcome (a revocation, a hook refusal) stays
-in its own `handoff.json` (`unreported`), so the next session never reads it
-as its own. The pushed commit is the one the attest made: its parent is the
+in its own `handoff.json` (`unreported`; the autopilot's own `blocked` in
+`autopilot-unreported.json`), so the next session never reads it as its own. The pushed commit is the one the attest made: its parent is the
 reviewed head and it changes exactly the announced attestation (the report,
-one journal shard with the REVIEW line it adds, the announced plans) — never
-a later or amended HEAD. A push counts only when git exits 0 and origin's
+one journal shard with the REVIEW line it adds, the announced plans) and is
+recorded in `intent.json` right after the attest — a stopped handoff publishes
+only that recorded commit, never a later, amended or merged HEAD, and one
+stopped before recording it stays unpublished (a v2.133 handoff, whose intent
+names no plans, is finished when its plans only gained records). A push counts only when git exits 0 and origin's
 branch is exactly that commit; an unreadable origin after exit 0 is re-read on
 the next handoff without a second push, and a saved success is replayed only
 while origin is still exactly that commit. A foreground `handoff` pushes like

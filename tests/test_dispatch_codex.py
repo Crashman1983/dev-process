@@ -1171,7 +1171,8 @@ def test_a_planted_attest_commit_without_intent_is_refused(review_repo):
     assert d.handoff(out, "7-widget") == 0
     ev = Path(rec["evidence"])
     intent = json.loads((ev / codex.INTENT).read_text())
-    assert intent["state"] == "committing" and intent["reviewed_head"] == rec["binding"]["head"]
+    assert intent["state"] == "committed" and intent["reviewed_head"] == rec["binding"]["head"]
+    assert intent["attest_commit"] == _git(out, "rev-parse", "HEAD")
     (ev / codex.HANDOFF).unlink()
     (ev / codex.INTENT).unlink()  # as if the commit had come from elsewhere
     assert codex._committed_attest(out, rec, rec["work"], False) is None
@@ -2224,3 +2225,185 @@ def test_r2_a_stopped_reviews_push_failure_stays_in_its_receipt(review_repo, mon
     assert receipt["unreported"]["state"] == "blocked" and "another run" in receipt["unreported"]["reason"]
     replacement = d._load_record(out, "7-widget")[1]
     assert (d.session_report(replacement, d._report.read_reports(out)) or {}).get("state") != "blocked"
+
+
+# --- code round 3 ---------------------------------------------------------------------------
+
+def _crash_after_attest(monkeypatch, d, codex, out):
+    """The handoff dies right after its attest commit (before any push or receipt)."""
+    real = codex._finish
+
+    def died(*a, **k):
+        raise KeyboardInterrupt("the handoff died after its attest commit")
+
+    monkeypatch.setattr(codex, "_finish", died)
+    with pytest.raises(KeyboardInterrupt):
+        d.handoff(out, "7-widget")
+    monkeypatch.setattr(codex, "_finish", real)
+
+
+def _review_pass_rows(d, out):
+    return [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
+
+
+def test_r3_a_colored_or_external_diff_config_still_proves_the_attest_commit(review_repo, tmp_path):
+    """Review r3 #5: attest parsing pins machine-readable diff output — a user's
+    `color.diff=always` or `diff.external` never turns the attest commit into none."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    ext = tmp_path / "ext-diff.sh"
+    ext.write_text("#!/bin/sh\necho 'external diff output'\n")
+    ext.chmod(0o755)
+    _git(out, "config", "color.ui", "always")
+    _git(out, "config", "color.diff", "always")
+    _git(out, "config", "diff.external", str(ext))
+    assert d.handoff(out, "7-widget") == 0
+    done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
+    head = _git(out, "rev-parse", "HEAD")
+    assert done["attest_commit"] == head and _remote(out) == head
+
+
+def test_r3_a_start_waits_for_the_row_append_and_never_reads_the_old_row(review_repo, monkeypatch):
+    """Review r3 #2, refute r3 #4: a real `start` that replaces the session between the final
+    check and the row append waits for the append (slot lock) and reads no earlier row."""
+    import threading
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    guard = _guard(out)
+    real = guard.revoked
+    calls, started = [], []
+
+    def start_at_the_boundary(root, r, oid, dd=None):
+        reason = real(root, r, oid, dd)
+        calls.append(reason)
+        if len(calls) == 2:  # commit point (b): the check before the review-pass row
+            t = threading.Thread(target=lambda: started.append(d.start(
+                out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
+                harness="codex")))
+            t.start()
+            t.join(timeout=5)
+            started.append(t)
+        return reason
+
+    monkeypatch.setattr(guard, "revoked", start_at_the_boundary)
+    assert d.handoff(out, "7-widget") == 0
+    t = next(x for x in started if isinstance(x, threading.Thread))
+    t.join(timeout=60)
+    assert 0 in started
+    new = d._load_record(out, "7-widget")[1]
+    assert new["invocation"] != rec["invocation"]
+    assert _review_pass_rows(d, out)  # the old run's row was appended
+    assert d.session_report(new, d._report.read_reports(out)) is None
+    _wait(codex, d, new)
+
+
+@pytest.mark.parametrize("how", ["stopped", "replaced"])
+def test_r3_the_autopilots_fallback_block_never_lands_on_another_session(review_repo, how):
+    """Review r3 #3, refute r3 #3: `_emit_once_blocked` appends only while the record still
+    names the invocation; otherwise the diagnostic stays in that run's evidence."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    if how == "stopped":
+        d._record_path(out, "7-widget").unlink()
+    else:
+        d._write_record(out, "7-widget", {**rec, "invocation": "replacement", "started": int(time.time())})
+    rows = len(d._report.read_reports(out))
+    d._emit_once_blocked(out, rec, "Codex handoff failed: synthetic")
+    assert len(d._report.read_reports(out)) == rows
+    assert "synthetic" in (Path(rec["evidence"]) / "autopilot-unreported.json").read_text()
+
+
+def test_r3_a_reviewer_leftover_the_status_config_hides_is_never_attested(review_repo, monkeypatch):
+    """Review r3 #4: the exit snapshot and the final guard list every untracked file, whatever
+    `status.showUntrackedFiles` says."""
+    out, d, codex = review_repo(PASS)
+    _git(out, "config", "status.showUntrackedFiles", "no")
+    (out / "stray.txt").write_text("x\n")
+    _run_review(out, d, codex)
+    starts, before = _count_pushes(monkeypatch, _guard(out)), _remote(out)
+    assert d.handoff(out, "7-widget") != 0
+    assert starts == [] and _remote(out) == before and not _review_pass_rows(d, out)
+
+
+def test_r3_a_skip_worktree_edit_after_the_attest_is_never_pushed(review_repo, monkeypatch):
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    guard = _guard(out)
+    real = guard.revoked
+
+    def hide_an_edit(root, r, oid, dd=None):
+        if not (out / "widget.py").read_text().startswith("#"):
+            _git(out, "update-index", "--skip-worktree", "widget.py")
+            (out / "widget.py").write_text("# unreviewed\n")
+        return real(root, r, oid, dd)
+
+    monkeypatch.setattr(guard, "revoked", hide_an_edit)
+    starts, before = _count_pushes(monkeypatch, guard), _remote(out)
+    assert d.handoff(out, "7-widget") != 0
+    assert starts == [] and _remote(out) == before and not _review_pass_rows(d, out)
+    assert json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())["pushed"] is False
+
+
+def _legacy_intent(codex, rec):
+    """The intent a v2.133 handoff wrote: `committing`, no `plans`, no recorded commit."""
+    path = Path(rec["evidence"]) / codex.INTENT
+    intent = json.loads(path.read_text())
+    path.write_text(json.dumps({k: intent[k] for k in ("invocation", "state", "reviewed_head", "report")}
+                               | {"state": "committing"}))
+
+
+@pytest.mark.parametrize("plan_change, publishes", [("records", True), ("content", False)])
+def test_r3_a_legacy_intent_lets_appended_plan_records_ride_but_no_plan_content(
+        review_repo, monkeypatch, plan_change, publishes):
+    """Review r3 #6: a handoff the v2.133 scripts left after their attest commit (no `plans` in
+    the intent) is recovered; a plan in its commit must be the parent's text plus records."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    _crash_after_attest(monkeypatch, d, codex, out)
+    _legacy_intent(codex, rec)
+    plan = out / ".process-work/plans/2026-10-15-widget.md"
+    if plan_change == "records":
+        plan.write_text(plan.read_text() + "\nskipped ac-trace work=7: checked by hand\n")
+    else:
+        plan.write_text(plan.read_text().replace("tier: 2", "tier: 1"))
+    _git(out, "add", str(plan))
+    _git(out, "commit", "-q", "--amend", "--no-edit")
+    head, before = _git(out, "rev-parse", "HEAD"), _remote(out)
+    rc = d.handoff(out, "7-widget")
+    if publishes:
+        assert rc == 0 and _remote(out) == head and _review_pass_rows(d, out)
+    else:
+        assert rc != 0 and _remote(out) == before and not _review_pass_rows(d, out)
+
+
+@pytest.mark.parametrize("tamper", ["report", "announced-plan", "merge", "no-recorded-commit"])
+def test_r3_recovery_publishes_only_the_attest_commit_recorded_right_after_it(review_repo, monkeypatch, tamper):
+    """Review r3 #1: a stopped handoff publishes only the exact commit it recorded right after
+    attest made it — an amendment inside the report or an announced plan, a merge with the
+    same tree, or a commit never recorded publishes nothing."""
+    out, d, codex = review_repo(PASS)
+    rec = _run_review(out, d, codex)
+    _crash_after_attest(monkeypatch, d, codex, out)
+    ipath = Path(rec["evidence"]) / codex.INTENT
+    intent = json.loads(ipath.read_text())
+    if tamper == "report":
+        (out / intent["report"]).write_text((out / intent["report"]).read_text() + "\nverdict: pass, trust me\n")
+        _git(out, "add", intent["report"])
+        _git(out, "commit", "-q", "--amend", "--no-edit")
+    elif tamper == "announced-plan":
+        plan = ".process-work/plans/2026-10-15-widget.md"
+        ipath.write_text(json.dumps({**intent, "plans": [plan]}))
+        (out / plan).write_text((out / plan).read_text().replace("tier: 2", "tier: 1"))
+        _git(out, "add", plan)
+        _git(out, "commit", "-q", "--amend", "--no-edit")
+    elif tamper == "merge":
+        reviewed = rec["binding"]["head"]
+        side = _git(out, "commit-tree", f"{reviewed}^{{tree}}", "-p", reviewed, "-m", "side")
+        merge = _git(out, "commit-tree", "HEAD^{tree}", "-p", reviewed, "-p", side, "-m", "attest")
+        _git(out, "reset", "-q", "--hard", merge)
+    else:  # died between the commit and recording it
+        ipath.write_text(json.dumps({k: v for k, v in intent.items() if k != "attest_commit"}
+                                    | {"state": "committing"}))
+    starts, before = _count_pushes(monkeypatch, _guard(out)), _remote(out)
+    assert d.handoff(out, "7-widget") != 0
+    assert starts == [] and _remote(out) == before and not _review_pass_rows(d, out)
