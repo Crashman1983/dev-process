@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.134.0 — Structural rebuild: one source per rule, fewer words
+
+Each process rule now lives in one place and reaches every tool the same way, and each phase asks a few concrete questions instead of long directions. Almost every route hands the model fewer words to read than before; the gains are modest, a few percent on code review and about a tenth on plan review. Reviews ask the reviewer to weigh each blocker against the strongest evidence that it does not hold. The supervised Codex and Antigravity review keeps exactly the previous release's input, because every measured new wording made that review worse in some way. A refute now has to come from a separate refuter, so a gate-code review that was already running under the previous release needs a fresh refute round before it can pass.
+
+Known limits: the review return, its stop field and a fresh second checker were built and then dropped before release. The weighing sentence is not measured on the routes that carry it, and the first-solution study could not tell the releases apart.
+
 ## v2.133.1 — Guarded review push
 
 When the dispatcher publishes a passed review, a stop or owner veto that is already there now prevents the push, and success is reported only once the exact reviewed attestation is on the server. A stopped run no longer leaves a review row behind.

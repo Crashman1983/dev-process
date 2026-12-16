@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.134.0 — Struktureller Umbau: eine Quelle je Regel, weniger Wörter
+
+Jede Prozessregel steht jetzt an einer Stelle und erreicht jedes Werkzeug gleich, und jede Phase stellt ein paar konkrete Fragen statt langer Anweisungen. Fast jeder Weg gibt dem Modell weniger Wörter zu lesen als vorher; der Gewinn ist bescheiden, wenige Prozent beim Code-Review und etwa ein Zehntel beim Planreview. Reviews verlangen, jeden Blocker gegen den stärksten Beleg abzuwägen, dass er nicht hält. Das überwachte Review mit Codex und Antigravity behält genau die Eingabe des vorigen Releases, weil jede gemessene neue Formulierung dieses Review in irgendeiner Hinsicht schlechter machte. Ein Refute muss jetzt von einem separaten Refuter kommen; ein Gate-Code-Review, das schon unter dem vorigen Release lief, braucht deshalb eine frische Refute-Runde, bevor es bestehen kann.
+
+Bekannte Grenzen: Die Rückgabe im Review, ihr Stopp-Feld und ein frischer zweiter Prüfer wurden gebaut und vor dem Release wieder gestrichen. Der Abwägungssatz ist auf den Wegen, die ihn tragen, nicht gemessen, und die Studie zur ersten Lösung konnte die Releases nicht unterscheiden.
+
 ## v2.133.1 — Abgesicherter Review-Push
 
 Wenn der Dispatcher ein bestandenes Review veröffentlicht, verhindert ein bereits bestehender Stopp oder ein Veto des Owners jetzt den Push, und Erfolg wird erst gemeldet, wenn genau die geprüfte Attestierung auf dem Server liegt. Ein gestoppter Lauf hinterlässt keine Review-Zeile mehr.
