@@ -585,8 +585,8 @@ def pinned(rid: str) -> str:
 SUPERVISED_AT_PIN = ("*/supervised:*",)
 # The owner approved "at most the pin". Measured on top of it: the output schema every call is
 # handed carries the T5 key `"x-refute": null` (2 words) that the previous release's had not;
-# the controller reads the key's presence (`current()`), so it stays. Per call, pending the
-# owner's confirmation (plan: "Supervised input = previous release").
+# the controller reads the key's presence (`current()`), so it stays. Per call; owner decision
+# "+2 Wörter akzeptieren" (plan: Decisions).
 SCHEMA_KEY_WORDS = 2
 
 

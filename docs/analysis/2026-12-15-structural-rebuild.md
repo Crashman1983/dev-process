@@ -501,7 +501,7 @@ The owner's decision (Decisions): a Study A measurement on `72c2699e` stopped th
   - The output schema also differs, but it is neither prompt nor bundle: it carries the T5 key `x-refute`, which the controller reads.
 - **Pin.** `tests/test_supervised_input.py` compares against `tests/fixtures/route-words/supervised-input/`, which was rendered from the previous release's tag (`tools/route_words.py --ref <tag> --supervised-input`). It fails if C, the Surfaces rewrite, the anecdote's removal or the linter-clause trim comes back.
 - **AC-2 exception.** The owner approved it for the supervised rows (`*/supervised:*`) only: words and reads at most the pin (`route_words.SUPERVISED_AT_PIN`, `drops`). Every other row stays strict.
-  - Measured on top of the exception: the schema key `"x-refute": null` adds 2 words per call (`SCHEMA_KEY_WORDS`), pending the owner's confirmation.
+  - Measured on top of the exception: the schema key `"x-refute": null` adds 2 words per call (`SCHEMA_KEY_WORDS`), accepted by the owner (Decisions).
   - The gate review with its refuter report now compares with the pin's own `gate-refuted` row, which uses the same fixture with the report in the diff, instead of the `gate` row.
   - Module-off, words/reads, previous → now: code 6,584/64,821 → 6,586/64,789; gate 6,599/64,821 → 6,601/64,789; gate with refuter report 6,659/64,821 → 6,638/64,789; plan 3,633/69,276 → 3,635/69,244. Each schema retry is exactly twice its first call.
   - The non-supervised rows still drop strictly: minimum margin 1 word, 8 reads.
@@ -539,6 +539,7 @@ DECISION 2026-12-16 owner: "v2.134 anhalten, Ursache suchen" — the fallback al
 DECISION 2026-12-16 owner: "Volle Messung, Budget +17 (Empfohlen)" — cause found by zero-run forensics (rules moved from the bundle into the trusted prompt; output-format section lost; stop field unexplained); fix restores the the previous release placement, the output format and one sentence on stop; one full Study A measurement (24 runs + 7 scorings) with the run budget raised by about 17; ships if it holds.
 DECISION 2026-12-16 owner: "Rückgabe streichen (Empfohlen)" — after the placement fix the return rows rise 260–700 words over the previous release and the return was never exercised in measurement; the one-shot return is cut, a MAJOR-only answer takes the next normal round as before; the base rows are trimmed by the lead to restore the strict drop.
 DECISION 2026-12-16 owner: "Prüfer-Text = [previous release] (Empfohlen)" — the placement arm held R1, R3, R4, R5 but violated R2 (d07, undisputed); the supervised Codex review input becomes exactly the previous release's (no C, no surfaces rewrite, no anecdote cut, no trim there), checked mechanically word for word, no new measurement; the rest of the release ships; on that route words stay equal or barely lower, an exception to AC-2 recorded in the release notes.
+DECISION 2026-12-16 owner: "+2 Wörter akzeptieren (Empfohlen)" — the schema key `"x-refute": null` (2 words per supervised call, a release marker, no instruction) stays; it is part of the AC-2 exception on the supervised rows and named in the release notes.
 
 - Lead 2026-12-15: no separate Tier 2 refuter call beyond the existing triggers in this release.
 - Lead 2026-12-15: corpus-building and probing sessions are not counted against the 160 runs; their count is reported.
