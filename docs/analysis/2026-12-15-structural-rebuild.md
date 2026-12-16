@@ -501,6 +501,7 @@ Only shorter forms that keep each binding item.
 2. The checklist-to-questions rewrite. The removed re-read and format trimming carry the word drop.
 3. Include-at-render. Replaced by the repo-side generator, with the same tests.
 DECISION 2026-12-16 owner: "Rückgabe streichen (Empfohlen)" — after the placement fix the return rows rise 260–700 words over the previous release and the return was never exercised in measurement; the one-shot return is cut, a MAJOR-only answer takes the next normal round as before; the base rows are trimmed by the lead to restore the strict drop.
+DECISION 2026-12-16 owner: "Prüfer-Text = v2.133.1 (Empfohlen)" — the placement arm held R1, R3, R4, R5 but violated R2 (d07, undisputed); the supervised Codex review input becomes exactly the previous release's (no C, no surfaces rewrite, no anecdote cut, no trim there), checked mechanically word for word, no new measurement; the rest of the release ships; on that route words stay equal or barely lower, an exception to AC-2 recorded in the release notes.
 4. Design quality. Kept as one sentence in the review rule.
 
 **Never cut:** B on both supervised providers (until the owner's cut of 2026-12-16, Return cut), AC-1, AC-2, AC-10, AC-11, the protection map, C and the verifier (v2.133.1's, on its routes; the candidate's new verifier was removed by the owner's 2026-12-16 decision, Fallback (Study A)).
