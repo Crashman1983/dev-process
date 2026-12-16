@@ -492,6 +492,7 @@ DECISION 2026-12-15 owner: "Dritte Planrunde mit voller Rückgabe" — B keeps t
 DECISION 2026-12-15 owner: "Nur A hält auf" — only Study A's hard rules can stop the review wording from shipping; Studies B and C each give their own verdict and do not block the release.
 DECISION 2026-12-15 owner: "Verengen (Empfohlen)" — the return stays but only when no refuter scenario is bound; any BLOCKER rating from any attempt stands; first-answer MAJORs match one-to-one by ID; the 80-word cap stays.
 DECISION 2026-12-16 owner: "Ersatz ohne Nachprüfer + messen (Empfohlen)" — Study A violated; the fallback is the previous judgment wording plus the C sentence, without the fresh verifier; it is measured with Study A (new arm only, against the existing old-arm data) before release; if it does not hold, back to the owner.
+DECISION 2026-12-16 owner: "v2.134 anhalten, Ursache suchen" — the fallback also violated Study A (R1, R3 on d12; R5 +50 % output tokens, no verifier spawns); no release; find which change drives the extra cost with the remaining run budget, then try again.
 
 - Lead 2026-12-15: no separate Tier 2 refuter call beyond the existing triggers in this release.
 - Lead 2026-12-15: corpus-building and probing sessions are not counted against the 160 runs; their count is reported.
