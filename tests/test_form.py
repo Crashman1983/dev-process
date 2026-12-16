@@ -1023,3 +1023,18 @@ def test_plan_new_preserves_supported_plan_tiers(repo, tier):
     assert f"tier: {tier}\n".encode() in data
     mod = load_script(repo / "scripts/process/form.py")
     assert all("form.placeholder" in f for f in mod.contract_findings(rel, data))
+
+
+@pytest.mark.parametrize(("sev", "verdict", "named"), [("major", "block", True), ("minor", "block", True),
+                                                       ("blocker", "block", False), ("blocker", "pass", True),
+                                                       ("major", "pass", False)])
+def test_report_verdict_names_a_severity_mismatch_and_allows_the_block(repo, sev, verdict, named):
+    """Structural rebuild AC-6 (pre-submit check): `report verdict` names a verdict that
+    does not match the severities; it writes the verdict all the same."""
+    ok(repo, *new_report(repo, "--out", REPORT))
+    path = repo / REPORT
+    path.write_text(path.read_text().replace(
+        "## Acceptance", f"FINDING sev={sev} action=fix by=codex Something\n\n## Acceptance"))
+    run = ok(repo, "report", "verdict", "--report", REPORT, verdict)
+    assert ("mismatch" in run.stderr) is named, run.stderr
+    assert f"verdict: {verdict}" in path.read_text()

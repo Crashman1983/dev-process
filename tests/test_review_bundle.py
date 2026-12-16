@@ -105,14 +105,9 @@ def test_bundle_assembles_all_sections(render, tmp_path):
     assert "2026-07-09-widget.md" in t and "Build the widget." in t
     assert "def widget():" in t                         # the diff itself
     assert "```diff" in t
-    # grammar imported from the gate — fields, verdicts, independence tokens
-    assert (
-        "REVIEW independence=… model=… reviewer=… "
-        "round=… tier=… verdict=… work=…"
-    ) in t
+    # independence tokens from the gate; attest writes the REVIEW line (T4: not restated)
     assert "attest.py" in t  # the digest is computed by the writer, never typed
     assert "VERBATIM" not in t  # the retired "copy base=… diff=… verbatim" instruction
-    assert "['block', 'pass']" in t
     assert "'cross-model'" in t and "'single-family'" in t
     assert "FINDING sev=<blocker|major|minor|nit>" in t
 
@@ -447,10 +442,11 @@ def test_delta_bundle_carries_findings_and_exact_delta_artifact(render, tmp_path
     assert order not in preamble
     first = _run(out, "--base", "main").stdout.split("## The binding rules", 1)[0]
     assert order in first
-    # v2.133 Q7: the constant carries the owning paragraph of verification-independence.md
-    vi = " ".join((out / "docs/process/verification-independence.md").read_text().split())
-    assert ("Round 1: follow the review route; check its tier first and stop on mismatch; then effects and "
-            "counterexamples; name every blocker.") in vi
+    # the order has one source, docs/process/rules/ (structural rebuild T1); the owner doc links it
+    rule = " ".join((out / "docs/process/rules/review-first-round.md").read_text().split("\n", 1)[1].split())
+    assert rule == order
+    vi = (out / "docs/process/verification-independence.md").read_text()
+    assert "(rules/review-first-round.md)" in vi
     tier2 = _run(out, "--base", "main", "--tier", "2").stdout
     assert "**Tier 2: the review is also the attack.** After tier and route, answer each" in tier2
     # v2.133 Q6: the Tier 2 review substitutes for refute, so it carries the sibling variation
@@ -2230,6 +2226,56 @@ def test_without_a_map_or_with_a_bad_one_every_section_stays(render, tmp_path):
     assert "## Surfaces" in part and "every section kept" in part
 
 
+def _surfaces(text: str) -> str | None:
+    part = _checklist_part(text)
+    return part.split("## Surfaces", 1)[1].split("\n## ", 1)[0] if "## Surfaces" in part else None
+
+
+def test_ac7_without_a_map_an_indirect_ui_consumer_keeps_surfaces(render, tmp_path):
+    """T4 AC-7: no path heuristic leaves Surfaces out — a formatter a UI view reads, changed
+    alone, keeps it without a section map, in the previous release's wording (owner decision
+    "Supervised input = previous release": the one-line skip went with the Surfaces rewrite)."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    init_repo(out)
+    (out / "app/ui").mkdir(parents=True)
+    (out / "app/ui/view.py").write_text("from fmt import label\n\ndef view(x):\n    return label(x)\n")
+    (out / "fmt.py").write_text("def label(x):\n    return str(x)\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base: view")
+    _git(out, "checkout", "-q", "-b", "feat")
+    (out / "fmt.py").write_text("def label(x):\n    return f'{x:,}'\n")
+    _git(out, "commit", "-qam", "feat: thousands")
+    surfaces = _surfaces(_run(out, "--skip-preflight", "--base", "main").stdout)
+    assert surfaces is not None
+    flat = " ".join(surfaces.split())
+    assert "For any change with a UI surface. These are the defects that ship when nobody opens the page" in flat
+    assert "say so in one line and skip" not in flat
+
+
+def test_ac7_a_ui_change_with_screenshots_keeps_surfaces_and_the_d9_block(render, tmp_path):
+    """T4 AC-7: seeded screenshots without a section map: Surfaces and the usability block ride."""
+    out = _visual_repo(render, tmp_path)
+    t = _run(out, "--skip-preflight", "--base", "main").stdout
+    assert _surfaces(t) is not None and "Judge usability, do not only describe" in _surfaces(t)
+    assert "USABILITY — judge each screen, do not only describe it" in t
+
+
+def test_t4_the_output_grammar_is_one_compact_executable_example(render, tmp_path):
+    """T4: each command once, the judgment the evidence needs, no restatement of the checks
+    form.py and attest.py make (the REVIEW field list, the verdict and integer rules)."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    grammar = _run(out, "--skip-preflight", "--base", "main").stdout.split("## Required output grammar", 1)[1]
+    for command in ("form.py report new", "form.py evidence add", "form.py report verdict",
+                    "attest.py --bundle", "FINDING sev="):
+        assert command in grammar, command
+    assert grammar.count("form.py report new") == 1
+    assert "REVIEW independence=…" not in grammar and "one of ['block', 'pass']" not in grammar
+    assert "`tier`/`round`: integers" not in grammar
+    assert "'cross-model'" in grammar and "'single-family'" in grammar  # tokens from the gate
+    assert len(grammar.split()) < 450, len(grammar.split())
+
+
 def test_an_empty_path_list_keeps_every_section(render, tmp_path):
     """Refute of #281: an empty diff matched no class, so every mapped section was left out."""
     import importlib.util
@@ -3142,12 +3188,12 @@ def test_bundle_block_rule_matches_the_rendered_scale_and_tags_residuals(render,
     """AC-1/8–10: render the exact scale and the optional tag guidance in the brief."""
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _seed_repo(out)
-    canon = (out / "docs/process/verification-independence.md").read_text()
-    first = canon.split("**What blocks, and when the rounds stop.**", 1)[1].strip().split("\n\n")[0]
-    rule = " ".join(first.split())
+    # the scale has one source, docs/process/rules/review-judgment.md (structural rebuild T1)
+    canon = (out / "docs/process/rules/review-judgment.md").read_text().split("\n", 1)[1]
+    rule = " ".join(canon.split())
     body = _bundle(out, "--base", "main").stdout
     assert rule in " ".join(body.split())
-    assert "consult verification-independence.md" in body
+    assert "(rules/review-judgment.md)" in (out / "docs/process/verification-independence.md").read_text()
     assert all(token in body for token in ("[production]", "[data]", "[security]", "risks.md", "DoD-deviation:"))
 
 
@@ -3276,3 +3322,52 @@ def test_armed_plan_bundle_checks_example_provenance_and_observes_reality(render
     advisory = [row for row in rows if row["rules"] == ["form.reality-unset"]]
     assert advisory and all(row["kind"] == "form" and row["entry"] == "bundle"
                             and row["outcome"] == "observed" for row in advisory)
+
+
+def test_surfaces_keeps_the_previous_releases_after_question(render, tmp_path):
+    """Owner decision "Supervised input = previous release": the shared checklist is the previous
+    release's text, so Surfaces asks whether the AFTER picture matches the intent (void pairs
+    named) and carries no three-dimension rewrite; the judgment rule rides the same bundle."""
+    out = _visual_repo(render, tmp_path)
+    t = _run(out, "--skip-preflight", "--base", "main").stdout
+    s = " ".join(_surfaces(t).split())
+    assert "Does the **AFTER picture match the intent**?" in s
+    assert "a pair whose images are byte-identical under different names is evidence of nothing" in s
+    assert "Judge three dimensions" not in s and "**Design quality:**" not in s
+    assert "missed core goal" in " ".join(t.split())
+
+
+def test_t6_the_d9_veto_and_its_six_keys_stay_unchanged(render, tmp_path):
+    """T6: design quality adds no key and no grammar line; the usability veto is untouched."""
+    out = _visual_repo(render, tmp_path)
+    s = " ".join(_surfaces(_run(out, "--skip-preflight", "--base", "main").stdout).split())
+    source = (out / "scripts/process/ui_evidence.py").read_text(encoding="utf-8")
+    keys = re.search(r"^UX_KEYS = \(([^)]*)\)", source, re.M).group(1)
+    assert re.findall(r"`UX (\w+):`", s) == re.findall(r'"(\w+)"', keys)
+    assert "**`limited` and `not usable` block:**" in s
+    assert "Any `Usability:` line other than `usable — <reason>` still blocks" in s
+    assert "Only a steward's dated `usability-limited` decision lets `limited` pass." in s
+    assert "Design quality:" not in "".join(re.findall(r"`[^`]*`", s))
+
+
+def test_t5_a_committed_refuter_report_waits_for_ratings_not_a_warning(render, tmp_path):
+    """AC-10: the refuter reports without severity, so its record is written only once the
+    reviewer rates — a committed refuter report is a refute that ran: the bundle asks for the
+    ratings instead of warning that no refute ran."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    (out / "scripts/process/new_gate.py").write_text("x = 1\n")
+    report = ".process-work/reviews/9-refute-r1.md"
+    (out / report).parent.mkdir(parents=True, exist_ok=True)
+    (out / report).write_text("SCENARIO 1 OWNER: CONFIRMED — two readers\nPATTERN: no common cause\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: a new gate, refuted")
+    r = _run(out, "--base", "main")
+    assert r.returncode == 0, r.stderr
+    assert "REFUTE WARNING" not in r.stdout
+    assert f"**REFUTE TO RATE:** `{report}`" in r.stdout
+    # a file of that name that is no refuter report (a usability block, an empty file) is no refute
+    (out / report).write_text("review: widget\nround: 1\n")
+    _git(out, "commit", "-qam", "not a refuter report")
+    r = _run(out, "--base", "main")
+    assert "REFUTE TO RATE" not in r.stdout and "REFUTE WARNING" in r.stdout

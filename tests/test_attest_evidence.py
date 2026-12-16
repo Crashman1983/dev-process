@@ -152,8 +152,11 @@ TABLE = [
     ("B2 gate code unrefuted", OK_CODE, {"gate_code": True}, "has no REFUTE line"),
     ("B2 refuted at head", OK_CODE, {"gate_code": True, "refute": True}, None),
     ("B2 skipped refute", OK_CODE, {"gate_code": True, "skips": frozenset({"refute"})}, None),
+    # T5 (AC-10): the reviewer's own REFUTE in its report is no separate refute, on every route
     ("A report refute, cross-model, tier 2", OK_CODE,
-     {"gate_code": True, "report_refute": True, "cross_model": True}, None),
+     {"gate_code": True, "report_refute": True, "cross_model": True}, "has no REFUTE line"),
+    ("A report refute beside the plan's rated record", OK_CODE,
+     {"gate_code": True, "report_refute": True, "cross_model": True, "refute": True}, None),
     ("A report refute without cross-model", OK_CODE, {"gate_code": True, "report_refute": True},
      "has no REFUTE line"),
     ("A report refute at tier 3", OK_CODE,
@@ -635,6 +638,9 @@ def test_a_criterion_quoted_in_backticks_is_an_example(repo):
 
 
 def test_a_criterion_the_plan_names_anywhere_needs_its_line(repo):
+    """#225: downstream, four of six missed majors in one night were tests that could not go
+    red — a Tier 2+ pass names, per criterion, the test that goes red (review-checklist.md,
+    "Full acceptance trace", keeps the reviewer's question; this holds the machine half)."""
     plan = repo / ".process-work/plans/2026-10-14-widget.md"
     plan.write_text(PLAN + "\n## Tasks\n\n1. Deliver AC-2.1 with test_widget.\n")
     _git(repo, "commit", "-qam", "docs: task")
@@ -661,6 +667,51 @@ def test_b2_gate_code_needs_a_refute_line_at_head(repo):
     _git(repo, "commit", "-qam", "docs: refute")
     r = _attest(repo, "--with", _report(repo))
     assert r.returncode == 0, r.stderr
+
+
+def test_t5_the_reviewers_own_refute_is_no_separate_refute_on_the_form_path(repo):
+    """AC-10: a cross-model Tier 2 pass on gate code whose review report carries its own REFUTE
+    line still owes the separate refute; the plan's record, counted from the refuter's report
+    the reviewer rated (`refute_rated.py`, `refute_line.py`), clears it."""
+    (repo / "scripts/process/extra_gate.py").write_text("X = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "feat: gate")
+    own = _report(repo, "- AC-1: `tests/test_widget.py::test_widget`\n\n"
+                        "REFUTE work=widget round=1: survives: one gate constant\n")
+    r = _attest(repo, "--with", own)
+    assert r.returncode == 1 and "has no REFUTE line" in r.stderr, r.stderr
+    refuter = repo / ".process-work/reviews/widget-refute-r1.md"
+    refuter.write_text("SCENARIO 1 OWNER: HELD\nSCENARIO 2 FAIL-OPEN: CONFIRMED — a missing tool reads green\n"
+                       "PATTERN: no common cause\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "review: refuter report")
+    tools = repo / "scripts/process"
+    r = subprocess.run([sys.executable, str(tools / "refute_rated.py"), str(refuter),
+                        "--rate", "2 FAIL-OPEN: MAJOR NEW"], cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    plan, rated = ".process-work/plans/2026-10-14-widget.md", r.stdout.strip()
+    r = subprocess.run([sys.executable, str(tools / "refute_line.py"), rated, "--plan", plan,
+                        "--work", "widget", "--summary", "the missing tool fails closed now"],
+                       cwd=repo, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    # code review r2 (ruling 3): the record is bound to its rated file, which rides with it
+    r = _attest(repo, "--with", own, "--with", plan)
+    assert r.returncode == 1 and "has no REFUTE line" in r.stderr, r.stderr
+    r = _attest(repo, "--with", own, "--with", plan, "--with", rated)
+    assert r.returncode == 0, r.stderr
+    # rated, then the gate code changes — its bytes, or only its file mode: attest refuses
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "docs: refute record")
+    gate = repo / "scripts/process/extra_gate.py"
+    for change in ("mode", "content"):
+        if change == "mode":
+            gate.chmod(0o755)
+        else:
+            gate.chmod(0o644)
+            gate.write_text("X = 2\n")
+        _git(repo, "commit", "-q", "-am", f"fix: gate {change}")
+        r = _attest(repo, "--with", own)
+        assert r.returncode == 1 and "has no REFUTE line" in r.stderr, (change, r.stderr)
 
 
 def test_b2_a_skip_naming_another_repository_does_not_count(repo):
@@ -2336,13 +2387,13 @@ def test_family_block_in_a_plan_is_no_lens(ev_mod):
 
 
 def test_rewritten_lens_owes_the_refute_in_the_plan(ev_mod):
-    """Neon 7: a lens attest writes as single-family is no cross-model pass for the report's
-    REFUTE line below Tier 3."""
+    """Neon 7, kept under T5: a lens attest writes as single-family owes the plan's REFUTE line —
+    and since T5 so does a cross-model pass whose report alone carries one."""
     mod, _out = ev_mod
     base = {**OK_CODE, "gate_code": True, "report_refute": True, "cross_model": True}
-    assert not any("refute" in g.lower() for g in mod._owed_records(mod.Evidence(**base)))
-    got = mod._owed_records(mod.Evidence(**{**base, "relation": "same", "panel": True}))
-    assert any("refute" in g.lower() for g in got), got
+    for ev in (base, {**base, "relation": "same", "panel": True}):
+        got = mod._owed_records(mod.Evidence(**ev))
+        assert any("refute" in g.lower() for g in got), got
 
 
 def test_review_readers_ignore_family_line(ev_mod):
@@ -3905,8 +3956,7 @@ def _supervised_report(repo, work="widget", criteria=()):
               "binding": {"base": base, "head": head, "diff_sha256": "1" * 64},
               "invocation": "fixture", "result_sha256": "2" * 64}
     result = {"verdict": "pass", "findings": [], "criteria": list(criteria)}
-    (repo / rel).write_text(codex._report_text(record, result, work=work, plan_review=False,
-                                              refute_round=None))
+    (repo / rel).write_text(codex._report_text(record, result, work=work, plan_review=False))
     return rel
 
 

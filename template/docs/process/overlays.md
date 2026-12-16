@@ -1,10 +1,7 @@
 # Overlays: project notes on template docs
 
-The template owns its docs and commands; a template update replaces them. A
-project that edits one owns a merge conflict on every update, and its edit
-silently stops matching when the template changes the rule next to it. An
-overlay keeps the project's word apart from the template's and makes the
-mismatch visible.
+A template update replaces the template's docs and commands. An overlay keeps
+a project's own word apart from them and makes a mismatch visible.
 
 ## Where an overlay lives
 
@@ -49,17 +46,10 @@ byte for byte into the anchors, so a project that must change it keeps its
 own copy (`.process-owned`) and the gate refuses an overlay of it.
 
 Anchor the narrowest heading that holds what the overlay builds on: a
-section's hash covers its subsections, so an anchor on a top-level heading
-turns red on every edit anywhere below it — and a gate that is always red
-gets stamped without reading.
-
-A section starts at a heading a reader of the rendered doc sees: an ATX
-heading (`## X`, up to three spaces in) outside code blocks and HTML comments
-(`scripts/process/markdown_read.py`, the one reader of headings for every
-gate). A heading inside a list item, a block quote or a raw HTML block, and a
-setext heading, starts none. A template file that could read two ways — a
-fence inside a comment, a closing fence with text after it, a line separator
-character — turns the gate red instead of hashing a guess.
+section's hash covers its subsections, so a top-level anchor turns red on
+every edit below it. A section starts only at a heading a reader of the
+rendered doc sees (`scripts/process/markdown_read.py`); a template file that
+could read two ways turns the gate red.
 
 ## The check: does a central change still fit?
 
@@ -76,14 +66,12 @@ The `overlays` gate (core, always on) re-reads every anchor:
 - **retired overlay name** → red: the template no longer reads the file
   (`docs/process/commands/steward.local.md` since the steward starts as
   `/tower`), so its rules would be dropped without a word. The gate names the
-  `git mv` to the new name and the head to set; it neither checks nor stamps
-  the old file, and the session rehydration does not load it.
+  `git mv` to the new name and the head to set.
 
 `template_update.py` runs the same check right after an update and lists the
 overlays to re-check, so the update commit carries the re-stamped overlays and
-the gate stays green. Honest boundary: the gate sees that anchored text
-changed, not whether the change contradicts the overlay — that judgment is the
-re-check, by someone who reads both.
+the gate stays green. The gate sees that anchored text changed, not whether
+it contradicts the overlay: that is the re-check's judgment.
 
 ## On the template side
 

@@ -16,8 +16,7 @@ lines to `specs/<feature>/plan.md`; `/speckit-analyze` is optional, on demand, l
 {% else %}The design must be clarification-free: no unresolved `[NEEDS CLARIFICATION]`
 marker survives into a plan (the `clarification` gate blocks it).
 {% endif %}Required for Tier 2+. The plan names the decisions each touched section of
-`docs/process/review-checklist.md` asks for (its **Plan decides:** lines) and checks every
-signature it cites against the code. Commit the plan and run the gates
+`docs/process/review-checklist.md` asks for (its **Plan decides:** lines). Commit the plan and run the gates
 (`uv run scripts/process/gate_runner.py`) before you build its review bundle — the bundle runs
 no preflight, and a red gate found after the review costs a second round. Before `planned`, a
 Tier 2+ plan is reviewed once,

@@ -9,8 +9,8 @@ expensive blockers came from a second owner of a rule the change did not
 know about.
 
 Gate code needs it most. It decides what may reach the integration branch —
-`scripts/process/`, `.githooks/`, the gate runner's configuration and the
-make targets a hook or the merge train calls — so a defect there does not
+`scripts/process/`, `.githooks/`, the review rules in `docs/process/rules/`, the gate
+runner's configuration and the make targets a hook or the merge train calls — so a defect there does not
 break one feature, it lets every later defect through, or blocks every later
 push.
 
@@ -110,12 +110,11 @@ Copy, fill in the angle brackets, hand it over:
     owner shared by confirmed findings, or "no common cause".
 
     Run every scenario against the change AND against the integration
-    branch. Report each as CONFIRMED (with the failing test, its output, and
-    NEW — passes on the integration branch — or PRE-EXISTING) or HELD, with a
-    severity (BLOCKER/MAJOR/MINOR) and what you could not test. No fixes.
-    End the report with one line per scenario and the PATTERN line:
+    branch. Report each as CONFIRMED (input, path, what you observed on
+    both, the failing test) or HELD, and what you could not test. No
+    severity and no fixes: the reviewer rates. End the report with:
       SCENARIO <label>: HELD
-      SCENARIO <label>: CONFIRMED <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING> — <what broke>
+      SCENARIO <label>: CONFIRMED — <input, path, observed>
       PATTERN: <shared cause and owner, or "no common cause">
 
 ## Refuting a plan
@@ -210,32 +209,33 @@ the [blocker scale](verification-independence.md#what-blocks-and-when-the-rounds
 Retain the plan's `DECISION` for a deliberate second owner, naming and
 testing the divergences across the boundary.
 
-Then one line in the plan, so the reviewer sees what was attacked — in a
-Spec Kit plan after its last line and a blank line, where the attestation
-commit adds it without making the plan's own review stale
-(`verification-independence.md`):
+Commit the report as `.process-work/reviews/<work>-refute-r<round>.md`. The
+reviewer rates each CONFIRMED scenario by its label: `refute_rated.py <report>
+--rate "<label>: <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING>"` writes the rated
+file beside the report, which stays as it is. `refute_line.py <rated file>
+--plan <plan> --summary "<fixed / DECISION …>"` counts it into one line after
+the plan's last line; both ride the attestation (`--with <plan> --with <rated file>`):
 
     REFUTE work=<id> round=<r>: <n> scenarios, <k> findings — <fixed / DECISION / issue / residual …>
 
-`scripts/process/refute_line.py <report> --plan <plan> --summary "<fixed /
-DECISION …>"` writes it: it counts the report's `SCENARIO` lines (findings by
-severity, pre-existing ones named), takes the next round, and appends the line.
-The summary is the only free text; it refuses a report without scenarios or a
-`PATTERN` line, and a work id or round the line could not count under.
+A supervised reviewer rates in its `refute` answer; its handoff writes both.
+Both scripts refuse an unrated finding, a missing `PATTERN` line, and a work
+id or round the line could not count under.
 
 Each plan records its own `REFUTE` line (active plan under `.process-work/plans/`
 or active `specs/<dir>/plan.md` touched by the branch / with unticked tasks);
-stacked plans and sibling plans of the same issue do not share lines. After a
+stacked plans and sibling plans of the same issue do not share lines, so name
+a sibling's report by its plan's slug. A report covers the gate code it saw:
+a later gate change on the branch needs a new refute round. After a
 fix round, a delta re-review (`--since`) expects a fresh `REFUTE` round when
 the delta touches gate code.
 
 **Enforcement:** `review_evidence.required_records` in `model-policy.json`
 (evaluated by `scripts/process/required_records.py`) requires a `REFUTE` line
 (or `skipped refute work=<id>: <reason>`) in the plan for any Tier 2+ pass
-touching gate code (`scripts/process/`, `.githooks/`, `.github/workflows/`,
+touching gate code (`scripts/process/`, `.githooks/`, `.github/workflows/`, `docs/process/rules/`,
 `Makefile`, `.pre-commit-config.yaml`, local gate/policy files) and any Tier 3
 pass — committed at head or appended after the plan's last line with
-`attest.py --with`. At Tier 2 with a `cross-model` reviewer, the reviewer may
-include `REFUTE` directly in its review report instead of a separate run; at
-Tier 3, the separate run in the plan remains required. Fenced, commented, or
-placeholder (`<id>`, `<cause>`) lines never count.
+`attest.py --with`. A `REFUTE` in a review report never counts: the reviewer
+rates the separate refuter's report, it does not replace it. Fenced, commented,
+or placeholder (`<id>`, `<cause>`) lines never count.

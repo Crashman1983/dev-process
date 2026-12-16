@@ -6,10 +6,10 @@ description: Turn a rough idea into a clarification-free design or spec before p
 
 Overlay: read `docs/process/commands/brainstorm.local.md` first if present (`docs/process/overlays.md`).
 
-Turn a rough idea into an approved design (`docs/process/workflow.md`, Brainstorm; `docs/process/risk-tiers.md`). Ask clarifying questions first; never jump to code.
+Work through `docs/process/rules/phase-brainstorm.md`.
 {% if modules.speckit %}
-- **Spec Kit:** write the feature spec under `specs/<feature>/spec.md` (`/speckit-specify`, `docs/process/modules/speckit.md`), leaving zero unresolved `[NEEDS CLARIFICATION]` markers (`clarification` gate).
-{% else %}- Write a clarification-free design note (no unresolved `[NEEDS CLARIFICATION]` markers; `clarification` gate).
-{% endif %}- Check `PRODUCT.md` alignment, name the risk tier (`docs/process/risk-tiers.md`), record key trade-offs, and get explicit owner approval before planning.
+- **Spec Kit:** `/speckit-specify` (`docs/process/modules/speckit.md`) until no `[NEEDS CLARIFICATION]` marker remains (`clarification` gate).
+{% else %}- A design note with no unresolved `[NEEDS CLARIFICATION]` marker (`clarification` gate).
+{% endif %}- Check `PRODUCT.md`, name the tier (`docs/process/risk-tiers.md`), and get owner approval before planning or code (`docs/process/workflow.md`, Brainstorm).
 
 Next: `/plan`.

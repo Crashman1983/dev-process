@@ -1,0 +1,393 @@
+# Review bundle — read-only
+form: required
+
+You are an INDEPENDENT reviewer. This bundle is your complete input: do not consult the implementing agent's context, do not edit anything, and do not trust claims you can check in the diff. Your deliverable is a verdict plus findings in the exact grammar at the end. The edge cases to try are the classes of `docs/process/failure-catalog.md` the change touches.
+
+Follow the review route; check its tier first and stop on mismatch. Then effects and counterexamples. Name every blocker. **BLOCKER** is a regression, a false green, a false certificate, data loss, or a missed core goal. A finding must score at least 80 to block. **MAJOR** is another defect introduced by the change. Fix it in scope or record it as a residual. It cannot alone justify another round. **MINOR** covers pre-existing gaps the change leaves in place, rare edge cases and wrong counts. Record them as residuals. **NIT** is wording. A measured old/new difference scores 100: the scorer may refute the measurement, never lower the score. Apply the static guard's closed list and consult verification-independence.md, What blocks, and when the rounds stop.
+
+Give every residual a stable label and backticked paths in the plan's Residuals list, REFUTE summary (residual <label>: <reason>), accepted FINDING title or DoD-deviation: line. Optional tags [production], [data] and [security] can be combined. See docs/process/risks.md for vocabulary and refute.md, What happens with the findings, for issue routing.
+
+**Tier 2: the review is also the attack.** After tier and route, answer each in your report, with evidence (after the first confirmed failure, vary one causal condition in the next applicable sibling): OWNER — does the diff re-implement a fact or rule existing code already owns (a second reader)? Prove it with an input on which both judge differently. FAIL-OPEN — what does a missing, failing or unresolved input read as? It must not read as the OK state. EDGE CASES — the classes of `docs/process/failure-catalog.md` the change touches. EVIDENCE — would a test go red if one branch of the new code were removed?
+
+## The binding rules (kernel)
+
+## Always-on kernel
+
+**Load-bearing — these rules bind every turn, not just the first.** If you are resuming a session, or this block was summarized or compacted out of context, re-read `docs/process/kernel.md` and `docs/process/mandatory-rules.md` in full before continuing, then the `## Decisions` section of the active plan — decisions made in dialogue live there, never only in a summary.
+
+**Mandatory rules (full text: `docs/process/mandatory-rules.md`):**
+1. Verify before asserting. 2. Plan before substantive work. 3. Contract/interface first.
+4. One owner per behavior. 5. Tests prove acceptance. 6. Root cause before symptom.
+7. Review gate before merge. 8. Atomic commits. 9. Readable, intention-revealing code.
+
+**Tier routing (full matrix: `docs/process/risk-tiers.md`):**
+Tier 0 -> direct commit if no behavior change, else quick flow (no review; branching rules still apply). Tier 1 -> quick flow + a test.
+Tier 2+ -> plan -> execute -> review.
+Scope, not diff size, sets the tier.
+
+**Language:** converse with the user in the user's language; write all artifacts
+(docs, code, commits, ADRs, journal) in English.
+
+## What a review checks
+
+# Review Checklist
+
+What a competent review actually checks — the judgment the review gate supplies
+that no machine gate can. These defects are not grep-able (that is why they need
+a review, not a linter), so this is a checklist of *questions to ask*, not a
+pattern to match. Framed neutrally: apply each to your stack.
+
+Depth scales with the tier (`risk-tiers.md`): a Tier 0–1 change gets a light
+pass over the relevant questions; Tier 2+ gets all of them; how *independent*
+the reviewer must be also scales (`verification-independence.md`) — the
+implementing agent does not self-certify.
+
+**One list, two halves.** Each section opens with what a **plan decides**,
+then asks what only the **code shows**. A plan names the decisions for the
+dimensions its change touches — no section is filled in with "n/a" — and the
+plan review (`workflow.md`, Plan) judges those halves: is a touched dimension
+left undecided? The code review reads both: first whether the code does what
+the plan decided (a deviation is itself a finding), then the questions below
+each line. A decision made only in code is found a round too late — that is
+what the Plan halves move forward.
+
+**The report frames the findings.** Right after its header block (the
+contiguous `key: value` run from the top to the first blank line — the only
+part the gates read as the header), the report states the feature contract
+in one sentence: what the change promises, and to whom. Every finding below
+is read against that sentence. Process ideas the review turns up — a rule, a
+gate, a template or command change — go under their own heading
+(`## Process ideas`) and are never applied in that review: a diff applied
+there lands after the verification and is an unreviewed diff.
+
+**A docs conflict resolution keeps the review** (`testing.md`, "Inert changes"):
+prose and media under `docs/` resolved in place after a merge of main or a rebase
+need no new review unless the project sets `docs_conflict_review: true`; any other
+resolution, `docs/process/` included, does.
+
+## Does the declared tier hold?
+
+Check first at Tier 2 and above, in plan and code review, under the route
+that applies (the frontend lane's provisional tier included). The verified
+tier determines the remaining checks.
+
+**Plan decides:** the tier with its reason, naming the boundary the change
+touches (auth, persistence, a contract, a security surface — `risk-tiers.md`)
+and the guard that enforces it independently of this diff, with its place
+(`file:line`). When the changed code is the only place a boundary is
+enforced, the change is Tier 3, without exception. A hardening elsewhere,
+behind an intact guard, may be Tier 2: `risk-tiers.md`, "Hardening behind an
+intact guard".
+
+- Recompute the tier from the diff, not from the plan's claim. A tier that
+  does not hold stops the review: the work is re-tiered and reviewed at the
+  tier it has.
+
+## Completeness
+
+**Plan decides:** for every acceptance criterion by its id, the task that
+delivers it and the named test that proves it; where each new value ends up;
+for a rename, removal, move, or a changed version, path, constant, default,
+timeout (also across a process or client boundary), file format or ledger
+line, file layout, environment variable or assumption about which process
+something runs in, every reader and writer — found by a search the plan
+quotes in `## Consumers` (command and hits), each hit in a task grouped by
+shared decision, with a case where outcomes differ; the inventory
+rows of the touched files (`inventory.py for-plan`, where the project keeps
+inventories) in the tasks that touch them; and for a change a user notices,
+the task that writes its news fragment (`news.md`).
+
+- In a plan review: a fact about existing code or a contract that the plan
+  builds on, with neither a source nor an `[assumption]` tag, is a finding
+  (`workflow.md`, Plan, "Facts the plan builds on"); so is an
+  `[assumption]` a decision, task or criterion rests on that a read could
+  have settled. One severity rule for both: blocking when a decision, task or
+  acceptance criterion rests on it and the code or contract contradicts it;
+  otherwise a minor finding, fixed by adding the source or reading it — the
+  severities are the ones `verification-independence.md` gives in "What
+  blocks", and an unverified fact that holds is never a block.
+
+- In a plan review: a change to something others read with no
+  `## Consumers`, or one that names intent instead of a search and its hits,
+  is a finding. A user-visible change without its news fragment, or a
+  fragment a non-technical reader cannot follow, is a finding (minor). For
+  a wrong count or list in the plan, the severity is the one
+  `verification-independence.md` gives in "What blocks".
+
+- A plan that migrates or deletes or replaces a gate, hook or lane script:
+  does it carry `## Fresh-worktree dry run` (`design-template.md`) with real
+  commands and exit codes from a fresh worktree without caches, and a
+  consumer search of every removed path that includes existence probes? A
+  missing or intent-only section blocks the plan review.
+
+## Correctness
+
+**Plan decides:** the error and return shape of every new or changed
+interface (what a caller gets on failure); idempotence where a call can be
+retried; for every risk the spec names, its countermeasure and the test that
+proves it; every signature, schema or API the plan cites, checked against the
+code with its place (`file:line`), not recalled.
+
+## Silent failures — the defect that passes every test
+
+**Plan decides:** for each new failure path, whether the operation stops
+or proceeds (fail closed or open, and why), and who is told.
+
+## Performance & efficiency
+
+**Plan decides:** a bound on every external input and call — size, count,
+a timeout per call *and* a deadline for the whole operation — and how a load
+stays bounded (pagination, streaming).
+
+## Security — untrusted input reaching a sink
+
+**Plan decides:** where untrusted input enters, which sinks it reaches and
+where it is validated — at Tier 2 as well; at Tier 3 also the threat answer
+below.
+
+## Observability & operability
+
+**Plan decides:** what is logged or measured at each new failure point,
+which new dependency or config fails fast at startup, and how the change is
+released and reverted (migration compatibility, rollback without a data fix).
+
+## Design — one owner per behavior
+
+**Plan decides:** the owner of each behavior the change adds or alters —
+the existing one extended, or a new one with its reason; for a static or
+structural guard (AST pin, import ban, writer inventory), the closed list of
+bypass classes it closes.
+
+## Decisions — recorded, not embodied silently
+
+The non-mechanical counterpart of the `decision-records` gate: the gate checks
+the integrity of records that *exist*; only a review can notice one that is
+*missing*. Ask of the change as a whole (mandatory rule 4):
+
+- Does it **embody a significant, hard-to-reverse decision** — architectural,
+  product, or process — that has **no decision record**? A choice of storage
+  model, protocol, dependency, or irreversible data shape hidden inside a diff
+  is a decision made silently.
+- Does it **contradict an `Accepted` record**? Then either the change or the
+  record is wrong — resolve the conflict, do not merge the contradiction.
+- Does it make an existing record **obsolete in practice** while leaving the
+  file untouched? A record the code no longer honors is a lie to the next
+  reader — supersede it in the same change.
+- Is this a **`fix:` on a behaviour that is already collecting fixes**? The
+  review sees the branch; git sees the series. A third fix on the same
+  behaviour within days is not a fix to approve but a missing invariant to
+  demand: the rule belongs in an invariant record (Type: invariant) with a
+  table/property test pinning the whole rule (`workflow.md`, Debug) — a
+  path-pin approved here invites path-fix number four.
+- From the **second blocked round** of the work: does the plan carry
+  `REPLAN work=<id> round=<r>: increment|rebuild — <reason>` for each blocked
+  round after the first (mandatory rule 4)? A `rebuild` without a new plan
+  review after it is a finding: the rebuilt layer was never read as a plan.
+
+## Product frame — direction, not drift
+
+The frame (`PRODUCT.md`) is what development is checked against; the
+product-frame gate keeps it present and reference-clean, but only a review can
+judge the change against its content:
+
+- Does the change **serve a stated goal** — or is it product-neutral
+  infrastructure? Work that serves no goal and is not infrastructure is scope
+  arriving uninvited.
+- Does it **violate a non-goal**? Then either the change is wrong or the frame
+  is — change `PRODUCT.md` deliberately in the same change, or do not merge.
+- Does it **shift scope while `PRODUCT.md` stays untouched**? A scope change
+  that only lives in code is silent drift; the frame must move with it.
+
+## Specification quality — the spec is an artifact too
+
+The review sees the plan/design beside the diff; judge the words with the same
+care as the code. The `clarification` gate catches only the literal
+`[NEEDS CLARIFICATION]` marker — everything below is the judgment it cannot
+supply:
+
+- Is every acceptance criterion **individually testable** — a concrete trigger
+  and observable response (EARS), not "works correctly" or "is fast"? A
+  criterion no test could fail is not a criterion.
+- Did the design **resolve its open questions honestly** — answered or carried
+  as a *written, named assumption* — rather than silently deleting the marker?
+  An assumption load-bearing enough to change the design belongs in the text,
+  not in the author's head.
+- Does the spec stay at the **what/why** while the plan owns the *how* — or do
+  implementation details in the spec pre-empt decisions the plan should make
+  (and double the places a change must edit)?
+- Do the negative, edge, authorization, and invalidation/cleanup **twins**
+  (DoR R2) actually appear as criteria — not only the happy path?
+
+## Surfaces — the UI acceptance floor
+
+**Plan decides:** the four states, the reuse map (DoR R5) and the design
+contract IDs the surface follows — and for a new navigation surface, what it
+does that the existing one does not.
+
+## Tests prove acceptance
+
+**Plan decides:** the test that goes red first for each criterion and risk,
+and the layer it runs at.
+
+
+*(plan-review checklist: kept `Plan decides` criteria, plan-review rules and full plan sections; omitted code-only sections: Frontend lane fast review; Definition of Done; Each finding, once: could a check have found it?; Extending this list)*
+
+## Product frame (judge direction against this)
+
+# demo — Product Frame
+
+status: not-onboarded
+<!-- Flip to `status: onboarded` when the sections below hold real facts.
+     The frame is filled in the start-here onboarding dialogue (see
+     docs/process/start-here.md) — not invented file-first. While
+     not-onboarded, the product-frame gate reports a note and placeholders
+     are allowed; once onboarded, leftover placeholders fail the gate. -->
+
+This file is the product frame: the direction every piece of development work
+is checked against. It answers *why the product exists, for whom, what it
+pursues, and what it deliberately does not*. It is a living state document —
+when the scope shifts, this file changes **in the same change**, which routes
+product decisions through the normal cycle (tier routing, review, decision
+records). Keep it one page: a compass, not a spec. Features live in the
+feature registry; individual decisions live in the decision records
+(`docs/process/adr/`).
+
+## Purpose
+
+> _Placeholder — why this product exists, in one paragraph._
+
+## Users
+
+> _Placeholder — who uses it, and which role has priority when they conflict._
+
+## Goals
+
+> _Placeholder — the few outcomes the product pursues, most important first._
+
+## Non-goals
+
+> _Placeholder — what is deliberately out of scope. Name it to keep it out:
+> a non-goal here is the cheapest guardrail against silent scope drift._
+
+## Constraints
+
+> _Placeholder — cross-cutting product constraints: platforms, compliance,
+> budget envelopes, hard compatibility promises._
+
+## Scope now
+
+> _Placeholder — the currently committed slice of the goals. Updated as scope
+> shifts; a change that moves scope without touching this section is drift._
+
+
+## Plan(s) under review
+
+### <DATE>-widget.md
+
+# Plan: the widget export
+
+tier: 2
+issue: #11
+
+## Goal
+
+Owners export their widgets as CSV.
+
+## Consumers
+
+`git grep -n widget_rows` — `src/widgets.py:3` (the reader).
+
+## Acceptance
+
+- AC-1: the export lists every widget once.
+
+## Tasks
+
+- [ ] T1 add `export_csv` to `src/widgets.py` (red test first)
+
+
+## Diff under review
+
+REVIEW_ARTIFACT base=<SHA> head=<SHA>
+
+Base: `main` resolved to `<SHA>` (three-dot: what the branch adds). 26 diff lines.
+
+Files in this diff (1):
+````
+A	.process-work/plans/<DATE>-widget.md
+````
+
+*(new plan/spec file(s) already bundled in full above — duplicate diff hunks skipped: `.process-work/plans/<DATE>-widget.md`)*
+
+*(all newly added plan/spec file(s) in this diff are bundled verbatim above — diff hunks omitted)*
+
+## Required output grammar
+
+Attest writes a REVIEW record with these fields:
+
+    REVIEW independence=… model=… reviewer=… round=… tier=… verdict=… work=…
+
+Create the report from this bundle's pinned range and use the plain work id.
+
+    python scripts/process/form.py report new --bundle "<this file>" --work <DATE>-widget --reviewer "<name>" --model "<model>" --plan-review --round 1
+
+Write findings and observations above `## Acceptance`.
+
+Record the verdict
+with `python scripts/process/form.py report verdict --report "<report>" pass`
+or use `block`. Probe those bytes, using the verdict you wrote and including
+the report and any other records you intend to carry with `--with`.
+
+    python scripts/process/attest.py --bundle "<this file>" --work <DATE>-widget --tier "<tier>" --reviewer "<name>" --model "<model>" --independence "<tokens>" --verdict "<pass or block>" --with "<report>" --plan-review --round 1 --dry-run
+
+Apply the fixes the probe names and rerun it after each edit. When it
+accepts, use the same arguments and `--with` files to commit.
+
+    python scripts/process/attest.py --bundle "<this file>" --work <DATE>-widget --tier "<tier>" --reviewer "<name>" --model "<model>" --independence "<tokens>" --verdict "<pass or block>" --with "<report>" --plan-review --round 1 --commit
+
+Attest takes the reviewed range from the `REVIEW_ARTIFACT` line above. Use
+`--bundle` and do NOT type `base=… head=…` yourself.
+Code committed after that head is unreviewed for the gate.
+
+- `verdict`: one of ['block', 'pass'].
+- `independence`: comma-joined tokens from ['bundle', 'cross-model', 'non-implementing', 'single-family'] —
+  attest honestly what you are: reading this bundle in a fresh context is
+  `bundle,non-implementing`; add `cross-model` only if you are a different
+  model family than the implementer, else declare `single-family`.
+- `tier`/`round`: integers; `work`: the issue number or plan slug under review.
+- `model`: your own model's id, verbatim — the *relation* to the implementer is
+  what `independence` records, so `same`/`cross` there says nothing new.
+
+For each finding, one line:
+
+    FINDING sev=<blocker|major|minor|nit> action=<fix|accept|follow-up> issue=<ref|-> gate=<judgement|possible|name> [origin=<draft|fix|late>] [kind=<knowledge-gap|requirement|implementation|test-gap|process|environment>] [by=<your family: claude|codex|…>] [class=<mechanical|testable|judgment>] [rule=<check-name>] [at=<path>:<line>|<path>:<first>-<last>|<path>|->] <title>
+
+- `gate`: could a linter, type checker or gate rule have produced this finding?
+  `judgement` = no, it needed a reader; `possible` = yes, but no rule exists
+  yet; otherwise the name of the rule that now catches it. `possible` is the
+  one that matters: it marks a finding every future change will pay a reader
+  to rediscover until somebody writes the rule.
+- `origin` (optional): `draft` = in the change as first reviewed, `fix` =
+  introduced by a fix round, `late` = in the draft but found only now.
+- `kind` (optional): what sort of defect — `knowledge-gap` = the author did not
+  know something that already existed (a note, a story, an ADR, a module);
+  `requirement`, `implementation`, `test-gap`, `process`, `environment` as named.
+- `class`: required on every `blocker` and `major` finding (the report gate refuses
+  one without it), optional below — what could have caught it: `mechanical` = a
+  static rule over files or the diff, `testable` = a deterministic test
+  technique (property, mutation, fault injection, contract), `judgment` = only a
+  reader. For `mechanical` and `testable`, `rule` names the check in one token
+  (`rule=mutation-of-changed-lines`); a class that keeps coming back is the next
+  gate to write (`process_kpis.py findings`).
+- `at`: required on every `blocker` and `major` finding, like `class` — where the
+  defect is at the reviewed head: `<path>:<line>`, `<path>:<first>-<last>`, the file
+  `<path>`, or `-` when there is no single place (something missing, the design).
+  Lines count from 1; write a space in a path as `%20`. `process_kpis.py rounds`
+  reads it to tell a block on code round 1 already saw from one on new code.
+
+The writer records `round: 1` in the report header block so findings count toward the round this bundle covers. A second lens of a round that already blocked uses that round in the report writer and passes `attest.py --round <that round>`.
+
+Judge against the checklist and the rules above; cite file:line evidence; a
+`pass` with unfixed blockers is a false green — verdict `block` instead.
+
+Pass `--plan-review` to attest too. The writer puts `phase: plan` in the report so plan and code rounds count separately.

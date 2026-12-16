@@ -1,6 +1,6 @@
 ---
 name: commit
-description: Stage and create an atomic conventional commit following docs/process/commits.md.
+description: Create an atomic conventional commit following docs/process/commits.md.
 ---
 # /commit
 

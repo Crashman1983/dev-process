@@ -73,6 +73,7 @@ import check_kernel as _kernel_gate  # noqa: E402
 import check_review as _review_gate  # noqa: E402
 import gate_invoke as _launch  # noqa: E402  (one owner for "how to start the runner")
 import ui_evidence as _ui  # noqa: E402  (one owner of UI evidence: pairs, void, visibility)
+import process_rules as _rules  # noqa: E402  (one source per rule: docs/process/rules/)
 
 CHECKLIST = "docs/process/review-checklist.md"
 # the project's own review dimensions (stack, domain) — owned by the project, carried here
@@ -378,12 +379,84 @@ def _fenced(body: str, info: str = "") -> str:
     return f"{fence}{info}\n" + body + ("" if body.endswith("\n") else "\n") + fence + "\n"
 
 
+# the test-evidence question (#225) of the bundle-only grammar; the supervised grammar keeps the
+# previous release's wording of it — each AC-asking input carries one, whatever a project's
+# section map leaves of the checklist (code review r1, ruling 8)
+TEST_EVIDENCE_QUESTION = ("Would the named test fail if the behaviour were deleted, or pass on a stub, a "
+                          "mocked-away call, state outside its temp dir?")
+
+
 def _grammar_section(plan_review: bool = False, review_round: int | None = None,
                      lens: bool = False, *, work: str | None = None) -> str:
-    # REVIEW fields/enums come from the gate that parses them (import above).
-    # The FINDING line's owner is check_issues.py (github-issues module — not
-    # importable here, it renders conditionally); its sev/action tokens are
-    # duplicated below and pinned to that gate's enums by a template test.
+    # One executable example per output route (structural rebuild T4): the commands, and
+    # the judgment the evidence needs; what form.py and attest.py check is not restated.
+    # The FINDING line's owner is check_issues.py (github-issues module — not importable
+    # here, it renders conditionally); its tokens are pinned to that gate's enums by a test.
+    plan_note = (" Pass `--plan-review` to attest too. The writer puts `phase: plan` in the report."
+                 if plan_review else "")
+    round_note = ""
+    if review_round is not None:
+        round_note = f"The writer puts `round: {review_round}` in the report header block. "
+        if lens:
+            round_note += (f"This head already carries a block of this round. For another lens "
+                           f"of that round, pass `attest.py --round {review_round}`.\n\n")
+        else:
+            round_note += ("A second lens of a round that already blocked uses that round in the "
+                           "report writer and passes `attest.py --round <that round>`.\n\n")
+    work_arg = shlex.quote(_shown(work)) if work else '"<exact plan slug>"'
+    phase_arg = " --plan-review" if plan_review else ""
+    round_arg = f" --round {review_round}" if review_round is not None else ""
+    attest_cmd = (f'python scripts/process/attest.py --bundle "<this file>" --work {work_arg} '
+                  '--tier "<tier>" --reviewer "<name>" --model "<model>" --independence "<tokens>" '
+                  f'--verdict "<pass or block>" --with "<report>"{phase_arg}{round_arg}')
+    # #225: attest.py refuses a Tier 2+ code-review pass whose report misses this
+    ac_note = ("" if plan_review else
+               "One line per acceptance criterion the plan names, the test that goes red when it breaks "
+               "(`form.py evidence set` replaces the rows; `--struck` or `--unproven` instead of `--test`):\n\n"
+               '    python scripts/process/form.py evidence add --report "<report>" --ac "<id>" '
+               '--test "<path>::<test>"\n\n'
+               f"{TEST_EVIDENCE_QUESTION}\n\n")
+    return f"""Create the report from this bundle's pinned range; write findings above `## Acceptance`.{plan_note}
+
+    python scripts/process/form.py report new --bundle "<this file>" --work {work_arg} --reviewer "<name>" --model "<model>"{phase_arg}{round_arg}
+
+{ac_note}Record the verdict (`pass` or `block`), probe with it and every record you carry
+(`--with`), fix what the probe names and rerun it; when it accepts, commit with the same arguments:
+
+    python scripts/process/form.py report verdict --report "<report>" pass
+
+    {attest_cmd} --dry-run
+
+    {attest_cmd} --commit
+
+`--bundle` binds the reviewed range: do NOT type `base=… head=…` yourself; code committed
+after that head is unreviewed. `--independence`: tokens from {sorted(_review_gate.INDEP_TOKENS)} —
+`bundle,non-implementing` in a fresh context, plus `cross-model` if your model family differs
+from the implementer's, else `single-family`. `--model`: your own model id, verbatim.
+
+One line per finding:
+
+    FINDING sev=<blocker|major|minor|nit> action=<fix|accept|follow-up> issue=<ref|-> gate=<judgement|possible|name> [origin=<draft|fix|late>] [kind=<knowledge-gap|requirement|implementation|test-gap|process|environment>] [by=<your family: claude|codex|…>] [class=<mechanical|testable|judgment>] [rule=<check-name>] [at=<path>:<line>|<path>:<first>-<last>|<path>|->] <title>
+
+`gate`: the checklist's "could a check have found it?" — `judgement` (a reader), `possible`
+(no rule yet) or the rule's name. `origin`: `draft` as first reviewed, `fix` brought in by a
+fix round, `late` in the draft but found only now. `kind`: `knowledge-gap` = the author
+did not know something that already existed (a note, a story, an ADR, a module). `class`: required on every
+`blocker` and `major`, like `at` — `mechanical` (a static rule), `testable` (a deterministic
+test technique) or `judgment` (only a reader); for the first two, `rule` names the check in
+one token. `at`: the place at the reviewed head, or `-`; a space in a path is `%20`.
+
+{round_note}Judge against the checklist and the rules above; cite file:line evidence; a
+`pass` with unfixed blockers is a false green — verdict `block` instead."""
+
+
+
+def _supervised_grammar(plan_review: bool = False, review_round: int | None = None,
+                     lens: bool = False, *, work: str | None = None) -> str:
+    """The Codex review's grammar: the previous release's text, word for word (Study A
+    placement fix). Its reviewer read this section as evidence and
+    answered the trusted prompt's JSON; the leaner `_grammar_section` serves bundle-only
+    routes, whose reviewer runs these commands."""
     fields = " ".join(f"{k}=…" for k in sorted(_review_gate.REQUIRED))
     plan_note = ("\n\nPass `--plan-review` to attest too. The writer puts `phase: plan` in "
                  "the report so plan and code rounds count separately."
@@ -730,29 +803,21 @@ def _refute_owed(rows: list[dict], tier: int | None, gate_code: bool | None) -> 
     return True if owed else (None if undecided else False)
 
 
-# at Tier 2 the review itself answers the refuter's brief (`docs/process/refute.md`)
-TIER_TWO_BRIEF = (
-    "**Tier 2: the review is also the attack.** After tier and route, answer each in your report, with "
-    "evidence (after the first confirmed failure, vary one causal condition in the next applicable "
-    "sibling): "
-    "OWNER — does the diff re-implement a fact or rule existing code already owns (a second "
-    "reader)? Prove it with an input on which both judge differently. FAIL-OPEN — what does a "
-    "missing, failing or unresolved input read as? It must not read as the OK state. EDGE "
-    "CASES — the classes of `docs/process/failure-catalog.md` the change touches. EVIDENCE — "
-    "would a test go red if one branch of the new code were removed?")
+# the round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence)
+# have one source each: docs/process/rules/, read by process_rules
+# from this checkout. A bundle-only plan bundle carries the plan brief, never the code attack;
+# the supervised one carries the previous release's Tier 2 attack.
+PLAN_BRIEF = 'Attack the plan with the plan brief of `docs/process/refute.md` ("Refuting a plan").'
 
-# what each round judges — owned by verification-independence.md ("What each
-# round judges"); a template test pins these to that paragraph
-FIRST_ROUND_RULE = ("Follow the review route; check its tier first and stop on mismatch. Then effects and "
-                    "counterexamples. Name every blocker.")
-BLOCK_RULE = ('**BLOCKER** is a regression, a false green, a false certificate, data loss, or a missed '
-              'core goal. A finding must score at least 80 to block. **MAJOR** is another defect '
-              'introduced by the change. Fix it in scope or record it as a residual. It cannot alone '
-              'justify another round. **MINOR** covers pre-existing gaps the change leaves in place, '
-              'rare edge cases and wrong counts. Record them as residuals. **NIT** is wording. '
-              'A measured old/new difference scores 100: the scorer may refute the measurement, never '
-              "lower the score. Apply the static guard's closed list and consult verification-"
-              'independence.md, What blocks, and when the rounds stop.')
+
+def _judgment(supervised: bool) -> str:
+    """The judgment rule as one paragraph. The supervised (Codex, Antigravity) bundle carries
+    the previous release's input exactly (owner decision, "Supervised input = previous
+    release"): the rule's first paragraph, without its closing paragraph C ("Weigh each
+    blocker against the strongest contrary evidence …"); bundle-only routes keep C. The rule
+    file itself is unchanged — the other adapters still read C from it."""
+    text = _rules.rule("review-judgment")
+    return " ".join((text.split("\n\n", 1)[0] if supervised else text).split())
 DELTA_ROUND_RULE = ("Judge the fix diff and the open findings, and re-check the fixed failure "
                     "class everywhere it can recur, not only at the fixed spot. If the fix "
                     "changed a contract, the architecture or the risk scope, say so and ask "
@@ -907,6 +972,50 @@ def _unrefuted(root: Path, plans: dict[Path, str], before: dict[str, str] | None
         if not records:
             missing.append(_label(root, plan))
     return missing
+
+
+def _to_rate(root: Path, plans: dict[Path, str], missing: list[str], since: str | None) -> dict[str, str]:
+    """{plan label: its refuter report} for the plans in `missing` whose separate refuter
+    report is committed and not yet counted (T5, AC-10): the refute ran, and its record waits
+    for the reviewer's ratings (`refute_rated.py`) — no warning that it did not run. A report
+    a REFUTE line already names, or (on a delta) one the delta's start already had, is old."""
+    import refute_rated  # noqa: PLC0415
+    out: dict[str, str] = {}
+    def rateable(rel: str) -> bool:  # a refuter report in its grammar, not any file of that name
+        body = _git(root, "show", f"HEAD:{rel}")
+        return body is not None and not refute_rated.parse(body)[2]
+    for plan, text in plans.items():
+        label = _label(root, plan)
+        if label not in missing:
+            continue
+        # bound to this one plan by the work resolver: sibling plans sharing an issue share no report
+        fresh = [rel for _r, rel in refute_rated.plan_reports(root, "HEAD", _rel(root, plan))
+                 if f"`{rel}`" not in text and not (since and _git(root, "cat-file", "-e", f"{since}:{rel}") is not None)
+                 and rateable(rel)]
+        if fresh:
+            out[label] = fresh[-1]
+    return out
+
+
+def _bound_to_rate(root: Path, work_rel: str | None, base_ref: str | None, missing: list[str]) -> dict[str, str]:
+    """The supervised bundle's {plan label: refuter report} — the controller's own binding
+    decision (`refute_rated.bind` on the work's plan, this HEAD and its fork point, as
+    `_dispatch_codex.prepare_review` binds it): `REFUTE TO RATE` exactly when the trusted
+    prompt asks for ratings. A stale, foreign or all-HELD report rates nothing, and the plan
+    keeps the previous release's `REFUTE WARNING`."""
+    import refute_rated  # noqa: PLC0415
+    label = _label(root, root / work_rel) if work_rel else None
+    if label is None or label not in missing:
+        return {}
+    base = (_fork(root, base_ref) or "").strip() or None if base_ref else None
+    bound = refute_rated.bind(root, "HEAD", work_rel, base)
+    return {label: bound["path"]} if refute_rated.to_rate(bound) else {}
+
+
+def _rate_note(to_rate: dict[str, str]) -> str:
+    named = ", ".join(f"`{rel}` ({label})" for label, rel in list(to_rate.items())[:3])
+    return (f"**REFUTE TO RATE:** {named} — rate each CONFIRMED scenario of the separate refuter's report "
+            '(`refute.md`, "What happens with the findings").\n')
 
 
 def _tier_warning(by_tier: list[str], tiers: dict[str, int | None]) -> str:
@@ -1094,7 +1203,11 @@ def _check_plan_forms(root: Path, plan_texts: dict[Path, str], *, plan_review: b
 
 def _build(root: Path, base: str | None, plan_filter: str | None, since: str | None,
            plans: list[Path] | None, declared_tier: int | None, plan_review: bool, *,
-           work: str | None) -> tuple[str, list[Path]]:
+           work: str | None, supervised: bool = False) -> tuple[str, list[Path]]:
+    """`supervised`: the Codex and Antigravity review's bundle — the previous release's, word for
+    word (owner decision "Supervised input = previous release"): the judgment rule without C,
+    the Tier 2 attack on code and plan alike, and the full report grammar of the previous
+    release; the trusted prompt names only the answer's JSON fields."""
     out: list[str] = []
     add = out.append
     resolved = _resolve_base(root, base)
@@ -1148,7 +1261,7 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         add("**Delta re-review.** The diff below is limited to changes since "
             f"`{since}`. Previous findings and the full branch file surface are "
             "included so fixes are judged in their original scope. " + DELTA_ROUND_RULE + "\n")
-        add(BLOCK_RULE + "\n")
+        add(_judgment(supervised) + "\n")
         add("Your verdict binds the whole branch (the `REVIEW_ARTIFACT` line): the delta is "
             "where to look, not the limit of what you vouch for.\n")
         add("DELTA_TOUCHES files=" + (",".join(_shown(p) for p in touches)
@@ -1159,14 +1272,16 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         fix_pass = _fix_pass_warning(root, since)
         if fix_pass:
             add(fix_pass)
-    else:
-        add(FIRST_ROUND_RULE + " " + BLOCK_RULE + "\n")
+    else:  # one paragraph, as the previous release placed it; C closes it on bundle-only routes
+        add(_rules.flat("review-first-round") + " " + _judgment(supervised) + "\n")
     add("Give every residual a stable label and backticked paths in the plan's Residuals list, "
         "REFUTE summary (residual <label>: <reason>), accepted FINDING title or DoD-deviation: line. "
         "Optional tags [production], [data] and [security] can be combined. See docs/process/risks.md "
         "for vocabulary and refute.md, What happens with the findings, for issue routing.\n")
-    if tier == 2:
-        add(TIER_TWO_BRIEF + "\n")
+    if plan_review and not supervised:  # supervised: the previous release's Tier 2 attack, plan or code
+        add(PLAN_BRIEF + "\n")
+    elif tier == 2:
+        add(_rules.rule("review-refuter") + "\n")
 
     if resolved is not None:
         files, lines = review_size(root, resolved)
@@ -1211,6 +1326,11 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             # no base, so no gate-code check — the tier needs no git (refutation:
             # the tier warning vanished silently without a base)
             missing = _unrefuted(root, plan_texts)
+            to_rate = (_bound_to_rate(root, work_rel, None, missing) if supervised
+                       else _to_rate(root, plan_texts, missing, None))
+            if to_rate:
+                add(_rate_note(to_rate))
+                missing = [label for label in missing if label not in to_rate]
             owes = {label: _refute_owed(refute_rows, tiers.get(label), None) for label in missing}
             by_tier = [label for label in missing if owes[label]]
             if by_tier:
@@ -1225,6 +1345,11 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             if since and before is None:
                 gate_files = None
             missing = _unrefuted(root, plan_texts, before) if plan_texts else ["(no plan under review)"]
+            to_rate = (_bound_to_rate(root, work_rel, resolved, missing) if supervised
+                       else _to_rate(root, plan_texts, missing, since) if plan_texts else {})
+            if to_rate:
+                add(_rate_note(to_rate))
+                missing = [label for label in missing if label not in to_rate]
             gate_code = None if gate_files is None else bool(gate_files)
             by_gate = [label for label in missing if gate_code and _refute_owed(gate_rows, tiers.get(label), True)]
             by_tier = [] if since else [label for label in missing if label not in by_gate
@@ -1462,8 +1587,8 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
                                        head=artifact.head if artifact else None)
     report_plan = prior_work or (_rel(root, plans[0]) if work is None and len(plans) == 1 else None)
     report_work = _review_gate.plan_stem(report_plan) if report_plan else None
-    add(_grammar_section(plan_review=plan_review, review_round=review_round, lens=lens,
-                         work=report_work) + "\n")
+    grammar = _supervised_grammar if supervised else _grammar_section
+    add(grammar(plan_review=plan_review, review_round=review_round, lens=lens, work=report_work) + "\n")
     return "\n".join(out), plans
 
 
@@ -1838,8 +1963,9 @@ def _design_contracts(root: Path, plans: list[Path]) -> list[str]:
 
 
 USAGE = ("usage: make_review_bundle.py [--skip-preflight] [--base REF] [--plan SLUG] "
-         "[--plan-review] [--work ID] [--tier N] [--since REF] [--strict-records] [-o FILE] — "
-         "--plan-review runs no preflight")
+         "[--plan-review] [--work ID] [--tier N] [--since REF] [--strict-records] [--supervised] "
+         "[-o FILE] — --plan-review runs no preflight; --supervised (the Codex review) carries "
+         "the full report grammar")
 
 
 def _opt(argv: list[str], flag: str) -> str | None:
@@ -1907,6 +2033,8 @@ def main(argv: list[str]) -> int:
     argv = [a for a in argv if a != "--plan-review"]
     strict_records = "--strict-records" in argv
     argv = [a for a in argv if a != "--strict-records"]
+    supervised = "--supervised" in argv
+    argv = [a for a in argv if a != "--supervised"]
     # an unknown flag must be a hard error, not silently ignored — a typo'd
     # --base would hand the reviewer a bundle diffed against the wrong ref
     if work is not None and plan_review:
@@ -1936,8 +2064,9 @@ def main(argv: list[str]) -> int:
             print(detail, file=sys.stderr)
             return status
     try:
-        text, included = _build(root, base, plan_filter, since, None, declared_tier, plan_review, work=work)
-    except FormContractError as exc:
+        text, included = _build(root, base, plan_filter, since, None, declared_tier, plan_review, work=work,
+                                supervised=supervised)
+    except (FormContractError, _rules.RuleFileError) as exc:
         print(f"make_review_bundle: {exc}", file=sys.stderr)
         return 2
     if merge_note:  # the reviewer reads the bundle, not this stderr (refute v2.87)

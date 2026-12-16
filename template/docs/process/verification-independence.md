@@ -129,9 +129,8 @@ Dispatching is harness-plumbing around that artifact — pick what exists:
   the measured authors where one is set up (`tower.md`, "Review routing"); an
   agy review attests the same way under the same supervisor. Its residual: whoever runs attest.py by hand with a report of
   their own bypasses handoff — the process's threat model is accidents, not
-  an attacker. Gate code reviewed `single-family` at Tier 2 needs a REFUTE in
-  the plan (or `skipped refute`): the reviewer's own refute counts only
-  cross-model.
+  an attacker. Gate code needs a REFUTE in the plan (or `skipped refute`)
+  from the separate refuter's report the reviewer rates; its own never counts.
 - **An OpenAI-compatible model through opencode** (e.g. DeepSeek behind a
   hosted endpoint): `opencode run -m <provider>/<model> --variant high < /tmp/bundle.md`,
   run in the repository. Declare the model in `opencode.json` with
@@ -220,9 +219,9 @@ and `artifact: base=<P> head=<H>` headers. Certify the merge suite at H with
 work, model and independence flags. The ordinary REVIEW line binds P to H.
 If a fact is missing, review the whole range from the integration fork.
 
-**What each round judges.** This paragraph owns the rule; `/review` and the
-bundle preamble carry it. Round 1: follow the review route; check its tier first and stop on
-mismatch; then effects and counterexamples; name every blocker. A delta round judges the fix diff and the open
+**What each round judges.** Round 1 follows
+[`docs/process/rules/review-first-round.md`](rules/review-first-round.md), which the bundle
+or, for a supervised review, its outer prompt carries. A delta round judges the fix diff and the open
 findings, and re-checks the fixed failure class everywhere it can recur, not
 only at the fixed spot (downstream, a fifth of the blockers were introduced
 by the previous fix). Route older defects and residuals using [What happens with the findings](refute.md#what-happens-with-the-findings). Its `DELTA_TOUCHES` line lists the files
@@ -244,13 +243,10 @@ round and a containment check of its files; both are gone — the verdict
 binds the whole branch either way, and the machinery that judged a delta's
 reach was a source of defects of its own.)
 
-**What blocks, and when the rounds stop.** **BLOCKER** is a regression, a
-false green, a false certificate, data loss, or a missed core goal. A finding
-must score at least 80 to block. **MAJOR** is another defect introduced by the
-change. Fix it in scope or record it as a residual. It cannot alone justify
-another round. **MINOR** covers pre-existing gaps the change leaves in place,
-rare edge cases and wrong counts. Record them as residuals. **NIT** is
-wording.
+**What blocks, and when the rounds stop.** The blocker rubric and the weighing
+against the strongest contrary evidence are one rule,
+[`docs/process/rules/review-judgment.md`](rules/review-judgment.md);
+bundles carry it; the supervised one omits the weighing.
 
 A blocking finding names the input or state, the path through the change and
 the wrong outcome; before a block is attested, a fresh process weighs it

@@ -24,7 +24,11 @@ threshold of `docs/process/refute.md`) — is the only free text. It refuses a r
 without a PATTERN line, a line that starts like a scenario but does not parse,
 a label named twice, a work id that is not the plan's own (the line would
 count for nothing), and a round the plan already records. The round defaults
-to the plan's last REFUTE round for that work plus one. Stdlib only.
+to the plan's last REFUTE round for that work plus one. A rated file
+(`refute_rated.py`) is counted from beside its report only, and the line names
+that report (`rated from `<report>``), as the supervised handoff's line does:
+attest credits such a line only while that rated file and its refuted range
+still match. Stdlib only.
 """
 from __future__ import annotations
 
@@ -133,6 +137,15 @@ def main(argv: list[str]) -> int:
     scenarios, report_problems = parse_report(report)
     problems += report_problems
     summary = " ".join(args.summary.split())
+    # a rated file binds the line to the report it was rated from (code review r2, ruling 3)
+    rated = re.match(r"refute-rated: from `(?P<source>[^`]+)` sha256=[0-9a-f]{64}$", report.split("\n", 1)[0])
+    if rated:
+        source = rated.group("source")
+        beside = source[: -len(".md")] + ".rated.md" if source.endswith(".md") else source + ".rated.md"
+        if args.report == "-" or Path(args.report).resolve() != (root / beside).resolve():
+            problems.append(f"a rated file is counted from beside its report — `{beside}`")
+        if f"rated from `{source}`" not in summary:
+            summary += f" — rated from `{source}`"
     rounds = {int(m.group("round")) for m in REFUTE_LINE.finditer(readable(text))
               if m.group("work") in ids}
     round_ = args.round_ if args.round_ is not None else max(rounds, default=0) + 1

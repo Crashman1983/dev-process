@@ -646,7 +646,7 @@ def test_the_copied_design_template_passes(render, tmp_path):
     # /plan asks for the section where state work is planned, with what goes beside it
     plan = " ".join((out / ".claude/commands/plan.md").read_text().split())
     for words in ("concurrency, a lifecycle, a state machine, a guard or a parser", "`## Transitions`",
-                  "the invariant, its one owner", "every writer and reader of the state",
+                  "the invariant and its one owner", "Who else reads or writes what you change?",
                   "rows of one equivalence class may name the same test"):
         assert words in plan, words
 

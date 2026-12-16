@@ -8,9 +8,11 @@ Run the merge gate. Re-read the kernel (`docs/process/kernel.md`) and
 `docs/process/mandatory-rules.md` first — the review judges the change against
 those rules, and a long session may have compacted them out. Then read
 `docs/process/workflow.md` (Review) and
-`docs/process/risk-tiers.md`. Check completeness, correctness, and rule
-adherence against the plan or spec, working through
-`docs/process/review-checklist.md`, plus `review.local.md` in `docs/process/`
+`docs/process/risk-tiers.md`. Build the bundle
+(`python scripts/process/make_review_bundle.py -o .process-work/reviews/<slug>.bundle.md`,
+`--work <id>` for one of several works, `--since <last-reviewed-head>` from round 2): it
+inlines the checklist and carries the review rules (`docs/process/rules/`). Judge completeness, correctness, and rule adherence against the plan or spec by them,
+plus `review.local.md` in `docs/process/`
 where the project has one (it sharpens the checklist, never weakens it); each section's **Plan decides:** line first — does the code do what the plan decided? A plan review (`--plan-review`) reads only those lines. Right after its header block the report states the feature contract, and it keeps process ideas apart, unapplied (`review-checklist.md`, "The report frames the findings"). Record the result with the
 writer, never by hand: `python scripts/process/attest.py --work <id> --tier <n>
 --reviewer <id> --model <model-id> --independence … --verdict pass|block
@@ -29,10 +31,7 @@ Name a concrete `--model` for plan reviews. The writer appends the `REVIEW` line
 (`journal-state-plans.md`). A findings-producing or Tier 3 review also writes
 `FINDING sev=… action=… issue=… gate=…` lines in a `.process-work/reviews/`
 report; report and line are one commit (`attest.py … --commit --with
-<report>`). Use [What blocks, and when the rounds stop](docs/process/verification-independence.md#what-blocks-and-when-the-rounds-stop) to score findings and apply the round caps. To dispatch a fresh or cross-model
-reviewer, assemble its complete input with
-`python scripts/process/make_review_bundle.py -o /tmp/bundle.md`
-(add `--work <id>` for one work on a branch carrying several). See
-`docs/process/verification-independence.md`. Push only your own branch,
+<report>`). Use [What blocks, and when the rounds stop](docs/process/verification-independence.md#what-blocks-and-when-the-rounds-stop) to score findings and apply the round caps. A fresh
+or cross-model reviewer gets this bundle as its whole input. Push only your own branch,
 never main: the merge belongs to the train or `finish.py`, and the pre-push
 hook refuses a push to main from a review session (`docs/process/train.md`).
