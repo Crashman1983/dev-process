@@ -453,8 +453,8 @@ one token. `at`: the place at the reviewed head, or `-`; a space in a path is `%
 
 def _supervised_grammar(plan_review: bool = False, review_round: int | None = None,
                      lens: bool = False, *, work: str | None = None) -> str:
-    """The Codex review's grammar: the previous release's text, word for word, plus the
-    `stop` line (Study A placement fix). Its reviewer read this section as evidence and
+    """The Codex review's grammar: the previous release's text, word for word (Study A
+    placement fix). Its reviewer read this section as evidence and
     answered the trusted prompt's JSON; the leaner `_grammar_section` serves bundle-only
     routes, whose reviewer runs these commands."""
     fields = " ".join(f"{k}=…" for k in sorted(_review_gate.REQUIRED))
@@ -549,8 +549,6 @@ For each finding, one line:
   `<path>`, or `-` when there is no single place (something missing, the design).
   Lines count from 1; write a space in a path as `%20`. `process_kpis.py rounds`
   reads it to tell a block on code round 1 already saw from one on new code.
-- `stop` (the JSON answer only): the stop a block rests on — `tier-mismatch`, `veto`
-  or `other` — else `none`.
 
 {round_note}Judge against the checklist and the rules above; cite file:line evidence; a
 `pass` with unfixed blockers is a false green — verdict `block` instead.{plan_note}"""

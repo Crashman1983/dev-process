@@ -296,7 +296,7 @@ def test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verif
         judging[f"supervised {branch}"], others[f"prompt {branch}"] = bundle, prompt
     for rel in ("AGENTS.md", "docs/process/review-checklist.md", "docs/process/refute.md", "docs/process/workflow.md"):
         others[rel] = (out / rel).read_text()
-    for name in ("review-first-round", "review-return", "review-refuter"):
+    for name in ("review-first-round", "review-refuter"):
         others[name] = (out / "docs/process/rules" / f"{name}.md").read_text()
     routed = {rel: (out / rel).read_text() for rel in OLD_VERIFIER}
     for kind, text in {**judging, **others, **routed}.items():
@@ -344,11 +344,11 @@ def test_study_a_fallback_a_v1_judgment_rule_is_refused(render, tmp_path):
         _supervised(out, tmp_path / "s", "feat/7-calc", tier=2, plan_review=False, plan_paths=[], work="7")
 
 
-def test_study_a_placement_fix_the_codex_review_input_is_v2_133_1_plus_c_and_stop(render, tmp_path):
+def test_study_a_placement_fix_the_codex_review_input_is_v2_133_1_plus_c(render, tmp_path):
     """Study A placement fix: the trusted prompt carries no judgment, attack or rubric block,
-    no test-evidence question and no field-semantics block; its inline grammar sentence and
-    one `stop` sentence naming all four values. The bundle carries the judgment rule with C,
-    the Tier 2 attack, the deliverable sentence, the full output grammar with its `stop`
+    no test-evidence question and no field-semantics block; its inline grammar sentence, and
+    no `stop` (the return cut, owner 2026-12-16). The bundle carries the judgment rule with C,
+    the Tier 2 attack, the deliverable sentence, the full output grammar without a `stop`
     line, the static-guard bullet and the inline "What blocks" severities."""
     out = render(tmp_path / "p", {"project_name": "demo"})
     _seed(out)
@@ -363,8 +363,7 @@ def test_study_a_placement_fix_the_codex_review_input_is_v2_133_1_plus_c_and_sto
         assert absent not in flat, absent
     assert ("Answer only with JSON in the given schema: `verdict` pass|block; `findings` with sev, action, "
             "kind, issue") in flat
-    stop = re.search(r"`stop`: [^;]*;[^.]*\.", flat)
-    assert stop and all(f"`{v}`" in stop.group(0) for v in ("none", "tier-mismatch", "veto", "other"))
+    assert "`stop`" not in flat and "tier-mismatch" not in flat
     # the bundle: the judgment paragraph with C, the attack, the deliverable and the grammar
     first_round = _body("review-first-round", out)
     assert evidence.count(f"{first_round} {judgment}") == 1 and evidence.count(C_SENTENCE) == 1
@@ -373,8 +372,7 @@ def test_study_a_placement_fix_the_codex_review_input_is_v2_133_1_plus_c_and_sto
     assert len(re.findall(r"(?m)^## Required output grammar$", bundle)) == 1
     grammar = bundle.split("## Required output grammar", 1)[1]
     assert "Attest writes a REVIEW record with these fields:" in grammar and "This review is for work `7`" in grammar
-    assert re.search(r"- `stop` \(the JSON answer only\): .*`tier-mismatch`, `veto`\s+or `other`.*else `none`", grammar,
-                     re.DOTALL)
+    assert "`stop`" not in grammar and "tier-mismatch" not in grammar
     assert "For a **static or structural guard** (AST pin, import ban, writer inventory)" in evidence
     assert "the severities are the ones `verification-independence.md` gives in \"What blocks\"" in evidence
     assert "rates it" not in evidence and "meets the judgment rule" not in evidence

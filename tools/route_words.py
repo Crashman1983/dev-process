@@ -26,9 +26,8 @@ Counting convention (one convention, applied identically to both renders):
   nothing. A file that does not exist in the render (an absent `.local` overlay)
   counts nothing.
 - Supervised calls: the output schema handed to each attempt is part of its input.
-- Return turn and schema retry: a schema retry is one more call with the same input, on
-  either turn; the return turn (B) is a further call with its continuation and the
-  schema. Where a release has no return, its invocation ends after the first answer.
+- Schema retry: one more call with the same input. The previous release's pin measured
+  the same two calls as its `major-only-retry` row (`PINNED_AS`).
 - Entries: each standalone harness selection is rendered; a phase is entered through
   that harness's own adapter (a dispatched worker loads its harness's command), and a
   document-only harness (`agents_md`) enters a phase by `AGENTS.md` and the process
@@ -232,34 +231,6 @@ for key, (branch, kwargs) in spec["supervised"].items():
                                   # the output schema every attempt is handed (--output-schema / --json-schema)
                                   "schema": Path(review["schema"]).read_text(),
                                   "gate_code": review["gate_code"]}
-        # B's return call, built by this render's own code from a MAJOR-only first answer; a
-        # release without it has no return (its invocation ends after the block)
-        first = dict(spec["major_only"], criteria=[] if kwargs.get("plan_review") else
-                     spec["major_only"]["criteria"])
-        # the controller's own eligibility decision (code review r3): a route it never returns
-        # (a bound refuter report) gets no return rows; a release before it measured every route
-        eligible = codex.returnable(first, json.loads(Path(review["schema"]).read_text())) \
-            if hasattr(codex, "returnable") else True
-        out["supervised"][key]["returnable"] = eligible
-        if hasattr(codex, "return_prompt") and eligible:
-            out["supervised"][key]["return"] = codex.return_prompt(first)
-            # the worst case the cap admits: majors added until one more would cross it
-            cap = getattr(codex, "RETURN_ANSWER_WORDS", None)
-            if cap:
-                big = dict(first, findings=[])
-                for n in range(1, 400):
-                    more = dict(big, findings=[*big["findings"], dict(
-                        spec["major_only"]["findings"][0],
-                        title=f"M{n}: " + " ".join(["the carry is dropped on a negative operand"] * 3))])
-                    if len(codex.return_answer(more).split()) > cap:
-                        break
-                    big = more
-                # then the last major's title grows word by word to the cap exactly
-                while len(codex.return_answer(big).split()) < cap:
-                    last = big["findings"][-1]
-                    big["findings"][-1] = dict(last, title=last["title"] + " again")
-                out["supervised"][key]["return_cap"] = codex.return_prompt(big)
-                out["supervised"][key]["return_cap_answer"] = len(codex.return_answer(big).split())
     except Exception as exc:  # measured as a failure, never as zero words
         out["supervised"][key] = {"error": f"{type(exc).__name__}: {exc}"}
 git("checkout", "-q", "main")
@@ -267,22 +238,11 @@ print(json.dumps(out))
 '''
 
 
-# the one schema-valid, MAJOR-only first answer both tags replay through the return turn
-MAJOR_ONLY = {"verdict": "block", "stop": "none", "criteria": ["AC-1: tests/test_calc.py::test_add"], "refute": [],
-              "findings": [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-",
-                            "class": "testable", "rule": "-", "at": "src/calc.py:3", "origin": "draft",
-                            "title": "add() drops the carry on a negative operand"},
-                           {"sev": "minor", "action": "accept", "kind": "test-gap", "issue": "-",
-                            "class": "judgment", "rule": "-", "at": "-", "origin": "draft",
-                            "title": "the test names no boundary"}]}
-
-
 def probe_spec() -> dict:
     model = "test-model"
     calc, fmt, button, gate, plan = (BRANCHES[k][0] for k in ("non-ui", "ui-indirect", "ui-screens", "gate", "plan"))
     common = {"issue": 7, "tier": 2, "branch": calc, "model": model}
     return {
-        "major_only": MAJOR_ONLY,
         "bundles": {
             "code-non-ui": (calc + "~2", ["--base", "main", "--tier", "2"]),
             "code-ui-indirect": (fmt, ["--base", "main", "--tier", "2"]),
@@ -443,14 +403,8 @@ BUNDLE_KINDS = ("code-non-ui", "code-ui-indirect", "code-ui-screens", "code-gate
                 "code-post-pass", "plan", "plan-delta")
 SUPERVISED_KINDS = ("code", "plan", "gate", "gate-refuted")
 SUPERVISED_HARNESSES = ("codex", "antigravity")
-# B, replayed on both tags: (which continuation, first-turn attempts, return-turn attempts); a
-# release without the return ends after the first turn
-RETURN_VARIANTS = {"major-only": ("return", 1, 1), "major-only-retry": ("return", 2, 1),
-                   "major-only-return-retry": ("return", 1, 2), "major-only-both-retry": ("return", 2, 2),
-                   "major-cap": ("return_cap", 1, 1), "major-cap-retry": ("return_cap", 2, 1),
-                   "major-cap-return-retry": ("return_cap", 1, 2), "major-cap-both-retry": ("return_cap", 2, 2)}
-# a route the controller never returns (code review r3): its first turn and that turn's schema
-# retry — the previous release measured the same two calls as its `major-only-retry` row
+# every supervised route's first answer and its schema retry: the previous release measured the
+# same two calls as its `major-only-retry` row (that release had no return turn)
 SCHEMA_RETRY = "schema-retry"
 # a dispatched worker loads its own harness's command for the prompt's slash command
 WORKER_ADAPTERS = {"claude": ".claude/commands/{}.md", "antigravity": ".agents/skills/{}/SKILL.md"}
@@ -496,9 +450,9 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
     rows: list[dict] = []
 
     def row(rid: str, group: str, entry: str, project: str, calls: list[list[str]],
-            scopes: list | None = None, answer: int | None = None) -> None:
+            scopes: list | None = None) -> None:
         rows.append({"id": rid, "group": group, "entry": entry, "project": project, "calls": calls,
-                     **({"scopes": scopes} if scopes else {}), **({"answer": answer} if answer else {})})
+                     **({"scopes": scopes} if scopes else {})})
 
     for project, proj in projects.items():
         p = probes[project]
@@ -554,17 +508,7 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
                     continue
                 call = [sup["prompt"], sup["bundle"], sup["schema"]]
                 row(f"{project}/{entry}", "review", entry, project, [call])
-                if not sup.get("returnable", True):
-                    row(f"{project}/{entry}/{SCHEMA_RETRY}", "review", f"retry:{harness}", project, [call] * 2)
-                    continue
-                # the return turn on a schema-valid, MAJOR-only first answer: the first turn, its retry,
-                # then (where the release has B) the return call — the continuation and the schema — and
-                # its retry; no replayed prompt, no required read
-                for variant, (which, firsts, backs) in RETURN_VARIANTS.items():
-                    back = [[sup[which], sup["schema"]]] * backs if sup.get(which) else []
-                    row(f"{project}/{entry}/{variant}", "review", f"return:{harness}", project,
-                        [call] * firsts + back,
-                        answer=sup.get("return_cap_answer") if which == "return_cap" and back else None)
+                row(f"{project}/{entry}/{SCHEMA_RETRY}", "review", f"retry:{harness}", project, [call] * 2)
         # the standalone refuter: its brief beside the change
         refute = _adapter(proj, "docs/process/refute.md")
         row(f"{project}/refuter/code", "refute", "refuter:code", project, [[refute, b["code-non-ui"]]])
@@ -629,12 +573,8 @@ def discover(projects: dict[str, Path], probes: dict[str, dict]) -> tuple[set[st
         if (proj / "scripts/process/_dispatch_codex.py").is_file():
             for harness in SUPERVISED_HARNESSES:
                 for kind in SUPERVISED_KINDS:
-                    found.add(f"{project}/supervised:{harness}:{kind}")
-                    # the return rows only where the controller's eligibility check allows a return
-                    if (probes[project]["supervised"].get(kind) or {}).get("returnable", True):
-                        found.update(f"{project}/supervised:{harness}:{kind}/{v}" for v in RETURN_VARIANTS)
-                    else:
-                        found.add(f"{project}/supervised:{harness}:{kind}/{SCHEMA_RETRY}")
+                    found.update({f"{project}/supervised:{harness}:{kind}",
+                                  f"{project}/supervised:{harness}:{kind}/{SCHEMA_RETRY}"})
         refute = _adapter(proj, "docs/process/refute.md")
         if "## Refuting a plan" in refute:
             found.add(f"{project}/refuter/plan")
@@ -667,9 +607,7 @@ def measure(projects: dict[str, Path], rows: list[dict]) -> dict[str, dict]:
             read += memo[key]
         failed = any("FAILED" in part[:40] for call in r["calls"] for part in call)
         out[r["id"]] = {"group": r["group"], "entry": r["entry"], "words": words, "reads": read,
-                        "calls": len(r["calls"]), **({"failed": True} if failed else {}),
-                        # the cap rows: the bounded answer's words the return carries
-                        **({"answer": r["answer"]} if "answer" in r else {})}
+                        "calls": len(r["calls"]), **({"failed": True} if failed else {})}
     return out
 
 
@@ -721,7 +659,7 @@ def main(argv: list[str]) -> int:
         Path(args.json).write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
     old = json.loads(Path(args.compare).read_text())["rows"] if args.compare else {}
     for rid, v in sorted(values.items()):
-        o = old.get(rid)
+        o = old.get(pinned(rid))
         prev = f"{o['words']:>6} {o['reads']:>6} → " if o else ""
         print(f"{rid:<72} {prev}{v['words']:>6} {v['reads']:>6}{'  FAILED' if v.get('failed') else ''}")
     return 0 if rows == found and not missed else 1

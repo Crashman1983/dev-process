@@ -18,6 +18,10 @@ REPO = Path(__file__).resolve().parent.parent
 PIN = REPO / "tests/fixtures/route-words/previous.json"
 # the groups whose rows must drop (T1: the review rows; T4: every group — every row strict)
 ENFORCED = {"review", "phase", "refute"}
+# the previous release's pinned return variants (it had no return: each is one or two first-turn
+# calls); the cut return (owner 2026-12-16) leaves only the schema retry, pinned as `major-only-retry`
+PIN_RETURN = ("major-only", "major-only-retry", "major-only-return-retry", "major-only-both-retry",
+              "major-cap", "major-cap-retry", "major-cap-return-retry", "major-cap-both-retry")
 # T3: the phase rows whose adapters and prompts carry the phase questions
 PHASE_ROWS = re.compile(r"/(adapter:(claude|antigravity|copilot|agents_md):(brainstorm|plan|execute|quick)"
                         r"|prompt/(claude|antigravity)/(brainstorm|plan|execute|execute-fix|execute-quick"
@@ -61,15 +65,18 @@ def test_each_standalone_harness_selection_is_rendered(measured):
 
 
 def test_the_pin_measures_the_same_rows_and_nothing_failed(measured):
-    """Every row has its pinned row; the pin's rows this render lacks are exactly the return
-    rows of the route the controller never returns (code review r3: a bound refuter report)."""
+    """Every row has its pinned row; the pin's rows this render does not compare with are
+    exactly its return variants other than the schema retry's `major-only-retry`, and its own
+    gate-refuted rows (that route compares with the pin's gate row)."""
     tool = _tool()
     values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     assert {tool.pinned(rid) for rid in values} <= set(old)
-    declined = {f"{project}/supervised:{harness}:gate-refuted/{variant}" for project in tool.PROJECTS
-                for harness in tool.SUPERVISED_HARNESSES for variant in tool.RETURN_VARIANTS}
-    assert set(old) - set(values) == declined
+    unused = {f"{project}/supervised:{harness}:{kind}{tail}" for project in tool.PROJECTS
+              for harness in tool.SUPERVISED_HARNESSES for kind in tool.SUPERVISED_KINDS
+              for tail in ["", *(f"/{v}" for v in PIN_RETURN)]
+              if kind == "gate-refuted" or (tail and tail != "/major-only-retry")}
+    assert set(old) - {tool.pinned(rid) for rid in values} == unused
     assert [rid for rid, v in {**old, **values}.items() if v.get("failed")] == []
 
 
@@ -87,47 +94,6 @@ def test_every_row_drops_strictly_against_the_previous_release(measured):
         if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
             worse.append(f"{rid}: reads {was['reads']} -> {new['reads']}")
     assert worse == []
-
-
-def test_the_return_turn_is_counted_per_model_call(measured):
-    """B (T2), code review r1 rulings 1-2: the complete invocation of a MAJOR-only first
-    answer — each first-turn attempt with the schema, and each return attempt (the bounded
-    continuation and the schema; no replayed prompt, no bundle, no required read) — against
-    the previous release, which ended after the block. The `major-cap` rows carry the
-    largest first answer the cap admits."""
-    tool = _tool()
-    values, _rows, _found, _missed = measured
-    old = json.loads(PIN.read_text())["rows"]
-    rows = {rid: v for rid, v in values.items() if v["entry"].startswith("return:")}
-    # every supervised kind but the bound-report gate route, which the controller never returns
-    assert len(rows) == len(tool.PROJECTS) * len(tool.SUPERVISED_HARNESSES) * (len(tool.SUPERVISED_KINDS) - 1) * len(
-        tool.RETURN_VARIANTS)
-    for rid, new in rows.items():
-        _which, firsts, backs = tool.RETURN_VARIANTS[rid.rsplit("/", 1)[1]]
-        first = values[rid.rsplit("/", 1)[0]]
-        assert old[rid]["calls"] == firsts and new["calls"] == firsts + backs, rid
-        assert new["reads"] == first["reads"] * firsts, f"{rid}: the return call requires no read"
-        assert old[rid]["words"] == old[rid.rsplit("/", 1)[0]]["words"] * firsts, rid  # the schema each attempt
-        assert 0 < new["words"] - first["words"] * firsts, rid
-
-
-def test_the_bounded_return_answer_stays_under_its_cap(measured):
-    """Ruling 2, code review r2 (ruling 2): the cap rows' bounded answer reaches the cap
-    exactly (the worst case the cap admits), and their continuation (rule, bounded
-    answer, schema) is within the cap's reach above the small return's continuation."""
-    tool = _tool()
-    values, _rows, _found, _missed = measured
-    codex = REPO / "template/scripts/process/_dispatch_codex.py"
-    cap = int(re.search(r"^RETURN_ANSWER_WORDS = (\d+)", codex.read_text(), re.M).group(1))
-    assert cap <= 400
-    caps = {rid: v.get("answer") for rid, v in values.items() if "/major-cap" in rid}
-    assert caps and set(caps.values()) == {cap}, caps
-    for rid, v in values.items():
-        if rid.endswith("/major-cap"):
-            first = values[rid.rsplit("/", 1)[0]]["words"]
-            small = values[rid.replace("/major-cap", "/major-only")]["words"] - first
-            assert small < v["words"] - first <= small + cap, rid
-    assert tool.RETURN_VARIANTS["major-cap-both-retry"] == ("return_cap", 2, 2)
 
 
 def test_reads_follow_obligations_once_per_call(tmp_path):
@@ -236,21 +202,25 @@ def test_r1_an_agents_md_phase_follows_only_its_own_bullet(tmp_path):
     assert tool.reads(tmp_path, text) == 7
 
 
-def test_r3_return_rows_follow_the_controllers_eligibility(measured):
-    """Code review r3 (lead ruling 4): return rows only where the controller's `returnable()`
-    allows a return — the bound-report gate route has none, in the rows and in the discovered
-    routes alike, and instead its first turn's schema retry (two first-turn calls) on both
-    providers, strictly below the previous release's same two calls."""
+def test_every_supervised_route_has_its_schema_retry_and_no_return(measured):
+    """Return cut (owner 2026-12-16): no supervised route gets a return turn, in the rows and in
+    the discovered routes alike; each gets its first turn's schema retry (two first-turn calls)
+    on both providers, strictly below the previous release's same two calls (`major-only-retry`),
+    which also measured every other pinned variant as one or two first-turn calls."""
     tool = _tool()
     values, rows, found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
+    assert not hasattr(tool, "RETURN_VARIANTS")
+    assert not [rid for rid in rows | found if "/major-" in rid]
     for project in tool.PROJECTS:
         for harness in tool.SUPERVISED_HARNESSES:
-            base = f"{project}/supervised:{harness}:gate-refuted"
-            impossible = {f"{base}/{v}" for v in tool.RETURN_VARIANTS}
-            assert not impossible & rows and not impossible & found, base
-            retry = values[f"{base}/{tool.SCHEMA_RETRY}"]
-            assert retry["calls"] == 2 and retry["words"] == 2 * values[base]["words"], base
-            was = old[tool.pinned(f"{base}/{tool.SCHEMA_RETRY}")]
-            assert was["calls"] == 2 and retry["words"] < was["words"], base
-            assert f"{project}/supervised:{harness}:gate/major-only" in rows, project
+            for kind in tool.SUPERVISED_KINDS:
+                base = f"{project}/supervised:{harness}:{kind}"
+                retry = values[f"{base}/{tool.SCHEMA_RETRY}"]
+                assert retry["calls"] == 2 and retry["words"] == 2 * values[base]["words"], base
+                was = old[tool.pinned(f"{base}/{tool.SCHEMA_RETRY}")]
+                assert was["calls"] == 2 and retry["words"] < was["words"], base
+                pinned = old[tool.pinned(base)]
+                for variant in PIN_RETURN:
+                    v = old[f"{tool.pinned(base)}/{variant}"]
+                    assert (v["calls"], v["words"]) in {(1, pinned["words"]), (2, was["words"])}, (base, variant)

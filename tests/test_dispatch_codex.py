@@ -415,8 +415,7 @@ def review_repo(render, tmp_path, monkeypatch):
     sys.path[:] = [p for p in sys.path if not p.endswith("/r/scripts/process")]
 
 
-PASS = {"verdict": "pass", "findings": [], "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": [],
-        "stop": "none"}
+PASS = {"verdict": "pass", "findings": [], "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": []}
 
 
 def _run_review(out, d, codex, tier=2):
@@ -981,7 +980,7 @@ def test_t5_a_refused_attest_takes_the_rated_record_back(review_repo):
 
 
 def test_a_codex_plan_review_attests_the_plan(review_repo):
-    plan_pass = {"verdict": "pass", "findings": [], "criteria": [], "refute": [], "stop": "none"}
+    plan_pass = {"verdict": "pass", "findings": [], "criteria": [], "refute": []}
     out, d, codex = review_repo(plan_pass, implementer=None)
     d._report.write_report(out, "planned", issue=7, note="", worker="7-widget", model="claude-opus-5")
     assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
@@ -1057,7 +1056,7 @@ def test_a_review_without_receipt_is_no_way_out(review_repo, capsys):
     block = {"verdict": "block", "findings": [{"sev": "major", "action": "fix", "kind": "implementation",
                                                "issue": "-", "class": "testable", "rule": "mutation",
                                                "at": "src/widget.py:3", "origin": "draft", "title": "wrong"}], "criteria": [], "refute": [],
-             "stop": "none"}
+             }
     out, d, codex = review_repo(block)
     rec = _run_review(out, d, codex)
     (Path(rec["evidence"]) / "terminal.json").unlink()
@@ -1072,7 +1071,7 @@ def test_a_codex_finding_names_its_reviewer(review_repo):
     block = {"verdict": "block", "findings": [{"sev": "major", "action": "fix", "kind": "implementation",
                                                "issue": "-", "class": "testable", "rule": "mutation",
                                                "at": "src/widget.py:3", "origin": "draft", "title": "wrong"}],
-             "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": [], "stop": "none"}
+             "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": []}
     out, d, codex = review_repo(block)
     _run_review(out, d, codex)
     d.handoff(out, "7-widget")
@@ -1092,7 +1091,7 @@ def test_a_codex_finding_says_where_it_came_from(review_repo):
     assert "origin" in spec["required"] and spec["properties"]["origin"]["enum"] == ["draft", "fix", "late", "-"]
     found = [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-", "class": "testable",
               "rule": "-", "at": "src/widget.py:3", "origin": o, "title": f"t{o}"} for o in ("fix", "-")]
-    block = {"verdict": "block", "findings": found, "criteria": [], "refute": [], "stop": "none"}
+    block = {"verdict": "block", "findings": found, "criteria": [], "refute": []}
     assert codex._validated(block, rec) is not None
     rec = {**rec, "result_sha256": "x", "invocation": "codex exec", "issue": 7}
     text = codex._report_text(rec, block, work="7", plan_review=False, review_round=2)
@@ -1913,23 +1912,22 @@ def test_f_r1_handoff_writes_an_audit_row_when_the_round_cannot_bind(review_repo
     assert row["id"] in err and "dispatch.py fallback --work" not in err
 
 
-# --- B: a MAJOR-only block goes back once (structural rebuild, AC-3, AC-4) ---------------
+# --- the return cut (owner 2026-12-16): a MAJOR-only block takes the next normal round ---
 
 def _finding(sev: str, title: str = "wrong") -> dict:
     return {"sev": sev, "action": "fix", "kind": "implementation", "issue": "-", "class": "testable",
             "rule": "-", "at": "widget.py:1", "origin": "draft", "title": f"{title} ({sev})"}
 
 
-def _answer(verdict: str, *sevs: str, stop: str = "none", criteria=None) -> dict:
+def _answer(verdict: str, *sevs: str, criteria=None) -> dict:
     return {"verdict": verdict, "findings": [_finding(s) for s in sevs],
             "criteria": ["AC-1: tests/test_widget.py::test_widget"] if criteria is None else criteria,
-            "refute": [], "stop": stop}
+            "refute": []}
 
 
 MAJOR_ONLY = _answer("block", "major", "minor")
-# the majors stay residuals, each by its id and unchanged title (owner 2026-12-15)
+# what a removed return would have asked for: a PASS keeping the major as a residual
 B_PASS = {**_answer("pass"), "findings": [{**_finding("major", "M1 wrong"), "action": "accept"}]}
-CONTRADICTION = "Your verdict is BLOCK but your highest finding is MAJOR"
 
 
 def _sequence(out, d, answers) -> Path:
@@ -1978,84 +1976,32 @@ def _b_run(review_repo, answers, **kw):
     return out, d, codex, rec, calls
 
 
-def test_b_schema_carries_a_required_stop(mods):
+def test_return_cut_the_schema_has_no_stop(mods):
     load, _out = mods
     schema = load("_dispatch_codex")._schema(plan_review=False, gate=False)
-    assert schema["properties"]["stop"]["enum"] == ["none", "tier-mismatch", "veto", "other"]
-    assert "stop" in schema["required"]
+    assert "stop" not in schema["properties"] and "stop" not in schema["required"]
 
 
-def test_b_unusable_first_attempt_then_major_only_block_goes_back_exactly_once(review_repo):
-    """AC-3 (Codex): the schema retry inside the first turn, then one return with the
-    provider-neutral continuation; its PASS attests and the receipt binds to it."""
+def test_return_cut_a_major_only_block_is_attested_after_its_own_calls(review_repo):
+    """The return cut: the schema retry inside the one turn, then the MAJOR-only block is
+    attested as answered — no further call, no saved answers, the receipt binds to it."""
     out, d, codex, rec, calls = _b_run(review_repo, ["not json", MAJOR_ONLY, B_PASS, B_PASS])
     prompts = _prompts(calls)
-    assert len(prompts) == 3, "two first-turn attempts and exactly one return"
-    assert CONTRADICTION not in prompts[0] and prompts[0] == prompts[1]
-    ret = prompts[2]
-    # the slim continuation: the return rule and the bounded first answer (code review r1,
-    # ruling 2) — no replayed prompt, no bundle path to read, not the whole first answer
-    assert CONTRADICTION in ret and "M1 [major] wrong (major)" in ret and json.dumps(MAJOR_ONLY) not in ret
-    assert prompts[0][:80] not in ret and "bundle" not in ret
-    assert json.dumps(MAJOR_ONLY["findings"][0]["title"]) in ret or "wrong (major)" in ret
-    evidence = Path(rec["evidence"])
-    first = evidence / codex.FIRST_ANSWER
-    assert json.loads(first.read_text()) == MAJOR_ONLY
+    assert len(prompts) == 2 and prompts[0] == prompts[1], "two first-turn attempts, no return"
     row = codex.terminal(rec)
-    assert row["outcome"] == "completed" and row["answers"]["selected"] == "return"
-    assert row["result_sha256"] == codex.digest(Path(rec["result"])) == row["answers"]["return"]
-    assert row["answers"]["first"] == codex.digest(first)
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=pass" in _attested(out)
-    report = next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
-    assert f"codex-result: {row['answers']['return']}" in report
-
-
-def test_b_a_kept_block_is_attested_as_block(review_repo):
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, _answer("block", "blocker", "major")])
-    assert len(_prompts(calls)) == 2
-    assert codex.terminal(rec)["answers"]["selected"] == "return"
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out)
-    report = next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
-    assert "sev=blocker" in report
-
-
-@pytest.mark.parametrize("second", [["not json", "not json", B_PASS], [None, None, B_PASS],
-                                    [{"verdict": "pass"}, {"verdict": "pass"}, B_PASS]],
-                         ids=["garbage", "missing", "off-schema"])
-def test_b_an_invalid_return_hands_off_the_saved_block_and_never_launches_again(review_repo, second):
-    """The one schema retry runs inside the return; then the original block — no third turn."""
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, *second])
-    prompts = _prompts(calls)
-    assert len(prompts) == 3 and sum(CONTRADICTION in p for p in prompts) == 2
-    row = codex.terminal(rec)
-    assert row["outcome"] == "completed" and row["answers"]["selected"] == "first"
-    assert row["result_sha256"] == row["answers"]["first"]
-    assert json.loads(Path(rec["result"]).read_text()) == MAJOR_ONLY
+    assert row["outcome"] == "completed" and "answers" not in row
+    assert row["result_sha256"] == codex.digest(Path(rec["result"]))
+    assert not hasattr(codex, "returnable") and not hasattr(codex, "return_prompt")
     assert d.handoff(out, "7-widget") == 0
     assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
 
 
-@pytest.mark.parametrize("second", [_answer("pass", "blocker"), _answer("pass", "major", stop="other")],
-                         ids=["pass-lists-a-blocker", "pass-sets-stop"])
-def test_b_a_return_pass_with_a_blocker_or_stop_keeps_the_block(review_repo, second):
-    # code review r1, ruling 3: such a PASS is off its schema rules, so the return retries once
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, second, second])
-    assert len(_prompts(calls)) == 3
-    assert codex.terminal(rec)["answers"]["selected"] == "first"
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-
-
-@pytest.mark.parametrize("first", [_answer("block", "major", stop="tier-mismatch"),
-                                   _answer("block", "major", stop="other"),
-                                   _answer("block", "minor", "nit"),
+@pytest.mark.parametrize("first", [_answer("block", "major"), _answer("block", "minor", "nit"),
                                    _answer("block", "blocker", "major")],
-                         ids=["tier-mismatch-stop", "other-stop", "minor-only", "with-a-blocker"])
-def test_b_a_stated_stop_minor_only_or_blocker_block_is_never_returned(review_repo, first):
-    """AC-4: a MAJOR-only block with a stop (here a tier mismatch), a MINOR-only block and a
-    block with a blocker stand as answered; a bare PASS behind them is never asked for."""
+                         ids=["major-only", "minor-only", "with-a-blocker"])
+def test_return_cut_a_block_stands_after_one_call(review_repo, first):
+    """A MAJOR-only, MINOR-only or BLOCKER block stands as answered after one call; a bare
+    PASS behind it is never asked for."""
     out, d, codex, rec, calls = _b_run(review_repo, [first, _answer("pass")])
     assert len(_prompts(calls)) == 1
     assert "answers" not in codex.terminal(rec)
@@ -2063,21 +2009,12 @@ def test_b_a_stated_stop_minor_only_or_blocker_block_is_never_returned(review_re
     assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
 
 
-def test_b_an_ungrounded_major_only_block_goes_back_once(review_repo):
-    """A MAJOR-only block that names no ground and no stop is the one shape that returns."""
-    out, d, codex, rec, calls = _b_run(review_repo, [_answer("block", "major"), _answer("block", "major")])
-    prompts = _prompts(calls)
-    assert len(prompts) == 2 and CONTRADICTION in prompts[1]
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out)
-
-
 @pytest.mark.parametrize("line", ["Usability: usable", "Usability: not usable — the list cuts every name",
                                   "Usability: limited — the names are cut at forty characters"],
                          ids=["reasonless-usable", "not-usable", "limited"])
-def test_b_a_first_answer_usability_veto_is_never_returned(review_repo, line):
-    """AC-4: the D9 veto reader on the first answer — a reasonless `Usability: usable` counts
-    as a veto, as it does today; such a block stands."""
+def test_a_first_answer_usability_veto_rides_its_block(review_repo, line):
+    """The D9 veto reader on the answer — a reasonless `Usability: usable` counts as a veto,
+    as it does today; the block stands with the line in its report."""
     first = _answer("block", "major", criteria=["AC-1: tests/test_widget.py::test_widget", line])
     out, d, codex, rec, calls = _b_run(review_repo, [first, _answer("pass")])
     assert len(_prompts(calls)) == 1
@@ -2088,131 +2025,25 @@ def test_b_a_first_answer_usability_veto_is_never_returned(review_repo, line):
     assert f"\n{line}\n" in report
 
 
-def test_b_a_veto_in_the_return_keeps_the_block_and_the_veto_in_the_report(review_repo):
-    veto = "Usability: not usable — the list cuts every name"
-    second = _answer("pass", criteria=["AC-1: tests/test_widget.py::test_widget", veto])
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, second])
-    assert len(_prompts(calls)) == 2
-    row = codex.terminal(rec)
-    assert row["answers"]["selected"] == "first" and row["answers"]["vetoes"] == [veto]
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-    report = next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
-    assert f"\n{veto}\n" in report
-
-
-@pytest.mark.parametrize("second", [
-    {**_answer("pass"), "findings": [{**_finding("major", "M1 wrong"), "action": "follow-up"}]},
-    {**B_PASS, "criteria": []},  # keeps the major (ruling 5), the attest dry run refuses it
-], ids=["follow-up-without-issue", "attest-dry-run-refuses"])
-def test_b_an_unattestable_return_pass_hands_off_the_saved_block(review_repo, second):
-    """AC-4: a return PASS that handoff validation or the attest dry run would refuse is
-    unusable: the saved block is attested, and a second handoff never flips back."""
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, second])
-    assert len(_prompts(calls)) == 2
-    assert codex.terminal(rec)["answers"]["selected"] == "return"
-    assert d.handoff(out, "7-widget") == 0
-    journal = _attested(out)
-    assert "verdict=block" in journal and "verdict=pass" not in journal
-    blocked = [r for r in d._report.read_reports(out) if r.get("state") == "blocked"]
-    assert blocked and "block attested" in blocked[-1]["note"]
-    assert not [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"]
-    done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
-    assert done["state"] == "attested" and done["verdict"] == "block"
-    assert done["result_sha256"] == codex.terminal(rec)["answers"]["first"]
-    report = next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
-    assert f"codex-result: {done['result_sha256']}" in report
-    assert d.handoff(out, "7-widget") == 0
-    assert _attested(out).count("REVIEW work=7") == 1
-
-
-def test_b_an_explicit_stop_during_the_return_attests_nothing(review_repo):
-    """`dispatch.py stop` while the return runs: the invocation stays interrupted, both
-    answers stay as evidence, nothing is attested."""
-    out, d, codex = review_repo(None)
-    calls = _sequence(out, d, [MAJOR_ONLY, {"__sleep__": 60}])
-    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
-                   harness="codex") == 0
-    rec = d._load_record(out, "7-widget")[1]
-    origin = _remote(out)
-    until = time.monotonic() + 60
-    while len(_prompts(calls)) < 2 and time.monotonic() < until:
-        time.sleep(0.05)
-    assert len(_prompts(calls)) == 2
-    evidence = Path(rec["evidence"])
-    assert json.loads((evidence / codex.RETURN_JOURNAL).read_text())["state"] == "launching"
-    assert d.stop(out, "7-widget", force=False) == 0
-    row = codex.terminal(rec)
-    assert row["outcome"] == "interrupted"
-    assert json.loads((evidence / codex.FIRST_ANSWER).read_text()) == MAJOR_ONLY
-    assert row["answers"]["first"] == codex.digest(evidence / codex.FIRST_ANSWER)
-    assert row["answers"]["selected"] is None
-    assert d.handoff(out, "7-widget") != 0
-    assert not (out / ".process-work/journal").exists() or "REVIEW work=7" not in _attested(out)
-    # and the guard's side: no announced attest commit, no push, no success row
-    assert not (evidence / codex.INTENT).exists() and _remote(out) == origin
-    assert not _review_pass_rows(d, out)
-
-
-def test_b_a_journalled_return_is_never_launched_twice(review_repo):
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, B_PASS, MAJOR_ONLY, B_PASS])
-    assert len(_prompts(calls)) == 2
-    evidence = Path(rec["evidence"])
-    subprocess.run([sys.executable, str(out / "scripts/process/_dispatch_codex.py"), "--supervise",
-                    str(evidence)], cwd=out, check=False, timeout=120)
-    prompts = _prompts(calls)
-    assert len(prompts) == 3 and sum(CONTRADICTION in p for p in prompts) == 1
-
-
-@pytest.mark.parametrize("second", [{"__sleep__": 60}, {"__write__": B_PASS, "__then__": "sleep"}],
-                         ids=["silent", "wrote-a-pass-then-hung"])
-def test_b_the_return_gets_only_the_remaining_deadline(mods, tmp_path, second):
-    """A return that outlives the invocation's deadline is killed; the saved block stands."""
-    mod, _out = mods
-    d, codex = mod("dispatch"), mod("_dispatch_codex")
-    binary = fake_codex(tmp_path / "bin")
-    schema = tmp_path / "schema.json"
-    schema.write_text(json.dumps(codex._schema(plan_review=False, gate=False)))
-    result = tmp_path / "result.json"
-    out = tmp_path / "proj"
-    (out / "docs/process").mkdir(parents=True)
-    (out / "docs/process/model-policy.codex.json").write_text(json.dumps(
-        {"phases": {"review": {"command": f"{binary} exec"}}}))
-    calls = _sequence(out, argparse.Namespace(CODEX_POLICY="docs/process/model-policy.codex.json"),
-                      [MAJOR_ONLY, second])
-    argv = [str(binary), "exec", "--model", "m", "--sandbox", "read-only", "--output-schema", str(schema),
-            "-o", str(result), "review it"]
-    rec = codex.launch(tmp_path / "ev", argv, tmp_path, os.environ.copy(),
-                       {"phase": "review", "harness": "codex", "model": "m", "schema": str(schema),
-                        "result": str(result)}, deadline_s=4)
-    codex.activate(rec)
-    _wait(codex, d, rec, "completed")
-    assert len(_prompts(calls)) == 2
-    row = codex.terminal(rec)
-    assert row["answers"]["selected"] == "first"
-    assert json.loads(result.read_text()) == MAJOR_ONLY
-
-
-def test_b_an_old_schema_invocation_validates_against_it_and_never_returns(review_repo, monkeypatch):
-    """An invocation launched with the previous release's schema (no `stop`) is validated
-    against that stored schema, is never returned, and its receipt hands off unchanged."""
+def test_return_cut_a_previous_release_invocation_validates_against_its_stored_schema(review_repo, monkeypatch):
+    """An invocation launched with the previous release's schema (no `x-refute`) is validated
+    against that stored schema and hands off unchanged; this release's schema refuses an
+    answer that still carries the cut `stop` field."""
     out, d, codex = review_repo(None)
     real = codex._schema
 
     def old(**kw):
         s = real(**kw)
-        s["properties"].pop("stop")
-        s["required"].remove("stop")
+        s.pop("x-refute")
         return s
 
     monkeypatch.setattr(codex, "_schema", old)
-    first = {k: v for k, v in MAJOR_ONLY.items() if k != "stop"}
-    calls = _sequence(out, d, [first, B_PASS])
+    calls = _sequence(out, d, [MAJOR_ONLY, B_PASS])
     rec = _run_review(out, d, codex)
     assert len(_prompts(calls)) == 1
-    row = codex.terminal(rec)
-    assert "answers" not in row
-    assert codex._validated(first, rec) == first and codex._validated(MAJOR_ONLY, rec) is None
+    assert "answers" not in codex.terminal(rec) and not codex.current(json.loads(Path(rec["schema"]).read_text()))
+    assert codex._validated(MAJOR_ONLY, rec) == MAJOR_ONLY
+    assert codex._validated({**MAJOR_ONLY, "stop": "none"}, rec) is None
     assert d.handoff(out, "7-widget") == 0
     assert "verdict=block" in _attested(out)
 
@@ -2240,9 +2071,9 @@ print(json.dumps({{"type": "result", "structured_output": a}} if isinstance(a, d
 
 
 @pytest.mark.skipif(not _bwrap_works(), reason="no usable bubblewrap on this host")
-def test_b_agy_unusable_first_attempt_then_major_only_block_goes_back_exactly_once(
+def test_return_cut_agy_unusable_first_attempt_then_a_major_only_block_is_attested(
         review_repo, tmp_path, monkeypatch):
-    """AC-3 (Antigravity): the same return through the sandboxed agy launch."""
+    """The return cut through the sandboxed agy launch: the schema retry, then the block."""
     out, d, codex = review_repo(None)
     agy = _fake_agy(tmp_path / "agybin", ["not json", MAJOR_ONLY, B_PASS, B_PASS])
     monkeypatch.setenv("PATH", f"{agy.parent}{os.pathsep}{os.environ['PATH']}")
@@ -2252,40 +2083,16 @@ def test_b_agy_unusable_first_attempt_then_major_only_block_goes_back_exactly_on
     _wait(codex, d, rec, "completed")
     prompts = [json.loads(ln[len("AGY-CALL "):]) for ln in
                (Path(rec["evidence"]) / "stderr.log").read_text().splitlines() if ln.startswith("AGY-CALL ")]
-    assert len(prompts) == 3 and prompts[0] == prompts[1]
-    assert CONTRADICTION in prompts[2] and prompts[0][:80] not in prompts[2]
-    assert codex.terminal(rec)["answers"]["selected"] == "return"
+    assert len(prompts) == 2 and prompts[0] == prompts[1]
+    assert "answers" not in codex.terminal(rec)
     assert d.handoff(out, "7-widget") == 0
     journal = _journal(out)
-    assert "reviewer=antigravity" in journal and "verdict=pass" in journal
+    assert "reviewer=antigravity" in journal and "verdict=block" in journal
 
 
-def test_b_a_return_pass_from_a_failed_worker_never_counts(review_repo):
-    """A return whose worker writes a PASS and exits non-zero is no answer: the block stands."""
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, {"__write__": B_PASS, "__then__": 7}])
-    assert len(_prompts(calls)) == 2
-    row = codex.terminal(rec)
-    assert row["outcome"] == "completed" and row["answers"]["selected"] == "first"
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-
-
-def test_b_a_missing_return_rule_launches_no_return_and_the_block_stands(review_repo):
-    """The continuation is read from the controller's rule file; without it, no return."""
-    out, d, codex = review_repo(None)
-    refuted = ["survives: the rule file change cannot pass the gate"]  # rules/ is gate code
-    calls = _sequence(out, d, [{**MAJOR_ONLY, "refute": refuted}, {**B_PASS, "refute": refuted}])
-    (out / "docs/process/rules/review-return.md").unlink()
-    _git(out, "commit", "-qam", "drop the return rule")
-    rec = _run_review(out, d, codex)
-    assert len(_prompts(calls)) == 1
-    row = codex.terminal(rec)
-    assert row["answers"]["selected"] == "first" and "review-return.md" in row["answers"]["reason"]
-
-
-def test_b_a_first_answer_veto_with_live_acceptance_active_is_never_returned(review_repo):
-    """AC-4 with `ui_live_acceptance` on: a reasonless `Usability: usable` line is a veto —
-    no return, and the block keeps the line in its attested report."""
+def test_a_first_answer_veto_with_live_acceptance_active_rides_its_block(review_repo):
+    """With `ui_live_acceptance` on: a reasonless `Usability: usable` line is a veto — the
+    block keeps the line in its attested report."""
     out, d, codex = review_repo(None)
     cfg = out / "docs/process/testing.local.json"
     local = json.loads(cfg.read_text()) if cfg.exists() else {}
@@ -2451,7 +2258,7 @@ def test_ac2_an_attested_block_stays_blocked(review_repo):
     block = {"verdict": "block", "findings": [{"sev": "major", "action": "fix", "kind": "implementation",
                                                "issue": "-", "class": "testable", "rule": "mutation",
                                                "at": "src/widget.py:3", "origin": "draft", "title": "wrong"}],
-             "criteria": [], "refute": [], "stop": "none"}
+             "criteria": [], "refute": []}
     out, d, codex = review_repo(block)
     _run_review(out, d, codex)
     assert d.handoff(out, "7-widget") == 0
@@ -2855,7 +2662,7 @@ def test_r3_recovery_publishes_only_the_attest_commit_recorded_right_after_it(re
     assert starts == [] and _remote(out) == before and not _review_pass_rows(d, out)
 
 
-# --- v2.134 x the guarded review push: B and T5 attest commits publish through the guard ---
+# --- v2.134 x the guarded review push: T5 attest commits publish through the guard ---
 
 def _pushed_exactly_the_attest(out, codex, rec, starts) -> dict:
     receipt = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
@@ -2864,31 +2671,6 @@ def _pushed_exactly_the_attest(out, codex, rec, starts) -> dict:
     assert receipt["pushed"] is True and receipt["attest_commit"] == intent["attest_commit"] == head
     assert _remote(out) == head and len(starts) == 1
     return receipt
-
-
-def test_merge_b_a_selected_return_pass_pushes_exactly_its_attest_commit(review_repo, monkeypatch):
-    """B's selected return answer is attested, its receipt binds to that answer, and the guard
-    publishes exactly the recorded attest commit."""
-    out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, B_PASS])
-    row = codex.terminal(rec)
-    assert row["answers"]["selected"] == "return"
-    starts = _count_pushes(monkeypatch, _guard(out))
-    assert d.handoff(out, "7-widget") == 0
-    receipt = _pushed_exactly_the_attest(out, codex, rec, starts)
-    assert receipt["result_sha256"] == row["answers"]["return"] and receipt["answers"]["selected"] == "return"
-    assert receipt["reviewed_head"] == rec["binding"]["head"]
-    assert "verdict=pass" in _attested(out) and _review_pass_rows(d, out)
-
-
-def test_merge_b_a_revocation_at_push_time_keeps_the_return_attest_local(review_repo, monkeypatch):
-    """A return PASS whose push finds a revocation: the attest commit stays local — no push
-    started, origin unchanged, no review-pass row."""
-    out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, B_PASS])
-    guard = _guard(out)
-    monkeypatch.setattr(guard, "revoked", lambda *a, **k: "the session was stopped (no record)")
-    starts, before = _count_pushes(monkeypatch, guard), _remote(out)
-    assert d.handoff(out, "7-widget") != 0
-    assert starts == [] and _remote(out) == before and not _review_pass_rows(d, out)
 
 
 def test_merge_t5_a_rated_refuter_report_rides_a_proven_guarded_attest(review_repo, monkeypatch):
@@ -2904,7 +2686,7 @@ def test_merge_t5_a_rated_refuter_report_rides_a_proven_guarded_attest(review_re
     assert codex._committed_attest(out, rec, "7", False, _remote(out))
 
 
-# --- code review round 1 (structural rebuild): stops, vetoes, verdicts and refute bindings ---
+# --- code review round 1 (structural rebuild): vetoes, verdicts and refute bindings ---
 
 WIDGET_PLAN = ".process-work/plans/2026-10-15-widget.md"
 
@@ -2951,110 +2733,14 @@ def _report(out) -> str:
     return next((out / ".process-work/reviews").glob("*-7-codex-*.md")).read_text()
 
 
-def test_r1_ruling2_the_return_carries_only_the_bounded_majors(review_repo):
-    """Ruling 2: the continuation names each first-answer MAJOR by id, severity, title and
-    place, plus the verdict, stop and criteria lines — not the whole first answer."""
-    first = {**_answer("block", "major", "minor"),
-             "findings": [_finding("major", "the carry"), _finding("minor", "a naming nit")]}
-    out, d, codex, rec, calls = _b_run(review_repo, [first, _answer("block", "major")])
-    ret = _prompts(calls)[1]
-    assert "M1 [major] the carry (major) (at widget.py:1)" in ret
-    assert "a naming nit" not in ret and json.dumps(first) not in ret
-    assert "criteria: AC-1: tests/test_widget.py::test_widget" in ret
-    answer = ret.split("Your first answer:", 1)[1]
-    assert len(answer.split()) <= codex.RETURN_ANSWER_WORDS
-
-
-def test_r1_ruling2_a_first_answer_over_the_cap_is_not_returned(review_repo):
-    """Ruling 2: a MAJOR-only block whose bounded continuation exceeds the cap is not
-    returned; its block stands as answered."""
-    many = {**_answer("block"), "findings": [_finding("major", f"defect {n} " + "word " * 12) for n in range(12)]}
-    out, d, codex, rec, calls = _b_run(review_repo, [many, _answer("pass", "major")])
-    assert len(_prompts(calls)) == 1 and "answers" not in codex.terminal(rec)
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-
-
-def test_r1_ruling3_a_stop_only_block_is_valid_and_its_stop_is_written(review_repo):
-    """Ruling 3: a BLOCK resting on a stated stop needs no finding; the report names the stop."""
-    first = _answer("block", stop="tier-mismatch")
-    out, d, codex, rec, calls = _b_run(review_repo, [first, _answer("pass")])
-    assert len(_prompts(calls)) == 1, "a valid stop-only block is not retried"
-    assert codex._validated(first, rec) == first
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-    assert "Stop: tier-mismatch" in _report(out)
-
-
-@pytest.mark.parametrize("first", [_answer("pass", stop="tier-mismatch"),
-                                   {**_answer("block", stop="veto"), "criteria": "not a list"}],
-                         ids=["pass-with-a-stop", "invalid-block-with-a-stop"])
-def test_r1_ruling3_a_stated_stop_survives_a_retry_that_drops_it(review_repo, first):
-    """Ruling 3: a PASS carrying a stop is invalid; once any readable attempt states a stop,
-    the bare PASS of the schema retry cannot drop it — the block stands with the stop."""
-    out, d, codex, rec, calls = _b_run(review_repo, [first, _answer("pass")])
-    assert len(_prompts(calls)) == 2
-    assert codex._validated(_answer("pass", stop="tier-mismatch"), rec) is None
-    assert codex.terminal(rec)["signals"]["stops"][0]["stop"] == first["stop"]
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-    assert f"Stop: {first['stop']}" in _report(out)
-
-
-def test_r1_ruling3_a_stop_in_a_return_attempt_is_never_dropped(review_repo):
-    """Ruling 3 on the return turn: the first return attempt states a stop off its schema,
-    its retry passes bare — the saved block stands, with the stop."""
-    bad = {**_answer("pass", "major", stop="other"), "refute": "x"}
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, bad, B_PASS])
-    assert len(_prompts(calls)) == 3
-    assert codex.terminal(rec)["answers"]["selected"] == "first"
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "Stop: other" in _report(out)
-
-
-def test_r1_ruling4_r9_a_return_veto_on_an_invalid_attempt_survives_live_acceptance(review_repo):
-    """Ruling 4 / R9 (UI fixture, live acceptance active): the return's first attempt carries
-    a veto and is off its schema; its retry is an attestable PASS. The veto is captured before
-    the retry — the original block is attested with the veto in its report."""
-    out, d, codex = review_repo(None)
-    _live_ui(out)
-    veto = "Usability: not usable — the list cuts every name"
-    refuted = ["survives: the config change cannot pass the gate"]  # where the diff is gate code
-    calls = _sequence(out, d, [{**MAJOR_ONLY, "refute": refuted},
-                               {**_answer("pass", "major", criteria=[veto]), "refute": refuted, "stop": 7},
-                               {**B_PASS, "refute": refuted}])
-    rec = _run_review(out, d, codex)
-    assert len(_prompts(calls)) == 3
-    row = codex.terminal(rec)
-    assert row["answers"]["selected"] == "first" and row["answers"]["vetoes"] == [veto]
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-    assert f"\n{veto}\n" in _report(out)
-
-
-def test_r1_ruling4_r9_a_return_veto_keeps_the_block_under_live_acceptance(review_repo):
-    """R9: the return-veto handoff on a UI fixture with live acceptance active at the base."""
-    out, d, codex = review_repo(None)
-    _live_ui(out)
-    veto = "Usability: not usable — the list cuts every name"
-    refuted = ["survives: the config change cannot pass the gate"]
-    calls = _sequence(out, d, [{**MAJOR_ONLY, "refute": refuted},
-                               {**_answer("pass", "major", criteria=["AC-1: tests/test_widget.py::test_widget", veto]),
-                                "refute": refuted}])
-    rec = _run_review(out, d, codex)
-    assert len(_prompts(calls)) == 2
-    assert codex.terminal(rec)["answers"]["vetoes"] == [veto]
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and f"\n{veto}\n" in _report(out)
-
-
-def test_r1_ruling4_a_veto_in_an_invalid_first_attempt_is_never_returned(review_repo):
-    """Ruling 4 on the first turn: an off-schema attempt carries the veto; the retried
-    MAJOR-only block is not returned and its report keeps the veto."""
+def test_r1_ruling4_a_veto_in_an_invalid_first_attempt_rides_the_retried_block(review_repo):
+    """Ruling 4 on the schema retry: an off-schema attempt carries the veto; the retried
+    MAJOR-only block is attested and its report keeps the veto."""
     veto = "Usability: limited — the names are cut at forty characters"
-    out, d, codex, rec, calls = _b_run(review_repo, [{**MAJOR_ONLY, "criteria": [veto], "stop": 3}, MAJOR_ONLY,
+    out, d, codex, rec, calls = _b_run(review_repo, [{**MAJOR_ONLY, "criteria": [veto], "refute": "x"}, MAJOR_ONLY,
                                                      B_PASS])
     assert len(_prompts(calls)) == 2 and "answers" not in codex.terminal(rec)
+    assert codex.terminal(rec)["signals"]["vetoes"][0]["line"] == veto
     assert d.handoff(out, "7-widget") == 0
     assert "verdict=block" in _attested(out) and f"\n{veto}\n" in _report(out)
 
@@ -3076,19 +2762,6 @@ def test_r1_ruling5_a_pass_beside_a_rated_refuter_blocker_is_unusable(review_rep
     assert codex._validated({**PASS, "verdict": "block", "findings": [blocker], "refute": rated}, rec) is not None
     assert codex._validated({**PASS, "verdict": "block", "findings": [other], "refute": rated}, rec) is None
     assert d.handoff(out, "7-widget") != 0 and "verdict=pass" not in _journal(out)
-
-
-def test_r1_ruling5_a_return_pass_that_drops_a_major_keeps_the_block(review_repo):
-    """Ruling 5: a return PASS must keep each first-answer major (by id or title) or resolve
-    it; one that silently drops them is unusable — the saved block is attested."""
-    dropped = _answer("pass", "minor")
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, dropped])
-    row = codex.terminal(rec)
-    assert row["answers"]["selected"] == "first" and "M1" in row["answers"]["reason"]
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-    kept = {**_answer("pass"), "findings": [{**_finding("major", "M1 wrong"), "action": "accept"}]}
-    assert codex.kept_majors(MAJOR_ONLY, kept) == [] and codex.kept_majors(MAJOR_ONLY, dropped) == ["M1"]
 
 
 def test_r1_ruling6_a_report_of_an_issue_two_plans_share_binds_neither(review_repo):
@@ -3216,37 +2889,11 @@ def test_r1_ruling7_an_old_block_then_a_new_pass_without_a_refute_is_refused(rev
     assert "REFUTE" not in _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
 
 
-# --- owner 2026-12-15 ("Verengen"): the return narrowed ------------------------------------
-
-def test_r2_owner_a_bound_refuter_scenario_is_never_returned(review_repo):
-    """(a) The return runs only when no refuter scenario is bound: a MAJOR-only block that
-    rates the bound refuter report is not returned — the saved block stands."""
-    rated = ["2 FAIL-OPEN: MAJOR NEW"]
-    out, d, codex = review_repo(None, gate=True)
-    _with_refuter(out)
-    calls = _sequence(out, d, [{**MAJOR_ONLY, "refute": rated}, {**B_PASS, "refute": rated}])
-    rec = _run_review(out, d, codex)
-    assert rec.get("refute_report") is not None
-    assert len(_prompts(calls)) == 1 and "answers" not in codex.terminal(rec)
-    schema = json.loads(Path(rec["schema"]).read_text())
-    assert not codex.returnable({**MAJOR_ONLY, "refute": rated}, schema)
-    assert not codex.returnable({**MAJOR_ONLY, "refute": rated}, {**schema, "x-refute": None})
-
-
-def test_r2_owner_a_blocker_in_a_return_attempt_is_never_erased(review_repo):
-    """(b) A BLOCKER finding in an off-schema return attempt stands: the retry's valid PASS
-    cannot erase it — the saved block is attested."""
-    out, d, codex, rec, calls = _b_run(review_repo, [MAJOR_ONLY, _answer("pass", "blocker"), B_PASS])
-    assert len(_prompts(calls)) == 3
-    row = codex.terminal(rec)
-    assert row["answers"]["selected"] == "first" and "BLOCKER" in row["answers"]["reason"]
-    assert d.handoff(out, "7-widget") == 0
-    assert "verdict=block" in _attested(out) and "verdict=pass" not in _attested(out)
-
+# --- owner 2026-12-15: a BLOCKER any attempt stated stands over the schema retry -----------
 
 def test_r2_owner_a_blocker_in_a_first_attempt_turns_the_retried_pass_into_a_block(review_repo):
-    """(b) on the first turn: an off-schema attempt lists a BLOCKER, its retry passes — no
-    return, and the handoff attests a block carrying that blocker."""
+    """An off-schema attempt lists a BLOCKER, its retry passes — the handoff attests a block
+    carrying that blocker."""
     out, d, codex, rec, calls = _b_run(review_repo, [_answer("pass", "blocker"), PASS, B_PASS])
     assert len(_prompts(calls)) == 2 and "answers" not in codex.terminal(rec)
     assert d.handoff(out, "7-widget") == 0
@@ -3254,35 +2901,13 @@ def test_r2_owner_a_blocker_in_a_first_attempt_turns_the_retried_pass_into_a_blo
     assert "an attempt of this review stated a BLOCKER: wrong (blocker)" in _report(out)
 
 
-def test_r2_owner_majors_are_kept_one_to_one_by_id(review_repo):
-    """(c) Two first-answer MAJORs with one title at different places need two entries, each
-    `M<n>` and the unchanged title; an `M1: …` with another title matches nothing. A return
-    PASS keeping only one of them leaves the saved block standing."""
-    twin = {**_finding("major", "the carry"), "at": "widget.py:2"}
-    first = {**_answer("block"), "findings": [_finding("major", "the carry"), twin]}
-    one = {**_answer("pass"), "findings": [{**_finding("major", "M1 the carry"), "action": "accept"}]}
-    both = {**one, "findings": [*one["findings"], {**_finding("major", "M2 the carry"), "action": "accept"}]}
-    same = {**one, "findings": [{**_finding("major", "the carry"), "action": "accept"}] * 2}
-    other = {**one, "findings": [{**_finding("major", "M1: an unrelated defect"), "action": "accept"}]}
-    assert codex_kept(review_repo, first, one, both, same, other) == (["M2"], [], ["M1", "M2"], ["M1", "M2"])
-
-
-def codex_kept(review_repo, first, *seconds):
-    out, d, codex, rec, calls = _b_run(review_repo, [first, seconds[0]])
-    assert codex.terminal(rec)["answers"]["selected"] == "first"
-    assert d.handoff(out, "7-widget") == 0 and "verdict=pass" not in _attested(out)
-    return tuple(codex.kept_majors(first, s) for s in seconds)
-
-
-# --- code review r3: the attested report, the major's title, the rating grammar -------------
-
-def test_r3_ruling1_a_captured_blocker_rides_the_fallback_block_into_the_committed_report(review_repo):
-    """Lead ruling 1: an off-schema return attempt states a BLOCKER, its retry passes — the
-    saved MAJOR-only block is attested and the committed report carries that BLOCKER, at its
-    original place and class."""
+# --- code review r3: the attested report, the rating grammar --------------------------------
+def test_r3_ruling1_a_captured_blocker_rides_the_retried_block_into_the_committed_report(review_repo):
+    """Lead ruling 1 on the schema retry: an off-schema attempt states a BLOCKER, its retry
+    blocks on a MAJOR only — the committed report carries that BLOCKER, at its original place
+    and class."""
     leak = {**_finding("blocker", "the stamp leaks"), "at": "widget.py:2", "class": "mechanical"}
-    out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, {**_answer("pass"), "findings": [leak]}, B_PASS])
-    assert codex.terminal(rec)["answers"]["selected"] == "first"
+    out, d, codex, rec, _calls = _b_run(review_repo, [{**_answer("pass"), "findings": [leak]}, MAJOR_ONLY, B_PASS])
     assert d.handoff(out, "7-widget") == 0
     report = _git(out, "show", f"HEAD:{_committed_report(out)}")
     assert "verdict: block" in report and report.count("the stamp leaks (blocker)") == 1
@@ -3290,29 +2915,15 @@ def test_r3_ruling1_a_captured_blocker_rides_the_fallback_block_into_the_committ
     assert line.startswith("FINDING sev=blocker") and "class=mechanical" in line and "at=widget.py:2" in line
 
 
-def test_r3_ruling1_a_captured_blocker_rides_an_unrelated_return_block_too(review_repo):
-    """Lead ruling 1: the return's retry keeps the block with another BLOCKER — the captured
-    BLOCKER still stands in the committed report beside it, once each."""
+def test_r3_ruling1_a_captured_blocker_rides_an_unrelated_retried_block_too(review_repo):
+    """Lead ruling 1: the retry blocks with another BLOCKER — the captured BLOCKER still
+    stands in the committed report beside it, once each."""
     leak = {**_finding("blocker", "the stamp leaks"), "at": "widget.py:2"}
-    out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, {**_answer("pass"), "findings": [leak]},
+    out, d, codex, rec, _calls = _b_run(review_repo, [{**_answer("pass"), "findings": [leak]},
                                                       _answer("block", "blocker")])
-    assert codex.terminal(rec)["answers"]["selected"] == "return"
     assert d.handoff(out, "7-widget") == 0
     report = _git(out, "show", f"HEAD:{_committed_report(out)}")
     assert report.count("the stamp leaks (blocker)") == 1 and report.count("wrong (blocker)") == 1
-
-
-def test_r3_ruling2_a_kept_major_matches_its_exact_title(mods):
-    """Lead ruling 2: `M<n>` and the major's title exactly (whitespace-normalised) — a longer
-    title that only starts with it keeps nothing."""
-    load, _out = mods
-    codex = load("_dispatch_codex")
-    first = {"findings": [{"sev": "major", "title": "Save silently discards draft"}]}
-    def kept(title):
-        return codex.kept_majors(first, {"findings": [{"title": title}]})
-    assert kept("M1 Save silently discards drafting metadata") == ["M1"]
-    assert kept("M1 Save silently discards draft and more") == ["M1"]
-    assert kept("M1:  Save silently\n discards draft") == []
 
 
 def test_r3_ruling3_a_blocker_rating_comes_from_the_rating_grammar_of_a_bound_label(mods, tmp_path):
@@ -3321,13 +2932,13 @@ def test_r3_ruling3_a_blocker_rating_comes_from_the_rating_grammar_of_a_bound_la
     load, _out = mods
     codex = load("_dispatch_codex")
     schema = tmp_path / "schema.json"
-    schema.write_text(json.dumps({"properties": {"stop": {}}, "x-refute": {"confirmed": ["2 API: BLOCKER threshold"]}}))
+    schema.write_text(json.dumps({"properties": {}, "x-refute": {"confirmed": ["2 API: BLOCKER threshold"]}}))
     result = tmp_path / "result.json"
 
     def captured(*rated):
         result.write_text(json.dumps({**PASS, "refute": list(rated)}))
-        signals = {"stops": [], "vetoes": []}
-        codex._capture_signals({"schema": str(schema), "result": str(result)}, signals, 1, 1)
+        signals = {"vetoes": []}
+        codex._capture_signals({"schema": str(schema), "result": str(result)}, signals, 1)
         return [x["line"] for x in signals.get("blockers") or []]
     assert captured("2 API: BLOCKER threshold: MINOR NEW") == []
     assert captured("9 ELSEWHERE: BLOCKER NEW") == []
@@ -3364,7 +2975,7 @@ def test_r3_fixcheck_b_a_captured_place_with_a_control_character_renders_as_none
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
     leak = {**_finding("blocker", "the stamp leaks"), "at": place}
-    out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, {**_answer("pass"), "findings": [leak]}, B_PASS])
+    out, d, codex, rec, _calls = _b_run(review_repo, [{**_answer("pass"), "findings": [leak]}, MAJOR_ONLY])
     assert d.handoff(out, "7-widget") == 0
     parsed = gate.report_findings(_git(out, "show", f"HEAD:{_committed_report(out)}"))
     assert [err for _f, err, _line in parsed if err] == []

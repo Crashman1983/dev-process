@@ -1,9 +1,8 @@
 # Review Checklist
 
 What a competent review actually checks — the judgment the review gate supplies
-that no machine gate can. These defects are not grep-able (that is why they need
-a review, not a linter), so this is a checklist of *questions to ask*, not a
-pattern to match. Framed neutrally: apply each to your stack.
+that no machine gate can. These defects are not grep-able, so this is a
+checklist of *questions to ask*, not a pattern to match. Framed neutrally: apply each to your stack.
 
 Depth scales with the tier (`risk-tiers.md`): a Tier 0–1 change gets a light
 pass over the relevant questions; Tier 2+ gets all of them; how *independent*

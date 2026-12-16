@@ -23,9 +23,7 @@ BARE = {"speckit": False, "doc_drift_gate": False, "arch_onboarding": False, "fe
 BLOCK = {"verdict": "block", "findings": [{"sev": "major", "action": "fix", "kind": "implementation",
                                            "issue": "-", "class": "testable", "rule": "mutation",
                                            "at": "widget.py:2", "origin": "draft", "title": "wrong"}],
-         "criteria": [], "refute": [], "stop": "none"}
-# the answer as the released (BASE_TAG) schema asks it: no B `stop` field
-RELEASED_PASS = {k: v for k, v in PASS.items() if k != "stop"}
+         "criteria": [], "refute": []}
 # copier.yml's default module set (git hooks on)
 DEFAULT = {**{k: True for k in BARE}, "sim_pool": False, "tower_ui": False, "optimization": False,
            "inventories": False, "live_preview": False}
@@ -272,7 +270,7 @@ def test_ac7_a_copier_update_retries_an_in_flight_receipt_through_the_guard(_tem
     out = tmp_path / "p"
     copier.run_copy(str(repo), str(out), vcs_ref="v9.0.0", defaults=True, unsafe=True, quiet=True,
                     data={"project_name": "d", "modules": DEFAULT if shape == "default-hooks" else BARE})
-    _setup(out, tmp_path, shape, RELEASED_PASS)
+    _setup(out, tmp_path, shape, PASS)
     hook = out / ".git/hooks/pre-push"
     saved = hook.read_bytes() if hook.exists() else None
     hook.parent.mkdir(exist_ok=True)
@@ -317,7 +315,7 @@ def test_r3_a_copier_update_finishes_a_handoff_killed_after_its_attest_commit(_t
     out = tmp_path / "p"
     copier.run_copy(str(repo), str(out), vcs_ref="v9.0.0", defaults=True, unsafe=True, quiet=True,
                     data={"project_name": "d", "modules": BARE})
-    _setup(out, tmp_path, "bare", RELEASED_PASS)
+    _setup(out, tmp_path, "bare", PASS)
     r = _dispatch(out, "start", "--issue", "7", "--phase", "review", "--tier", "2", "--branch", "7-widget",
                   "--harness", "codex")
     assert r.returncode == 0, r.stdout + r.stderr
