@@ -23,8 +23,9 @@ RULE_NAMES = ("review-first-round", "review-judgment")
 C_SENTENCE = ("Weigh each blocker against the strongest contrary evidence (a test, a guard, the plan's "
               "scope or waiver); block only if it still holds.")
 # the paraphrases the rule files replaced: none may survive outside rules/
-PARAPHRASES = ("score at least 80", "threshold of 80", ">=80 rubric", "scores 0 when disproved",
-               "check its tier first", "is a regression, a false green")
+# (the v2.133.1 verifier texts — "threshold of 80", ">=80 rubric", "scores 0 when disproved" —
+# are back on their v2.133.1 routes since the Study A fallback, so they are no paraphrase)
+PARAPHRASES = ("score at least 80", "check its tier first", "is a regression, a false green")
 
 
 def _flat(text: str) -> str:
@@ -226,23 +227,52 @@ def test_the_post_pass_flow_without_a_bundle_still_reads_the_rules(render, tmp_p
                          r"`docs/process/rules/review-judgment\.md`", text), rel
 
 
-# Study A fallback (owner 2026-12-16): the candidate's fresh verifier, its 0–100 ladder and
-# the pre-submit question reach no reviewer; the C sentence reaches every one
-VERIFIER_TEXT = ("fresh verifier", "Verifier:", "Hand each blocking finding", "0 disproved", "25 unverified",
-                 "75 verified", "scores 0 when disproved", "25 when unverified", "blocks at 80 or more",
-                 "fresh subagent against", "Before submitting")
+# Study A fallback (owner 2026-12-16, lead ruling): v2.133.1 behaviour route for route plus C.
+# The candidate's NEW verifier (fresh verifier instruction, its "Verifier:" ladder) and its
+# pre-submit question reach no reviewer; v2.133.1's own verifier texts stand where they stood.
+NEW_VERIFIER_TEXT = ("fresh verifier", "Verifier:", "Hand each blocking finding", "0 disproved", "25 unverified",
+                     "75 verified", "blocks at 80 or more", "scores 100 unless refuted", "Before submitting")
+# v2.133.1's verifier text per route (the release's own wording)
+OLD_VERIFIER = {
+    ".claude/commands/review.md": (
+        "verify every blocking finding with a fresh subagent against [What blocks, and when the rounds stop]"
+        "(docs/process/verification-independence.md#what-blocks-and-when-the-rounds-stop), including its score "
+        "threshold of 80"),
+    ".agents/skills/review/SKILL.md": (
+        "verify every blocking finding with a fresh subagent against the >=80 rubric "
+        "(`docs/process/verification-independence.md`)"),
+    ".github/prompts/review.prompt.md": (
+        "Use [What blocks, and when the rounds stop](docs/process/verification-independence.md"
+        "#what-blocks-and-when-the-rounds-stop) to score findings"),
+    "docs/process/verification-independence.md": (
+        "A blocking finding names the input or state, the path through the change and the wrong outcome; before a "
+        "block is attested, a fresh process weighs it against the strongest contrary evidence in the bundle and "
+        "scores 0 when disproved, 25 when unverified, 50 when real but minor or rare, 75 when verified and "
+        "reachable, 100 when confirmed — a challenge alone lowers no score. A measured old/new difference scores "
+        "100. The scorer can refute the measurement."),
+}
+# v2.133.1's BLOCK_RULE, carried by every judging input (bundle-only bundle, supervised prompt)
+OLD_BLOCK_RULE = (
+    "**BLOCKER** is a regression, a false green, a false certificate, data loss, or a missed core goal. A finding "
+    "must score at least 80 to block. **MAJOR** is another defect introduced by the change. Fix it in scope or "
+    "record it as a residual. It cannot alone justify another round. **MINOR** covers pre-existing gaps the change "
+    "leaves in place, rare edge cases and wrong counts. Record them as residuals. **NIT** is wording. A measured "
+    "old/new difference scores 100: the scorer may refute the measurement, never lower the score. Apply the static "
+    "guard's closed list and consult verification-independence.md, What blocks, and when the rounds stop.")
+OLD_MARKERS = ("verify every blocking finding", "scores 0 when disproved", "to score findings", "consult verification-")
 
 
-def test_study_a_fallback_no_reviewer_route_carries_the_verifier_and_every_one_carries_c(render, tmp_path):
-    """Every built reviewer input (bundle-only first-round, delta, post-pass, plan and
-    plan-delta bundles; the supervised code and plan prompts with their evidence bundles; the
-    return rule) and every file a review adapter or the P..H flow sends the reviewer to carries
-    none of the verifier text; C rides the judging carrier of each route."""
+def test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verifier(render, tmp_path):
+    """Every built reviewer input (bundle-only first-round, delta, post-pass, plan and plan-delta
+    bundles; the supervised code and plan prompts with their evidence bundles; the return rule)
+    and every file a review adapter or the P..H flow sends the reviewer to: none carries the
+    candidate's new verifier text; each carries v2.133.1's verifier text for its route exactly
+    once, or none where v2.133.1 had none; C rides the judging carrier of each route."""
     out = render(tmp_path / "p", {"project_name": "demo", "harness": "claude+antigravity",
                                   "harnesses": {"claude": True, "antigravity": True, "copilot": True,
                                                 "agents_md": True}})
     refs = _seed(out)
-    assert C_SENTENCE in _body("review-judgment", out)
+    assert _body("review-judgment", out) == _flat(OLD_BLOCK_RULE + " " + C_SENTENCE)
     judging = {
         "first-round": _bundle(out, "feat/7-calc", "--tier", "2"),
         "delta": _bundle(out, "feat/7-calc", "--since", refs["first"]),
@@ -250,27 +280,31 @@ def test_study_a_fallback_no_reviewer_route_carries_the_verifier_and_every_one_c
         "plan": _bundle(out, "plan/11-widget", "--plan", "widget", "--plan-review"),
         "plan-delta": _bundle(out, "plan/11-widget", "--plan", "widget", "--plan-review", "--since", refs["plan"]),
     }
-    inputs = dict(judging)
+    others = {}
     for branch, kwargs in (("feat/7-calc", {"tier": 2, "plan_review": False, "plan_paths": [], "work": "7"}),
                            ("plan/11-widget", {"tier": 2, "plan_review": True,
                                                "plan_paths": [".process-work/plans/2026-12-01-widget.md"]})):
         prompt, bundle = _supervised(out, tmp_path / branch.replace("/", "-"), branch, **kwargs)
-        judging[f"supervised {branch}"] = prompt
-        inputs[f"supervised {branch}"], inputs[f"evidence {branch}"] = prompt, bundle
-    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md", ".github/prompts/review.prompt.md",
-                "AGENTS.md", "docs/process/verification-independence.md", "docs/process/review-checklist.md",
-                "docs/process/refute.md", "docs/process/workflow.md"):
-        inputs[rel] = (out / rel).read_text()
-    for name in ("review-first-round", "review-judgment", "review-return", "review-refuter"):
-        inputs[name] = (out / "docs/process/rules" / f"{name}.md").read_text()
-    for kind, text in inputs.items():
+        judging[f"supervised {branch}"], others[f"evidence {branch}"] = prompt, bundle
+    for rel in ("AGENTS.md", "docs/process/review-checklist.md", "docs/process/refute.md", "docs/process/workflow.md"):
+        others[rel] = (out / rel).read_text()
+    for name in ("review-first-round", "review-return", "review-refuter"):
+        others[name] = (out / "docs/process/rules" / f"{name}.md").read_text()
+    routed = {rel: (out / rel).read_text() for rel in OLD_VERIFIER}
+    for kind, text in {**judging, **others, **routed}.items():
         flat = _flat(text)
-        assert not [w for w in VERIFIER_TEXT if w in flat], kind
+        assert not [w for w in NEW_VERIFIER_TEXT if w in flat], kind
     for kind, text in judging.items():
-        assert C_SENTENCE in _flat(text), kind
+        flat = _flat(text)
+        assert C_SENTENCE in flat and flat.count(_flat(OLD_BLOCK_RULE)) == 1, kind
+    for rel, text in routed.items():
+        assert _flat(text).count(OLD_VERIFIER[rel]) == 1, rel
+    for kind, text in others.items():  # v2.133.1 had no verifier text on these
+        flat = _flat(text)
+        assert not [m for m in OLD_MARKERS if m in flat], kind
     # the P..H flow has no bundle: its adapters send the reviewer to the rule file that carries C
     for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md"):
-        assert "`docs/process/rules/review-judgment.md`" in (out / rel).read_text(), rel
+        assert "`docs/process/rules/review-judgment.md`" in routed[rel], rel
 
 
 def test_the_supervised_bundle_carries_no_report_grammar_and_the_prompt_the_field_meanings(render, tmp_path):

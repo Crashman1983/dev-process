@@ -81,7 +81,7 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
 ### 1 · One source per rule
 
 - **Source.** Each rule or phase has one short Markdown file under `template/docs/process/rules/`.
-  - The review rule is split into two files. `review-first-round.md` holds the round-1 order. `review-judgment.md` holds the blocker rubric, C and the fresh-verifier duty (verifier superseded: Fallback (Study A)).
+  - The review rule is split into two files. `review-first-round.md` holds the round-1 order. `review-judgment.md` holds the blocker rubric, C and the fresh-verifier duty (Fallback (Study A): the rubric is v2.133.1's `BLOCK_RULE`; the verifier stays v2.133.1's, in `verification-independence.md` and the adapters).
 - **Rendering.**
   - Adapters become `.jinja` and `{% include %}` the files. Copier's loader root is the repository root.
   - Runtime builders read the same files through one small reader. `FIRST_ROUND_RULE`, `BLOCK_RULE`, `DELTA_ROUND_RULE` and `TIER_TWO_BRIEF` become reads.
@@ -93,7 +93,7 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
   - A missing or mismatched rule file after an update fails closed, with a message.
 - **Placement, fixed independent of the test map.**
 
-| Input | First-round order | Judgment (rubric + C; verifier superseded, Fallback (Study A)) | Other |
+| Input | First-round order | Judgment (rubric + C; verifier: v2.133.1's texts, Fallback (Study A)) | Other |
 |---|---|---|---|
 | First-round code bundle | yes | yes | Tier 2: refuter rule |
 | Plan bundle | yes | yes | plan brief |
@@ -148,7 +148,7 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
 - "Weigh each blocker against the strongest contrary evidence (a test, a guard, the plan's scope or waiver); block only if it still holds." It is phrased as a weighing, so it asks for no new output.
 - The existing verification duty (`verification-independence.md:247–261`): a fresh process checks each blocking finding against the bundle, weighs the contrary evidence, and scores 0/25/50/75/100; a finding blocks at 80.
 
-Both the reviewer's instruction to invoke the verifier and the verifier's own instruction are pinned on every route that requires the step today. (Superseded: the fallback removes the verifier; see Fallback (Study A).) C is paid for on the same route by removing the duplicate checklist re-read.
+Both the reviewer's instruction to invoke the verifier and the verifier's own instruction are pinned on every route that requires the step today. (Superseded: the fallback removes the new verifier instruction and keeps v2.133.1's verifier texts on their routes; see Fallback (Study A).) C is paid for on the same route by removing the duplicate checklist re-read.
 
 ### 4 · Roles and the pre-submit check
 
@@ -223,7 +223,7 @@ Rules:
 | Planned deletion or replacement | Protection | Where it stays |
 |---|---|---|
 | Adapter "re-read `review-checklist.md`" | Reviewer judges against the checklist (#223 consumers, #225 effect proof) | Checklist inlined in every bundle; parity test |
-| Adapter block-verification paraphrases | Fresh verifier, threshold 80 | threshold 80: `review-judgment.md` on every review route; the fresh verifier is removed (Fallback (Study A)) |
+| Adapter block-verification paraphrases | Fresh verifier, threshold 80 | kept in the adapters as v2.133.1 had them (Fallback (Study A): v2.133.1's verifier texts on v2.133.1's routes; the candidate's new verifier instruction is removed; `test_rule_parity.py::test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verifier`) |
 | `FIRST_ROUND_RULE`/`BLOCK_RULE`/`DELTA_ROUND_RULE` Python text | Tier stop, all blockers named, delta escalation once | Rule files, placement table, AC-1 |
 | `TIER_TWO_BRIEF` in the reviewer preamble | OWNER, FAIL-OPEN, EDGE, EVIDENCE attack at Tier 2 | Refuter rule inside the Tier 2 prompt; separate refuter where triggered |
 | Reviewer-JSON `refute` as counted evidence | Independent refute | Refuter invocation's report; AC-10 |
@@ -237,18 +237,18 @@ Rules:
 | Old `file:line` | Opening words | Protected failure | Where it lives now |
 |---|---|---|---|
 | `make_review_bundle.py:746–747` | `FIRST_ROUND_RULE` "Follow the review route" | tier stop, all blockers named | `rules/review-first-round.md`; bundle-only: first-round and plan bundles; supervised: `review_prompt` (controller read); `test_rule_parity.py` |
-| `make_review_bundle.py:748–755` | `BLOCK_RULE` "**BLOCKER** is a regression" | rubric, 80 threshold | `rules/review-judgment.md` v2 (the `BLOCK_RULE` wording itself, Fallback (Study A)); every bundle-only bundle, supervised `review_prompt`; AC-1, AC-5 |
+| `make_review_bundle.py:748–755` | `BLOCK_RULE` "**BLOCKER** is a regression" | rubric, 80 threshold | `rules/review-judgment.md` v2 = `BLOCK_RULE` word for word plus C; every bundle-only bundle, supervised `review_prompt`; AC-1, AC-5 |
 | `_dispatch_codex.py:725–731` | "from make_review_bundle import FIRST_ROUND_RULE" | supervised tier stop | `process_rules` read from the controller checkout; AC-11 tests |
 | `verification-independence.md:223–225` | "This paragraph owns the rule … Round 1" | round-1 order | link to `rules/review-first-round.md` (same reader: bundle or outer prompt) |
-| `verification-independence.md:247–261` | "**BLOCKER** is a regression" … "a fresh process weighs it" | rubric, verifier, scale | rubric and "names the input or state, the path … and the wrong outcome": `rules/review-judgment.md`; verifier and 0–100 scale removed (owner 2026-12-16, Fallback (Study A)); the section keeps the link, the plan-review threshold and routing |
-| `verification-independence.md:264–268` | "a finding outside that list" | static-guard closed list | rubric paragraph of `rules/review-judgment.md` |
+| `verification-independence.md:247–261` | "**BLOCKER** is a regression" … "a fresh process weighs it" | rubric, verifier, scale | rubric: link to `rules/review-judgment.md`; the verifier paragraph with its scale stays in the section word for word (Fallback (Study A): v2.133.1's verifier texts on v2.133.1's routes; the candidate's new verifier instruction is removed; `test_rule_parity.py::test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verifier`) |
+| `verification-independence.md:264–268` | "a finding outside that list" | static-guard closed list | stays in the section word for word; `BLOCK_RULE` points to it (Fallback (Study A)) |
 | `review-checklist.md:254–258` | "For a **static or structural guard**" | same | same |
 | `review-checklist.md:99–100, 111–113, 117–119, 251–252` | pointers to "What blocks" | severity of those findings | "the judgment rule", carried by the same bundle; a wrong count stays MINOR in the text |
 | `.claude/commands/review.md:10`, `.agents/skills/review/SKILL.md:10` | "Re-read … `review-checklist.md`" | reviewer judges against the checklist | inlined in every bundle (adapter names it) |
-| `.claude/commands/review.md:15`, `SKILL.md:15` | "verify every blocking finding with a fresh subagent" | fresh verifier at 80 | threshold 80: `rules/review-judgment.md` in the bundle the adapter builds; the fresh subagent is removed (Fallback (Study A)); `test_rule_parity.py::test_study_a_fallback_no_reviewer_route_carries_the_verifier_and_every_one_carries_c` |
+| `.claude/commands/review.md:15`, `SKILL.md:15` | "verify every blocking finding with a fresh subagent" | fresh verifier at 80 | the same sentence, word for word (Fallback (Study A): v2.133.1's verifier texts on v2.133.1's routes; the candidate's new verifier instruction is removed; `test_rule_parity.py::test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verifier`) |
 | `review.prompt.md:12–13` | "working through `review-checklist.md`" | same | the prompt now builds the bundle that inlines it |
-| `review.prompt.md:32` | "Use [What blocks …] to score findings and apply the round caps" | scale; round caps | scale: the bundle's judgment rule; caps: pointer to `verification-independence.md` kept |
-| `make_review_bundle.py:752–754` | "A measured old/new difference scores 100: the scorer may refute the measurement, never lower the score" | a scorer talking a measured regression down | the same sentence, unchanged, in `rules/review-judgment.md` v2 (Fallback (Study A)); `test_review_bundle.py` |
+| `review.prompt.md:32` | "Use [What blocks …] to score findings and apply the round caps" | scale; round caps | the same sentence, word for word (Fallback (Study A): v2.133.1's verifier texts on v2.133.1's routes; the candidate's new verifier instruction is removed; `test_rule_parity.py::test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verifier`) |
+| `make_review_bundle.py:752–754` | "A measured old/new difference scores 100: the scorer may refute the measurement, never lower the score" | a scorer talking a measured regression down | the same sentence in `rules/review-judgment.md` v2 (Fallback (Study A)); `test_review_bundle.py` |
 | `.claude/commands/review.md:10`, `SKILL.md:10` (P..H, no bundle) | "Re-read … `review-checklist.md`" | the post-pass reviewer has no bundle | the same sentence: without a bundle (P..H) read the checklist and `rules/review-judgment.md`; `test_rule_parity.py` |
 | `make_review_bundle.py:1168–1169` (plan bundles) | `TIER_TWO_BRIEF` at Tier 2 | attack before judging | plan bundles: `PLAN_BRIEF` (refute.md, "Refuting a plan"); code bundles unchanged |
 
@@ -380,7 +380,7 @@ Rules:
 | AC-2 | The manifest covers every entry point both ways. Per row, summed per model call (incl. return and schema retry, with and without retry on both tags), delivered words and reads drop where non-zero. | `tests/test_route_words.py` (new), pinned file |
 | AC-3 | Codex and Antigravity: an unusable first attempt, then a usable MAJOR-only block, gives exactly one return. Each outcome row of section 2 holds. Restart with a journalled return makes no second launch. Receipts bind to the selected answer. | `tests/test_dispatch_codex.py` |
 | AC-4 | A first answer with `stop` set, then a bare PASS, never attests a pass (no return happens). With live acceptance active, any first-answer veto (including a reasonless `Usability: usable` line) is never returned, and a veto in the return keeps the original block with the veto in the report. An unattestable return PASS hands off the saved block. MINOR-only blocks stand. A block with a blocker finding is not returned. A previous-release receipt hands off unchanged. | Same |
-| AC-5 | C, the verifier invoke instruction and the verifier's instruction are on every route that requires them. (Fallback (Study A): C on every review route; the verifier on none.) | AC-1 |
+| AC-5 | C, the verifier invoke instruction and the verifier's instruction are on every route that requires them. (Fallback (Study A): C on every review route; the verifier texts are v2.133.1's, on v2.133.1's routes.) | AC-1 |
 | AC-6 | `form.py report verdict` and `attest.py --dry-run` name a mismatch and allow the block. | `tests/test_form.py`, `tests/test_attest.py` |
 | AC-7 | Surfaces is omitted only by a valid section map. It is kept with a missing or invalid map, and for an indirect UI consumer. A UI change with seeded screenshots keeps it and the D9 block. A headless self-check has no render question. | `tests/test_review_bundle.py`, adapter tests |
 | AC-8 | Every map row's anchor exists. The code review reconciles the map against the changed rule-bearing sections. | Script + review + refute |
@@ -407,7 +407,7 @@ Each task runs only the test files its ACs name, plus `tests/test_command_adapte
 
 The rebuilt text ships as default text, guarded by the ACs. Only Study A's hard rules can stop the review wording from shipping (owner); Studies B and C give their own verdicts and do not block.
 - **A held:** the new wording ships.
-- **A violated or not established:** the fallback candidate ships: the previous judgment wording, with the mandatory C sentence (the verifier is not retained: owner 2026-12-16, see Fallback (Study A)). The parity, protection-map and route-word checks and the Study A decision apply to the exact candidate shipped.
+- **A violated or not established:** the fallback candidate ships: the previous judgment wording, with the mandatory C sentence (owner 2026-12-16: without the candidate's new fresh verifier; v2.133.1's own verifier texts stay on their routes, see Fallback (Study A)). The parity, protection-map and route-word checks and the Study A decision apply to the exact candidate shipped.
 
 **Budget: 160 runs.**
 
@@ -455,14 +455,15 @@ An exhausted reserve makes the affected pair inconclusive. Corpus-building and p
 
 ## Fallback (Study A)
 
-Study A was violated (`docs/analysis/2026-12-16-study-a2.md`: an unjustified block on two clean variants, +48 % output tokens; the cost diagnosis ties the input increase and both false blocks to the fresh verifier). Per the owner's decision of 2026-12-16 the fallback ships, built on `impl/v2.134`; the measured candidate stays as `candidate/v2.134-a` (`f7ddc57d`).
+Study A was violated (`docs/analysis/2026-12-16-study-a2.md`: an unjustified block on two clean variants, +48 % output tokens; the cost diagnosis ties the input increase and both false blocks to the candidate's new fresh verifier). Per the owner's decision of 2026-12-16 the fallback ships, built on `impl/v2.134`; the measured candidate stays as `candidate/v2.134-a` (`f7ddc57d`).
 
-- **Reverted** (`rules/review-judgment.md` v2, `process_rules.VERSIONS` bumped): the previous release's judgment wording, `BLOCK_RULE` of v2.133.1 word for word except its last sentence (rubric BLOCKER/MAJOR/MINOR/NIT, "A finding must score at least 80 to block", "A measured old/new difference scores 100: the scorer may refute the measurement, never lower the score"), plus the v2.133.1 `verification-independence.md` sentence that a blocking finding names input or state, path and wrong outcome, and the candidate's static-guard closed-list sentence (MINOR), kept as written (it condenses the v2.133.1 paragraph that `BLOCK_RULE`'s dropped last sentence pointed to). The previous "consult verification-independence.md, What blocks …" pointer is not restored: that section now points back at the rule, and the pointer would add a read.
-- **Removed:** "Hand each blocking finding to a fresh verifier without your context", the verifier instruction with its 0/25/50/75/100 scale and "a challenge alone lowers no score", "A finding blocks at 80 or more", and the pre-submit question "Before submitting: does your verdict match your severities …?". The previous release's own verifier text (the adapters' "verify every blocking finding with a fresh subagent"; the section's "a fresh process weighs it … scores 0 … 100") is not restored either: the owner's decision is without the fresh verifier.
-- **Kept:** the C sentence, word for word; the rule-file mechanism and its placement (supervised: trusted prompt; bundle-only: bundle; P..H: the adapters name the rule file); the machine pre-submit check (`form.py`, `attest.py`, the handoff); everything else on `impl/v2.134` (trims, phase rules, roles and refuter split and binding, narrowed return, fix hierarchy, UI dimensions, measurement tools).
-- **Open for the caller:** "score at least 80" and "the scorer" remain as the previous wording had them, now without a scale behind them in any reviewer input.
-- **Pins:** `test_rule_parity.py::test_study_a_fallback_no_reviewer_route_carries_the_verifier_and_every_one_carries_c` (no verifier text or ladder on any built reviewer input or referenced doc; C on every judging carrier).
-- **Route words (shipped tree, `tools/route_words.py --worktree` against the v2.133.1 pin):** 759 rows: 747 compared with the pin directly, all strict on words and reads; the 12 `gate-refuted/schema-retry` rows have no pin row of their own and are compared through the test's mapping (`test_route_words.py`, passing). Minimum margin overall: 1 word (Antigravity plan adapter, untouched), 173 reads (`AGENTS.md` brainstorm); on review, bundle, supervised and refuter rows: 16 words (Antigravity P..H no-bundle review), 173 reads (Claude P..H no-bundle review). Module-off, words/reads, v2.133.1 → fallback: supervised Codex code 6,584/64,821 → 5,803/64,623; major-only return 6,584/64,821 → 6,069/64,623, with retry 13,168/129,642 → 11,872/129,246; supervised plan 3,633/69,276 → 2,933/68,918; gate with refuter report 6,659/64,821 → 5,855/64,623; bundle-only code 6,203 → 5,789, delta 6,312 → 5,898, plan 3,310 → 2,967; Claude `/review` code 6,885 → 6,443; refuter code 8,403 → 7,991. (Candidate `f7ddc57d`, same rows: supervised code 5,838/64,630, plan 2,968/68,925.)
+- **Ruling.** Lead 2026-12-16 on the owner's line: the fallback is v2.133.1 behaviour route for route plus C; "without the fresh verifier" means the candidate's new verifier instruction in the judgment rule. v2.133.1's own verifier texts are the released status quo (the old Study A arm ran with them and spawned nothing).
+- **Reverted, word for word on v2.133.1's routes:** `rules/review-judgment.md` v2 (`process_rules.VERSIONS`) = v2.133.1 `BLOCK_RULE`, including "Apply the static guard's closed list and consult verification-independence.md, What blocks, and when the rounds stop", then C; in `verification-independence.md` "What blocks": the verifier paragraph ("A blocking finding names … a fresh process weighs it … scores 0 when disproved, 25 …, 100 when confirmed …") and the static-guard closed-list sentence; the Claude review command's "verify every blocking finding with a fresh subagent against [What blocks …], including its score threshold of 80"; the Antigravity review skill's "verify every blocking finding with a fresh subagent against the >=80 rubric"; the Copilot review prompt's "Use [What blocks …] to score findings and apply the round caps".
+- **Removed (candidate only):** "Hand each blocking finding to a fresh verifier without your context", the "Verifier: … score 0 disproved, 25 unverified … 100 confirmed; … scores 100 unless refuted" text, "A finding blocks at 80 or more", and the pre-submit question "Before submitting: does your verdict match your severities …?".
+- **Kept:** the C sentence, word for word; the rule-file mechanism and placement (supervised: trusted prompt; bundle-only: bundle; P..H: the adapters name the rule file); the machine pre-submit check (`form.py`, `attest.py`, the handoff); everything else on `impl/v2.134`.
+- **Trim (lead):** one word in the Antigravity review skill ("run mechanical checks first, then build" → "run mechanical checks, then build"; the bullet header "Bundle & mechanics first" keeps the order), so the Antigravity P..H no-bundle rows drop strictly (527 → 526 words) with the restored adapter sentence.
+- **Pins:** `test_rule_parity.py::test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verifier` (no route carries the candidate's new verifier text; each route's verifier text equals v2.133.1's, or is absent where v2.133.1 had none; C on every judging carrier).
+- **Route words (shipped tree, `tools/route_words.py --worktree --compare` against the v2.133.1 pin, exit 0):** 759 rows: 747 compared with the pin directly, all strict on words and reads; the 12 `gate-refuted/schema-retry` rows are compared through the test's mapping (`test_route_words.py`, passing). Minimum margin overall: 1 word (Antigravity plan adapter, untouched; also the Antigravity P..H no-bundle review, 527 → 526), 68 reads (`AGENTS.md` review, code delta). Module-off, words/reads, v2.133.1 → fallback: supervised Codex code 6,584/64,821 → 5,774/64,729; major-only return 6,584/64,821 → 6,040/64,729, with retry 13,168/129,642 → 11,814/129,458; supervised plan 3,633/69,276 → 2,904/69,024; gate with refuter report 6,659/64,821 → 5,826/64,729; bundle-only code 6,203 → 5,760, delta 6,312 → 5,869, plan 3,310 → 2,938; Claude `/review` code 6,885 → 6,440; refuter code 8,403 → 7,962. (Candidate `f7ddc57d`, same rows: supervised code 5,838/64,630, plan 2,968/68,925.)
 - **Next:** Study A, new arm only, against the existing old-arm data, before release; if it does not hold, back to the owner.
 
 ## Risks
@@ -483,7 +484,7 @@ Only shorter forms that keep each binding item.
 3. Include-at-render. Replaced by the repo-side generator, with the same tests.
 4. Design quality. Kept as one sentence in the review rule.
 
-**Never cut:** B on both supervised providers, AC-1, AC-2, AC-10, AC-11, the protection map and C. (The verifier was removed by the owner's 2026-12-16 decision, Fallback (Study A).)
+**Never cut:** B on both supervised providers, AC-1, AC-2, AC-10, AC-11, the protection map, C and the verifier (v2.133.1's, on its routes; the candidate's new verifier was removed by the owner's 2026-12-16 decision, Fallback (Study A)).
 
 ## Decisions
 
@@ -585,7 +586,7 @@ Plan review closed after this round; the code review (two rounds plus refute) is
 | R4, S3 | Words and reads counted per model call (replays, return, schema retry) and summed per route. Dedupe only within one call. B measured with and without retry on both tags. The P..H report-and-attest flow is its own row. | T0 manifest, AC-2 |
 | S4 | Plan-delta placement row; `--plan-review --since` in the parity test | Design 1, AC-1 |
 | R5 | Map rows name entry point, condition, final reader, inapplicable sections and where duties land; T3–T6 anchored with narrow commands | Protection map, Tasks |
-| R6, S7 | A held → ships. Violated or not established → fallback = previous judgment wording with C and verifier retained (verifier: superseded by the owner's 2026-12-16 decision, see Fallback (Study A)). All checks apply to the exact candidate shipped. | Activation |
+| R6, S7 | A held → ships. Violated or not established → fallback = previous judgment wording with C and verifier retained (owner 2026-12-16: the candidate's new verifier is removed, v2.133.1's verifier texts stay, see Fallback (Study A)). All checks apply to the exact candidate shipped. | Activation |
 | S6 | Arms built through the actual supervised preparation path; prompt, bundle and schema frozen together; B replay reuses them | Study A |
 | R7 | Oracle item IDs frozen; per-item gains and losses; any newly missed item violates that phase | Study B |
 | R8 | Validation against the stored schema; B and `stop` only on the new schema; a previous-release receipt hands off unchanged | Design 2, AC-4 |

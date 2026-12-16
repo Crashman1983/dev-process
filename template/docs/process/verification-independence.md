@@ -246,13 +246,22 @@ reach was a source of defects of its own.)
 **What blocks, and when the rounds stop.** The blocker rubric and the weighing
 against the strongest contrary evidence are one rule,
 [`docs/process/rules/review-judgment.md`](rules/review-judgment.md); the
-bundle or the supervised outer prompt carries it. Apply the same threshold to plan
+bundle or the supervised outer prompt carries it.
+
+A blocking finding names the input or state, the path through the change and
+the wrong outcome; before a block is attested, a fresh process weighs it
+against the strongest contrary evidence in the bundle and scores 0 when
+disproved, 25 when unverified, 50 when real but minor or rare,
+75 when verified and reachable, 100 when confirmed — a challenge alone lowers
+no score. A measured old/new difference scores 100. The scorer can refute the measurement. Apply the same threshold to plan
 reviews and second-family verdicts. Route pre-existing findings through
 refute.md's “What happens with the findings.”
 
 A plan for a static or structural guard (AST pin,
 import ban, writer inventory) names the bypass classes it closes as a
-closed list; the judgment rule rates a finding outside it. From the
+closed list: a finding outside that list without a reachable production path in the
+diff, or a failure scenario that rests only on a hypothetical future edit
+("a future writer could …"), is a residual (`minor`), never a block. From the
 second blocked
 round of the work the fix session — a fresh one, on the model the policy
 names for the tier's plan phase — decides *increment vs. rebuild the owning

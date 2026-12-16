@@ -31,7 +31,7 @@ Name a concrete `--model` for plan reviews. The writer appends the `REVIEW` line
 (`journal-state-plans.md`). A findings-producing or Tier 3 review also writes
 `FINDING sev=… action=… issue=… gate=…` lines in a `.process-work/reviews/`
 report; report and line are one commit (`attest.py … --commit --with
-<report>`). The round caps are in `docs/process/verification-independence.md`. A fresh
+<report>`). Use [What blocks, and when the rounds stop](docs/process/verification-independence.md#what-blocks-and-when-the-rounds-stop) to score findings and apply the round caps. A fresh
 or cross-model reviewer gets this bundle as its whole input. Push only your own branch,
 never main: the merge belongs to the train or `finish.py`, and the pre-push
 hook refuses a push to main from a review session (`docs/process/train.md`).
