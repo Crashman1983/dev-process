@@ -1040,24 +1040,28 @@ def _capture_signals(rec: dict, signals: dict, number: int, attempt: int) -> Non
 
 
 def _carried(result: dict, blockers: list[dict]) -> list[dict]:
-    """The captured BLOCKERs the selected answer does not already list (by normalised title,
-    a rating by its `refute` line), once each, keeping each finding's own valid fields."""
+    """The captured BLOCKERs the selected answer's findings do not already list (same
+    normalised title and place; a `refute` string never counts — fix check r3), once each,
+    keeping each finding's own valid fields."""
     def norm(text: object) -> str:
         return " ".join(str(text).split()).lower()
 
-    have = {norm(f["title"]) for f in result["findings"] if f.get("sev") == "blocker"}
-    have |= {norm(x) for x in result.get("refute") or []}
+    def clean(value: object) -> bool:  # no newline or other control character (fix check r3)
+        return isinstance(value, str) and not re.search(r"[\x00-\x1f\x7f]", value)
+
+    have = {(norm(f["title"]), f.get("at")) for f in result["findings"] if f.get("sev") == "blocker"}
     out, seen = [], set()
     for x in blockers:
-        if norm(x["line"]) in have or norm(x["line"]) in seen:
-            continue
-        seen.add(norm(x["line"]))
         own = x.get("finding") if isinstance(x.get("finding"), dict) else {}
+        key = (norm(x["line"]), own.get("at") if _valid_at(own.get("at")) and clean(own.get("at")) else "-")
+        if key in have or key in seen:
+            continue
+        seen.add(key)
         enums = _schema(plan_review=False, gate=False)["properties"]["findings"]["items"]["properties"]
         keep = {k: own[k] for k in ("kind", "class", "origin") if own.get(k) in enums[k]["enum"]}
-        if isinstance(own.get("rule"), str) and re.match(enums["rule"]["pattern"], own["rule"]):
+        if clean(own.get("rule")) and re.match(enums["rule"]["pattern"], own["rule"]):
             keep["rule"] = own["rule"]
-        if _valid_at(own.get("at")):
+        if _valid_at(own.get("at")) and clean(own["at"]):
             keep["at"] = own["at"]
         out.append({"sev": "blocker", "action": "fix", "kind": "implementation", "issue": "-", "class": "judgment",
                     "rule": "-", "at": "-", "origin": "-", **keep,

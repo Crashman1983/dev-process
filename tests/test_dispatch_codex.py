@@ -3332,7 +3332,39 @@ def test_r3_ruling3_a_blocker_rating_comes_from_the_rating_grammar_of_a_bound_la
     assert captured("2 API: BLOCKER threshold: MINOR NEW") == []
     assert captured("9 ELSEWHERE: BLOCKER NEW") == []
     assert captured("2 API: BLOCKER threshold: BLOCKER NEW") == ["2 API: BLOCKER threshold: BLOCKER NEW"]
-    # a valid block that already lists the blocker and its rating carries no second copy of either
+    # a valid block that already lists the blocker finding (title and place) carries no second
+    # copy of it; a `refute` string never counts as the finding (fix check r3, ruling A)
     rated, own = "2 API: BLOCKER threshold: BLOCKER NEW", _finding("blocker", "2 API: the limit is skipped")
     answer = {**PASS, "verdict": "block", "findings": [own], "refute": [rated]}
-    assert codex._carried(answer, [{"line": rated}, {"line": own["title"], "finding": own}]) == []
+    assert [f["title"] for f in codex._carried(answer, [{"line": rated}, {"line": own["title"], "finding": own}])] \
+        == [f"an attempt of this review stated a BLOCKER: {rated}"]
+
+
+def test_r3_fixcheck_a_a_refute_string_never_stands_for_the_captured_finding(review_repo):
+    """Fix check r3 (ruling A): an off-schema attempt states a BLOCKER, the retry's valid PASS
+    repeats its title only as a `refute` string — the report still carries the finding."""
+    leak = {**_finding("blocker", "the stamp leaks"), "at": "widget.py:2"}
+    out, d, codex, rec, _calls = _b_run(review_repo, [{**_answer("pass"), "findings": [leak]},
+                                                      {**PASS, "refute": ["the stamp leaks (blocker)"]}, B_PASS])
+    assert d.handoff(out, "7-widget") == 0
+    report = _git(out, "show", f"HEAD:{_committed_report(out)}")
+    assert any(x.startswith("FINDING sev=blocker") and "the stamp leaks (blocker)" in x for x in report.splitlines())
+
+
+def test_r3_fixcheck_b_a_captured_place_with_a_control_character_renders_as_none(review_repo):
+    """Fix check r3 (ruling B): a captured location with a newline is no valid place — the
+    FINDING renders `at=-`, whole, and the findings reader parses every line."""
+    import importlib.machinery  # noqa: PLC0415
+    import importlib.util  # noqa: PLC0415
+    source = next((Path(__file__).resolve().parent.parent / "template/scripts/process").glob("*check_issues.py*"))
+    spec = importlib.util.spec_from_loader("check_issues_r3",
+                                           importlib.machinery.SourceFileLoader("check_issues_r3", str(source)))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    leak = {**_finding("blocker", "the stamp leaks"), "at": "widget.py:2\n"}
+    out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, {**_answer("pass"), "findings": [leak]}, B_PASS])
+    assert d.handoff(out, "7-widget") == 0
+    parsed = gate.report_findings(_git(out, "show", f"HEAD:{_committed_report(out)}"))
+    assert [err for _f, err, _line in parsed if err] == []
+    leaked = [f for f, _e, _l in parsed if f and "the stamp leaks" in f["title"]]
+    assert len(leaked) == 1 and leaked[0]["at"] == "-"
