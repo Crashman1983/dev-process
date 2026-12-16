@@ -477,6 +477,7 @@ Only shorter forms that keep each binding item.
 
 DECISION 2026-12-15 owner: "Dritte Planrunde mit voller Rückgabe" — B keeps the full one-shot return to the same reviewer; plan review cap lifted for one third round.
 DECISION 2026-12-15 owner: "Nur A hält auf" — only Study A's hard rules can stop the review wording from shipping; Studies B and C each give their own verdict and do not block the release.
+DECISION 2026-12-15 owner: "Verengen (Empfohlen)" — the return stays but only when no refuter scenario is bound; any BLOCKER rating from any attempt stands; first-answer MAJORs match one-to-one by ID; the 80-word cap stays.
 
 - Lead 2026-12-15: no separate Tier 2 refuter call beyond the existing triggers in this release.
 - Lead 2026-12-15: corpus-building and probing sessions are not counted against the 160 runs; their count is reported.
