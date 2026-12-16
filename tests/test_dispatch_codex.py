@@ -3351,7 +3351,7 @@ def test_r3_fixcheck_a_a_refute_string_never_stands_for_the_captured_finding(rev
     assert any(x.startswith("FINDING sev=blocker") and "the stamp leaks (blocker)" in x for x in report.splitlines())
 
 
-@pytest.mark.parametrize("place", ["widget.py:2\n", "widget.py:2\x81", "widget.py:1-" + "9" * 4301])
+@pytest.mark.parametrize("place", ["widget.py:2\n", "wid\x81get.py:2", "widget.py:1-" + "9" * 4301])
 def test_r3_fixcheck_b_a_captured_place_with_a_control_character_renders_as_none(review_repo, place):
     """Fix check r3 (ruling B): a captured location with a newline, any other unprintable
     character or an endpoint too long to convert is no valid place — the handoff still
@@ -3370,3 +3370,14 @@ def test_r3_fixcheck_b_a_captured_place_with_a_control_character_renders_as_none
     assert [err for _f, err, _line in parsed if err] == []
     leaked = [f for f, _e, _l in parsed if f and "the stamp leaks" in f["title"]]
     assert len(leaked) == 1 and leaked[0]["at"] == "-"
+
+
+def test_fallback_check_long_valid_places_are_kept_and_distinct(mods):
+    """Fallback check: a valid repository-relative place keeps its value whatever its length —
+    two captured BLOCKERs with one title at two long places are both carried."""
+    load, _out = mods
+    codex = load("_dispatch_codex")
+    places = ["d/" + "a" * 300 + ".py:3", "d/" + "b" * 300 + ".py:4"]
+    caught = [{"line": "same title", "finding": {**_finding("blocker", "same title"), "at": at}} for at in places]
+    carried = codex._carried({**PASS, "verdict": "block", "findings": []}, caught)
+    assert [f["at"] for f in carried] == places

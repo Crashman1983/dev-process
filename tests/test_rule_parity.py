@@ -305,6 +305,37 @@ def test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verif
     # the P..H flow has no bundle: its adapters send the reviewer to the rule file that carries C
     for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md"):
         assert "`docs/process/rules/review-judgment.md`" in routed[rel], rel
+    # fix check (fallback): the closed list, Copilot's round caps and the exact rule version
+    assert _flat(STATIC_GUARD) in _flat(routed["docs/process/verification-independence.md"])
+    assert "to score findings and apply the round caps" in _flat(routed[".github/prompts/review.prompt.md"])
+    rule_text = (out / "docs/process/rules/review-judgment.md").read_text(encoding="utf-8")
+    assert rule_text.startswith("<!-- rule: review-judgment v2 -->\n")
+    rules = load_script(out / "scripts/process/process_rules.py", "process_rules_fallback")
+    assert rules.VERSIONS["review-judgment"] == 2
+
+
+STATIC_GUARD = (
+    "A plan for a static or structural guard (AST pin, import ban, writer inventory) names the bypass classes it "
+    "closes as a closed list: a finding outside that list without a reachable production path in the diff, or a "
+    "failure scenario that rests only on a hypothetical future edit (\"a future writer could …\"), is a residual "
+    "(`minor`), never a block.")
+
+
+def test_study_a_fallback_a_v1_judgment_rule_is_refused(render, tmp_path):
+    """The v2 readers refuse the candidate's v1 judgment rule (an update that mixed files)."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    _seed(out)
+    rule = out / "docs/process/rules/review-judgment.md"
+    rule.write_text(rule.read_text().replace("review-judgment v2", "review-judgment v1"))
+    git(out, "checkout", "-q", "feat/7-calc")
+    r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--skip-preflight",
+                        "--base", "main"], cwd=out, capture_output=True, text=True)
+    assert r.returncode != 0 and "docs/process/rules/review-judgment.md" in r.stderr, r.stderr[-400:]
+    codex = _codex(out, "codex_v1")
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"x-plan-review": False}))
+    with pytest.raises(ValueError, match="docs/process/rules/review-judgment.md"):
+        codex.review_prompt({"schema": str(schema), "binding": {"bundle": "b.md"}})
 
 
 def test_the_supervised_bundle_carries_no_report_grammar_and_the_prompt_the_field_meanings(render, tmp_path):

@@ -1051,7 +1051,7 @@ def _carried(result: dict, blockers: list[dict]) -> list[dict]:
 
     def place(value: object) -> bool:  # a malformed copied place never stops the handoff
         try:
-            return clean(value) and len(value) <= 300 and _valid_at(value)
+            return clean(value) and _valid_at(value)
         except ValueError:
             return False
 
