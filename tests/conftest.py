@@ -11,6 +11,9 @@ from pathlib import Path
 import copier
 import pytest
 
+# measurement fixtures carry their own toy tests; they are data, not part of this suite
+collect_ignore_glob = ["fixtures/route-words/*"]
+
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
