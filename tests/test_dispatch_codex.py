@@ -983,6 +983,60 @@ def test_t5_a_refused_attest_takes_the_rated_record_back(review_repo):
     assert not (out / rel.replace(".md", ".rated.md")).exists()
 
 
+HELD_ONLY = ("# Refute of the widget gate\n\n- SCENARIO 1 OWNER: HELD — one stamp reader\n"
+             "- SCENARIO 2 FAIL-OPEN: HELD — a missing stamp file reads as stale\n\n"
+             "PATTERN: no common cause\n")
+
+
+def test_fix_an_all_held_refuter_report_takes_the_attack_the_prompt_asks_for(review_repo):
+    """Fix check (supervised input) 1: a bound gate-code refuter report whose every scenario
+    HELD has nothing to rate — prompt and bundle are the previous release's (the attack
+    sentence, the REFUTE WARNING), the answer that follows the prompt is valid, and the
+    handoff records the independent refute from the report, never from the attack lines."""
+    attack = {**PASS, "refute": ["survives: a stale stamp cannot reach the gate"]}
+    out, d, codex = review_repo(attack, gate=True)
+    rel = _with_refuter(out, HELD_ONLY)
+    rec = _run_review(out, d, codex)
+    assert rec["refute_report"]["path"] == rel and rec["refute_report"]["confirmed"] == []
+    assert "touches gate code — attack it per docs/process/refute.md" in codex.review_prompt(rec)
+    bundle = Path(rec["binding"]["bundle"]).read_text()
+    assert "**REFUTE WARNING:**" in bundle and "REFUTE TO RATE" not in bundle
+    assert codex._validated(attack, rec) is not None
+    assert codex._validated({**PASS, "refute": []}, rec) is None  # gate code: the attack is owed, as before
+    assert d.handoff(out, "7-widget") == 0
+    plan = _git(out, "show", "HEAD:.process-work/plans/2026-10-15-widget.md")
+    assert f"REFUTE work=7 round=1: 2 scenarios, 0 findings — rated from `{rel}`" in plan, plan
+    assert "SCENARIO 2 FAIL-OPEN: HELD" in _git(out, "show", f"HEAD:{rel.replace('.md', '.rated.md')}")
+    assert "verdict=pass" in _journal(out)
+
+
+def test_fix_a_stale_refuter_report_keeps_the_previous_releases_warning(review_repo):
+    """Fix check (supervised input) 2: the supervised bundle follows the controller's binding —
+    a report the gate moved past binds nothing, so the bundle keeps the previous release's
+    REFUTE WARNING and never asks for ratings the prompt does not ask for."""
+    out, d, codex = review_repo({**PASS, "refute": ["survives: a stale stamp cannot reach the gate"]}, gate=True)
+    _with_refuter(out)
+    (out / "scripts/process/extra_gate.py").write_text("X = 2\n")
+    _git(out, "commit", "-qam", "fix: the gate again")
+    _git(out, "push", "-q", "origin", "7-widget")
+    rec = _run_review(out, d, codex)
+    assert rec.get("refute_report") is None
+    bundle = Path(rec["binding"]["bundle"]).read_text()
+    assert "**REFUTE WARNING:** this diff changes gate code" in bundle and "REFUTE TO RATE" not in bundle
+    assert "touches gate code — attack it" in codex.review_prompt(rec)
+
+
+def test_fix_a_fresh_refuter_report_is_to_rate_in_prompt_and_bundle(review_repo):
+    """The same decision the other way: a fresh report with a CONFIRMED scenario is rated in
+    both the prompt and the bundle, and the warning gives way."""
+    out, d, codex = review_repo({**PASS, "refute": ["2 FAIL-OPEN: MAJOR NEW"]}, gate=True)
+    rel = _with_refuter(out)
+    rec = _run_review(out, d, codex)
+    bundle = Path(rec["binding"]["bundle"]).read_text()
+    assert f"**REFUTE TO RATE:** `{rel}`" in bundle and "**REFUTE WARNING:**" not in bundle
+    assert f"rate each CONFIRMED scenario of the refuter's report {rel}" in codex.review_prompt(rec)
+
+
 def test_a_codex_plan_review_attests_the_plan(review_repo):
     plan_pass = {"verdict": "pass", "findings": [], "criteria": [], "refute": []}
     out, d, codex = review_repo(plan_pass, implementer=None)

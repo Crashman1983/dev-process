@@ -737,39 +737,10 @@ def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bo
 
 
 def refuter_report(cwd: Path, head: str, plan: str, base: str | None = None) -> dict | None:
-    """The independent refuter's newest report of `plan` committed at `head` (T5, AC-10),
-    bound to this one plan by the work resolver (`refute_rated.plan_reports`, ruling 6), with
-    the CONFIRMED labels the reviewer must rate and the range the refuter saw — unless the
-    plan already records a REFUTE line rated from it (a later round reviews the same report
-    once), or the gate delta of base..head changed after the report was written (it covers
-    a revision the refuter never saw). None: nothing to rate; the plan's own record or skip
-    decides at attest."""
+    """The independent refuter's report this review binds (`refute_rated.bind`, T5, AC-10):
+    the supervised bundle asks for the rating from the same decision."""
     import refute_rated  # noqa: PLC0415
-    from check_review import REFUTE_LINE, readable  # noqa: PLC0415
-    try:
-        plan_text = _git(cwd, "show", f"{head}:{plan}").decode("utf-8")
-        found = refute_rated.plan_reports(cwd, head, plan)
-        if not found:
-            return None
-        rel = found[-1][1]
-        raw = _git(cwd, "show", f"{head}:{rel}")
-        text = raw.decode("utf-8")
-    except (ValueError, UnicodeDecodeError):
-        return None
-    if any(f"rated from `{rel}`" in m.group("text") for m in REFUTE_LINE.finditer(readable(plan_text))):
-        return None
-    if refute_rated.parse(text)[2]:
-        return None  # not a refuter report in its grammar: nothing to rate; attest asks for the record
-    refuted = None
-    base = refute_rated.commit_of(cwd, base) if base else None  # the range by its commit, never a moving name
-    if base:
-        seen = refute_rated.refuted_head(cwd, head, rel)
-        then, now = (refute_rated.gate_digest(cwd, base, seen) if seen else None), refute_rated.gate_digest(cwd, base, head)
-        if then is None or then != now:
-            return None  # the gate changed after the refuter wrote its report: attest asks for a new refute
-        refuted = f"refuted: base={base} head={seen} gate_sha256={then}"
-    return {"path": rel, "sha256": hashlib.sha256(raw).hexdigest(), "confirmed": refute_rated.confirmed(text),
-            **({"refuted": refuted} if refuted else {})}
+    return refute_rated.bind(cwd, head, plan, base)
 
 
 def review_prompt(review: dict) -> str:
@@ -804,9 +775,11 @@ def review_prompt(review: dict) -> str:
         # T5: the reviewer rates the independent refuter's scenarios; its own attack counts as none
         # (the handoff writes no record from it). With nothing to rate the sentence is the previous
         # release's, word for word (owner decision, "Supervised input = previous release").
+        import refute_rated  # noqa: PLC0415
         refuter = review.get("refute_report")
-        # the path only: the labels are branch text, never part of the trusted prompt
-        if refuter and refuter.get("confirmed"):
+        # the path only: the labels are branch text, never part of the trusted prompt; an
+        # all-HELD report has nothing to rate (`refute_rated.to_rate`)
+        if refute_rated.to_rate(refuter):
             text += (f"`refute`: rate each CONFIRMED scenario of the refuter's report {refuter['path']} "
                      "as `<label>: <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING>`. ")
         else:
@@ -843,12 +816,16 @@ def _validated(result: object, rec: dict) -> dict | None:
     # the pre-submit check, by machine, on an invocation of this release: a PASS lists no blocker
     if current(schema) and result["verdict"] == "pass" and highest(result) == "blocker":
         return None
-    if "x-refute" not in schema:  # launched before T5: read as it was
+    import refute_rated  # noqa: PLC0415
+    labels = refute_rated.to_rate(schema.get("x-refute"))
+    if "x-refute" not in schema or (schema["x-refute"] and not labels):
+        # launched before T5, or a bound report whose every scenario HELD: nothing to rate, so
+        # the `refute` lines are the reviewer's own attack the prompt asked for, read as the
+        # previous release read them (the handoff writes no record from them)
         if schema.get("x-gate-code") and not result["refute"]:
             return None
-    elif schema["x-refute"]:  # one rating per CONFIRMED scenario of the bound refuter report
-        import refute_rated  # noqa: PLC0415
-        got, problems = refute_rated.ratings(result["refute"], schema["x-refute"].get("confirmed") or [])
+    elif labels:  # one rating per CONFIRMED scenario of the bound refuter report
+        got, problems = refute_rated.ratings(result["refute"], labels)
         if problems:
             return None
         # each scenario rated BLOCKER stands as an actionable blocker finding naming its label
@@ -1433,7 +1410,10 @@ def _rate_refute(wt: Path, rec: dict, result: dict, who: str) -> tuple[str | Non
         return None, lambda: None
     if hashlib.sha256(raw).hexdigest() != bound.get("sha256"):
         return None, lambda: None
-    text, problems = refute_rated.render(raw.decode("utf-8", errors="replace"), list(result.get("refute") or []),
+    # an all-HELD report has nothing to rate: the answer's `refute` lines are the reviewer's own
+    # attack, never ratings, and the rated file records the independent refute as it stands
+    rates = list(result.get("refute") or []) if refute_rated.to_rate(bound) else []
+    text, problems = refute_rated.render(raw.decode("utf-8", errors="replace"), rates,
                                          bound["path"], bound.get("refuted"))
     if problems:
         print("handoff: the refuter report cannot be rated — " + "; ".join(problems), file=sys.stderr)

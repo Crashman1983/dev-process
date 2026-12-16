@@ -245,8 +245,8 @@ reach was a source of defects of its own.)
 
 **What blocks, and when the rounds stop.** The blocker rubric and the weighing
 against the strongest contrary evidence are one rule,
-[`docs/process/rules/review-judgment.md`](rules/review-judgment.md); the
-bundle or the supervised outer prompt carries it.
+[`docs/process/rules/review-judgment.md`](rules/review-judgment.md);
+bundles carry it; the supervised one omits the weighing.
 
 A blocking finding names the input or state, the path through the change and
 the wrong outcome; before a block is attested, a fresh process weighs it

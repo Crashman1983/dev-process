@@ -225,6 +225,19 @@ def run(argv, *a, **k):
 codex.subprocess.run = run
 for key, (branch, kwargs) in spec["supervised"].items():
     git("checkout", "-q", branch)
+    lens = kwargs.pop("blocked_lens", None)
+    if lens:  # another lens of a round that already blocked this head: lens A's attest commit
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True,
+                              text=True).stdout.strip()
+        base = subprocess.run(["git", "merge-base", "main", "HEAD"], cwd=root, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        git("checkout", "-q", "-b", "probe-blocked-lens")
+        shard = root / ".process-work/journal/2026-12-01-lens.md"
+        shard.parent.mkdir(parents=True, exist_ok=True)
+        shard.write_text(f"REVIEW work={lens} tier=2 reviewer=r model=m independence=bundle,non-implementing "
+                         f"base={base} head={head} verdict=block round=1\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", f"docs: attest {lens} round 1, lens a")
     parent = Path(tempfile.mkdtemp())
     try:
         review = codex.prepare_review(root, parent, **kwargs)
@@ -296,6 +309,12 @@ def probe(proj: Path) -> dict:
 # here; `tests/test_supervised_input.py` renders this tree the same way and compares
 SUPERVISED_INPUT = FIXTURES / "supervised-input"
 SUPERVISED_INPUT_PROJECT = "module-off"
+# pinned only, never measured (no route-words row): the Tier 2 code review as another lens of a
+# round that already blocked its head — the grammar's `attest.py --round` instruction
+SUPERVISED_INPUT_ONLY = {
+    "code-lens": (BRANCHES["non-ui"][0] + "~2",
+                  {"tier": 2, "plan_review": False, "plan_paths": [], "work": "7", "blocked_lens": "7"}),
+}
 
 
 def mask(text: str, proj: Path, shas: list[str]) -> str:
@@ -314,13 +333,17 @@ def supervised_inputs(ref: str | None, work: Path | None = None) -> dict[str, st
     tmp = Path(tempfile.mkdtemp(prefix="supervised-input-", dir=work))
     try:
         proj = render(snapshot(ref, tmp / "src"), tmp / "p", PROJECTS[SUPERVISED_INPUT_PROJECT])
-        spec = {"bundles": {}, "prompts": {}, "supervised": probe_spec()["supervised"]}
+        spec = {"bundles": {}, "prompts": {}, "supervised": {**probe_spec()["supervised"], **SUPERVISED_INPUT_ONLY}}
         env = {**_git_env(), "TMPDIR": str(tmp)}  # the probe's review folders go with the render
         r = subprocess.run([sys.executable, "-c", PROBE, json.dumps(spec)], cwd=proj,
                            capture_output=True, text=True, env=env)
         if r.returncode:
             raise RuntimeError(f"probe failed in {proj}: {r.stderr[-1500:]}")
         shas = _sh(proj, "git", "rev-list", "--all", env=_git_env()).stdout.split()
+        # a journal line names commit SHAs, so its blob id (a diff's `index` line) differs too
+        shas += [row.split()[0] for row in _sh(proj, "git", "rev-list", "--all", "--objects", "--",
+                                               ".process-work/journal", env=_git_env()).stdout.splitlines()
+                 if row.split()[1:] and row.split()[1].startswith(".process-work/journal/")]
         out = {}
         for kind, sup in json.loads(r.stdout)["supervised"].items():
             if "error" in sup:

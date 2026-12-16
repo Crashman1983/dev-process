@@ -497,9 +497,9 @@ The owner's decision (Decisions): a Study A measurement on `72c2699e` stopped th
 - **Allowed differences.** A Tier 2 code review, a gate-code review with and without a bound refuter report, and a plan review are rendered on the route-word fixtures. After masking SHAs, dates, temp paths and the plan slug, prompt and bundle are identical to the previous release's, except for two lines of the gate review with a bound report:
   - the prompt's rating sentence ("`refute`: rate each CONFIRMED scenario …");
   - the bundle's `REFUTE TO RATE` line, in place of the `REFUTE WARNING` line.
-  - Both are enforced by T5 (`_validated` checks one rating per scenario, and the handoff writes the rated record). Both render as before when there is nothing to rate.
+  - Both are enforced by T5 (`_validated` checks one rating per scenario, and the handoff writes the rated record). Both render as before when there is nothing to rate: no report, a stale one (the gate changed after it) or one whose every scenario HELD. Prompt, bundle and `_validated` decide by one function (`refute_rated.bind`, `to_rate`); an all-HELD report still becomes the plan's record, from the report alone.
   - The output schema also differs, but it is neither prompt nor bundle: it carries the T5 key `x-refute`, which the controller reads.
-- **Pin.** `tests/test_supervised_input.py` compares against `tests/fixtures/route-words/supervised-input/`, which was rendered from the previous release's tag (`tools/route_words.py --ref <tag> --supervised-input`). It fails if C, the Surfaces rewrite, the anecdote's removal or the linter-clause trim comes back.
+- **Pin.** `tests/test_supervised_input.py` compares against `tests/fixtures/route-words/supervised-input/`, which was rendered from the previous release's tag (`tools/route_words.py --ref <tag> --supervised-input`). It includes a second lens on an already-blocked head (`code-lens`, pinned only, not measured). It fails if C, the Surfaces rewrite, the anecdote's removal or the linter-clause trim comes back.
 - **AC-2 exception.** The owner approved it for the supervised rows (`*/supervised:*`) only: words and reads at most the pin (`route_words.SUPERVISED_AT_PIN`, `drops`). Every other row stays strict.
   - Measured on top of the exception: the schema key `"x-refute": null` adds 2 words per call (`SCHEMA_KEY_WORDS`), accepted by the owner (Decisions).
   - The gate review with its refuter report now compares with the pin's own `gate-refuted` row, which uses the same fixture with the report in the diff, instead of the `gate` row.
@@ -692,3 +692,12 @@ Release notes (T9): an in-flight previous-release gate-code review that passes n
 | MAJOR: the single-family fallback instruction (`dispatch.py`) has no row | Residual, release notes: the previous release did not measure it either, so there is no pinned row to compare with. |
 | MAJOR: stale `stop` usage text and return wording in the plan | Fixed. |
 | MAJOR: no test for a carried veto against a clean retried PASS | Fixed: new test, mutation-checked (it fails when the carried vetoes are dropped). |
+
+## Fix check (supervised input) — answers
+
+| Finding | Ruling |
+|---|---|
+| BLOCKER: an all-HELD bound report rejects the attack the prompt asks for | Fixed: zero CONFIRMED is nothing to rate. Prompt, bundle and validator read it as the previous release did (gate code owes the attack lines). The handoff renders the all-HELD rated file from the report, never from the answer's lines, so the independent refute is recorded. New test, red before the fix. |
+| BLOCKER: the bundle asks for ratings of a report the controller does not bind | Fixed: the binding decision moved to `refute_rated.bind`. The controller and the supervised bundle call it with the same plan, HEAD and fork point. A stale, foreign or all-HELD report keeps the previous release's `REFUTE WARNING`. New tests for stale and fresh reports. |
+| MAJOR: the pin never renders a supervised second lens | Fixed: the `code-lens` kind (lens A's attest commit is written at render time) is pinned from the previous release's tag. The existing eight files are unchanged. Mutation-checked: deleting the `attest.py --round` instruction fails the pin. |
+| MAJOR: the guide says the supervised outer prompt carries the judgment rule and C | Fixed: bundles carry the rule; the supervised one omits the weighing. Same word count. `route_words --compare` exits 0. |

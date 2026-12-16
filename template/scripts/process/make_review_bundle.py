@@ -997,6 +997,21 @@ def _to_rate(root: Path, plans: dict[Path, str], missing: list[str], since: str 
     return out
 
 
+def _bound_to_rate(root: Path, work_rel: str | None, base_ref: str | None, missing: list[str]) -> dict[str, str]:
+    """The supervised bundle's {plan label: refuter report} — the controller's own binding
+    decision (`refute_rated.bind` on the work's plan, this HEAD and its fork point, as
+    `_dispatch_codex.prepare_review` binds it): `REFUTE TO RATE` exactly when the trusted
+    prompt asks for ratings. A stale, foreign or all-HELD report rates nothing, and the plan
+    keeps the previous release's `REFUTE WARNING`."""
+    import refute_rated  # noqa: PLC0415
+    label = _label(root, root / work_rel) if work_rel else None
+    if label is None or label not in missing:
+        return {}
+    base = (_fork(root, base_ref) or "").strip() or None if base_ref else None
+    bound = refute_rated.bind(root, "HEAD", work_rel, base)
+    return {label: bound["path"]} if refute_rated.to_rate(bound) else {}
+
+
 def _rate_note(to_rate: dict[str, str]) -> str:
     named = ", ".join(f"`{rel}` ({label})" for label, rel in list(to_rate.items())[:3])
     return (f"**REFUTE TO RATE:** {named} — rate each CONFIRMED scenario of the separate refuter's report "
@@ -1311,7 +1326,8 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             # no base, so no gate-code check — the tier needs no git (refutation:
             # the tier warning vanished silently without a base)
             missing = _unrefuted(root, plan_texts)
-            to_rate = _to_rate(root, plan_texts, missing, None)
+            to_rate = (_bound_to_rate(root, work_rel, None, missing) if supervised
+                       else _to_rate(root, plan_texts, missing, None))
             if to_rate:
                 add(_rate_note(to_rate))
                 missing = [label for label in missing if label not in to_rate]
@@ -1329,7 +1345,8 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
             if since and before is None:
                 gate_files = None
             missing = _unrefuted(root, plan_texts, before) if plan_texts else ["(no plan under review)"]
-            to_rate = _to_rate(root, plan_texts, missing, since) if plan_texts else {}
+            to_rate = (_bound_to_rate(root, work_rel, resolved, missing) if supervised
+                       else _to_rate(root, plan_texts, missing, since) if plan_texts else {})
             if to_rate:
                 add(_rate_note(to_rate))
                 missing = [label for label in missing if label not in to_rate]

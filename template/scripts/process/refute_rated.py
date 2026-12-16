@@ -225,6 +225,53 @@ def refuted_head(root: Path, ref: str, report: str) -> str | None:
     return r.stdout.strip() or None if r.returncode == 0 else None
 
 
+def bind(root: Path, head: str, plan: str, base: str | None = None) -> dict | None:
+    """The refuter report a supervised review of `plan` at `head` binds (T5, AC-10): the
+    newest report bound to this one plan (`plan_reports`, ruling 6), with its CONFIRMED labels
+    and the range the refuter saw — unless the plan already records a REFUTE line rated from
+    it, it is not in the refuter's grammar, or the gate delta of base..head changed after the
+    report was written (a revision the refuter never saw). None: nothing bound. The controller
+    (`_dispatch_codex.prepare_review`) and the supervised bundle decide by this one function."""
+    from check_review import REFUTE_LINE  # noqa: PLC0415
+
+    def show(rel: str) -> bytes | None:
+        r = subprocess.run(["git", "show", f"{head}:{rel}"], cwd=root, capture_output=True, check=False)
+        return r.stdout if r.returncode == 0 else None
+
+    found = plan_reports(root, head, plan)
+    plan_raw = show(plan)
+    if not found or plan_raw is None:
+        return None
+    rel = found[-1][1]
+    raw = show(rel)
+    try:
+        plan_text, text = plan_raw.decode("utf-8"), (raw or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if raw is None or any(f"rated from `{rel}`" in m.group("text") for m in REFUTE_LINE.finditer(readable(plan_text))):
+        return None
+    if parse(text)[2]:
+        return None  # not a refuter report in its grammar: nothing to rate; attest asks for the record
+    refuted = None
+    base = commit_of(root, base) if base else None  # the range by its commit, never a moving name
+    if base:
+        seen = refuted_head(root, head, rel)
+        then, now = (gate_digest(root, base, seen) if seen else None), gate_digest(root, base, head)
+        if then is None or then != now:
+            return None  # the gate changed after the refuter wrote its report: attest asks for a new refute
+        refuted = f"refuted: base={base} head={seen} gate_sha256={then}"
+    return {"path": rel, "sha256": hashlib.sha256(raw).hexdigest(), "confirmed": confirmed(text),
+            **({"refuted": refuted} if refuted else {})}
+
+
+def to_rate(bound: dict | None) -> list[str]:
+    """The CONFIRMED labels the reviewer rates from a bound report (`bind`) — [] when nothing
+    is bound or every scenario HELD: nothing to rate, so prompt, bundle and answer are the
+    previous release's, and the handoff still renders the all-HELD rated file."""
+    labels = (bound or {}).get("confirmed") if isinstance(bound, dict) else None
+    return [x for x in labels if isinstance(x, str)] if isinstance(labels, list) else []
+
+
 RATED_FROM = re.compile(r"^refute-rated: from `(?P<source>[^`]+)` sha256=(?P<digest>[0-9a-f]{64})$", re.M)
 
 

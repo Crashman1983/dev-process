@@ -5,7 +5,8 @@ release's input: `review_prompt` of `_dispatch_codex.py` plus the bundle of
 `make_review_bundle.py --supervised`. `tests/fixtures/route-words/supervised-input/` holds
 that input as the previous release rendered it on the route-word fixtures (a Tier 2 code
 review, a gate-code review, the same gate change with its separate refuter's report bound,
-a plan review), masked (`tools/route_words.py --ref <previous tag> --supervised-input`).
+a plan review, and the code review as another lens of a round that already blocked its head),
+masked (`tools/route_words.py --ref <previous tag> --supervised-input`).
 This tree, rendered and masked the same way, must match it line for line — apart from the
 allowed lines below, each enforced by the current controller and identical whenever there
 is nothing to rate."""
@@ -19,12 +20,15 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 FIXTURE = REPO / "tests/fixtures/route-words/supervised-input"
-KINDS = ("code", "gate", "gate-refuted", "plan")
+KINDS = ("code", "gate", "gate-refuted", "plan", "code-lens")
+LENS = "This head already carries a block of this round. For another lens of that round, pass `attest.py --round 1`."
 
-# T5 (AC-10): with a separate refuter's report bound, the reviewer rates its CONFIRMED scenarios
-# — the controller validates one rating per scenario (`_validated`) and writes the rated record;
-# the reviewer's own attack counts as none. With nothing to rate, both lines are the previous
-# release's (the `gate` kind pins that).
+# T5 (AC-10): with a separate refuter's report bound that has a CONFIRMED scenario
+# (`refute_rated.bind` and `to_rate`, the one decision of prompt and bundle), the reviewer
+# rates those scenarios — the controller validates one rating per scenario (`_validated`) and
+# writes the rated record; the reviewer's own attack counts as none. With nothing to rate (no
+# report, a stale one, or every scenario HELD), both lines are the previous release's (the
+# `gate` kind pins that).
 ALLOWED = {
     "gate-refuted.prompt": [(
         "`refute`: this diff touches gate code — attack it per docs/process/refute.md and give each attempt as "
@@ -82,6 +86,8 @@ def test_the_fixture_is_the_previous_releases_input():
         text = _pinned(name)
         assert [p for p in phrases if p not in text] == [], name
     assert "touches gate code — attack it" in _pinned("gate.prompt")
+    # the second-lens render reached the grammar's lens branch, not the first-lens wording
+    assert LENS in _pinned("code-lens.bundle") and LENS not in _pinned("code.bundle")
 
 
 @pytest.mark.parametrize("kind", KINDS)
