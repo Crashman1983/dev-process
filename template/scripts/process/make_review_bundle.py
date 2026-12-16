@@ -1179,8 +1179,7 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
            plans: list[Path] | None, declared_tier: int | None, plan_review: bool, *,
            work: str | None, supervised: bool = False) -> tuple[str, list[Path]]:
     """`supervised`: the Codex review's bundle. It carries the review rules like every bundle
-    and the full report grammar of the previous release plus the `stop` line (Study A
-    placement fix): the trusted prompt names only the answer's JSON fields."""
+    and the full report grammar of the previous release (Study A placement fix): the trusted prompt names only the answer's JSON fields."""
     out: list[str] = []
     add = out.append
     resolved = _resolve_base(root, base)
@@ -1936,7 +1935,7 @@ def _design_contracts(root: Path, plans: list[Path]) -> list[str]:
 USAGE = ("usage: make_review_bundle.py [--skip-preflight] [--base REF] [--plan SLUG] "
          "[--plan-review] [--work ID] [--tier N] [--since REF] [--strict-records] [--supervised] "
          "[-o FILE] — --plan-review runs no preflight; --supervised (the Codex review) carries "
-         "the full report grammar and the `stop` line")
+         "the full report grammar")
 
 
 def _opt(argv: list[str], flag: str) -> str | None:

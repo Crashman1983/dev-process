@@ -2745,6 +2745,24 @@ def test_r1_ruling4_a_veto_in_an_invalid_first_attempt_rides_the_retried_block(r
     assert "verdict=block" in _attested(out) and f"\n{veto}\n" in _report(out)
 
 
+def test_return_cut_a_veto_in_an_invalid_attempt_outlives_a_clean_retried_pass(review_repo, capsys):
+    """Return cut (fix check): live acceptance active, the off-schema first attempt carries a
+    veto and the retry is a clean PASS — the carried veto still stops the pass."""
+    out, d, codex = review_repo(None)
+    _live_ui(out)
+    veto = "Usability: limited — the names are cut at forty characters"
+    refuted = ["survives: the config change cannot pass the gate"]
+    calls = _sequence(out, d, [{**MAJOR_ONLY, "criteria": [veto], "refute": 7}, {**B_PASS, "refute": refuted}])
+    rec = _run_review(out, d, codex)
+    assert len(_prompts(calls)) == 2
+    assert codex.terminal(rec)["signals"]["vetoes"][0]["line"] == veto
+    capsys.readouterr()
+    assert d.handoff(out, "7-widget") != 0
+    said = capsys.readouterr()
+    assert f"has a usability veto (`{veto}`)" in said.out + said.err  # the carried line refuses the pass
+    assert "verdict=pass" not in _attested(out)
+
+
 def test_r1_ruling5_a_pass_beside_a_rated_refuter_blocker_is_unusable(review_repo):
     """Ruling 5: a rated refuter BLOCKER needs an actionable blocker finding naming its
     scenario; a PASS can carry none, so a PASS rating a BLOCKER is unusable — and so is a

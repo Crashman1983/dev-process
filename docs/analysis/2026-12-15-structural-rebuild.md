@@ -25,7 +25,7 @@ Every process rule has exactly one source and is rendered into every route. Each
 ## Non-goals
 
 - No duty retirement, threshold or cap change, and no removal of a hold, veto, gate or review. Trimming relocates protection; it retires nothing.
-- No JSON review redesign. The only schema change is B's `stop` field. The JSON response draft on `codex/plan-v2.134` is not part of this release.
+- No JSON review redesign. B's `stop` field went with the return (Return cut); the schema is unchanged. The JSON response draft on `codex/plan-v2.134` is not part of this release.
 - No remote worker, publish step, fallback or critical-hold work.
 - No new required form, report, session or routine checklist.
 - No model-policy change and no default switch of a design model.
@@ -71,9 +71,9 @@ Targets (aims only): review −30 %, plan review and refuter −25 %, other rout
   - Shipped invocation instructions: the native adapters per harness; bundle-only Claude (tools off, the bundle is the whole input); manual Codex; opencode and chat as `verification-independence.md` documents them; the `agents_md` document entry via `AGENTS.md` and the process docs it names.
   - Every `prompt_for` branch and supervised Codex and Antigravity, separately for code, plan and gate code. Also the standalone refuter (code, plan, gate-fix re-refute), warm Tier 2 plan review, and the first-round, delta, P..H and plan bundles.
 - **Coverage test.** It runs in both directions: every entry point has a row, and every row has an entry point.
-- **What a row counts.** Per **model call**: the complete input (including replayed context, the B return call and any schema retry) plus every required read reached through any pointer. A route's value is the sum over its calls. Deduplication happens only for pointers that resolve to the same delivery within one call. A new pointer counts its target. The documented P..H report-and-attest flow (`--base`/`--head`, no bundle) is its own row.
+- **What a row counts.** Per **model call**: the complete input (including replayed context and any schema retry; the B return call went with the Return cut) plus every required read reached through any pointer. A route's value is the sum over its calls. Deduplication happens only for pointers that resolve to the same delivery within one call. A new pointer counts its target. The documented P..H report-and-attest flow (`--base`/`--head`, no bundle) is its own row.
 - **Separate rows.** Rows are split wherever bytes or read obligations differ. Module-off and copier defaults are separate projects.
-- **Return turn.** For each supervised harness, the same schema-valid, MAJOR-only first answer is replayed on both tags, with and without a schema retry. The complete new invocation (all calls) is compared with the old invocation, which ended after the block.
+- **Return turn** *(cut with the return; Return cut).* For each supervised harness, the same schema-valid, MAJOR-only first answer is replayed on both tags, with and without a schema retry. The complete new invocation (all calls) is compared with the old invocation, which ended after the block.
 - **AC-2.** Delivered words and reads must be strictly lower than on the previous tag wherever they are non-zero. Equality is allowed only at zero reads. No row offsets another.
 
 ## Design
@@ -375,7 +375,7 @@ Rules:
 | ID | Criterion | Proof |
 |---|---|---|
 | AC-1 | Built bundles (incl. plan delta), prompts and adapters match the placement table and the trusted carrier (supervised: outer prompt; bundle-only: bundle), delivered once per invocation. No rule sentence exists outside `rules/`. Plan-review stops survive the extractor. | `tests/test_rule_parity.py` (new) |
-| AC-2 | The manifest covers every entry point both ways. Per row, summed per model call (incl. return and schema retry, with and without retry on both tags), delivered words and reads drop where non-zero. | `tests/test_route_words.py` (new), pinned file |
+| AC-2 | The manifest covers every entry point both ways. Per row, summed per model call (incl. the schema retry, with and without retry on both tags; the return rows went with the Return cut). `route_words.py --compare` exits non-zero on a missing pin row or a non-strict drop, delivered words and reads drop where non-zero. | `tests/test_route_words.py` (new), pinned file |
 | AC-3 | *Cut with the return (Return cut).* Codex and Antigravity: an unusable first attempt, then a usable MAJOR-only block, gives exactly one return. Each outcome row of section 2 holds. Restart with a journalled return makes no second launch. Receipts bind to the selected answer. | `tests/test_dispatch_codex.py` |
 | AC-4 | *Cut with the return (Return cut).* A first answer with `stop` set, then a bare PASS, never attests a pass (no return happens). With live acceptance active, any first-answer veto (including a reasonless `Usability: usable` line) is never returned, and a veto in the return keeps the original block with the veto in the report. An unattestable return PASS hands off the saved block. MINOR-only blocks stand. A block with a blocker finding is not returned. A previous-release receipt hands off unchanged. | Same |
 | AC-5 | C, the verifier invoke instruction and the verifier's instruction are on every route that requires them. (Fallback (Study A): C on every review route; the verifier texts are v2.133.1's, on v2.133.1's routes.) | AC-1 |
@@ -655,3 +655,13 @@ Release notes (T9): an in-flight previous-release gate-code review that passes n
 | Review 4 (fallback order of the fix hierarchy) | `rules/phase-repair.md`: "Take the first applicable fix hierarchy level, in order: product, test, machine check, replaced instruction, new rule last." — pinned on the dispatched execute and fix prompts and every execute adapter; the words paid in the same rule ("a new" → "another", "those sites" → "them"; the threshold "about 300" kept, fix check r3 ruling C) so the route rows keep dropping | `tests/test_phase_rules.py::test_r1_the_repair_duties_ride_every_repair_carrier` |
 | Review 2 / refute 2 (persisted `legacy-receipt=` record) | No change — lead ruling: the tag was only ever written by the unreleased intermediate commit 5518304f; no released version writes it, so no project can hold one | — |
 | Fix check r3 D (case folding in the title match) | No change — lead ruling: the lower-casing predates this range; only the startswith-to-equality change is round 3's | — |
+
+## Fix check (placement and return cut) — answers
+
+| Finding | Ruling |
+|---|---|
+| BLOCKER: handoff ignores `stop` captured by receipts of the intermediate placement commit | Rejected (lead). Only an unreleased commit wrote `stop`; the previous release has no such field, so no shipped receipt carries one (same ruling as the legacy-receipt tag). |
+| MAJOR: `route_words.py --compare` exits 0 on a missing pin row or a rise | Fixed: the exit status follows AC-2. |
+| MAJOR: the single-family fallback instruction (`dispatch.py`) has no row | Residual, release notes: the previous release did not measure it either, so there is no pinned row to compare with. |
+| MAJOR: stale `stop` usage text and return wording in the plan | Fixed. |
+| MAJOR: no test for a carried veto against a clean retried PASS | Fixed: new test, mutation-checked (it fails when the carried vetoes are dropped). |

@@ -658,11 +658,21 @@ def main(argv: list[str]) -> int:
     if args.json:
         Path(args.json).write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
     old = json.loads(Path(args.compare).read_text())["rows"] if args.compare else {}
+    worse = []  # with --compare, AC-2 decides the exit status too (fix check): no pin row, no strict drop, a failed render
     for rid, v in sorted(values.items()):
         o = old.get(pinned(rid))
         prev = f"{o['words']:>6} {o['reads']:>6} → " if o else ""
         print(f"{rid:<72} {prev}{v['words']:>6} {v['reads']:>6}{'  FAILED' if v.get('failed') else ''}")
-    return 0 if rows == found and not missed else 1
+        if v.get("failed"):
+            worse.append(f"{rid}: render failed")
+        if args.compare and not o:
+            worse.append(f"{rid}: no pinned row")
+        elif args.compare and not (v["words"] < o["words"]
+                                   and (v["reads"] < o["reads"] or v["reads"] == o["reads"] == 0)):
+            worse.append(f"{rid}: {o['words']}/{o['reads']} -> {v['words']}/{v['reads']}")
+    for w in worse:
+        print(f"not a strict drop: {w}", file=sys.stderr)
+    return 0 if rows == found and not missed and not worse else 1
 
 
 if __name__ == "__main__":
