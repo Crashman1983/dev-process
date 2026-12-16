@@ -805,8 +805,19 @@ def _refute_owed(rows: list[dict], tier: int | None, gate_code: bool | None) -> 
 
 # the round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence)
 # have one source each: docs/process/rules/, read by process_rules
-# from this checkout. A plan bundle carries the plan brief, never the code attack.
+# from this checkout. A bundle-only plan bundle carries the plan brief, never the code attack;
+# the supervised one carries the previous release's Tier 2 attack.
 PLAN_BRIEF = 'Attack the plan with the plan brief of `docs/process/refute.md` ("Refuting a plan").'
+
+
+def _judgment(supervised: bool) -> str:
+    """The judgment rule as one paragraph. The supervised (Codex, Antigravity) bundle carries
+    the previous release's input exactly (owner decision, "Supervised input = previous
+    release"): the rule's first paragraph, without its closing paragraph C ("Weigh each
+    blocker against the strongest contrary evidence …"); bundle-only routes keep C. The rule
+    file itself is unchanged — the other adapters still read C from it."""
+    text = _rules.rule("review-judgment")
+    return " ".join((text.split("\n\n", 1)[0] if supervised else text).split())
 DELTA_ROUND_RULE = ("Judge the fix diff and the open findings, and re-check the fixed failure "
                     "class everywhere it can recur, not only at the fixed spot. If the fix "
                     "changed a contract, the architecture or the risk scope, say so and ask "
@@ -1178,8 +1189,10 @@ def _check_plan_forms(root: Path, plan_texts: dict[Path, str], *, plan_review: b
 def _build(root: Path, base: str | None, plan_filter: str | None, since: str | None,
            plans: list[Path] | None, declared_tier: int | None, plan_review: bool, *,
            work: str | None, supervised: bool = False) -> tuple[str, list[Path]]:
-    """`supervised`: the Codex review's bundle. It carries the review rules like every bundle
-    and the full report grammar of the previous release (Study A placement fix): the trusted prompt names only the answer's JSON fields."""
+    """`supervised`: the Codex and Antigravity review's bundle — the previous release's, word for
+    word (owner decision "Supervised input = previous release"): the judgment rule without C,
+    the Tier 2 attack on code and plan alike, and the full report grammar of the previous
+    release; the trusted prompt names only the answer's JSON fields."""
     out: list[str] = []
     add = out.append
     resolved = _resolve_base(root, base)
@@ -1233,7 +1246,7 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         add("**Delta re-review.** The diff below is limited to changes since "
             f"`{since}`. Previous findings and the full branch file surface are "
             "included so fixes are judged in their original scope. " + DELTA_ROUND_RULE + "\n")
-        add(_rules.flat("review-judgment") + "\n")
+        add(_judgment(supervised) + "\n")
         add("Your verdict binds the whole branch (the `REVIEW_ARTIFACT` line): the delta is "
             "where to look, not the limit of what you vouch for.\n")
         add("DELTA_TOUCHES files=" + (",".join(_shown(p) for p in touches)
@@ -1244,13 +1257,13 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         fix_pass = _fix_pass_warning(root, since)
         if fix_pass:
             add(fix_pass)
-    else:  # one paragraph, as the previous release placed it; C closes the judgment rule
-        add(_rules.flat("review-first-round") + " " + _rules.flat("review-judgment") + "\n")
+    else:  # one paragraph, as the previous release placed it; C closes it on bundle-only routes
+        add(_rules.flat("review-first-round") + " " + _judgment(supervised) + "\n")
     add("Give every residual a stable label and backticked paths in the plan's Residuals list, "
         "REFUTE summary (residual <label>: <reason>), accepted FINDING title or DoD-deviation: line. "
         "Optional tags [production], [data] and [security] can be combined. See docs/process/risks.md "
         "for vocabulary and refute.md, What happens with the findings, for issue routing.\n")
-    if plan_review:
+    if plan_review and not supervised:  # supervised: the previous release's Tier 2 attack, plan or code
         add(PLAN_BRIEF + "\n")
     elif tier == 2:
         add(_rules.rule("review-refuter") + "\n")

@@ -2231,10 +2231,10 @@ def _surfaces(text: str) -> str | None:
     return part.split("## Surfaces", 1)[1].split("\n## ", 1)[0] if "## Surfaces" in part else None
 
 
-def test_ac7_without_a_map_an_indirect_ui_consumer_keeps_surfaces_and_may_skip_it_in_one_line(render, tmp_path):
+def test_ac7_without_a_map_an_indirect_ui_consumer_keeps_surfaces(render, tmp_path):
     """T4 AC-7: no path heuristic leaves Surfaces out — a formatter a UI view reads, changed
-    alone, keeps it without a section map; the section itself lets the reviewer skip it in one
-    line where the change's effects establish that no UI surface is touched."""
+    alone, keeps it without a section map, in the previous release's wording (owner decision
+    "Supervised input = previous release": the one-line skip went with the Surfaces rewrite)."""
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     init_repo(out)
     (out / "app/ui").mkdir(parents=True)
@@ -2247,7 +2247,9 @@ def test_ac7_without_a_map_an_indirect_ui_consumer_keeps_surfaces_and_may_skip_i
     _git(out, "commit", "-qam", "feat: thousands")
     surfaces = _surfaces(_run(out, "--skip-preflight", "--base", "main").stdout)
     assert surfaces is not None
-    assert "establish that none is touched, say so in one line and skip this section" in " ".join(surfaces.split())
+    flat = " ".join(surfaces.split())
+    assert "For any change with a UI surface. These are the defects that ship when nobody opens the page" in flat
+    assert "say so in one line and skip" not in flat
 
 
 def test_ac7_a_ui_change_with_screenshots_keeps_surfaces_and_the_d9_block(render, tmp_path):
@@ -3322,19 +3324,17 @@ def test_armed_plan_bundle_checks_example_provenance_and_observes_reality(render
                             and row["outcome"] == "observed" for row in advisory)
 
 
-def test_t6_surfaces_judges_three_ui_dimensions_by_the_judgment_rule(render, tmp_path):
-    """T6 (design §8): technical, usability and design quality, each judged by the blocker
-    rubric with no MAJOR cap — a design-quality miss that defeats a core goal's intent or
-    reference blocks; the judgment rule that names the missed core goal rides the same bundle."""
+def test_surfaces_keeps_the_previous_releases_after_question(render, tmp_path):
+    """Owner decision "Supervised input = previous release": the shared checklist is the previous
+    release's text, so Surfaces asks whether the AFTER picture matches the intent (void pairs
+    named) and carries no three-dimension rewrite; the judgment rule rides the same bundle."""
     out = _visual_repo(render, tmp_path)
     t = _run(out, "--skip-preflight", "--base", "main").stdout
     s = " ".join(_surfaces(t).split())
-    assert "Judge three dimensions — technical, usability, design quality — each by the judgment rule" in s
-    assert "a miss that defeats a core goal's intent or reference blocks" in s
-    design = s.split("**Design quality:**", 1)[1].split(" - ", 1)[0]
-    assert "hierarchy, spacing, grouping and typography" in design and "intent" in design
+    assert "Does the **AFTER picture match the intent**?" in s
+    assert "a pair whose images are byte-identical under different names is evidence of nothing" in s
+    assert "Judge three dimensions" not in s and "**Design quality:**" not in s
     assert "missed core goal" in " ".join(t.split())
-    assert not re.search(r"(?i)\b(at most|capped at|never above|no more than) (MAJOR|MINOR)\b", s)
 
 
 def test_t6_the_d9_veto_and_its_six_keys_stay_unchanged(render, tmp_path):

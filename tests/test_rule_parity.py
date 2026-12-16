@@ -3,8 +3,10 @@
 The round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence)
 live in `docs/process/rules/`. Each built bundle carries them as the placement table says,
 on every route; the supervised (Codex) route also keeps the round-1 order in its trusted
-prompt, as the previous release did (Study A placement fix). The controller's own scripts
-read them from its checkout and fail closed without them."""
+prompt, as the previous release did (Study A placement fix), and its input is the previous
+release's word for word — the judgment rule without C (owner decision "Supervised input =
+previous release"; `tests/test_supervised_input.py` pins the whole input). The controller's
+own scripts read them from its checkout and fail closed without them."""
 from __future__ import annotations
 
 import json
@@ -35,6 +37,12 @@ def _flat(text: str) -> str:
 def _body(name: str, root: Path = REPO / "template") -> str:
     text = (root / "docs/process/rules" / f"{name}.md").read_text(encoding="utf-8")
     return _flat(text.split("\n", 1)[1])
+
+
+def _judgment_without_c(root: Path = REPO / "template") -> str:
+    """The judgment rule's first paragraph: what the supervised bundle carries (no C)."""
+    text = (root / "docs/process/rules/review-judgment.md").read_text(encoding="utf-8")
+    return _flat(text.split("\n", 1)[1].strip().split("\n\n", 1)[0])
 
 
 def _sentences(text: str) -> list[str]:
@@ -109,19 +117,21 @@ def test_placement_table_and_trusted_carrier(render, tmp_path):
     for kind in ("delta", "post-pass", "plan-delta"):
         assert "ask for a full bundle" in bundles[kind], kind  # the delta rule
     plan_flat = _flat(bundles["plan"])
-    assert '"Refuting a plan"' in plan_flat and "OWNER — does the diff" not in plan_flat  # plan brief, not code attack
+    # bundle-only: the plan brief, not the code attack
+    assert '"Refuting a plan"' in plan_flat and "OWNER — does the diff" not in plan_flat
     assert "Fresh-worktree dry run" in bundles["plan"] and "Fresh-worktree dry run" in bundles["plan-delta"]
     assert "OWNER — does the diff" in bundles["first-round"]  # Tier 2: the refuter rule stays
     # supervised (Study A placement fix): the previous release's placement — the round-1 order
-    # in the trusted prompt and the bundle, the judgment rule (with C) in the bundle only
+    # in the trusted prompt and the bundle, the judgment rule in the bundle only, without C
+    # (owner decision "Supervised input = previous release")
     for branch, kwargs in (("feat/7-calc", {"tier": 2, "plan_review": False, "plan_paths": [], "work": "7"}),
                            ("plan/11-widget", {"tier": 2, "plan_review": True,
                                                "plan_paths": [".process-work/plans/2026-12-01-widget.md"]})):
         prompt, bundle = _supervised(out, tmp_path / branch.replace("/", "-"), branch, **kwargs)
         prompt, bundle = _flat(prompt), _flat(bundle)
         assert (prompt.count(first_round), prompt.count(judgment)) == (1, 0), branch
-        assert (bundle.count(first_round), bundle.count(judgment)) == (1, 1), branch
-        assert C_SENTENCE not in prompt and bundle.count(C_SENTENCE) == 1, branch
+        assert (bundle.count(first_round), bundle.count(_judgment_without_c(out))) == (1, 1), branch
+        assert C_SENTENCE not in prompt and C_SENTENCE not in bundle, branch
 
 
 def test_review_adapters_carry_no_copy_of_the_rules(render, tmp_path):
@@ -188,12 +198,13 @@ def test_the_outer_prompt_reads_the_controller_checkout(render, tmp_path):
     head = _flat(Path(review["binding"]["bundle"]).read_text()).split("## Diff under review")[0]
     assert "Every finding passes." not in prompt and "Every finding passes." not in head
     # the controller's bundle script reads the controller's rule files, whatever the cwd
-    assert _body("review-judgment", out) in head and _body("review-first-round", out) in _flat(prompt)
+    assert _judgment_without_c(out) in head and _body("review-first-round", out) in _flat(prompt)
     strip = re.compile(r"Read the review bundle at \S+ ")
     # the same rules, word for word; only the gate-code refute duty differs — an edited rule
-    # file is gate code; without a refuter report there is nothing to rate (T5)
+    # file is gate code; without a refuter report there is nothing to rate, so the duty is the
+    # previous release's (owner decision "Supervised input = previous release")
     assert strip.sub("", prompt).split("`refute`")[0] == strip.sub("", before).split("`refute`")[0]
-    assert review["gate_code"] and "`refute` empty" in prompt
+    assert review["gate_code"] and "`refute`: this diff touches gate code — attack it" in prompt
 
 
 @pytest.mark.parametrize("damage", ["missing", "mismatched"])
@@ -275,7 +286,9 @@ def test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verif
     bundles; the supervised code and plan prompts with their evidence bundles; the return rule)
     and every file a review adapter or the P..H flow sends the reviewer to: none carries the
     candidate's new verifier text; each carries v2.133.1's verifier text for its route exactly
-    once, or none where v2.133.1 had none; C rides the judging carrier of each route."""
+    once, or none where v2.133.1 had none; C rides the judging carrier of each route but the
+    supervised one, whose input is v2.133.1's (owner decision "Supervised input = previous
+    release")."""
     out = render(tmp_path / "p", {"project_name": "demo", "harness": "claude+antigravity",
                                   "harnesses": {"claude": True, "antigravity": True, "copilot": True,
                                                 "agents_md": True}})
@@ -304,7 +317,8 @@ def test_study_a_fallback_routes_carry_v2_133_1_verifier_text_c_and_no_new_verif
         assert not [w for w in NEW_VERIFIER_TEXT if w in flat], kind
     for kind, text in judging.items():
         flat = _flat(text)
-        assert C_SENTENCE in flat and flat.count(_flat(OLD_BLOCK_RULE)) == 1, kind
+        assert (C_SENTENCE in flat) is not kind.startswith("supervised"), kind
+        assert flat.count(_flat(OLD_BLOCK_RULE)) == 1, kind
     for rel, text in routed.items():
         assert _flat(text).count(OLD_VERIFIER[rel]) == 1, rel
     for kind, text in others.items():  # v2.133.1 had no verifier text on these
@@ -344,12 +358,13 @@ def test_study_a_fallback_a_v1_judgment_rule_is_refused(render, tmp_path):
         _supervised(out, tmp_path / "s", "feat/7-calc", tier=2, plan_review=False, plan_paths=[], work="7")
 
 
-def test_study_a_placement_fix_the_codex_review_input_is_v2_133_1_plus_c(render, tmp_path):
-    """Study A placement fix: the trusted prompt carries no judgment, attack or rubric block,
-    no test-evidence question and no field-semantics block; its inline grammar sentence, and
-    no `stop` (the return cut, owner 2026-12-16). The bundle carries the judgment rule with C,
-    the Tier 2 attack, the deliverable sentence, the full output grammar without a `stop`
-    line, the static-guard bullet and the inline "What blocks" severities."""
+def test_supervised_input_the_codex_review_input_is_v2_133_1(render, tmp_path):
+    """Study A placement fix, then the owner decision "Supervised input = previous release":
+    the trusted prompt carries no judgment, attack or rubric block, no test-evidence question
+    and no field-semantics block; its inline grammar sentence, and no `stop` (the return cut).
+    The bundle carries the judgment rule without C, the Tier 2 attack, the deliverable
+    sentence, the full output grammar without a `stop` line, the static-guard bullet, the
+    inline "What blocks" severities and v2.133.1's checklist text."""
     out = render(tmp_path / "p", {"project_name": "demo"})
     _seed(out)
     prompt, bundle = _supervised(out, tmp_path / "code", "feat/7-calc",
@@ -364,9 +379,9 @@ def test_study_a_placement_fix_the_codex_review_input_is_v2_133_1_plus_c(render,
     assert ("Answer only with JSON in the given schema: `verdict` pass|block; `findings` with sev, action, "
             "kind, issue") in flat
     assert "`stop`" not in flat and "tier-mismatch" not in flat
-    # the bundle: the judgment paragraph with C, the attack, the deliverable and the grammar
+    # the bundle: the judgment paragraph without C, the attack, the deliverable and the grammar
     first_round = _body("review-first-round", out)
-    assert evidence.count(f"{first_round} {judgment}") == 1 and evidence.count(C_SENTENCE) == 1
+    assert evidence.count(f"{first_round} {_flat(OLD_BLOCK_RULE)}") == 1 and C_SENTENCE not in evidence
     assert evidence.count(refuter) == 1
     assert "Your deliverable is a verdict plus findings in the exact grammar at the end." in evidence
     assert len(re.findall(r"(?m)^## Required output grammar$", bundle)) == 1
@@ -376,8 +391,9 @@ def test_study_a_placement_fix_the_codex_review_input_is_v2_133_1_plus_c(render,
     assert "For a **static or structural guard** (AST pin, import ban, writer inventory)" in evidence
     assert "the severities are the ones `verification-independence.md` gives in \"What blocks\"" in evidence
     assert "rates it" not in evidence and "meets the judgment rule" not in evidence
-    # the other v2.134 bundle changes stay: no #225 anecdote, the three-dimension surfaces
-    assert "four of six missed majors" not in evidence and "Judge three dimensions" in evidence
+    # v2.133.1's checklist text: the #225 anecdote, the linter clause, the previous Surfaces wording
+    assert "four of six missed majors" in evidence and "Judge three dimensions" not in evidence
+    assert "(that is why they need a review, not a linter)" in evidence
     # a bundle-only bundle keeps its lean grammar
     only = _bundle(out, "feat/7-calc", "--tier", "2")
     assert re.search(r"(?m)^## Required output grammar$", only) and "Attest writes a REVIEW record" not in only
@@ -388,11 +404,13 @@ def test_study_a_placement_fix_the_codex_review_input_is_v2_133_1_plus_c(render,
 def test_t5_the_tier_two_refuter_rule_rides_its_carrier_once(render, tmp_path):
     """Placement table, "Tier 2: refuter rule": a bundle-only first-round Tier 2 code bundle
     carries `rules/review-refuter.md` once; so does the supervised bundle — judge, then
-    attack, as the previous release placed it — and the trusted prompt not at all. A plan
-    review gets the plan brief, never the code attack."""
+    attack, as the previous release placed it — and the trusted prompt not at all. A
+    bundle-only plan review gets the plan brief, never the code attack; the supervised plan
+    bundle gets the previous release's Tier 2 attack (owner decision "Supervised input =
+    previous release")."""
     out = render(tmp_path / "p", {"project_name": "demo"})
     _seed(out)
-    refuter, judgment = _body("review-refuter", out), _body("review-judgment", out)
+    refuter, judgment = _body("review-refuter", out), _judgment_without_c(out)
     assert "OWNER" in refuter and "FAIL-OPEN" in refuter and "EVIDENCE" in refuter
     assert _flat(_bundle(out, "feat/7-calc", "--tier", "2")).count(refuter) == 1
     prompt, bundle = _supervised(out, tmp_path / "s", "feat/7-calc", tier=2, plan_review=False, plan_paths=[],
@@ -402,8 +420,10 @@ def test_t5_the_tier_two_refuter_rule_rides_its_carrier_once(render, tmp_path):
     assert bundle.index(judgment) < bundle.index(refuter)  # the previous release's order
     plan_prompt, plan_bundle = _supervised(out, tmp_path / "pl", "plan/11-widget", tier=2, plan_review=True,
                                            plan_paths=[".process-work/plans/2026-12-01-widget.md"])
-    assert refuter not in _flat(plan_prompt) and refuter not in _flat(plan_bundle)
-    assert '"Refuting a plan"' in _flat(plan_bundle)
+    assert refuter not in _flat(plan_prompt) and _flat(plan_bundle).count(refuter) == 1
+    assert '"Refuting a plan"' not in _flat(plan_bundle)
+    only = _flat(_bundle(out, "plan/11-widget", "--plan", "widget", "--plan-review"))
+    assert '"Refuting a plan"' in only and refuter not in only
 
 
 def test_t5_the_supervised_bundle_carries_the_attack_by_the_tier_it_decided(render, tmp_path):
@@ -457,3 +477,15 @@ def test_r1_the_test_evidence_question_rides_every_ac_prompt_whatever_the_sectio
     only = _bundle(out, "feat/7-calc", "--tier", "2")
     assert "## Completeness" not in only
     assert any(q in _flat(only.split("## Required output grammar", 1)[1]) for q in question)
+
+
+def test_supervised_input_a_supervised_delta_bundle_carries_no_c(render, tmp_path):
+    """The delta branch of the bundle builder follows the same decision (the dispatcher builds no
+    supervised delta today): `--supervised --since` carries the judgment rule without C, a
+    bundle-only delta keeps C."""
+    out = render(tmp_path / "p", {"project_name": "demo"})
+    refs = _seed(out)
+    supervised = _flat(_bundle(out, "feat/7-calc", "--since", refs["first"], "--supervised"))
+    only = _flat(_bundle(out, "feat/7-calc", "--since", refs["first"]))
+    assert supervised.count(_judgment_without_c(out)) == 1 and C_SENTENCE not in supervised
+    assert only.count(_body("review-judgment", out)) == 1

@@ -899,6 +899,10 @@ def test_t5_the_supervised_reviewers_own_refute_is_no_separate_refute(review_rep
     rec = _run_review(out, d, codex)
     assert rec["gate_code"] is True
     assert "refute_report" not in rec or rec["refute_report"] is None
+    # nothing to rate: the previous release's gate-code duty, word for word (owner decision
+    # "Supervised input = previous release") — the lines it asks for still mint nothing
+    assert ("`refute`: this diff touches gate code — attack it per docs/process/refute.md and give each "
+            "attempt as one line (`survives: <attack>` or the defect it found).") in codex.review_prompt(rec)
     assert d.handoff(out, "7-widget") != 0
     assert "REVIEW work=7" not in _journal(out)
     plan = (out / ".process-work/plans/2026-10-15-widget.md").read_text()

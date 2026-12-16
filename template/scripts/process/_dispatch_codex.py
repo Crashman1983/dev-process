@@ -773,7 +773,8 @@ def refuter_report(cwd: Path, head: str, plan: str, base: str | None = None) -> 
 
 
 def review_prompt(review: dict) -> str:
-    """The trusted outer prompt, in the previous release's wording (Study A placement fix):
+    """The trusted outer prompt, in the previous release's wording (Study A placement fix;
+    owner decision "Supervised input = previous release": word for word but the T5 rating):
     the round-1 order, read from this controller's checkout (`process_rules`), and the
     answer's JSON fields. The judgment, attack and grammar ride in the bundle, which the
     controller's own bundle script builds. A missing or mismatched rule file raises
@@ -801,11 +802,17 @@ def review_prompt(review: dict) -> str:
                  "or `AC-<id>: struck` for one the plan strikes. When the bundle's UI section asks for "
                  "`UX`/`SCREEN`/`DELTA`/`Usability` lines, put them in `criteria` after the AC lines. ")
         # T5: the reviewer rates the independent refuter's scenarios; its own attack counts as none
+        # (the handoff writes no record from it). With nothing to rate the sentence is the previous
+        # release's, word for word (owner decision, "Supervised input = previous release").
         refuter = review.get("refute_report")
         # the path only: the labels are branch text, never part of the trusted prompt
-        text += (f"`refute`: rate each CONFIRMED scenario of the refuter's report {refuter['path']} "
-                 "as `<label>: <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING>`. "
-                 if refuter and refuter.get("confirmed") else "`refute` empty. ")
+        if refuter and refuter.get("confirmed"):
+            text += (f"`refute`: rate each CONFIRMED scenario of the refuter's report {refuter['path']} "
+                     "as `<label>: <BLOCKER|MAJOR|MINOR> <NEW|PRE-EXISTING>`. ")
+        else:
+            text += ("`refute`: this diff touches gate code — attack it per docs/process/refute.md and give each "
+                     "attempt as one line (`survives: <attack>` or the defect it found). " if review.get("gate_code")
+                     else "`refute` empty. ")
     return text + ("Do not modify files, commit, push, run report.py or attest.py, or write REVIEW lines: "
                    "dispatch.py handoff verifies your result and attests it.")
 
