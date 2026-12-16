@@ -1046,14 +1046,20 @@ def _carried(result: dict, blockers: list[dict]) -> list[dict]:
     def norm(text: object) -> str:
         return " ".join(str(text).split()).lower()
 
-    def clean(value: object) -> bool:  # no newline or other control character (fix check r3)
-        return isinstance(value, str) and not re.search(r"[\x00-\x1f\x7f]", value)
+    def clean(value: object) -> bool:  # printable only, no newline or control character (fix check r3)
+        return isinstance(value, str) and value.isprintable()
+
+    def place(value: object) -> bool:  # a malformed copied place never stops the handoff
+        try:
+            return clean(value) and len(value) <= 300 and _valid_at(value)
+        except ValueError:
+            return False
 
     have = {(norm(f["title"]), f.get("at")) for f in result["findings"] if f.get("sev") == "blocker"}
     out, seen = [], set()
     for x in blockers:
         own = x.get("finding") if isinstance(x.get("finding"), dict) else {}
-        key = (norm(x["line"]), own.get("at") if _valid_at(own.get("at")) and clean(own.get("at")) else "-")
+        key = (norm(x["line"]), own.get("at") if place(own.get("at")) else "-")
         if key in have or key in seen:
             continue
         seen.add(key)
@@ -1061,7 +1067,7 @@ def _carried(result: dict, blockers: list[dict]) -> list[dict]:
         keep = {k: own[k] for k in ("kind", "class", "origin") if own.get(k) in enums[k]["enum"]}
         if clean(own.get("rule")) and re.match(enums["rule"]["pattern"], own["rule"]):
             keep["rule"] = own["rule"]
-        if _valid_at(own.get("at")) and clean(own["at"]):
+        if place(own.get("at")):
             keep["at"] = own["at"]
         out.append({"sev": "blocker", "action": "fix", "kind": "implementation", "issue": "-", "class": "judgment",
                     "rule": "-", "at": "-", "origin": "-", **keep,

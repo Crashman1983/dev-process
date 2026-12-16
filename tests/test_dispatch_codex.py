@@ -3351,9 +3351,11 @@ def test_r3_fixcheck_a_a_refute_string_never_stands_for_the_captured_finding(rev
     assert any(x.startswith("FINDING sev=blocker") and "the stamp leaks (blocker)" in x for x in report.splitlines())
 
 
-def test_r3_fixcheck_b_a_captured_place_with_a_control_character_renders_as_none(review_repo):
-    """Fix check r3 (ruling B): a captured location with a newline is no valid place — the
-    FINDING renders `at=-`, whole, and the findings reader parses every line."""
+@pytest.mark.parametrize("place", ["widget.py:2\n", "widget.py:2\x81", "widget.py:1-" + "9" * 4301])
+def test_r3_fixcheck_b_a_captured_place_with_a_control_character_renders_as_none(review_repo, place):
+    """Fix check r3 (ruling B): a captured location with a newline, any other unprintable
+    character or an endpoint too long to convert is no valid place — the handoff still
+    runs, the FINDING renders `at=-`, whole, and the findings reader parses every line."""
     import importlib.machinery  # noqa: PLC0415
     import importlib.util  # noqa: PLC0415
     source = next((Path(__file__).resolve().parent.parent / "template/scripts/process").glob("*check_issues.py*"))
@@ -3361,7 +3363,7 @@ def test_r3_fixcheck_b_a_captured_place_with_a_control_character_renders_as_none
                                            importlib.machinery.SourceFileLoader("check_issues_r3", str(source)))
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
-    leak = {**_finding("blocker", "the stamp leaks"), "at": "widget.py:2\n"}
+    leak = {**_finding("blocker", "the stamp leaks"), "at": place}
     out, d, codex, rec, _calls = _b_run(review_repo, [MAJOR_ONLY, {**_answer("pass"), "findings": [leak]}, B_PASS])
     assert d.handoff(out, "7-widget") == 0
     parsed = gate.report_findings(_git(out, "show", f"HEAD:{_committed_report(out)}"))
