@@ -243,9 +243,9 @@ round and a containment check of its files; both are gone — the verdict
 binds the whole branch either way, and the machinery that judged a delta's
 reach was a source of defects of its own.)
 
-**What blocks, and when the rounds stop.** The blocker rubric, the weighing
-against the strongest contrary evidence and the fresh verifier with its score
-scale are one rule, [`docs/process/rules/review-judgment.md`](rules/review-judgment.md); the
+**What blocks, and when the rounds stop.** The blocker rubric and the weighing
+against the strongest contrary evidence are one rule,
+[`docs/process/rules/review-judgment.md`](rules/review-judgment.md); the
 bundle or the supervised outer prompt carries it. Apply the same threshold to plan
 reviews and second-family verdicts. Route pre-existing findings through
 refute.md's “What happens with the findings.”

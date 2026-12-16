@@ -638,9 +638,10 @@ def test_v2133_q_wording_and_its_protections(render_ro):
                   "never from an old assertion the spec contradicts", "layout on the rendered geometry",
                   "Expected values come from a source independent of the code"):
         assert token in testing, token
-    # Q8: check against the strongest contrary evidence; scores and threshold stay — in the
-    # one rule file since the structural rebuild, which the owner doc links
+    # Q8: weigh against the strongest contrary evidence; threshold and the measured difference
+    # stay — in the one rule file since the structural rebuild, which the owner doc links
+    # (Study A fallback: the previous wording, no fresh verifier and no score ladder)
     rule = flat("docs/process/rules/review-judgment.md")
-    assert "check it against the bundle and the strongest contrary evidence" in rule
-    assert "A finding blocks at 80 or more." in rule and "a measured old/new difference scores 100" in rule
+    assert "Weigh each blocker against the strongest contrary evidence" in rule
+    assert "A finding must score at least 80 to block." in rule and "A measured old/new difference scores 100" in rule
     assert "(rules/review-judgment.md)" in flat("docs/process/verification-independence.md")

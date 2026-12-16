@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 RULES_REL = "docs/process/rules"
 # the version each rule file must carry for these scripts
-VERSIONS = {"review-first-round": 1, "review-judgment": 1, "review-return": 1, "review-refuter": 1,
+VERSIONS = {"review-first-round": 1, "review-judgment": 2, "review-return": 1, "review-refuter": 1,
             # the phase questions (structural rebuild T3); dispatch.py reads phase-repair
             "phase-brainstorm": 1, "phase-plan": 1, "phase-implement": 1, "phase-self-check": 1,
             "phase-repair": 1, "phase-quick": 1}

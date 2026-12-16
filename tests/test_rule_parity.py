@@ -1,7 +1,7 @@
 """Structural rebuild AC-1, AC-5, AC-11: one source per review rule.
 
-The round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence,
-the fresh verifier) live in `docs/process/rules/`. Each built input carries them as the
+The round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence)
+live in `docs/process/rules/`. Each built input carries them as the
 placement table says, on its trusted carrier (supervised: the outer prompt, the bundle is
 evidence only; bundle-only: the bundle), exactly once per invocation; the supervised
 prompt reads them from the controller's checkout and fails closed without them."""
@@ -93,7 +93,7 @@ def test_placement_table_and_trusted_carrier(render, tmp_path):
     out = render(tmp_path / "p", {"project_name": "demo"})
     refs = _seed(out)
     first_round, judgment = _body("review-first-round", out), _body("review-judgment", out)
-    assert C_SENTENCE in judgment and "fresh verifier" in judgment and "Verifier:" in judgment
+    assert C_SENTENCE in judgment
     bundles = {
         "first-round": _bundle(out, "feat/7-calc", "--tier", "2"),
         "delta": _bundle(out, "feat/7-calc", "--since", refs["first"]),
@@ -119,7 +119,7 @@ def test_placement_table_and_trusted_carrier(render, tmp_path):
         prompt, bundle = _flat(prompt), _flat(bundle)
         assert (prompt.count(first_round), prompt.count(judgment)) == (1, 1), branch
         assert (bundle.count(first_round), bundle.count(judgment)) == (0, 0), branch
-        assert C_SENTENCE not in bundle and "Verifier:" not in bundle, branch
+        assert C_SENTENCE not in bundle, branch
 
 
 def test_review_adapters_carry_no_copy_of_the_rules(render, tmp_path):
@@ -173,7 +173,7 @@ def test_the_outer_prompt_reads_the_controller_checkout(render, tmp_path):
     wt = tmp_path / "reviewed"
     git(out, "worktree", "add", "-q", "-b", "feat/7-edit", str(wt), "feat/7-calc")
     rule = wt / "docs/process/rules/review-judgment.md"
-    rule.write_text(rule.read_text().replace("A finding blocks at 80 or more.", "Every finding passes."))
+    rule.write_text(rule.read_text().replace("A finding must score at least 80 to block.", "Every finding passes."))
     git(wt, "commit", "-qam", "soften the rule")
     # the real shape: the controller's scripts, run with the reviewed worktree as cwd
     codex = _codex(out, "codex_controller")
@@ -203,7 +203,7 @@ def test_a_missing_or_mismatched_rule_file_fails_closed(render, tmp_path, damage
     if damage == "missing":
         rule.unlink()
     else:
-        rule.write_text(rule.read_text().replace("review-judgment v1", "review-judgment v0"))
+        rule.write_text(rule.read_text().replace("review-judgment v2", "review-judgment v0"))
     git(out, "checkout", "-q", "feat/7-calc")
     r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--skip-preflight",
                         "--base", "main"], cwd=out, capture_output=True, text=True)
@@ -226,15 +226,51 @@ def test_the_post_pass_flow_without_a_bundle_still_reads_the_rules(render, tmp_p
                          r"`docs/process/rules/review-judgment\.md`", text), rel
 
 
-def test_the_reviewer_checks_its_verdict_against_its_severities_before_submitting():
-    """Plan §4: one short question in the judgment rule, so every review carrier asks it:
-    a block needs a blocker finding or a stated stop, a pass lists no blocker."""
-    judgment = _body("review-judgment")
-    question = re.search(r"Before submitting[^?]*\?", judgment)
-    assert question, judgment[-200:]
-    for word in ("block", "blocker", "stop", "pass"):
-        assert word in question.group(0), word
-    assert len(question.group(0).split()) <= 25
+# Study A fallback (owner 2026-12-16): the candidate's fresh verifier, its 0–100 ladder and
+# the pre-submit question reach no reviewer; the C sentence reaches every one
+VERIFIER_TEXT = ("fresh verifier", "Verifier:", "Hand each blocking finding", "0 disproved", "25 unverified",
+                 "75 verified", "scores 0 when disproved", "25 when unverified", "blocks at 80 or more",
+                 "fresh subagent against", "Before submitting")
+
+
+def test_study_a_fallback_no_reviewer_route_carries_the_verifier_and_every_one_carries_c(render, tmp_path):
+    """Every built reviewer input (bundle-only first-round, delta, post-pass, plan and
+    plan-delta bundles; the supervised code and plan prompts with their evidence bundles; the
+    return rule) and every file a review adapter or the P..H flow sends the reviewer to carries
+    none of the verifier text; C rides the judging carrier of each route."""
+    out = render(tmp_path / "p", {"project_name": "demo", "harness": "claude+antigravity",
+                                  "harnesses": {"claude": True, "antigravity": True, "copilot": True,
+                                                "agents_md": True}})
+    refs = _seed(out)
+    assert C_SENTENCE in _body("review-judgment", out)
+    judging = {
+        "first-round": _bundle(out, "feat/7-calc", "--tier", "2"),
+        "delta": _bundle(out, "feat/7-calc", "--since", refs["first"]),
+        "post-pass": _bundle(out, "feat/7-calc", "--since", refs["fix"] + "~1"),
+        "plan": _bundle(out, "plan/11-widget", "--plan", "widget", "--plan-review"),
+        "plan-delta": _bundle(out, "plan/11-widget", "--plan", "widget", "--plan-review", "--since", refs["plan"]),
+    }
+    inputs = dict(judging)
+    for branch, kwargs in (("feat/7-calc", {"tier": 2, "plan_review": False, "plan_paths": [], "work": "7"}),
+                           ("plan/11-widget", {"tier": 2, "plan_review": True,
+                                               "plan_paths": [".process-work/plans/2026-12-01-widget.md"]})):
+        prompt, bundle = _supervised(out, tmp_path / branch.replace("/", "-"), branch, **kwargs)
+        judging[f"supervised {branch}"] = prompt
+        inputs[f"supervised {branch}"], inputs[f"evidence {branch}"] = prompt, bundle
+    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md", ".github/prompts/review.prompt.md",
+                "AGENTS.md", "docs/process/verification-independence.md", "docs/process/review-checklist.md",
+                "docs/process/refute.md", "docs/process/workflow.md"):
+        inputs[rel] = (out / rel).read_text()
+    for name in ("review-first-round", "review-judgment", "review-return", "review-refuter"):
+        inputs[name] = (out / "docs/process/rules" / f"{name}.md").read_text()
+    for kind, text in inputs.items():
+        flat = _flat(text)
+        assert not [w for w in VERIFIER_TEXT if w in flat], kind
+    for kind, text in judging.items():
+        assert C_SENTENCE in _flat(text), kind
+    # the P..H flow has no bundle: its adapters send the reviewer to the rule file that carries C
+    for rel in (".claude/commands/review.md", ".agents/skills/review/SKILL.md"):
+        assert "`docs/process/rules/review-judgment.md`" in (out / rel).read_text(), rel
 
 
 def test_the_supervised_bundle_carries_no_report_grammar_and_the_prompt_the_field_meanings(render, tmp_path):

@@ -2106,8 +2106,8 @@ def test_a_measured_regression_scores_100_and_class_is_asked_of_blockers(render,
     out = render(tmp_path, {"project_name": "d", "modules": {}})
     _seed_repo(out)
     flat = " ".join(_bundle(out, "--base", "main").stdout.split())
-    assert "a challenge alone lowers no score; a measured old/new difference scores 100 unless " \
-           "refuted." in flat
+    assert "A measured old/new difference scores 100: the scorer may refute the measurement, " \
+           "never lower the score." in flat
     assert "`class`: required on every `blocker` and `major`" in flat
 
 

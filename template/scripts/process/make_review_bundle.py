@@ -699,8 +699,8 @@ def _refute_owed(rows: list[dict], tier: int | None, gate_code: bool | None) -> 
     return True if owed else (None if undecided else False)
 
 
-# the round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence,
-# the fresh verifier) have one source each: docs/process/rules/, read by process_rules
+# the round-1 order and the judgment rule (blocker rubric, the strongest contrary evidence)
+# have one source each: docs/process/rules/, read by process_rules
 # from this checkout. A plan bundle carries the plan brief, never the code attack.
 PLAN_BRIEF = 'Attack the plan with the plan brief of `docs/process/refute.md` ("Refuting a plan").'
 DELTA_ROUND_RULE = ("Judge the fix diff and the open findings, and re-check the fixed failure "
