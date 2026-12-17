@@ -3156,3 +3156,61 @@ def test_review_delta_navigation(review_repo, tmp_path, monkeypatch):
 def uuid_hex() -> str:
     import uuid
     return uuid.uuid4().hex
+
+
+def test_review_delta_drops_since_when_the_head_moves_during_start(review_repo, tmp_path, monkeypatch):
+    """U5.1 [R], code review r1-4: the branch moves between the delta choice and the worktree
+    sync — neither the Claude nor the Codex run gets the stale hint, and both records say so."""
+    out, d, codex = review_repo(PASS)
+    blocked = _blocked_then_fixed(out)
+    note = codex.delta_note(blocked)
+    _arm_parity(out)
+    moved = {"n": 0, "on": False}
+
+    def sync(*_a, **_k):  # the worktree sync lands one more commit (once `on`)
+        if not moved["on"]:
+            return None
+        moved["n"] += 1
+        (out / "widget.py").write_text(f"def widget():\n    return 42  # moved {moved['n']}\n")
+        _git(out, "commit", "-qam", f"fix: moved {moved['n']}")
+        return None
+    monkeypatch.setattr(d, "sync_worktree", sync)
+    launched: list[list[str]] = []
+
+    def fake_launch(parent, argv, cwd, env, metadata, **_k):
+        launched.append(argv)
+        return {**metadata, "pid": os.getpid(), "invocation": uuid_hex(), "evidence": str(tmp_path)}
+    monkeypatch.setattr(codex, "launch", fake_launch)
+    monkeypatch.setattr(codex, "activate", lambda rec: None)
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "claude").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    real_popen = subprocess.Popen
+
+    def popen(argv, *a, **k):
+        if any(Path(str(x)).name == "claude" for x in argv[:6]):
+            launched.append(list(argv))
+        return real_popen(argv, *a, **k)
+    monkeypatch.setattr(d.subprocess, "Popen", popen)
+    for kw in ({"harness": "codex"}, {}):  # the control: an unmoved head keeps the hint in both
+        d._record_path(out, "7-widget").unlink(missing_ok=True)
+        n = len(launched)
+        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
+                       **kw) == 0
+        assert d._load_record(out, "7-widget")[1]["delta"]["since"] == blocked, kw
+        assert len(launched) == n + 1 and any(note in str(a) for a in launched[-1]), kw
+    moved["on"] = True
+    gone = {"since": None, "why": "the reviewed head moved during start"}
+    for kw in ({"harness": "codex"}, {}):
+        d._record_path(out, "7-widget").unlink(missing_ok=True)
+        _git(out, "push", "-q", "-f", "origin", "7-widget")
+        assert d.review_delta(out, "7-widget", 7, plan_review=False,
+                              head=_git(out, "rev-parse", "HEAD"))["since"]  # the choice before the sync
+        n = len(launched)
+        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
+                       **kw) == 0
+        rec = d._load_record(out, "7-widget")[1]
+        assert rec["delta"] == gone, kw
+        assert len(launched) == n + 1 and not any(note in str(a) for a in launched[-1]), kw

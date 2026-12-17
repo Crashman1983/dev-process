@@ -77,9 +77,11 @@ Pytest only: armed, a named fix test of another runner holds ("named test not ru
 runner unsupported").
 `consumers.py` is evidence only. `attest_fixes` (v2.135 U1.7/U1.8, read the same way)
 arms two attest fixes: `author_models` ignores review-phase report rows (#563), and a
-`skipped reviewer-unavailable work=<id>: head=<oid> — <reason>` lifts a single-family
-pass's cross-model duty only beside a cross-model pass of that work on the same artifact
-(#538); unarmed, attest reads neither.
+journal line `skipped reviewer-unavailable work=<id>: head=<oid> — <reason>` lifts a
+single-family pass's cross-model duty only beside a later cross-model pass of that work and
+phase at the attested tier or higher on the same artifact (base and head) (#538); unarmed,
+attest reads neither, and the line is no skip of the shared grammar (a plan carrying it
+changes the plan, as on the base).
 
 Fenced text is quotation and is not read; headings, sections and tables are read as
 rendered (`markdown_read`: no code block, no HTML comment). Stdlib only.

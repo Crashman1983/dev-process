@@ -4099,17 +4099,21 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     cell_word = os.path.basename(_command_word(
         build_argv(policy, model, "", branch, issue, phase, effort, cell.command)))
     word = "" if remote else cell_word
-    parity = phase == "review" and not lens and _harness_parity(root)
-    if parity and not codex and cell_word == "codex" and not remote:
-        # U5.2 (#476): a `codex` cell of a local review runs under the Codex supervisor —
-        # its strict CLI shape or no start (`_dispatch_codex.executable`), never unsupervised
-        codex = True
-        why = _model_unclassed(root, model)
+    armed = phase == "review" and _harness_parity(root)
+    if armed and not codex and cell_word == "codex" and not remote:
+        # U5.2 (#476): a `codex` cell of a local review — a queued second lens too — runs under
+        # the Codex supervisor: its strict CLI shape or no start (`_dispatch_codex.executable`),
+        # never unsupervised; a lens bound to another harness is refused, not re-routed
+        why = (f"the second lens binds harness `{lens.get('harness')}` but its review cell's command is "
+               f"`codex` — align the cell or the lens's harness" if lens and lens.get("harness") != "codex"
+               else _model_unclassed(root, model))
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
-    delta = review_delta(root, branch, issue, plan_review=plan_review,
-                         head=reviewed_tip(root, branch, remote=remote, fetch=False)) if parity else None
+        codex = True
+    delta_head = reviewed_tip(root, branch, remote=remote, fetch=False) if armed and not lens else None
+    delta = review_delta(root, branch, issue, plan_review=plan_review, head=delta_head) \
+        if armed and not lens else None
     other_harness = bool(word) and word != "claude"
     if channel and other_harness:
         print(f"dispatch: decision_channel omitted: `{word}` cell has no live channel; reports via report.py")
@@ -4411,6 +4415,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if refusal:
         print(f"dispatch: {refusal}", file=sys.stderr)
         return 3
+    if delta and delta["since"] and _out(wt, "rev-parse", "HEAD") != delta_head:
+        # U5.1: the head moved between the choice and the sync — no navigation hint, one
+        # choice for the prompt and the record (code review r1-4)
+        import _dispatch_codex as codex_run  # noqa: PLC0415
+        note = " " + codex_run.delta_note(delta["since"])
+        argv = [a.replace(note, "") for a in argv]
+        delta = {"since": None, "why": "the reviewed head moved during start"}
     if binding and binding.rounds is not None:
         try:
             _umbrella_cap(wt, binding, _umbrella.commit_at(wt, "HEAD"))

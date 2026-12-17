@@ -1142,3 +1142,39 @@ def test_an_own_settings_agy_run_is_stopped_after_the_grace_period(mods, tmp_pat
     monkeypatch.setattr(d, "_tmux", tmux)
     rows = d.watch_prompts(out)
     assert rows and rows[0]["stopped"] is True and not d._record_path(out, "9-ag").exists()
+
+
+def test_queued_lens_with_a_codex_cell_is_refused_when_armed(review_repo, tmp_path, monkeypatch, capsys):
+    """U5.2 [R], code review r1-3: armed, a queued second plan-review lens bound to `claude`
+    whose tier cell resolves to `codex` never launches unsupervised — `drain` refuses it,
+    naming the mismatch, and the lens stays queued."""
+    from test_dispatch_codex import PASS
+    out, d, _codex = review_repo(PASS, tier=3)
+    binary = tmp_path / "bin" / "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    cell = {"model": "gpt-6-sol", "command": f"{binary} exec --model {{model}} --sandbox read-only {{prompt}}"}
+    with (out / ".git/info/exclude").open("a") as fh:
+        fh.write("\n/docs/process/model-policy.local.json\n")
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({
+        "tiers": {"3": {**pol["tiers"]["3"], "plan_review": cell}},
+        "review_routing": {"plan_review_also": {"from_tier": 3, "harness": "claude"}},
+        "autopilot": {"harness_parity": True}}))
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    monkeypatch.setattr(d, "runnable", lambda argv: None)
+    rel = ".process-work/plans/2026-10-15-widget.md"
+    lens, _note = d.second_lens(out, {"issue": 7, "tier": 3, "harness": "codex", "plan_review": True,
+                                      "plan_paths": [rel]}, "7-widget")
+    assert lens and lens["harness"] == "claude"
+    real_popen = subprocess.Popen
+
+    def popen(argv, *a, **k):
+        if "exec" in argv and any(Path(str(x)).name == "codex" for x in argv[:6]):
+            pytest.fail("an unsupervised codex lens")
+        return real_popen(argv, *a, **k)
+    monkeypatch.setattr(d.subprocess, "Popen", popen)
+    d.queue_add(out, issue=7, phase="review", tier=3, branch="7-widget", plan_review=True, lens=lens)
+    d.drain(out)
+    assert "the second lens binds harness `claude` but its review cell's command is `codex`" \
+        in capsys.readouterr().err
+    assert [e.get("lens") for e in d.queue_load(out)] == [lens]
+    assert not d._record_path(out, "7-widget").exists()

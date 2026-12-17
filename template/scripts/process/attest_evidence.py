@@ -76,6 +76,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     ROOT_CAUSE_LINE,
     SKIP_LINE,
     SPEC_PLAN,
+    _RECORD_LEAD,
     SPECS_DIR,
     BOOKKEEPING,
     GitReadError,
@@ -238,8 +239,9 @@ class Evidence:
     relation: str = "unknown"  # cross | same | unknown
     panel: bool = False
     tree: str | None = None  # the evidence tree of head, computed once (Neon 8)
-    # v2.135 U1.8 (#538), armed only: a bound `reviewer-unavailable` skip names this head, and
-    # a cross-model pass of the work stands on the same artifact (`cross_pass_on`)
+    # v2.135 U1.8 (#538), armed only: a bound journal `reviewer-unavailable` skip names this
+    # head, and a later cross-model pass at this tier stands on the same artifact
+    # (`unavailable_cleared`)
     reviewer_unavailable: bool = False
     cross_on_artifact: bool = False
     # v2.119 U (#498): why the usability verdict for the plan's judged screenshots does not
@@ -710,35 +712,60 @@ def _fix_streak(root: Path, base: str | None, head: str | None) -> int | None:
 # ROOT-CAUSE lines the journal holds too; `ac-trace`, `cross-model`, `refute` and every other
 # kind count from the plan alone, as before v2.77
 JOURNAL_SKIPS = frozenset({"replan", "class-test"})
-# v2.135 U1.8 (#538), armed `attest_fixes` only: `skipped reviewer-unavailable work=<id>: head=<oid>
-# — <reason>` counts from the plan or the journal, bound to the work and phase by its id
-# (`<id>-plan` for a plan review) and to the reviewed artifact by `head=`; it never rides
-# `skips` — `decide` reads it apart (`_cross_model`)
+# v2.135 U1.8 (#538), armed `attest_fixes` only: a journal line `skipped reviewer-unavailable
+# work=<id>: head=<oid> — <reason>`, bound to the work and phase by its id (`<id>-plan` for a
+# plan review) and to the reviewed artifact by `head=`. Its own grammar, read only from the
+# journal records and only when armed: the shared skip grammar (`SKIP_KINDS`, `records_only`)
+# stays the base's, so a plan line of this shape stays plan content; it never rides `skips` —
+# `decide` reads it apart (`_cross_model`)
 UNAVAILABLE = "reviewer-unavailable"
-_UNAVAILABLE_HEAD = re.compile(r"head=(?P<head>[0-9a-f]{40}(?:[0-9a-f]{24})?)(?![0-9A-Za-z])")
+UNAVAILABLE_LINE = re.compile(
+    _RECORD_LEAD + r"skipped[ \t]+reviewer-unavailable[ \t]+work=(?P<work>(?!<)[^\s:]+):[ \t]*"
+    r"head=(?P<head>[0-9a-f]{40}(?:[0-9a-f]{24})?)[ \t]+—[ \t]+(?P<reason>\S.*?)[ \t]*$")
+_SHARD_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})[^/]*$")
 
 
-def unavailable_heads(texts: list[str], ids: set) -> frozenset[str]:
-    """The reviewed heads the bound `reviewer-unavailable` skips of `texts` name."""
-    return frozenset(h.group("head") for t in texts for m in SKIP_LINE.finditer(t)
-                     if m.group("kind") == UNAVAILABLE and _binds(m.group("work"), ids)
-                     and (h := _UNAVAILABLE_HEAD.match(m.group("reason"))))
+def _journal_lines(records: list[tuple[str, str]] | None):
+    """(rel, line number, rendered line) of every journal record line — fences and comments
+    removed; a plan quoting one records nothing."""
+    for rel, text in records or ():
+        if record_kind(rel) in ("journal", None):
+            for i, raw in fenced_lines(readable(text))[0]:
+                yield rel, i, raw
 
 
-def cross_pass_on(records: list[tuple[str, str]] | None, keys: set[str], base: str | None,
-                  head: str | None) -> bool:
-    """Whether the journal records hold a `cross-model` REVIEW pass of this work on the same
-    artifact (base and head) — what a `reviewer-unavailable` skip needs beside it (#538)."""
+def _later(a: tuple[str, int], b: tuple[str, int]) -> bool:
+    """Is journal position `a` (rel, line) recorded after `b`: a later line of the same shard
+    file, or a shard of a later day. Two files of one day, or an undated file: unknown, never
+    later (fail closed)."""
+    if a[0] == b[0]:
+        return a[1] > b[1]
+    da, db = _SHARD_DATE.search(a[0]), _SHARD_DATE.search(b[0])
+    return bool(da and db and da.group(1) > db.group(1))
+
+
+def unavailable_cleared(records: list[tuple[str, str]] | None, ids: set, keys: set[str], tier: int,
+                        base: str | None, head: str | None) -> tuple[bool, bool]:
+    """(a bound `reviewer-unavailable` skip names this head, a cross-model REVIEW pass of the
+    same work and phase stands after it on the same artifact — base and head — at this tier or
+    higher). A lower tier (a Tier 1 self-check) or a pass recorded before the skip lifts
+    nothing (#538)."""
     if not records or not base or not head:
-        return False
+        return False, False
+    skips = [(rel, i) for rel, i, raw in _journal_lines(records)
+             if (m := UNAVAILABLE_LINE.match(raw)) and m.group("head") == head and _binds(m.group("work"), ids)]
+    if not skips:
+        return False, False
     for rel, text in records:
         if record_kind(rel) not in ("journal", None):
-            continue  # a plan quoting a REVIEW line records no pass
-        for _ln, f in parse_review_lines(readable(text))[0]:
+            continue
+        for ln, f in parse_review_lines(readable(text))[0]:
             if f.get("verdict") == "pass" and work_key(f["work"]) in keys and f.get("base") == base \
-                    and f.get("head") == head and "cross-model" in f.get("independence", "").split(","):
-                return True
-    return False
+                    and f.get("head") == head and f.get("tier", "").isdigit() and int(f["tier"]) >= tier \
+                    and "cross-model" in f.get("independence", "").split(",") \
+                    and any(_later((rel, ln), s) for s in skips):
+                return True, True
+    return True, False
 _LIST_LEAD = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)?")
 # a reason after `sites: none —`, not the brief's placeholder
 _REASON = re.compile(r"^" + PLACEHOLDER + r"\S")
@@ -3164,7 +3191,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         root, head, blocks, journal_dir, plan_ids, phase_ids, snapshot)
     mine = [own, journal]
     # a journal skip lifts only the per-round duties; every other kind counts from the plan
-    skips = (_skips([own], phase_ids) | (_skips([journal], phase_ids) & JOURNAL_SKIPS)) - {UNAVAILABLE}
+    skips = _skips([own], phase_ids) | (_skips([journal], phase_ids) & JOURNAL_SKIPS)
     replanned = {int(m.group("round")) for m in REPLAN_LINE.finditer(own) if _binds(m.group("work"), plan_ids)}
     # T7: the measured families, at the base's policy; the panel from the snapshot's T0
     # records (committed shards, today's shard, the riding files) — never E alone
@@ -3174,10 +3201,12 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         root, issues, _current_branch(root), plan_review, _commit_time(root, review_base))] \
         if verdict == "pass" and tier >= 2 else []
     lens_keys = {work_key(work)} | {work_key(f"{i}-plan" if plan_review else i) for i in ids}
-    unavailable = (verdict == "pass" and tier >= 2 and bool(head) and attest_fixes_armed(root)
-                   and head in unavailable_heads([own, journal], phase_ids))
-    cross_on_artifact = unavailable and snapshot is not None and cross_pass_on(
-        snapshot.records_T0, lens_keys, base, head)
+    # the companion pass of this phase only: a code pass never clears a plan review's skip
+    phase_keys = {k for k in lens_keys if (isinstance(k, str) and k.endswith("-plan")) == plan_review}
+    unavailable, cross_on_artifact = unavailable_cleared(
+        snapshot.records_T0, phase_ids, phase_keys, tier, base, head) \
+        if verdict == "pass" and tier >= 2 and snapshot is not None and attest_fixes_armed(root) \
+        else (False, False)
     mentions = tuple(gate_code_mentions(plan_text))  # read once (Neon 11)
     tree = evidence_tree_at(root, head) if verdict == "pass" and tier >= 2 else None
     panel = verdict == "pass" and tier >= 2 and snapshot is not None and panel_lens(
@@ -3349,8 +3378,8 @@ def _cross_model(ev: Evidence, what: str) -> list[str]:
         if ev.cross_on_artifact:
             return []
         return [f"{what} declares single-family under a `{UNAVAILABLE}` skip for this head — it clears "
-                f"the cross-model duty only beside a cross-model pass of work {ev.work} on the same "
-                f"artifact (base and head); run the second family on this head, or commit "
+                f"the cross-model duty only beside a later cross-model pass of work {ev.work} at Tier "
+                f"{ev.tier} or higher on the same artifact (base and head); run the second family on this head, or commit "
                 f"{_skip('cross-model', ev)}"]
     if ev.single_family:
         msg = f"{what} declares single-family without a reason — commit {_skip('cross-model', ev)}"

@@ -101,17 +101,21 @@ def test_confirmation_preserves_patch_bound_review_with_missing_head(render_git,
     assert not history.late
 
 
-def test_reviewer_unavailable_is_a_kind_of_the_shared_skip_grammar(render_ro):
-    """v2.135 U1.8 (#538) [R]: `reviewer-unavailable` parses through the one skip grammar and
-    rides an attestation as an appended record, like every skip; what it lifts is attest's
-    call, and only with `plan_quality.attest_fixes` armed (tests/test_attest_evidence.py).
-    The grammar is the one always-on part: an appended line of this kind is a record."""
-    check = load_script(render_ro({"project_name": "d"}) / "scripts/process/check_review.py")
-    head = "c" * 40
-    line = f"skipped reviewer-unavailable work=7-plan: head={head} — codex out of credits"
-    m = check.SKIP_LINE.search(line)
-    assert m and (m.group("kind"), m.group("work")) == ("reviewer-unavailable", "7-plan")
-    assert m.group("reason").startswith(f"head={head}")
-    assert "reviewer-unavailable" in check.SKIP_KINDS and check._record_line(line)
-    assert check.records_only("# Plan\n\ntier: 2\n", f"# Plan\n\ntier: 2\n\n{line}\n")
-    assert not check.SKIP_LINE.search("skipped reviewer-unavailable work=7: <reason>")
+
+def test_reviewer_unavailable_line_keeps_the_spec_kit_plan_changed_flags_off(render_git, tmp_path):
+    """v2.135 U1.8 (#538) [R], code review r1-1: with every flag off the shared skip grammar is
+    the base's — a `skipped reviewer-unavailable` line appended to a reviewed Spec Kit plan is
+    plan content, so the coverage gate's `_records_since_review` keeps the earlier pass out of
+    force; an appended skip of a shared kind still rides as a record."""
+    root = render_git(tmp_path, {"project_name": "d"})
+    check = load_script(root / "scripts/process/check_review.py")
+    rel = "specs/001-widget/plan.md"
+    plan = "# Plan\n\ntier: 2\n"
+    reviewed = commit(root, rel, plan, "reviewed plan")
+    line = f"skipped reviewer-unavailable work=001-widget-plan: head={'c' * 40} — codex out of credits"
+    assert "reviewer-unavailable" not in check.SKIP_KINDS and not check._record_line(line)
+    judged = commit(root, rel, f"{plan}\n{line}\n", "append unavailable line")
+    assert not check._records_since_review(root, rel, judged, [(reviewed, frozenset())])
+    shared = commit(root, rel, f"{plan}\nskipped cross-model work=001-widget-plan: out of credits\n",
+                    "append a shared skip instead")
+    assert check._records_since_review(root, rel, shared, [(reviewed, frozenset())])

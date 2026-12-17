@@ -990,34 +990,18 @@ def _checked_test(root: Path, rel: str, raw: str, value: str) -> str:
 
 
 def _write_skip(args, root: Path) -> str:
-    rel = write_skip(root, args.plan, args.work, args.kind, args.reason, head=args.head)
+    rel = write_skip(root, args.plan, args.work, args.kind, args.reason)
     print(f"attest with --with {shlex.quote(rel)}")
     return rel
 
 
-def write_skip(root: Path, plan: str, work: str, kind: str, reason: str, *, head: str | None = None) -> str:
-    """Append a bound, visible skip using the form command's validation. A
-    `reviewer-unavailable` skip (v2.135 U1.8, #538) needs `plan_quality.attest_fixes` armed and
-    the reviewed artifact's `head` (a full commit id this clone holds): its reason opens with
-    `head=<oid>`, which binds it there."""
+def write_skip(root: Path, plan: str, work: str, kind: str, reason: str) -> str:
+    """Append a bound, visible skip using the form command's validation."""
     rel = _path(root, plan, plan=True, write=True)
     old = _source(root, rel)
     raw = _decode(old.data)
     work = _line(work, "work")
     reason = _line(reason, "reason")
-    if kind == ev.UNAVAILABLE:
-        if not ev.attest_fixes_armed(root):
-            raise Findings(Finding("form.plan.skip", rel, f"a {kind} skip needs plan_quality.attest_fixes armed",
-                                   "arm it in docs/process/plan-structure.local.json on the integration "
-                                   "branch, or record `skipped cross-model`"))
-        oid = head or ""
-        if not review.GIT_SHA.fullmatch(oid) or ev._git(root, "cat-file", "-e", f"{oid}^{{commit}}").returncode:
-            raise Findings(Finding("form.plan.skip", rel, f"a {kind} skip binds the reviewed head",
-                                   "pass --head <the reviewed commit's full id>"))
-        reason = f"head={oid} — {reason}"
-    elif head is not None:
-        raise Findings(Finding("form.plan.skip", rel, "--head binds only a reviewer-unavailable skip",
-                               "drop --head"))
     ids = review._plan_work_ids(review.plan_stem(rel), review._unfenced(raw), include_dedated=True)
     line = f"skipped {kind} work={work}: {reason}"
     match = review.SKIP_LINE.fullmatch(line)
@@ -1025,8 +1009,7 @@ def write_skip(root: Path, plan: str, work: str, kind: str, reason: str, *, head
     if not match or not ev._binds(work, ev.skip_ids(ids, False) | ev.skip_ids(ids, True)):
         raise Findings(Finding(rule, rel, "skip does not bind to this plan",
                                "use one of the plan's work ids, suffixed -plan for a plan review"))
-    if (head in ev.unavailable_heads([review.readable(raw)], {work}) if kind == ev.UNAVAILABLE
-            else ev._skip_kind(match) in ev._bound_skips(review.readable(raw), {work})):
+    if ev._skip_kind(match) in ev._bound_skips(review.readable(raw), {work}):
         raise Findings(Finding(rule, rel, "this kind and work already have a skip",
                                "carry the existing skip with --with"))
     nl = _ending(raw)
@@ -1094,7 +1077,6 @@ def _parser() -> argparse.ArgumentParser:
     skip.add_argument("--kind", choices=review.SKIP_KINDS, required=True)
     skip.add_argument("--work", required=True)
     skip.add_argument("--reason", required=True)
-    skip.add_argument("--head", help="reviewer-unavailable only: the reviewed commit the skip binds")
     plans = commands.add_parser("plan").add_subparsers(dest="action", required=True)
     new_plan = plans.add_parser("new")
     for field in ("path", "title", "issue"):

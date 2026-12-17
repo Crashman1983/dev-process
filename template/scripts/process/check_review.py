@@ -466,10 +466,9 @@ def has_cap_owner_decision(texts: list[str], work_ids: set[str]) -> bool:
 # a reasoned way past one evidence rule of attest.py (#225, attest_evidence.py):
 # `skipped <kind> work=<id>: <reason>` — a record like REFUTE, so one appended
 # after the plan rides the attestation as REFUTE lines do (`records_only`);
-# `codex-review` is the older spelling of `cross-model`; `reviewer-unavailable` (v2.135 U1.8,
-# #538) opens its reason with `head=<oid>`, the reviewed artifact it binds (`attest_evidence`)
+# `codex-review` is the older spelling of `cross-model`
 SKIP_KINDS = ("cross-model", "codex-review", "refute", "plan-review", "ac-trace", "root-cause",
-              "replan", "class-test", "reviewer-unavailable")
+              "replan", "class-test")
 SKIP_LINE = re.compile(
     _RECORD_LEAD + r"skipped[ \t]+(?P<kind>" + "|".join(SKIP_KINDS) + r")[ \t]+"
     r"work=(?P<work>(?!<)(?!TODO\b)[^\s:]+):[ \t]*(?P<reason>" + PLACEHOLDER + r"\S.*?)[ \t]*$",

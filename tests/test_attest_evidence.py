@@ -4944,66 +4944,117 @@ def test_author_models_keeps_implementing_rows_when_armed(repo):
     assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
 
 
-def test_unavailable_skip_binds_work_phase_and_artifact(ev_mod):
+def _unavailable_records(ev, shard_lines, rel=".process-work/journal/issue-7/2026-12-17.md"):
+    return [(rel, "\n".join(shard_lines) + "\n")]
+
+
+def _pass_line(head, base, *, tier="2", work="7", independence="bundle,non-implementing,cross-model"):
+    return (f"REVIEW work={work} round=1 tier={tier} verdict=pass reviewer=lens model=gpt-6.1-sol "
+            f"independence={independence} base={base} head={head}")
+
+
+def test_unavailable_skip_binds_work_phase_artifact_and_order(ev_mod):
+    """AC-20 [R], code review r1-2: the skip binds work, phase and head; only a later
+    cross-model pass at the attested tier or higher on the same base and head clears it."""
     ev = ev_mod[0]
-    head, other = "a" * 40, "b" * 40
-    plan = f"# Plan\n\nskipped reviewer-unavailable work=7: head={head} — codex out of credits\n"
-    assert ev.unavailable_heads([plan], {"7"}) == {head}
-    assert ev.unavailable_heads([plan], {"8"}) == frozenset()  # another work
-    assert ev.unavailable_heads([plan], ev.skip_ids({"7"}, True)) == frozenset()  # the plan phase
-    assert other not in ev.unavailable_heads([plan], {"7"})  # another artifact
-    unbound = "skipped reviewer-unavailable work=7: codex out of credits\n"  # no head: binds nothing
-    assert ev.unavailable_heads([unbound], {"7"}) == frozenset()
-    plan_phase = f"skipped reviewer-unavailable work=7-plan: head={head} — out\n"
-    assert ev.unavailable_heads([plan_phase], ev.skip_ids({"7"}, True)) == {head}
+    head, other, base = "a" * 40, "b" * 40, "d" * 40
+    skip = f"skipped reviewer-unavailable work=7: head={head} — codex out of credits"
+    ok = _pass_line(head, base)
+    cleared = ev.unavailable_cleared
+    K7 = {ev.work_key("7")}
+    assert cleared(_unavailable_records(ev, [skip, ok]), {"7"}, K7, 2, base, head) == (True, True)
+    assert cleared(_unavailable_records(ev, [ok, skip]), {"7"}, K7, 2, base, head) == (True, False)
+    assert cleared(_unavailable_records(ev, [skip, _pass_line(head, base, tier="1")]),
+                   {"7"}, K7, 2, base, head) == (True, False)  # a Tier 1 self-check
+    assert cleared(_unavailable_records(ev, [skip, _pass_line(head, base, tier="3")]),
+                   {"7"}, K7, 2, base, head) == (True, True)
+    assert cleared(_unavailable_records(ev, [skip, _pass_line(other, base)]),
+                   {"7"}, K7, 2, base, head) == (True, False)  # another artifact
+    assert cleared(_unavailable_records(ev, [skip, ok]), {"8"}, {ev.work_key("8")}, 2, base, head) == (False, False)
+    assert cleared(_unavailable_records(ev, [skip, ok]), ev.skip_ids({"7"}, True), {"7-plan"},
+                   2, base, head) == (False, False)  # the plan phase
+    assert cleared(_unavailable_records(ev, [skip.replace(f"head={head} — ", ""), ok]),
+                   {"7"}, K7, 2, base, head) == (False, False)  # no head: binds nothing
+    plan_skip = f"skipped reviewer-unavailable work=7-plan: head={head} — out"
+    assert cleared(_unavailable_records(ev, [plan_skip, _pass_line(head, base, work="7-plan")]),
+                   ev.skip_ids({"7"}, True), {"7-plan"}, 2, base, head) == (True, True)
+    assert cleared(_unavailable_records(ev, [plan_skip, ok]), ev.skip_ids({"7"}, True), {"7-plan"},
+                   2, base, head) == (True, False)  # a code pass never clears the plan phase
+    # a plan quoting both records nothing; a later day's shard is later, a same-day other file is not
+    assert cleared([(".process-work/plans/2026-12-17-x.md", f"{skip}\n{ok}\n")], {"7"}, K7, 2, base,
+                   head) == (False, False)
+    split = [(".process-work/journal/issue-7/2026-12-16.md", skip + "\n"),
+             (".process-work/journal/issue-7/2026-12-17.md", ok + "\n")]
+    assert cleared(split, {"7"}, K7, 2, base, head) == (True, True)
+    same_day = [(".process-work/journal/issue-7/2026-12-17.md", skip + "\n"),
+                (".process-work/journal/7-widget/2026-12-17.md", ok + "\n")]
+    assert cleared(same_day, {"7"}, K7, 2, base, head) == (True, False)
 
 
 def _single_family(repo, *extra):
     return _attest(repo, *extra, independence="bundle,non-implementing,single-family")
 
 
-def _form_skip(repo, head, work="widget"):
-    plan = ".process-work/plans/2026-10-14-widget.md"
-    return subprocess.run([sys.executable, "scripts/process/form.py", "skip", "--plan", plan, "--kind",
-                           "reviewer-unavailable", "--work", work, "--head", head, "--reason",
-                           "codex out of credits"], cwd=repo, capture_output=True, text=True), plan
+def _today_shard(repo):
+    code = ("import sys, pathlib; sys.path.insert(0, 'scripts/process'); import attest; "
+            "print(attest._journal_target(pathlib.Path('.'), pathlib.Path('.process-work/journal')))")
+    return subprocess.run([sys.executable, "-c", code], cwd=repo, capture_output=True, text=True,
+                          check=True).stdout.strip()
 
 
-def test_reviewer_unavailable_passes_tier2_only_with_a_cross_model_pass_on_the_artifact(repo):
-    """AC-20 [R]: armed, a bound `reviewer-unavailable` skip clears a Tier 2 single-family pass
-    only beside a cross-model pass of the work on the same base and head; alone it refuses."""
+def _journal_skip(repo, head, work="widget"):
+    """The `reviewer-unavailable` line in today's journal shard (code review r1-5)."""
+    shard = _today_shard(repo)
+    path = repo / shard
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as fh:
+        fh.write(f"\nskipped reviewer-unavailable work={work}: head={head} — codex out of credits\n")
+    return shard
+
+
+def test_reviewer_unavailable_passes_tier2_only_after_a_later_cross_model_pass(repo):
+    """AC-20 [R]: armed, a journal `reviewer-unavailable` skip clears a Tier 2 single-family
+    pass only beside a later cross-model pass of the work on the same base and head."""
     _arm_attest_fixes(repo)
-    head = _git(repo, "rev-parse", "HEAD")
-    written, plan = _form_skip(repo, head)
-    assert written.returncode == 0, written.stderr
-    assert f"skipped reviewer-unavailable work=widget: head={head} — codex out of credits" in (repo / plan).read_text()
-    r = _single_family(repo, "--with", _report(repo), "--with", plan)
-    assert r.returncode == 1 and "only beside a cross-model pass" in r.stderr, r.stderr
-    # the second family passes this very artifact (today's shard), then the single-family round stands
+    shard = _journal_skip(repo, _git(repo, "rev-parse", "HEAD"))
+    r = _single_family(repo, "--with", _report(repo), "--with", shard)
+    assert r.returncode == 1 and "only beside a later cross-model pass" in r.stderr, r.stderr
     cross = _attest(repo, "--with", _report(repo), model="gpt-6.1-sol")
     assert cross.returncode == 0, cross.stderr
-    r = _single_family(repo, "--with", _report(repo), "--with", plan)
+    r = _single_family(repo, "--with", _report(repo), "--with", shard)
     assert r.returncode == 0, r.stderr
 
 
-def test_reviewer_unavailable_for_another_head_or_unarmed_lifts_nothing(repo):
-    plan = ".process-work/plans/2026-10-14-widget.md"
-    head = _git(repo, "rev-parse", "HEAD")
-    # unarmed: the writer refuses the kind, and a hand-written line lifts nothing
-    written, _ = _form_skip(repo, head)
-    assert written.returncode != 0 and "attest_fixes armed" in written.stdout + written.stderr
-    with (repo / plan).open("a") as fh:
-        fh.write(f"\nskipped reviewer-unavailable work=widget: head={head} — codex out of credits\n")
+def test_reviewer_unavailable_needs_the_pass_after_the_skip(repo):
+    """Code review r1-2: a cross-model pass recorded before the skip lifts nothing."""
+    _arm_attest_fixes(repo)
     assert _attest(repo, "--with", _report(repo), model="gpt-6.1-sol").returncode == 0
-    r = _single_family(repo, "--with", _report(repo), "--with", plan)
+    shard = _journal_skip(repo, _git(repo, "rev-parse", "HEAD"))
+    r = _single_family(repo, "--with", _report(repo), "--with", shard)
+    assert r.returncode == 1 and "only beside a later cross-model pass" in r.stderr, r.stderr
+
+
+def test_reviewer_unavailable_needs_the_attested_tier(repo):
+    """Code review r1-2: a Tier 1 cross-model self-check after the skip lifts nothing at Tier 2."""
+    _arm_attest_fixes(repo)
+    shard = _journal_skip(repo, _git(repo, "rev-parse", "HEAD"))
+    low = _attest(repo, "--with", _report(repo), "--with", shard, model="gpt-6.1-sol", tier="1")
+    assert low.returncode == 0, low.stderr
+    r = _single_family(repo, "--with", _report(repo), "--with", shard)
+    assert r.returncode == 1 and "only beside a later cross-model pass" in r.stderr, r.stderr
+
+
+def test_reviewer_unavailable_unarmed_lifts_nothing(repo):
+    shard = _journal_skip(repo, _git(repo, "rev-parse", "HEAD"))
+    assert _attest(repo, "--with", _report(repo), model="gpt-6.1-sol").returncode == 0
+    r = _single_family(repo, "--with", _report(repo), "--with", shard)
     assert r.returncode == 1 and "single-family without a reason" in r.stderr, r.stderr
 
 
 def test_reviewer_unavailable_for_another_head_lifts_nothing(repo):
     _arm_attest_fixes(repo)
-    plan = ".process-work/plans/2026-10-14-widget.md"
-    with (repo / plan).open("a") as fh:  # armed, but bound to another artifact: as without it
-        fh.write(f"\nskipped reviewer-unavailable work=widget: head={_git(repo, 'rev-parse', 'main')} — out\n")
+    shard = _journal_skip(repo, _git(repo, "rev-parse", "main"))  # armed, bound to another artifact
     assert _attest(repo, "--with", _report(repo), model="gpt-6.1-sol").returncode == 0
-    r = _single_family(repo, "--with", _report(repo), "--with", plan)
+    r = _single_family(repo, "--with", _report(repo), "--with", shard)
     assert r.returncode == 1 and "single-family without a reason" in r.stderr, r.stderr
+
