@@ -342,3 +342,15 @@ def test_r3v_a_strike_in_spec_md_leaves_the_live_plan_criterion_measured():
             "- AC-2: When q, r shall s.\n- AC-2: `tests/test_b.py::test_b`\n")
     found = {c.key: c for c in ac_base.criteria((plan, spec))}
     assert set(found) == {"1", "2"} and found["1"].refs == ("`tests/test_a.py::test_a`",), found
+
+
+def test_r3v2_a_live_id_in_plan_and_spec_measures_both_proofs(tmp_path):
+    """Verify r3 (b): the plan's AC-1 proof is accepted, the spec's AC-1 proof already
+    passes at the base — both are measured, and the criterion is flagged."""
+    root, _base, _cand = _repo(tmp_path)
+    plan = "## Acceptance criteria\n\n- AC-1: When x, y shall z.\n- AC-1: `tests/test_add.py::test_add`\n"
+    spec = "## Acceptance criteria\n\n- AC-1: When x, y shall z.\n- AC-1: `tests/test_pass.py::test_already`\n"
+    [plan_only] = ac_base.measure(root, plan, base="main", cfg=CFG)
+    [both] = ac_base.measure(root, (plan, spec), base="main", cfg=CFG)
+    assert plan_only.verdict == ac_base.ACCEPTED, plan_only
+    assert both.verdict == ac_base.BASE_PASS and both.key == "1", both

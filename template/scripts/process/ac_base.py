@@ -85,12 +85,16 @@ def criteria(text: str | tuple[str, ...]) -> list[Criterion]:
     """Every criterion that is not struck, with its proofs and marks. The marks may stand
     on the requirement or the proof; a proof is read without them. Several texts (a Spec
     Kit plan and its spec): each is read on its own — a strike there strikes only that
-    file's row — and merged by id, the first text's live criterion first."""
+    file's row — and merged by id: every file's proofs of a live id are kept (each is
+    measured), and `[no-base]` exempts the id only when every file's row declares it."""
     if isinstance(text, tuple):
         merged: dict[str, Criterion] = {}
         for one in text:
             for c in criteria(one):
-                merged.setdefault(c.key, c)
+                was = merged.get(c.key)
+                merged[c.key] = c if was is None else was._replace(
+                    refs=was.refs + c.refs, expect=was.expect or c.expect,
+                    no_base=was.no_base if was.no_base is not None and c.no_base is not None else None)
         return list(merged.values())
     rows = list(criteria_rows(_unfenced(text)))
     struck = {r.key for r in rows if r.struck}
