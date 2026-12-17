@@ -55,6 +55,7 @@ CI. Stdlib only.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -2137,11 +2138,13 @@ def main(argv: list[str]) -> int:
                                                                "**FIX-PASS WARNING:**", "**ROUND-CAP WARNING:**",
                                                                "**MISSING RECORD WARNING:**", "DELTA_TOUCHES "))):
         print("make_review_bundle: " + warn.replace("**", ""), file=sys.stderr)
-    held = [ln for ln in preamble_lines if ln.startswith(HOLD_MARKS)]
+    held = [n for n, ln in enumerate(preamble_lines) if ln.startswith(HOLD_MARKS)]
     if held:
-        print("make_review_bundle: blocked by an armed plan-quality check ("
-              + ", ".join(h.strip("*: ") for h in held) + ") — the findings are in the bundle preamble",
-              file=sys.stderr)
+        # no bundle is written: the held sections' findings go to stderr, the only place they show
+        print("make_review_bundle: blocked by an armed plan-quality check — no bundle written", file=sys.stderr)
+        for n in held:
+            for ln in itertools.takewhile(str.strip, preamble_lines[n:]):
+                print(f"make_review_bundle: {ln.replace('**', '')}", file=sys.stderr)
         return 1
     if strict_records and any(ln.startswith("**MISSING RECORD WARNING:**") for ln in preamble_lines):
         print("make_review_bundle: blocked by --strict-records — commit the missing fix-round "

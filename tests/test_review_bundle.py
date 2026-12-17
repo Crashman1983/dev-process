@@ -3371,3 +3371,42 @@ def test_t5_a_committed_refuter_report_waits_for_ratings_not_a_warning(render, t
     _git(out, "commit", "-qam", "not a refuter report")
     r = _run(out, "--base", "main")
     assert "REFUTE TO RATE" not in r.stdout and "REFUTE WARNING" in r.stdout
+
+
+# --- U8 at review admission: the plan-quality sections, shadow vs armed (AC-16–AC-18) ---------
+
+QUALITY_PLAN = ("# Plan\n\ntier: 2\nissue: #9\n\n## Acceptance criteria\n\n"
+                "- AC-1: When the widget renders, it shall show 42. [no-base: ]\n"
+                "- AC-1: `tests/test_widget.py::test_widget`\n\n"
+                "## Consumers\n\n```consumers\nremove widget\n```\n")
+
+
+def _quality_repo(out: Path, *, armed: bool) -> None:
+    _seed_repo(out)
+    _git(out, "checkout", "-q", "main", check=True)
+    (out / "util.py").write_text("def helper():\n    return 1\n")
+    (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"checks": {"ac_base": armed}}))
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-q", "-m", "util and checks", check=True)
+    _git(out, "checkout", "-q", "feat", check=True)
+    _git(out, "rebase", "-q", "main", check=True)
+    _git(out, "mv", "util.py", "helpers.py", check=True)
+    (out / ".process-work/plans/2026-07-09-widget.md").write_text(QUALITY_PLAN)
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-q", "-m", "plan", check=True)
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_u8_the_plan_review_bundle_shows_the_plan_quality_sections_and_holds_only_armed(render, tmp_path, armed):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _quality_repo(out, armed=armed)
+    r = _run(out, "--base", "main", "--plan", "widget", "--plan-review", "--skip-preflight")
+    if armed:  # no bundle: the held findings show on stderr
+        assert r.returncode == 1 and not r.stdout and "blocked by an armed plan-quality check" in r.stderr, r
+        assert "AC-BASE HOLD:" in r.stderr and "AC-1" in r.stderr.split("AC-BASE HOLD", 1)[1], r.stderr
+        return
+    text = r.stdout
+    assert r.returncode == 0 and "**AC-BASE NOTE (shadow):**" in text, r.stderr
+    assert "AC-1" in text.split("AC-BASE", 1)[1][:600]
+    assert "**CONSUMERS**" in text and "remove widget:" in text, text[:3000]
+    assert "advisory: renamed util.py -> helpers.py — not declared" in text, text[:3000]
