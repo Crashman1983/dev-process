@@ -468,7 +468,7 @@ The release preflight runs the default, all-modules and copilot renders with the
 ## Tasks, in order (umbrella parts; each runs only the tests its ACs name, plus `tests/test_core_docs.py`)
 
 **Group A (released now; at most two implementers at once, on disjoint files):**
-- [ ] **A1 · U8 + phase-aware lookup** (AC-16–AC-18 with the round-4 amendments).
+- [x] **A1 · U8 + phase-aware lookup** (AC-16–AC-18 with the round-4 amendments).
   - New files `fix_check.py`, `ac_base.py`, `consumers.py`.
   - `_standing_review(phase)`; `check_plan_structure.py`; the rule files; the repair-to-review hook; `make_review_bundle.py`.
   - The maintainer route in `MAINTAINING.md` and `tools/` runs the checks as blocking on dev-process's own plans.
