@@ -1191,3 +1191,110 @@ def test_289_mixed_list_and_table_declarations_cannot_hide_a_requirement(monkeyp
     findings = criteria_findings("plan.md", plan, ["shall"], need_tests=True)
     assert any("AC-1 is named twice" in finding for finding in findings)
     assert required_criteria(plan, "") == {"1"}
+
+
+# --- plan facts (U8.3, AC-18): anchors against `Base:`, named assumptions, open decisions ---
+
+def _cps():
+    from _helpers import TEMPLATE_SCRIPTS
+    sys.path.insert(0, str(TEMPLATE_SCRIPTS))
+    import check_plan_structure
+    return check_plan_structure
+
+
+def _facts_repo(tmp_path):
+    root = tmp_path / "facts"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "src").mkdir()
+    (root / "src/app.py").write_text("".join(f"x{n} = {n}\n" for n in range(1, 11)))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "base")
+    sha = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    return root, sha
+
+
+def _facts_plan(sha, current, rest=""):
+    return f"# Plan\n\nBase: main at `{sha[:12]}`\n\n## Current state\n\n{current}\n## Tasks\n\n{rest}"
+
+
+def test_plan_facts_anchors_read_the_base_line_and_their_range_endpoints(tmp_path):
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    good = cps.plan_facts(root, "p.md", _facts_plan(sha, "- `src/app.py:3` and `src/app.py:1–10` and `src/app.py:2-4`\n"))
+    assert good == cps.Facts("checked", [], []), good
+    bad = cps.plan_facts(root, "p.md", _facts_plan(sha, "- `src/app.py:9–11`\n- `src/gone.py:1`\n- `src/app.py:0`\n"))
+    assert bad.verdict == "failed" and len(bad.findings) == 3, bad
+    assert "outside the 10 lines" in bad.findings[0] and "does not exist" in bad.findings[1], bad
+
+
+def test_plan_facts_an_anchor_outside_current_state_is_not_read(tmp_path):
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    plan = _facts_plan(sha, "- `src/app.py:3`\n", rest="- [ ] **T1 · new** writes `src/new.py:40`\n")
+    assert cps.plan_facts(root, "p.md", plan).findings == []
+
+
+def test_plan_facts_a_missing_base_is_a_signal_and_an_unknown_base_fails(tmp_path):
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    none = cps.plan_facts(root, "p.md", "# Plan\n\n## Current state\n\n- `src/app.py:99`\n")
+    assert none.verdict == "unchecked" and not none.findings and "no `Base:` line" in none.signals[0], none
+    unknown = cps.plan_facts(root, "p.md", _facts_plan("f" * 40, "- `src/app.py:1`\n"))
+    assert unknown.verdict == "failed" and "no commit" in unknown.findings[0], unknown
+    other = cps.plan_facts(root, "p.md", _facts_plan(sha, "- `src/app.py:1`\n"), admission="0" * 40)
+    assert other.verdict == "failed" and "plan admission compares against" in other.findings[0], other
+
+
+def test_plan_facts_an_assumption_names_its_spike_or_decision(tmp_path):
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    plan = _facts_plan(sha, "- `src/app.py:1`\n- [assumption] the cache is cold\n"
+                            "- [assumption] the cache is warm — spike T3\n"
+                            "- [assumption] one writer — DECISION 2026-12-01 dev-process\n")
+    found = cps.plan_facts(root, "p.md", plan)
+    assert found.verdict == "failed" and len(found.findings) == 1 and "p.md:8" in found.findings[0], found
+
+
+ANCHORED = ("# Plan\n\ntier: 2\nissue: #7\n\nBase: main at `{sha}`\n\n## Current state\n\n"
+            "- `scripts/process/nowhere.py:4`\n\n## Decisions\n\n"
+            "- AC-1: When the user saves, the editor shall keep the cursor.\n"
+            "- AC-1: `tests/test_editor.py::test_cursor_kept`\n")
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_plan_facts_are_a_shadow_note_unless_armed(render, tmp_path, armed):
+    out = _repo(render(tmp_path, {"project_name": "demo"}), {"checks": {"plan_facts": armed}})
+    sha = subprocess.run(["git", "-C", str(out), "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+    _plan(out, ANCHORED.format(sha=sha))
+    r = _run(out)
+    assert "nowhere.py does not exist" in r.stdout + r.stderr, r.stdout + r.stderr
+    if armed:
+        assert r.returncode == 1, r.stdout + r.stderr
+    else:
+        assert r.returncode == 0 and "plan-facts (shadow)" in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+def test_plan_facts_reject_a_checks_key_they_do_not_know(render, tmp_path):
+    out = _repo(render(tmp_path, {"project_name": "demo"}), {"checks": {"plan_fact": True}})
+    _plan(out, GOOD)
+    r = _run(out)
+    assert r.returncode == 1 and "checks must be an object" in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("who", ["owner", "dev-process"])
+@pytest.mark.parametrize("armed", [False, True])
+def test_plan_facts_an_open_decision_stops_planned(render, tmp_path, who, armed):
+    """Owner and non-owner questions alike: armed, `report.py planned` refuses; shadow, a note."""
+    out = _repo(render(tmp_path, {"project_name": "demo"}), {"checks": {"plan_facts": armed}})
+    _git(out, "checkout", "-qb", "7-editor")
+    _plan(out, GOOD + f"\n- DECISION NEEDED 2026-12-09 {who}: Which order does the list use?\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "plan")
+    env = {k: v for k, v in os.environ.items() if k != "PROCESS_WORKER"}
+    r = subprocess.run([sys.executable, str(out / "scripts/process/report.py"), "planned", "--issue", "7"],
+                       cwd=out, capture_output=True, text=True, env=env)
+    if armed:
+        assert r.returncode == 2 and "refusing `planned`" in r.stderr and "Which order" in r.stderr, r.stderr
+    else:
+        assert r.returncode == 0 and "plan facts, shadow" in r.stderr, r.stderr
