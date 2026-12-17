@@ -7849,6 +7849,7 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
     windows = _veto_windows(root) if any(not r.get("remote") for r in snapshot) else {}
     seen: set[str] = set()
     queued_branches = {_entry_branch(e) for e in entries}
+    waiting = _umbrella_waiting(root)  # U3.5: a part waiting for a predecessor has no clock
     held = 0
 
     def clock(scope: str, key: str, since: float, limit_key: str, subject: dict, detail: dict) -> None:
@@ -7874,7 +7875,7 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
                          subject={"record": branch}, dry_run=dry_run)
             held += 1
             continue
-        if state not in limits or (state == "blocked" and branch in queued_branches):
+        if state not in limits or (state == "blocked" and branch in queued_branches) or branch in waiting:
             settle(root, "dwell", scope, "idle", dry_run=dry_run)
             continue
         head = _dwell_head(root, rec)
@@ -7891,6 +7892,10 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
         if intent and intent.get("state") not in ("pending", "attempting"):
             continue
         scope = _queue_scope(entry)
+        issue = entry.get("issue") or ((intent or {}).get("start") or {}).get("issue")
+        if waiting and (_entry_branch(entry) in waiting or (str(issue).isdigit() and int(issue) in waiting)):
+            settle(root, "dwell", scope, "idle", dry_run=dry_run)
+            continue
         key = hold_id(scope, "queued", (intent or {}).get("state"))
         since = (intent or {}).get("at") or now
         clock(scope, key, since, "queued", {"queue": scope},
@@ -7942,11 +7947,64 @@ def _prompt_dispositions(root: Path, rows: list[dict], *, dry_run: bool) -> None
             settle(root, "prompt", held["scope"], "idle", dry_run=dry_run)
 
 
+# --- U3.5: umbrella order (acts only where an umbrella declares `after=`) -------------------
+
+def _umbrella_policies(root: Path) -> dict | None:
+    """The committed umbrella policies with their order states; None when there are none or
+    they cannot be read (the tower names an unreadable policy; nothing here guesses)."""
+    try:
+        if not process_git.repo_probe(root):
+            return None
+        snapshot = _umbrella.probe(root, tip=None)
+        return _umbrella.authority(root, snapshot, errors={}) if snapshot.active else None
+    except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError):
+        return None
+
+
+def _umbrella_waiting(root: Path) -> set[object]:
+    """The branches and issues of open parts that wait for a predecessor: no dwell clock runs
+    on them."""
+    policies = _umbrella_policies(root) or {}
+    return {key for p in _umbrella.all_parts(policies) if p.waiting for key in (p.branch, p.issue)}
+
+
+def _autopilot_umbrella_order(root: Path, *, dry_run: bool = False) -> int:
+    """A dropped predecessor gives its open dependents one hold carrying an owner question:
+    roll the dependents too (recommended) or drop the dependency. Visibility only."""
+    policies = _umbrella_policies(root)
+    if policies is None:
+        return 0
+    current: set[str] = set()
+    for stem, policy in policies.items():
+        for pred in sorted({name for part in policy.parts.values() for name in part.dropped}):
+            dependents = sorted(part.id for part in policy.parts.values() if pred in part.dropped)
+            scope = f"umbrella:{stem}/{pred}"
+            current.add(scope)
+            names = ", ".join(dependents)
+            drop_lines = "; ".join(f"umbrella-drop: {d} — {pred} was dropped, rolls with it" for d in dependents)
+            deliver_hold(root, scope, "dropped-predecessor", {
+                "umbrella": stem, "predecessor": pred, "dependents": dependents,
+                "why": f"{pred} was dropped; {names} cannot land after it",
+                "question": f"{stem}: {pred} was dropped — what happens to {names}, which land after it?",
+                "options": [{"label": "A", "text": f"roll {names} too (a lead edit adds {drop_lines})"},
+                            {"label": "B", "text": f"drop the dependency (a lead edit removes {pred} from "
+                                                   f"the after= of {names})"}],
+                "recommendation": "A",
+                "command": "a lead branch with the one policy edit, landed with finish.py --apply "
+                           "(docs/process/umbrella.md)",
+            }, stamp=[pred, dependents], source="umbrella-order", dry_run=dry_run)
+    for held in open_holds(root):
+        if held.get("source") == "umbrella-order" and held.get("scope") not in current:
+            settle(root, "umbrella-order", held["scope"], "idle", dry_run=dry_run)
+    return len(current)
+
+
 TICK_STEPS = (
     ("exit_holds", "_autopilot_exit_holds", "controller"),  # before anything retires a record
     ("review_handoffs", "_autopilot_review_handoffs", "controller"),
     ("watch_prompts", "_autopilot_prompts", "controller"),
     ("chain", "_run_chain_unlocked", "controller"),
+    ("umbrella_order", "_autopilot_umbrella_order", "controller"),
     ("dwell", "_autopilot_dwell", "controller"),
     ("tidy", "_autopilot_host_tidy", "controller"),
 )

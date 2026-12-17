@@ -2407,6 +2407,10 @@ def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
                    "runtime_seconds": sum(cost.wall_seconds for cost in costs) if costs else None}
             if part.rounds is not None:
                 row["rounds"] = part.rounds
+            if part.after:  # U3.5: declared order — `waiting` while a predecessor has not landed
+                row["after"] = list(part.after)
+                if part.waiting:
+                    row["waiting"] = list(part.waiting)
             rows.append(row)
         groups.append({"stem": stem, "parts": rows})
         if all(p.state in ("landed", "dropped") for p in policy.parts.values()):
@@ -2737,7 +2741,8 @@ def render(table: dict) -> str:
                 for phase in ("plan", "code") if (record := part[f"{phase}_review"])
             )
             rounds = observed or (part["review_state"] if part["review_state"] != "recorded" else "none")
-            lines.append(f"  - {part['id']} #{part['issue']} {part['branch']} {part['plan']} — {part['state']}; "
+            state = part["state"] + (f" (waiting for {', '.join(part['waiting'])})" if part.get("waiting") else "")
+            lines.append(f"  - {part['id']} #{part['issue']} {part['branch']} {part['plan']} — {state}; "
                          f"recorded reviews: {rounds} at {part['source_sha'] or 'unknown'}; "
                          f"blocking rounds {count}{cap}; local history {duration}")
     if table["findings"]:

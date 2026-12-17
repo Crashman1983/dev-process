@@ -1044,3 +1044,82 @@ def test_ac1_unborn_head_keeps_dispatch_and_tower_inert(render, tmp_path):
     assert "umbrellas" not in result and not any(f["kind"].startswith("umbrella-") for f in result["findings"])
     r = start(repo, tmp_path, "41", "--dry-run")
     assert r.returncode == 0 and "on issue-41 " in r.stdout, r.stdout + r.stderr
+
+
+# --- U3.5 umbrella order (`after=`) ------------------------------------------------------
+
+B_PLAN = "# Beta\n\ntier: 1\nissue: #42\n\n- [x] Implement\n"
+ORDERED = POLICY_TEXT.replace("owns=frontend/", "owns=frontend/ after=a")
+
+
+def _land(repo, tmp_path, branch, plan_path, plan, product):
+    root, _, git = repo
+    git("checkout", "-q", "-B", branch, "origin/main")
+    write(root, plan_path, plan)
+    write(root, product, "x = 1\n")
+    commit(git, f"work on {branch}")
+    return cli(repo, tmp_path, "finish", "--apply", "--tests")
+
+
+@pytest.mark.parametrize("order", ["cyclic", "acyclic"])
+def test_after_order_cyclic_refused(repo, order):
+    root, _, git = repo
+    register(repo, following="lead")
+    after = " after=b" if order == "cyclic" else ""
+    write(root, POLICY, ORDERED.replace("rounds=2", "rounds=2" + after))
+    commit(git, "order the parts")
+    r = _push(git, "origin", "HEAD")
+    if order == "cyclic":
+        assert r.returncode != 0 and "after= order is cyclic" in r.stderr, r.stderr
+    else:
+        assert r.returncode == 0, r.stderr
+
+
+def test_after_order_landing_before_predecessor_refused(repo, tmp_path):
+    root, origin, git = repo
+    register(repo, ORDERED, following="lead")
+    shown = tower(repo, tmp_path, "--section", "umbrellas")["umbrellas"][0]["parts"]
+    assert shown[1]["after"] == ["a"] and shown[1]["waiting"] == ["a"] and "waiting" not in shown[0]
+    early = _land(repo, tmp_path, "42-beta", B, B_PLAN, "frontend/app.py")
+    assert early.returncode != 0 and "lands after a, which has not landed" in early.stdout, (
+        early.stdout + early.stderr)
+    bare = cli(repo, tmp_path, "finish", "--apply")
+    assert bare.returncode != 0 and "lands after a" in bare.stdout, bare.stdout + bare.stderr
+    first = _land(repo, tmp_path, "41-alpha", A, PLAN, "app/code.py")
+    assert first.returncode == 0, first.stdout + first.stderr
+    git("checkout", "-q", "42-beta")
+    later = cli(repo, tmp_path, "finish", "--apply", "--tests")
+    assert later.returncode == 0, later.stdout + later.stderr
+    assert git("show", f"origin/main:{P}/archive/2026-07-04-beta.md").stdout == B_PLAN
+
+
+def test_after_order_absent_keeps_landing_unchanged(repo, tmp_path):
+    register(repo, following="lead")
+    shown = tower(repo, tmp_path, "--section", "umbrellas")["umbrellas"][0]["parts"]
+    assert all("waiting" not in part and "after" not in part for part in shown)
+    r = _land(repo, tmp_path, "42-beta", B, B_PLAN, "frontend/app.py")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("order", [True, False])
+def test_after_order_dropped_predecessor_holds_once(repo, tmp_path, order):
+    root, _, git = repo
+    policy = (ORDERED if order else POLICY_TEXT) + "umbrella-drop: a — superseded\n"
+    register(repo, policy, following="lead")
+    git("checkout", "-q", "main")
+    for _ in range(2):
+        r = cli(repo, tmp_path, "dispatch", "autopilot")
+        assert r.returncode == 0, r.stdout + r.stderr
+    board = tower(repo, tmp_path, "--section", "board")["board"]
+    held = [h for h in board if h.get("reason") == "dropped-predecessor"]
+    if not order:
+        assert held == []
+        return
+    assert len(held) == 1, board
+    detail = held[0]["detail"]
+    assert detail["dependents"] == ["b"] and detail["recommendation"] == "A"
+    assert "roll b too" in detail["options"][0]["text"] and "drop the dependency" in detail["options"][1]["text"]
+    rows = (root / ".git/process-dispatch/queue/holds.jsonl").read_text().splitlines()
+    assert sum('"dropped-predecessor"' in row and '"kind": "hold"' in row for row in rows) == 1
+    landing = _land(repo, tmp_path, "42-beta", B, B_PLAN, "frontend/app.py")
+    assert landing.returncode != 0 and "a dropped" in landing.stdout, landing.stdout + landing.stderr

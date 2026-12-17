@@ -207,3 +207,15 @@ def test_a_failed_channel_stays_on_the_board_and_is_retried(dwell_case, monkeypa
     assert len(path.read_text().splitlines()) == len(rows) + 1
     [held] = [h for h in d.open_holds(root) if h["id"] == hid]
     assert held["delivery"]["via"] == "channel" and held["delivery"]["ok"] is True
+
+
+def test_dwell_never_fires_on_a_waiting_umbrella_part(dwell_case, monkeypatch):
+    """U3.5: a part whose predecessor has not landed is `waiting` — no clock runs on it."""
+    d, root, rec, rep, _records, reports, _events, _flags = dwell_case
+    _stale_started(d, rec, rep, reports, root)
+    monkeypatch.setattr(d, "_umbrella_waiting", lambda _root: {"work", 42})
+    d.autopilot(root)
+    assert _holds(d, root, "dwell") == []
+    monkeypatch.setattr(d, "_umbrella_waiting", lambda _root: set())
+    d.autopilot(root)
+    assert len(_holds(d, root, "dwell")) == 1

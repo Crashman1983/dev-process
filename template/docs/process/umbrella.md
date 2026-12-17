@@ -85,6 +85,14 @@ including any standing block. A ruling or waiver by itself leaves the local
 cap in effect. The tower shows recorded rounds and local runtime history.
 Use finish to judge clearance.
 
+An optional `after=<part>[,<part>…]` names the parts of the same umbrella that
+must land first; the order must not form a cycle. Until every predecessor has
+landed the part is `waiting`: the tower shows it, no dwell clock runs on it, and
+finish refuses to land it. A dropped predecessor never lands. The controller
+then holds its dependents once with an owner question: roll them too
+(recommended) or drop the dependency, each a lead edit. An umbrella without
+`after=` lands in any order, as before.
+
 Complete the tasks in each part's plan and run finish in its branch. Follow
 the preview's suite guidance, using `--apply --tests` for the configured full
 suite or `--apply --tests CMD` for the project's full suite command. A quiet
