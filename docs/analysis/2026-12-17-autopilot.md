@@ -49,7 +49,7 @@ The verbatim answers are in Decisions.
 - **No remote review outcome.** `_remote_review_outcome` stays a stub that holds (`dispatch.py:7608–7618`). Remote rows keep their hold and are named in the release notes.
 - **No Copilot dispatch handoff.** Copilot keeps its prompts. Its dispatch harness stays `other` (`dispatch.py:586–589`).
 - **No #558, #382, #284 or #378.** All are in the next release.
-- **No new required prose rule where a check can do the job** (fix hierarchy, earlier release). The new rule text is limited to the repair and plan rule files, and it must stay net-shorter than today's text (AC-14).
+- **No new required prose rule where a check can do the job** (fix hierarchy, earlier release). The new rule text is limited to the repair and plan rule files, and those files may not grow in words (AC-17).
 - **No calibration on downstream numbers.** Defaults come from general practice. Project values go into project config with their source.
 
 ## Current state (file:line on the base, paths under `template/scripts/process/` unless noted)
@@ -280,7 +280,7 @@ Each mechanism has a flag in project config (`autopilot.*`, `train.*`), off by d
      - "Which test reproduces the finding red before you change anything?"
      - "Where else does the same failure class occur — search command and hits?"
      - "Do the plan's ACs and tasks still stand after your fix?"
-   - The rule file may not grow in words (AC-14).
+   - The rule file may not grow in words (AC-17).
    - **`fix_check.py`** (new; shadow always, armed by `checks.fix_check`). It runs after a fix execute and in `make_review_bundle --since`, against the exact blocked artifact (the head of the blocking review):
      - (a) **Plan integrity.** No AC id, task id or transition id present at the blocked head is missing at the fix head without a `REPLAN … rebuild` line. A moved id is fine. A last line that ends without punctuation and is shorter than before is a truncation.
      - (b) **Named tests.** Each named test in the fix report exists and runs green at head. The process gates run, with the receipt reused under U6.2.
