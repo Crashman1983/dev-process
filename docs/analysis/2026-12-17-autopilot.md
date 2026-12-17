@@ -474,9 +474,10 @@ The release preflight runs the default, all-modules and copilot renders with the
   - The maintainer route in `MAINTAINING.md` and `tools/` runs the checks as blocking on dev-process's own plans.
 - [ ] **A2 · Visibility and dwell** (AC-1 without the transition cases, AC-5, AC-7, AC-8).
   - `dispatch.py`: `deliver_hold`, the board in `tower.py`, the exit dispositions of the top-level tick, U2.4 exit hold, U4.1 dwell, U1.6 Tier 2 (flag `autopilot.tier2_review`).
-- [ ] **A3 · Harness parity and attest fixes** (AC-13, AC-20 first half).
+- [x] **A3 · Harness parity and attest fixes** (AC-13, AC-20 first half).
   - U5 (flag `autopilot.harness_parity`); U1.7/U1.8 (flag `checks.attest_fixes`).
   - Needs A1's phase-aware lookup.
+  - As built: `autopilot.harness_parity` is read from the base model policy with its local overlay (`dispatch._harness_parity`, never a harness variant); `checks.attest_fixes` is `plan_quality.attest_fixes` in `plan-structure.local.json`, read at the integration target like A1's checks. U5.4 already held on the base (an own-settings run records `grants: "own-settings"` and is stopped after the grace period); a [P] test pins it. U5.3: the template policy files keep `medium`.
 - [ ] **A4 · Umbrella order, digest, adaptive train, shadow** (AC-12 order cases, AC-15 adaptive cases, AC-20 second half).
   - U3.3, U3.5, U3.6 (flag `umbrella.cap_roll`), U7.1, U9.
 
