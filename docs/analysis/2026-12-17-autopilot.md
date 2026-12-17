@@ -472,7 +472,7 @@ The release preflight runs the default, all-modules and copilot renders with the
   - New files `fix_check.py`, `ac_base.py`, `consumers.py`.
   - `_standing_review(phase)`; `check_plan_structure.py`; the rule files; the repair-to-review hook; `make_review_bundle.py`.
   - The maintainer route in `MAINTAINING.md` and `tools/` runs the checks as blocking on dev-process's own plans.
-- [ ] **A2 · Visibility and dwell** (AC-1 without the transition cases, AC-5, AC-7, AC-8).
+- [x] **A2 · Visibility and dwell** (AC-1 without the transition cases, AC-5, AC-7, AC-8).
   - `dispatch.py`: `deliver_hold`, the board in `tower.py`, the exit dispositions of the top-level tick, U2.4 exit hold, U4.1 dwell, U1.6 Tier 2 (flag `autopilot.tier2_review`).
 - [x] **A3 · Harness parity and attest fixes** (AC-13, AC-20 first half).
   - U5 (flag `autopilot.harness_parity`); U1.7/U1.8 (flag `checks.attest_fixes`).

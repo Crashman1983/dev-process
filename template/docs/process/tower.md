@@ -542,6 +542,59 @@ touches tracked working-tree files or the git index). Run it on a schedule or
 hook so the Steward watches only exception/judgment events
 (`blocked,failed,stale,prompt,review-pass`).
 
+**Holds and the board (always on, visibility only).** Every exit of a tick
+advances, idles, completes, or holds once: an unreadable report stream,
+record scan or queue (scope `repo:<source>`), a record the chain cannot move
+(`unmatched`, `unknown`, `no-issue`, an owner row's hold, a refused tail
+step), an existing `launch_refusal`, a failed or refused review handoff, a
+successor the chain could not queue after it stopped a worker (`handoff:<branch>`,
+with the `queue add` command; closed once that successor is queued in its
+phase and plan-review mode, or its record runs under a new invocation), an open worker dialog and a worker stopped on one
+(`prompt:<branch>`), a drain launch refusal, an `attempting` queue entry
+(held until the entry itself changes), a dropped owner resume, a code or quick-review pass that
+the attested tip itself records, with no block standing there, and that no active
+train takes (`ready-to-land`, scope `ready:<branch>`, keyed to the attested
+tip and naming the `finish.py --apply --tests` command in the branch worktree —
+with the project's full-suite command in `--tests` when no `merge_suite` is
+configured; landing stays a lead act, and the hold closes once the tip is on
+an integration ref),
+and a supervised execute that exited 0 dirty or without the result its
+record requires (scope `exit:<branch>`, bound to its invocation, start and
+exit heads and dirty paths; read before the chain can retire the record, and
+closed only by a later exit of the same branch; nothing is pushed). A hold is `holds.jsonl` in the dispatch
+queue folder, keyed by scope, reason and input stamp: a repeated tick adds
+nothing, a changed stamp or a later judgement of the same scope closes it, a
+dry run writes nothing (it is a read-only preview: no folder, no lock file).
+A torn journal row is skipped; a journal that cannot be read never reaches a
+decision. The tower's `board` section lists the open holds;
+showing one acknowledges nothing. The `decision_channel` is a worker
+instruction, not a transport: the template delivers holds to the board only,
+and a configured channel is recorded as not reached (an in-process transport
+hook, `dispatch.HOLD_SENDER`, is retried next tick when it fails). Each tick appends rows run, model calls started and holds
+to `ticks.jsonl` beside it. None of this changes a decision.
+
+**Autopilot flags (`autopilot` in the policy, all off by default).** With
+every flag off, every decision is as before; a wrong value is refused.
+`autopilot.dwell` (`true`): a record or queue entry past its limit gets one
+`dwell` hold, nothing else — the limits are `autopilot.dwell_hours` (defaults
+`started` 4, `no-report` 4, `planned`, `pushed`, `review-pass` 2, `blocked` 2
+when no next step is queued, `queued` 2 for a pending or attempting entry).
+A head ages from its first report pinned to it (the report's `head`, any
+state), else from the first tick that sees it, against the current state's
+limit; the clock survives a restart and a state change at the same head, and
+an older head's report never ages a new one. An owner wait
+(`blocked --class decision`, an open `DECISION NEEDED … owner` question in the
+branch's own plans, or a veto window the `vetoable` section reads as open or
+unknown; plans that cannot be read count as a wait) runs no clock and gets one
+`owner-wait` hold, and work queued for that branch runs no clock either.
+`autopilot.tier2_review` (`true`): a locally routed plan session is told to
+leave the plan review to the controller (commit, report `planned`, stop; a
+remote plan keeps its own review); an uncleared Tier 2 plan goes to a
+dispatched plan review as Tier 3 does; and a warm build is refused ("run the
+plan phase") while the branch's committed Tier 2 plan is not a qualified
+Tier-2-Light plan — whatever `--tier` says, and even with a review pass — or,
+without a plan, when Tier 2 is requested.
+
 ### Project step for systemd user timers
 
 On the dispatch host, use the dispatch account and its controller checkout.

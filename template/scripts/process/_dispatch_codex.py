@@ -541,6 +541,7 @@ def supervise(evidence: Path) -> int:
     used = 0
     status = "failed"
     observation: threading.Thread | None = None
+    start_head = rec.get("start_head")  # the exit hold names where the run began (U2.4)
     # what any readable attempt stated before a retry reuses the result: no later attempt
     # drops it (code review round 1, ruling 4; owner 2026-12-15 for a BLOCKER)
     signals: dict = {"vetoes": [], "blockers": []}
@@ -566,6 +567,11 @@ def supervise(evidence: Path) -> int:
                 continue
 
     try:
+        if not start_head:  # best effort, never before the worker: a slow git costs the field only
+            try:
+                start_head = _head(Path(config["cwd"]))
+            except Exception:  # noqa: BLE001
+                start_head = None
         barrier = time.monotonic() + 10
         while not (evidence / "go").exists():
             if interrupted or time.monotonic() >= barrier:
@@ -639,7 +645,8 @@ def supervise(evidence: Path) -> int:
         cwd = Path(config["cwd"])
         import publish_guard  # noqa: PLC0415  (every untracked file, hidden edits too)
         seen = publish_guard.unclean(cwd)
-        at_exit = {"head_at_exit": _head(cwd), "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
+        at_exit = {"head_at_start": start_head, "head_at_exit": _head(cwd),
+                   "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
         atomic_json(evidence / "terminal.json", {
             **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,

@@ -3214,3 +3214,156 @@ def test_review_delta_drops_since_when_the_head_moves_during_start(review_repo, 
         rec = d._load_record(out, "7-widget")[1]
         assert rec["delta"] == gone, kw
         assert len(launched) == n + 1 and not any(note in str(a) for a in launched[-1]), kw
+
+
+
+@pytest.mark.parametrize("case", ["dirty", "no-result", "clean"])
+def test_exit_without_result_holds_once(mods, monkeypatch, case):
+    """AC-7 (U2.4): a supervised execute that exits 0 with a dirty tree, or without a
+    completion result its record requires, holds once — bound to the invocation, its start
+    and exit heads and the dirty paths — and nothing is pushed or reported [R]; a clean exit
+    that needs no result is unchanged [P]."""
+    mod, out = mods
+    d, codex = mod("dispatch"), mod("_dispatch_codex")
+    init_repo(out)
+    head = _git(out, "rev-parse", "HEAD")
+    script = "open('stray.txt', 'w').write('x')" if case == "dirty" else "pass"
+    meta = {"phase": "execute", "model": "m", "harness": "codex", "branch": "7-x", "issue": 7}
+    if case == "no-result":
+        meta["result"] = str(out.parent / "result.json")
+    rec = codex.launch(out.parent / "ev", [sys.executable, "-c", script], out, os.environ.copy(), meta,
+                       deadline_s=60)
+    codex.activate(rec)
+    _wait(codex, d, rec, "completed")
+    monkeypatch.setattr(d, "records", lambda *_a, **_kw: [{**rec, "state": "gone"}])
+    monkeypatch.setattr(d, "_chain", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(d, "drain", lambda *_a, **_kw: 0)
+    reports = len(d._report.read_reports(out))
+    holds = out / ".git/process-dispatch/queue/holds.jsonl"
+    d.autopilot(out)
+    d.autopilot(out)
+    rows = [json.loads(line) for line in holds.read_text().splitlines()] if holds.is_file() else []
+    opened = [r for r in rows if r.get("kind") == "hold"]
+    if case == "clean":
+        assert opened == []
+    else:
+        assert len(opened) == 1
+        hold = opened[0]
+        assert hold["scope"] == "exit:7-x" and hold["stamp"][0] == rec["invocation"]
+        assert hold["reason"] == ("dirty-exit" if case == "dirty" else "exit-without-result")
+        detail = hold["detail"]
+        assert detail["invocation"] == rec["invocation"]
+        assert detail["start_head"] == head and detail["exit_head"] == head
+        assert detail["dirty"] == (["stray.txt"] if case == "dirty" else [])
+    assert len(d._report.read_reports(out)) == reports  # nothing reported
+    assert _git(out, "rev-parse", "HEAD") == head  # nothing committed or pushed
+
+
+
+@pytest.mark.parametrize("released", ["before the tick", "between scan and retirement"])
+def test_a_dirty_exit_hold_survives_the_chain_retiring_its_record(mods, monkeypatch, released):
+    """AC-7 (U2.4): a supervised execute exits 0 dirty and reports `pushed`; the real chain
+    retires its record in the same tick (`execute.pushed`: stop, queue review). The exit
+    receipt is read before the chain runs and again under the lock right before the record
+    goes — so a worker that exits between the scan and the retirement holds too — and the
+    hold outlives the record; a later clean exit of the branch closes it. Only origin facts
+    are stubbed."""
+    mod, out = mods
+    d, codex = mod("dispatch"), mod("_dispatch_codex")
+    init_repo(out)
+    meta = {"phase": "execute", "model": "m", "harness": "codex", "branch": "7-x", "issue": 7}
+
+    def run(script, wait=True):
+        rec = codex.launch(out.parent / f"ev-{len(script)}", [sys.executable, "-c", script], out,
+                           os.environ.copy(), meta, deadline_s=60)
+        codex.activate(rec)
+        if wait:
+            _wait(codex, d, rec, "completed")
+        d._write_record(out, "7-x", {**rec, "worktree": str(out), "tier": 2})
+        return rec
+
+    for name, value in (("work_complete_on_origin", True), ("new_code_on_origin", True),
+                        ("rebuild_needs_plan_review", []), ("review_conflict", None),
+                        ("auto_reap_worktrees", [])):
+        monkeypatch.setattr(d, name, lambda *_a, value=value, **_kw: value)
+    monkeypatch.setattr(d, "_tip_on_origin", lambda *_a, **_kw: _git(out, "rev-parse", "HEAD"))
+    monkeypatch.setattr(d, "drain", lambda *_a, **_kw: 0)
+    gate = out.parent / "release"
+    dirty = (f"import os, time\nwhile not os.path.exists({str(gate)!r}): time.sleep(0.05)\n"
+             "open('stray.txt', 'w').write('x')")
+    rec = run(dirty, wait=False)
+    real_scan = d._autopilot_exit_holds
+
+    def scan_then_release(root, **kw):
+        result = real_scan(root, **kw)
+        if not gate.exists():  # the worker exits after the scan, before the chain retires it
+            gate.touch()
+            _wait(codex, d, rec, "completed")
+            (out / "stray.txt").unlink()
+        return result
+
+    monkeypatch.setattr(d, "_autopilot_exit_holds", scan_then_release)
+    if released == "before the tick":
+        gate.touch()
+        _wait(codex, d, rec, "completed")
+        (out / "stray.txt").unlink()  # the tree is clean again when the chain looks: only the receipt knows
+    d._report.write_report(out, "pushed", issue=7, note="", worker="7-x", model="m")
+    d.autopilot(out)
+    assert d._load_record(out, "7-x") is None  # the chain retired it
+    assert [e.get("phase") for e in d.queue_load(out)] == ["review"]
+    d.autopilot(out)
+    [held] = d.open_holds(out)
+    assert held["reason"] == "dirty-exit" and held["detail"]["invocation"] == rec["invocation"]
+    # a later clean exit of the same branch is the hold's own input changing: it closes
+    d._queue_save(out, [])
+    run("pass")
+    d.autopilot(out)
+    assert d.open_holds(out) == []
+
+
+
+def test_a_refused_review_handoff_holds_through_the_tick(review_repo, monkeypatch):
+    """AC-1: attest refuses the review's verdict (the real handoff, run by the tick): the
+    refusal holds once — the tick that ran it and every later tick read the same receipt."""
+    out, d, codex = review_repo({**PASS, "criteria": []})  # no line for AC-1: attest refuses
+    rec = _run_review(out, d, codex)
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_kw: 0)
+    d.autopilot(out)
+    done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
+    assert done["state"] == "refused"
+    holds = d.common_dir(out) / d.DISPATCH_DIR / "queue" / "holds.jsonl"
+    before = holds.read_text()
+    d.autopilot(out)
+    assert holds.read_text() == before
+    [held] = d.open_holds(out)
+    assert (held["reason"], held["source"], held["detail"]["step"]) == ("handoff-failed", "handoff", "attest")
+
+
+
+def test_a_git_timeout_at_start_never_stops_the_supervised_worker(mods, tmp_path, monkeypatch):
+    """B1: the start head comes from the record; a fallback lookup that times out costs only
+    the field — the worker still runs and the exit receipt is written."""
+    mod, out = mods
+    codex = mod("_dispatch_codex")
+    init_repo(out)
+    evidence = tmp_path / "timeout-evidence"
+    evidence.mkdir()
+    marker = tmp_path / "ran"
+    codex.atomic_json(evidence / "launch.json", {
+        "cwd": str(out), "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"],
+        "deadline_s": 60, "record": {"invocation": "slow-git", "phase": "execute", "harness": "codex"}})
+    (evidence / "go").touch()
+    real, calls = codex._head, []
+
+    def head(wt):
+        calls.append(wt)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(["git", "rev-parse", "HEAD"], 30)
+        return real(wt)
+
+    monkeypatch.setattr(codex, "_head", head)
+    monkeypatch.setattr(codex.signal, "signal", lambda *_a: None)
+    assert codex.supervise(evidence) == 0
+    assert marker.is_file()
+    row = json.loads((evidence / "terminal.json").read_text())
+    assert row["outcome"] == "completed" and row["head_at_start"] is None

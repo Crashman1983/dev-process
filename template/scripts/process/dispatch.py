@@ -253,6 +253,7 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
         raise SystemExit(f"dispatch: {name} `effort_defaults` must map cells ({'|'.join(POLICY_CELLS)}) to "
                          f"efforts ({'|'.join(EFFORTS)}), got {defaults!r}")
     _check_review_routing(data.get("review_routing"), name)
+    _check_autopilot(data.get("autopilot"), name)
     if harness == "antigravity" or "allow_extra" in data:
         check_allow_extra(data.get("allow_extra"), name)
     for key in ("stale_minutes", "prompt_minutes", "grant_grace_minutes", "hold_alarm_minutes"):
@@ -2179,12 +2180,14 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                plan_review: bool = False, plan_paths: list[str] | tuple[str, ...] = (),
                quick: bool = False, warm: bool = False, brief: str | None = None,
                refs: list[str] | tuple[str, ...] = (), fix_report: str | None = None,
-               delta: str | None = None) -> str:
+               delta: str | None = None, plan_handoff: bool = False) -> str:
     """The start prompt. `attests=False`: a cell on another harness (a Codex
     review runs read-only) reports its verdict as text; the steward attests.
     `quick`: a Tier 0/1 execute without an own plan runs /quick (#376).
     `warm`: a Tier 1–2 execute writes a compact parcel plan and continues warm
-    into /execute in the same session without a cold-start handoff."""
+    into /execute in the same session without a cold-start handoff.
+    `plan_handoff` (armed `autopilot.tier2_review`): the planner leaves the plan review to
+    the dispatched review session."""
     tier_s = f"tier {tier}" if tier is not None else "tier to be derived from the scope (risk-tiers.md)"
     # `--sync` on the report command, not environment variables to set: the
     # shell-form block forbids them (#323); the host name defaults to the machine's
@@ -2240,9 +2243,13 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                 f"for the owner's approval before a plan session. Do not report planned or start execute."
                 + tail + context_extra)
     if phase == "plan":
+        handoff_s = (" Plan review: do not review the plan yourself — no subagent plan review, no "
+                     "`attest.py --plan-review`; commit the plan, report `planned` "
+                     "and stop: the controller dispatches the plan review as its own session (this overrides "
+                     "/plan's own plan-review step)." if plan_handoff else "")
         return (f"/plan issue #{issue}: plan it, commit the plan with its `## Decisions` ledger, run the gates "
                 f"(`uv run {RUNNER_REL}`) and fix in the plan what it turns red, report `planned`, stop."
-                + tail + context_extra)
+                + handoff_s + tail + context_extra)
     if phase == "execute" and warm:
         plan_check = (
             " Before writing product code, either run one independent plan check on the committed plan with "
@@ -2314,9 +2321,14 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
 
 # --- records and liveness -------------------------------------------------------------
 
+# Set by an `autopilot --dry-run`: a preview reads, it creates no folder (AC-1).
+_PREVIEW = False
+
+
 def _records_dir(root: Path) -> Path:
     d = common_dir(root) / DISPATCH_DIR
-    d.mkdir(parents=True, exist_ok=True)
+    if not _PREVIEW:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -3845,6 +3857,19 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — {branch} already carries a Tier {existing_tier} plan; "
                   "warm build (`--warm` / `--phase build`) is for Tier 1–2 only", file=sys.stderr)
             return 3
+    if warm and autopilot_flag(root, "tier2_review"):
+        # U1.6: armed, a Tier 2 plan gets its dispatched plan review. The committed plan's tier
+        # decides, not the requested one: an uncleared Tier 2 plan on the branch is refused
+        # whatever `--tier` says; without a plan, a requested Tier 2 is refused (Light cannot
+        # be told yet — fail closed)
+        tier_now, cleared = plan_review_state_at(root, branch_tip, branch) if branch_tip else (None, False)
+        # only a qualified Tier-2-Light plan goes on warm: a reviewed full Tier 2 plan does not
+        light = tier_now == 2 and cleared and _tier2_light_only(root, branch_tip, branch)
+        if (tier_now == 2 and not light) or (tier_now is None and tier == 2):
+            print(f"dispatch: not starting — a Tier 2 warm build is off (`autopilot.tier2_review`): run the "
+                  f"plan phase (`dispatch.py start --issue {issue} --phase plan --tier 2`); its plan review "
+                  "is dispatched — a Tier-2-Light plan already on the branch goes on warm", file=sys.stderr)
+            return 3
     if phase == "execute" and not quick:
         rebuilds = rebuild_needs_plan_review(root, branch, branch_tip)
         if rebuilds:
@@ -4143,6 +4168,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         prompt = prompt_for(phase, issue, tier, branch, model, remote=remote, channel=channel, effort=effort,
                             attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths,
                             quick=quick, warm=warm, brief=clean_brief, refs=clean_refs, fix_report=fix_report,
+                            plan_handoff=phase == "plan" and tier in (None, 2) and not remote
+                            and autopilot_flag(root, "tier2_review"),
                             **({"delta": delta["since"]} if delta and delta["since"] else {}))
     except ValueError as exc:  # a rule file missing or from another release (process_rules.RuleFileError)
         print(f"dispatch: not starting — {exc}", file=sys.stderr)
@@ -5539,6 +5566,10 @@ def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
         if not stopped:
             print("dispatch: the Codex run's outcome or owner is unknown — record and evidence kept", file=sys.stderr)
             return 3
+        try:  # U2.4: the exit receipt, read once more under the lock before the record goes
+            _exit_hold(root, rec, codex_run, dry_run=False)
+        except Exception:  # noqa: BLE001 — visibility only: never changes the stop
+            pass
         p.unlink()
         print(f"dispatch: stopped {branch}; the run's receipts stay in {rec['evidence']}")
         return 0
@@ -5624,7 +5655,8 @@ JOURNAL = ".process-work/journal/"
 
 def _queue_dir(root: Path) -> Path:
     d = _records_dir(root) / "queue"  # not beside the records: a branch named `queue` would collide
-    d.mkdir(parents=True, exist_ok=True)
+    if not _PREVIEW:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -6162,6 +6194,9 @@ def _attempt_intent(root: Path, entries: list[dict], entry: dict) -> bool:
         sys.stderr.write(said.getvalue())
     if rc == 0:
         entries.remove(entry)
+        if _TICK is not None:
+            _TICK.calls += 1
+        settle(root, "drain", _queue_scope(entry), "advance")
     else:
         reason = reason or _refusal_of(said.getvalue()) or exit_reason or "refused (no reason printed)"
         intent.update(state="held", reason=reason)
@@ -6170,13 +6205,36 @@ def _attempt_intent(root: Path, entries: list[dict], entry: dict) -> bool:
     return rc == 0
 
 
+def _queue_disposition(root: Path, entry: dict) -> None:
+    """A tagged entry the drain does not start: `held` and an `attempting` left behind each
+    hold once; `pending` waits for the chain drain. No re-launch here."""
+    intent = entry["intent"]
+    scope, state = _queue_scope(entry), intent.get("state")
+    start = intent.get("start") or {}
+    if state == "held":
+        deliver_hold(root, scope, "launch-refused", {"issue": start.get("issue"), "phase": start.get("phase"),
+                                                     "why": intent.get("reason")},
+                     stamp=[state, intent.get("reason")], source="drain", subject={"queue": scope})
+    elif state == "attempting":
+        # an attempt that never returned: no record names this intent, so no worker on the
+        # branch proves its launch — held until the entry itself changes, never relaunched
+        deliver_hold(root, scope, "attempting", {"issue": start.get("issue"), "phase": start.get("phase"),
+                                                 "branch": start.get("branch"), "why": "launch outcome unknown"},
+                     stamp=[state, intent.get("at")], source="drain", subject={"queue": scope})
+    else:
+        settle(root, "drain", scope, "idle")
+
+
 def drain(root: Path, queued_starts: bool = False) -> int:
     """Drain legacy work and, from the chain, attempt eligible tagged starts once."""
     try:
-        return _drain(root, queued_starts)
+        rc = _drain(root, queued_starts)
     except (_QueueReadError, OSError) as exc:
         print(f"dispatch: queue drain held — {exc}", file=sys.stderr)
+        deliver_hold(root, "repo:queue", "snapshot", str(exc), stamp=str(exc), source="snapshot")
         return 1
+    settle(root, "snapshot", "repo:queue")
+    return rc
 
 
 def _answer_launch_problem(root: Path, entry: dict) -> str | None:
@@ -6224,6 +6282,11 @@ def _drop_answer_resume(root: Path, entries: list[dict], entry: dict, reason: st
     entries.remove(entry)
     _queue_save(root, entries)
     _record_answer_drop(root, entry, reason)
+    resume = entry.get("resume") or {}
+    # its entry is gone: no subject to sweep — a later hold of the branch's resume supersedes it
+    deliver_hold(root, f"record:{entry['branch']}", "owner-resume-dropped",
+                 {"issue": entry.get("issue"), "q": resume.get("q"), "why": reason},
+                 stamp=[resume.get("answer"), resume.get("q"), reason], source="owner")
 
 
 def _drain(root: Path, queued_starts: bool) -> int:
@@ -6242,6 +6305,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
             if intent := e.get("intent"):
                 if queued_starts and intent["state"] == "pending":
                     started += _attempt_intent(root, entries, e)
+                if e in entries:
+                    _queue_disposition(root, e)
                 continue
             if e["issue"] in pending_issues:
                 # Only a chain drain can settle the conflict before launching the legacy entry.
@@ -6284,10 +6349,16 @@ def _drain(root: Path, queued_starts: bool) -> int:
                         _queue_save(root, entries)
                     sys.stderr.write(said.getvalue())
                     print(f"dispatch: queued #{e['issue']} {e['phase']} waits — {reason}", file=sys.stderr)
+                scope = _queue_scope(e)
+                deliver_hold(root, scope, "launch-refused", {"issue": e["issue"], "phase": e["phase"], "why": reason},
+                             stamp=reason, source="drain", subject={"queue": scope})
             else:
                 sys.stderr.write(said.getvalue())
                 entries.remove(e)
                 started += 1
+                if _TICK is not None:
+                    _TICK.calls += 1
+                settle(root, "drain", _queue_scope(e), "advance")
                 _queue_save(root, entries)
         _queue_save(root, entries)
     print(f"dispatch: queue drained — {started} started, {len(entries)} waiting")
@@ -6747,6 +6818,28 @@ def plan_review_state(root: Path, wt: Path, branch: str = "", *, allow_cap: bool
     return plan_review_state_at(root, _out(wt, "rev-parse", "HEAD"), branch, allow_cap=allow_cap)
 
 
+def _tier2_light_only(root: Path, head: str, branch: str) -> bool:
+    """Every own Tier 2 plan at `head` qualifies as Tier-2-Light (its readable skip line, no
+    gate code, no rebuild) — the plans `_plan_states` reads. Unreadable: False."""
+    import check_review as _review  # noqa: PLC0415
+    try:
+        gate = _diff_touches_gate(root, head)
+        found = False
+        for rel in own_plans_at(root, head, branch, include_base=bool(branch)):
+            if rel.endswith("/tasks.md"):
+                rel = rel[: -len("tasks.md")] + "plan.md"
+            text = _out(root, "show", f"{head}:{rel}")
+            if _review.plan_tier(text) != 2:
+                continue
+            ids = _review._plan_work_ids(_review.plan_stem(rel), text, include_dedated=True)
+            if not _has_tier2_light_plan_skip(2, text, ids, diff_has_gate=gate, standing_blocks=set()):
+                return False
+            found = True
+        return found
+    except Exception:  # noqa: BLE001 — not told: no warm build
+        return False
+
+
 def plan_review_state_at(root: Path, head: str, branch: str = "", *, allow_cap: bool = False) -> tuple[int | None, bool]:
     """`plan_review_state` for the commit `head`; with the `branch`, the plans
     on the base it changes for an issue it was dispatched for count too (#204,
@@ -7031,25 +7124,7 @@ def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None,
     writes (`<id>-plan`); any other phase: the code block, as before."""
     if not tip:
         return None, False
-    own_ids: set[str] = {str(issue)}
-    branch_plans = set(own_plans_at(root, tip, branch, include_base=False))
-    all_plans = own_plans_at(root, tip, branch, include_base=True)
-    for rel in all_plans:
-        is_branch_own = rel in branch_plans
-        norm_rel = rel[: -len("tasks.md")] + "plan.md" if rel.endswith("/tasks.md") else rel
-        text = _out(root, "show", f"{tip}:{norm_rel}")
-        if not text:
-            continue
-        ids = _review._plan_work_ids(_review.plan_stem(norm_rel), _review.readable(text), include_dedated=True)
-        # Base-modified plans (e.g. an epic plan on main) only join own_ids if they name this issue
-        if is_branch_own or str(issue) in ids:
-            own_ids.update(ids)
-    plain = [str(w) for w in own_ids if w and not str(w).endswith("-plan")]
-    if phase == "plan":
-        own_keys = {_review._verdict_key(f"{p}{w}-plan") for w in plain
-                    for p in ("", *(("#",) if w.isdigit() else ()))}
-    else:
-        own_keys = {_review._verdict_key(w) for w in plain}
+    own_keys = _own_review_keys(root, branch, issue, tip, phase=phase)
     names = [n for n in _out(root, "ls-tree", "-r", "--name-only", tip, "--", _review.JOURNAL_DIR).splitlines()
              if n.endswith(".md")]
     all_fields: list[dict] = []
@@ -7106,6 +7181,29 @@ def _fix_check_refusal(root: Path, branch: str, issue: int, *, plan_review: bool
         print(f"dispatch: note — fix-check (shadow): {shown}", file=sys.stderr)
         return None
     return f"fix-check (armed{f': {why}' if why else ''}): {shown}"
+
+
+def _own_review_keys(root: Path, branch: str, issue: int, tip: str, *, phase: str = "execute") -> set:
+    """The verdict keys of this issue's work at `tip`: the issue and its own plans' work ids —
+    `phase="plan"`: their `-plan` works (`attest.py --plan-review`), else the code works."""
+    own_ids: set[str] = {str(issue)}
+    branch_plans = set(own_plans_at(root, tip, branch, include_base=False))
+    all_plans = own_plans_at(root, tip, branch, include_base=True)
+    for rel in all_plans:
+        is_branch_own = rel in branch_plans
+        norm_rel = rel[: -len("tasks.md")] + "plan.md" if rel.endswith("/tasks.md") else rel
+        text = _out(root, "show", f"{tip}:{norm_rel}")
+        if not text:
+            continue
+        ids = _review._plan_work_ids(_review.plan_stem(norm_rel), _review.readable(text), include_dedated=True)
+        # Base-modified plans (e.g. an epic plan on main) only join own_ids if they name this issue
+        if is_branch_own or str(issue) in ids:
+            own_ids.update(ids)
+    plain = [str(w) for w in own_ids if w and not str(w).endswith("-plan")]
+    if phase == "plan":
+        return {_review._verdict_key(f"{p}{w}-plan") for w in plain
+                for p in ("", *(("#",) if w.isdigit() else ()))}
+    return {_review._verdict_key(w) for w in plain}
 
 
 def _has_surrogate(text: str) -> bool:
@@ -7289,6 +7387,23 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
         done_path = evidence / codex_run.HANDOFF
         failed_marker = evidence / "autopilot-failed.marker"
         push_marker = evidence / "autopilot-push-retried.marker"
+
+        def handoff_hold(step: str, why: str, rec=rec, branch=branch) -> None:
+            # re-derived from the markers each tick: the same failure is the same hold
+            deliver_hold(root, _record_scope(rec), "handoff-failed", {"step": step, "why": why},
+                         stamp=[rec.get("invocation"), step, why], source="handoff",
+                         subject={"record": branch, "invocation": rec.get("invocation")}, dry_run=dry_run)
+
+        def refusal(receipt: dict) -> str:
+            reasons = str(receipt.get("reasons") or "").strip().splitlines()
+            return "attest refused" + (f": {reasons[-1][:300]}" if reasons else "")
+
+        def marker_text(path: Path) -> str:
+            try:  # a torn marker is still a marker: its bytes never stop the tick
+                return path.read_bytes().decode("utf-8", "replace").strip() or "failed"
+            except OSError:
+                return "failed (marker unreadable)"
+
         if done_path.exists():
             try:
                 prev = json.loads(done_path.read_text(encoding="utf-8"))
@@ -7301,9 +7416,11 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
                     except OSError:
                         pass
                     _emit_once_blocked(root, rec, f"Codex handoff receipt unreadable ({done_path.name}): {exc}")
+                handoff_hold("receipt", marker_text(failed_marker) if failed_marker.exists() else str(exc))
                 continue
             pstate = prev.get("state")
-            if pstate == "refused":
+            if pstate == "refused":  # attest refused the verdict: nothing moves until someone looks
+                handoff_hold("attest", refusal(prev))
                 continue
             if pstate == "attested" and prev.get("pushed") is not False:
                 continue
@@ -7311,6 +7428,9 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
                 commit = prev.get("attest_commit")
                 wt_raw = rec.get("worktree")
                 if not commit or not wt_raw or push_marker.exists():
+                    # the one push retry is spent (or cannot run): the attestation waits unpushed
+                    handoff_hold("push", f"attestation {commit or '?'} not pushed"
+                                 + (" after the one retry" if push_marker.exists() else ""))
                     continue
                 if _out(Path(wt_raw), "rev-parse", "HEAD") != commit:
                     continue
@@ -7323,6 +7443,7 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
                 except OSError as exc:
                     print(f"dispatch: autopilot skipping push retry on {branch} (cannot write marker: {exc})",
                           file=sys.stderr)
+                    handoff_hold("push", f"push retry not run: cannot write its marker ({exc})")
                     continue
                 try:
                     handoff(root, branch, suppress_duplicate_block=True, interactive=False)
@@ -7331,6 +7452,7 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
                 handled += 1
             continue
         if failed_marker.exists():
+            handoff_hold("handoff", marker_text(failed_marker))
             continue
         try:
             ended = codex_run.outcome(rec, _same_process(rec))
@@ -7351,6 +7473,7 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
             except OSError:
                 pass
             _emit_once_blocked(root, rec, f"Codex handoff failed: {exc}")
+            handoff_hold("handoff", marker_text(failed_marker) if failed_marker.exists() else str(exc))
             handled += 1
             continue
         if rc != 0 and not done_path.exists():
@@ -7359,6 +7482,16 @@ def _autopilot_review_handoffs(root: Path, *, dry_run: bool = False) -> int:
             except OSError:
                 pass
             _emit_once_blocked(root, rec, f"Codex handoff refused (exit {rc}) — see dispatch.py handoff {branch}")
+            handoff_hold("handoff", marker_text(failed_marker) if failed_marker.exists() else f"exit {rc}")
+        elif rc != 0:  # it wrote its receipt: a refusal holds now, as every later tick reads it
+            try:
+                receipt = json.loads(done_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                receipt = None
+            if isinstance(receipt, dict) and receipt.get("state") == "refused":
+                handoff_hold("attest", refusal(receipt))
+            else:
+                handoff_hold("handoff", f"exit {rc}")
         handled += 1
     return handled
 
@@ -7390,10 +7523,595 @@ def _autopilot_host_tidy(root: Path, *, dry_run: bool = False, tidy_hours: float
     return True
 
 
+# --- holds, the board and the tick's dispositions (v2.135 A2) -------------------------------
+# Visibility only: a hold is written and shown, it never changes a decision. With every
+# `autopilot.*` flag off, every decision is the base's (docs/process/tower.md, "Holds").
+
+HOLDS_FILE = "holds.jsonl"  # in the queue folder: `hold`, `delivery` and `close` rows
+TICKS_FILE = "ticks.jsonl"  # one observation row per tick (U4.3)
+DWELL_FILE = "dwell.json"  # the dwell clocks: {key: first seen epoch}
+AUTOPILOT_FLAGS = ("dwell", "tier2_review")
+DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
+               "queued": 2}
+# A project's transport to its policy `decision_channel`: (channel, hold) -> True when delivered.
+# The template has none (the channel is a worker instruction), so a hold stays on the board.
+HOLD_SENDER: Callable[[str, dict], bool] | None = None
+
+
+def _check_autopilot(block: object, name: str) -> None:
+    if block is None:
+        return
+    if not isinstance(block, dict):
+        raise SystemExit(f"dispatch: {name} `autopilot` must be an object")
+    for key, value in block.items():
+        if key in AUTOPILOT_FLAGS:
+            if not isinstance(value, bool):
+                raise SystemExit(f"dispatch: {name} `autopilot.{key}` must be true or false, got {value!r}")
+        elif key == "dwell_hours":
+            if not (isinstance(value, dict) and all(
+                    k in DWELL_HOURS and not isinstance(v, bool) and isinstance(v, (int, float))
+                    and math.isfinite(v) and v > 0 for k, v in value.items())):
+                raise SystemExit(f"dispatch: {name} `autopilot.dwell_hours` must map states "
+                                 f"({'|'.join(DWELL_HOURS)}) to positive hours, got {value!r}")
+        else:
+            raise SystemExit(f"dispatch: {name} `autopilot.{key}` is not a known key "
+                             f"({'|'.join((*AUTOPILOT_FLAGS, 'dwell_hours'))})")
+
+
+def autopilot_settings(root: Path) -> dict:
+    """The policy's `autopilot` block. Absent or unreadable: every flag off — the base."""
+    try:
+        block = load_policy(root).get("autopilot")
+    except SystemExit:
+        return {}
+    return block if isinstance(block, dict) else {}
+
+
+def autopilot_flag(root: Path, name: str) -> bool:
+    return autopilot_settings(root).get(name) is True
+
+
+class _TickLog:
+    """What one tick did: a disposition per exit, the holds it stands behind, the model
+    calls it started. Observation only."""
+
+    def __init__(self, dry_run: bool):
+        self.dry_run = dry_run
+        self.dispositions: list[dict] = []
+        self.holds: set[str] = set()
+        self.new_holds = 0
+        self.calls = 0
+        self.rows = 0
+
+
+_TICK: _TickLog | None = None
+
+
+def _disposition(kind: str, source: str, scope: str, hold: str | None = None) -> None:
+    if _TICK is not None:
+        _TICK.dispositions.append({"kind": kind, "source": source, "scope": scope,
+                                   **({"hold": hold} if hold else {})})
+
+
+def _holds_path(root: Path) -> Path:
+    return _queue_dir(root) / HOLDS_FILE
+
+
+def _hold_rows(root: Path) -> list[dict]:
+    try:
+        data = _holds_path(root).read_bytes()
+    except FileNotFoundError:
+        return []
+    rows = []
+    for line in data.split(b"\n"):
+        try:  # per row: a torn write (even mid-character) costs its own row only
+            row = json.loads(line.decode("utf-8"))
+        except ValueError:  # UnicodeDecodeError too
+            continue  # a torn line is skipped; the next tick writes its hold again
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            rows.append(row)
+    return rows
+
+
+def _fold_holds(rows: list[dict]) -> dict[str, dict]:
+    held: dict[str, dict] = {}
+    for row in rows:
+        kind = row.get("kind")
+        if kind == "hold":
+            held[row["id"]] = dict(row)
+        elif kind == "close":
+            held.pop(row["id"], None)
+        elif kind == "delivery" and row["id"] in held:
+            held[row["id"]]["delivery"] = {k: row.get(k) for k in ("via", "channel", "ok", "at")}
+    return held
+
+
+def open_holds(root: Path) -> list[dict]:
+    """The board: every open hold, oldest first, with its latest delivery. Showing a hold
+    neither acknowledges nor answers it."""
+    try:
+        return list(_fold_holds(_hold_rows(root)).values())
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+
+
+def _append_rows(root: Path, rows: list[dict]) -> None:
+    data = "".join(json.dumps(row, sort_keys=True, default=str) + "\n" for row in rows).encode("ascii")
+    with _holds_path(root).open("a+b") as fh:
+        if fh.seek(0, os.SEEK_END):
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                data = b"\n" + data  # a torn last row never swallows the next one
+        fh.write(data)
+
+
+def _holds_lock(root: Path) -> process_git.FileLock:
+    return process_git.FileLock(_queue_dir(root) / "holds.lock")
+
+
+def hold_id(scope: str, reason: str, stamp: object) -> str:
+    import hashlib  # noqa: PLC0415
+    # ASCII JSON: Git text decoded with `surrogateescape` hashes and stores like any other
+    raw = json.dumps([scope, reason, stamp], sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()[:16]
+
+
+def _deliver(root: Path, hold: dict) -> dict:
+    """One delivery attempt: the policy's `decision_channel` through `HOLD_SENDER`, else the
+    board. A failed channel leaves the hold on the board; the next tick tries again."""
+    try:
+        channel = load_policy(root).get("decision_channel")
+    except SystemExit:
+        channel = None
+    channel = channel.strip() if isinstance(channel, str) and channel.strip() else None
+    ok = None
+    if channel is not None:
+        ok = False
+        if HOLD_SENDER is not None:
+            try:
+                ok = HOLD_SENDER(channel, hold) is True
+            except Exception:  # noqa: BLE001 — a failed channel is a failed delivery, never a crash
+                ok = False
+    return {"kind": "delivery", "id": hold["id"], "via": "channel" if ok else "board", "channel": channel,
+            "ok": ok, "at": int(time.time())}
+
+
+def deliver_hold(root: Path, scope: str, reason: str, detail: object = None, *, stamp: object = None,
+                 source: str = "chain", subject: dict | None = None, dry_run: bool = False) -> str:
+    """Hold `scope` visibly: one row per (scope, reason, input stamp) — a repeated tick adds
+    nothing, a changed stamp closes the old hold of the same source and scope. Silent, never
+    raises, never decides; a dry run writes nothing."""
+    try:
+        hid = hold_id(scope, reason, stamp)
+    except (TypeError, ValueError):
+        hid = hold_id(scope, reason, repr(stamp))
+    _disposition("hold", source, scope, hid)
+    if _TICK is not None:
+        _TICK.holds.add(hid)
+    if dry_run or (_TICK is not None and _TICK.dry_run):
+        return hid
+    try:
+        with _holds_lock(root):
+            held = _fold_holds(_hold_rows(root))
+            if hid in held:
+                last = held[hid].get("delivery") or {}
+                if last.get("channel") and not last.get("ok") and HOLD_SENDER is not None:
+                    again = _deliver(root, held[hid])
+                    if again["ok"]:
+                        _append_rows(root, [again])
+                return hid
+            now = int(time.time())
+            rows = [{"kind": "close", "id": old, "at": now, "why": f"superseded by {hid}"}
+                    for old, row in held.items() if row.get("scope") == scope and row.get("source") == source]
+            hold = {"kind": "hold", "id": hid, "scope": scope, "reason": reason, "source": source,
+                    "detail": detail, "stamp": stamp, "at": now, **({"subject": subject} if subject else {})}
+            rows += [hold, _deliver(root, hold)]
+            _append_rows(root, rows)
+            if _TICK is not None:
+                _TICK.new_holds += 1
+    except (OSError, TypeError, ValueError, KeyError):
+        pass  # visibility only: a hold that cannot be written never stops the tick
+    return hid
+
+
+def settle(root: Path, source: str, scope: str, kind: str = "idle", *, dry_run: bool = False) -> None:
+    """The scope was judged again and holds nothing (`idle`, `advance`, `completed`): its open
+    hold of this source closes — positive evidence, never the absence of a mention."""
+    _disposition(kind, source, scope)
+    if dry_run or (_TICK is not None and _TICK.dry_run):
+        return
+    _close_holds(root, lambda row: row.get("source") == source and row.get("scope") == scope, f"{kind}")
+
+
+def _close_holds(root: Path, match: Callable[[dict], bool], why: str) -> None:
+    try:
+        with _holds_lock(root):
+            held = _fold_holds(_hold_rows(root))
+            now = int(time.time())
+            rows = [{"kind": "close", "id": hid, "at": now, "why": why} for hid, row in held.items() if match(row)]
+            if rows:
+                _append_rows(root, rows)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass  # visibility only: a journal that cannot be read or written never stops the tick
+
+
+def _close_gone_holds(root: Path) -> None:
+    """Close the holds whose subject is positively gone: a record no longer on file (or one
+    carrying another invocation), a queue entry no longer queued. An unreadable snapshot
+    closes nothing."""
+    held = open_holds(root)
+    if not any(row.get("subject") for row in held):
+        return
+    try:
+        with _strict_record_reads():
+            snapshot = records(root)
+        records_ok = not getattr(snapshot, "scan_error", None)
+        by_branch = {r.get("branch"): r for r in snapshot}
+        invocations = {b: r.get("invocation") for b, r in by_branch.items()}
+        branches = set(invocations) | set(getattr(snapshot, "invalid", {}))
+    except (OSError, ValueError):
+        records_ok, branches, invocations, by_branch = False, set(), {}, {}
+    try:
+        entries = queue_load(root)
+        queued = {_queue_scope(e) for e in entries}
+        queue_ok = True
+    except (_QueueReadError, OSError):
+        entries, queued, queue_ok = [], set(), False
+
+    def gone(row: dict) -> bool:
+        subject = row.get("subject") or {}
+        if isinstance(land := subject.get("land"), dict):
+            return _landed(root, land.get("tip"))  # landed: the tip is on an integration ref
+        if isinstance(successor := subject.get("successor"), dict):
+            branch = successor.get("branch")
+            if "phase" not in successor:  # a stopped dialog: any work on the branch again
+                return (records_ok and branch in branches) or (queue_ok and any(
+                    _entry_branch(e) == branch for e in entries))
+            # positive evidence of the expected successor only: queued as that phase and
+            # plan-review mode, or a record of it carrying a replacement invocation
+            want = (successor["phase"], bool(successor.get("plan_review")))
+            rec = by_branch.get(branch) if records_ok else None
+            if rec is not None and (rec.get("phase"), bool(rec.get("plan_review"))) == want and (
+                    rec.get("invocation") and rec.get("invocation") != successor.get("invocation")):
+                return True
+            return queue_ok and any(_entry_branch(e) == branch and _entry_mode(e) == want for e in entries)
+        if records_ok and "record" in subject:
+            if subject["record"] not in branches:
+                return True
+            if subject.get("invocation") and invocations.get(subject["record"]) != subject["invocation"]:
+                return True
+        return queue_ok and "queue" in subject and subject["queue"] not in queued
+
+    _close_holds(root, gone, "subject gone")
+
+
+def _entry_mode(entry: dict) -> tuple[str | None, bool]:
+    start = (entry.get("intent") or {}).get("start") or {}
+    return entry.get("phase") or start.get("phase"), bool(entry.get("plan_review") or start.get("plan_review"))
+
+
+def _finish_command(root: Path, rec: dict) -> dict:
+    """The lead's landing command for a ready branch: `--tests` runs the project's
+    `merge_suite`; without one, the project's full-suite command goes in its place."""
+    import shlex  # noqa: PLC0415
+    where = shlex.quote(str(rec.get("worktree") or root))
+    try:
+        import testing_config  # noqa: PLC0415
+        suite = (testing_config.load(root) or {}).get("merge_suite")
+    except Exception:  # noqa: BLE001 — not told: ask for the command
+        suite = None
+    if suite:
+        return {"command": f"cd {where} && uv run scripts/process/finish.py --apply --tests",
+                "why": "land it: finish runs the merge suite"}
+    return {"command": f'cd {where} && uv run scripts/process/finish.py --apply --tests "<full-suite command>"',
+            "why": "land it: no merge_suite is configured — put the project's full-suite command in --tests"}
+
+
+def _landed(root: Path, tip: object) -> bool:
+    if not isinstance(tip, str) or not tip:
+        return False
+    try:
+        refs = _review.integration_refs(root)
+    except Exception:  # noqa: BLE001 — not told: not landed, the hold stays
+        return False
+    return any(_git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
+               and _git(root, "merge-base", "--is-ancestor", tip, ref).returncode == 0
+               for ref in refs)
+
+
+def _entry_branch(entry: dict) -> str | None:
+    return ((entry.get("intent") or {}).get("start") or {}).get("branch") or entry.get("branch")
+
+
+def _queue_scope(entry: dict) -> str:
+    if intent := entry.get("intent"):
+        return f"queue:{intent.get('id')}"
+    return f"queue:{entry.get('issue')}/{entry.get('phase')}/{entry.get('branch') or '-'}" + (
+        "/plan-review" if entry.get("plan_review") else "")
+
+
+def _record_scope(rec: dict) -> str:
+    return f"record:{rec.get('branch')}"
+
+
+@contextlib.contextmanager
+def _teed_stderr():
+    """Capture what a step says on stderr while it still reaches stderr — its last
+    `dispatch:` line names a hold's detail."""
+    import io  # noqa: PLC0415
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(said):
+            yield said
+    finally:
+        sys.stderr.write(said.getvalue())
+
+
+def _said(buf) -> str:
+    lines = [ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def _record_tick(root: Path) -> None:
+    """U4.3: rows run, model calls started, holds — appended per tick (observation only)."""
+    tick = _TICK
+    if tick is None or tick.dry_run:
+        return
+    counts = Counter(d["kind"] for d in tick.dispositions)
+    row = {"at": int(time.time()), "rows": tick.rows, "model_calls": tick.calls, "holds": len(tick.holds),
+           "new_holds": tick.new_holds, "dispositions": dict(sorted(counts.items()))}
+    try:
+        with (_queue_dir(root) / TICKS_FILE).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+# --- U2.4: a supervised execute that ended without its result, or dirty --------------------
+
+def _autopilot_exit_holds(root: Path, *, dry_run: bool = False) -> int:
+    """A supervised execute that exited 0 without a required completion result, or with a
+    dirty tree, gets one hold bound to its invocation, heads and dirty paths. Nothing is
+    pushed, nothing reported; a route that needs no result and ended clean is untouched.
+    Runs before the chain retires the record; the hold outlives the record and closes only
+    on its own input: a later exit of the same branch (clean: closed, dirty: superseded)."""
+    import _dispatch_codex as codex_run  # noqa: PLC0415
+    held = 0
+    try:
+        snapshot = list(records(root))
+    except Exception:  # noqa: BLE001 — the chain's own snapshot holds a damaged record scan
+        return 0
+    for rec in snapshot:
+        try:
+            held += _exit_hold(root, rec, codex_run, dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 — it runs before the chain: never stops the tick
+            deliver_hold(root, f"exit:{rec.get('branch')}", "exit-unknown", f"{type(exc).__name__}: {exc}",
+                         stamp=[rec.get("invocation"), str(exc)], source="exit", dry_run=dry_run)
+    return held
+
+
+def _exit_hold(root: Path, rec: dict, codex_run, *, dry_run: bool) -> int:
+    if not supervised_run(rec) or rec.get("phase") != "execute" or rec.get("remote"):
+        return 0
+    inv = rec.get("invocation")
+    try:
+        row = codex_run.terminal(rec)
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0  # not ended, or no receipt: liveness and the chain judge it
+    if not isinstance(row, dict):
+        raise ValueError("the exit receipt is not a JSON object")
+    if row.get("outcome") != "completed" or row.get("exit_code") != 0:
+        return 0
+    # read from the receipt, as the supervisor saw it at exit: a required result is present
+    # only when the receipt names its digest and a readable envelope (fail closed)
+    missing = bool(rec.get("result")) and not (row.get("result_sha256")
+                                               and row.get("readable_envelope") is True)
+    dirty = list(row.get("dirty_at_exit") or [])
+    scope = f"exit:{rec.get('branch')}"
+    if not missing and not dirty:
+        settle(root, "exit", scope, "completed", dry_run=dry_run)
+        return 0
+    reason = "exit-without-result" if missing else "dirty-exit"
+    detail = {"invocation": inv, "branch": rec.get("branch"), "start_head": row.get("head_at_start"),
+              "exit_head": row.get("head_at_exit"), "dirty": dirty, "result_missing": missing}
+    deliver_hold(root, scope, reason, detail, stamp=[inv, row.get("head_at_exit"), dirty, missing],
+                 source="exit", dry_run=dry_run)
+    return 1
+
+
+# --- U4.1: dwell limits (flag `autopilot.dwell`) -----------------------------------------------
+
+def _veto_windows(root: Path) -> dict[str, str] | str:
+    """Per branch, the state of its decisions taken on the recommendation, by the tower's own
+    classification (`owner_questions.vetoable`): `open` or `unknown` wins. A source that
+    cannot be read at all is a string — every record then waits (no clock runs blind)."""
+    try:
+        rows = _owner_questions().vetoable(root)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — unknown is a wait, never a clock
+        return f"{type(exc).__name__}: {exc}"
+    windows: dict[str, str] = {}
+    for row in rows:
+        if row.get("state") in ("open", "unknown") and windows.get(row.get("branch")) != "open":
+            windows[row.get("branch")] = row["state"]
+    return windows
+
+
+def _owner_wait(rec: dict, rep: dict | None, windows: dict[str, str] | str) -> str | None:
+    """Why the record waits on the owner — an open question (`blocked --class decision`) or a
+    veto window that is open or cannot be told — else None."""
+    if rep is not None and rep.get("state") == "blocked" and _report.blocked_class(rep) == "decision":
+        return "open question"
+    if isinstance(windows, str):
+        return f"veto windows unreadable: {windows}"
+    state = windows.get(rec.get("branch"))
+    return None if state is None else ("veto window" if state == "open" else "veto window unknown")
+
+
+def _open_decision(root: Path, branch: str, head: str) -> str | None:
+    """Why the branch waits on an open owner question in its own plans at `head` (a waiting
+    `DECISION NEEDED (owner)` line), else None; plans that cannot be read are a wait too."""
+    oq = _owner_questions()
+    try:
+        texts = oq.own_plan_texts(root, head, branch, _this()) if head else None
+    except Exception as exc:  # noqa: BLE001 — unknown is a wait, never a clock
+        return f"own plans unreadable: {type(exc).__name__}"
+    if texts is None:
+        return "own plans unreadable"
+    if any(ln.role == "waiting" and ln.open for _rel, text in texts for ln in oq.q_lines(text)):
+        return "open question"
+    # a bare `DECISION NEEDED` line (no ` — q=<id>`) asks the owner too, until marked answered
+    return "open question" if any(_review.open_questions(text) for _rel, text in texts) else None
+
+
+def _dwell_head(root: Path, rec: dict) -> str:
+    wt = rec.get("worktree")
+    head = _out(Path(wt), "rev-parse", "HEAD") if wt and Path(wt).is_dir() else ""
+    branch = rec.get("branch")
+    return head or (_out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}") if branch else "") or ""
+
+
+def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
+    """With `autopilot.dwell`: a state past its limit gets one `dwell` hold; an owner wait
+    gets no clock and one `owner-wait` hold. Hold only — nothing is stopped or queued. The
+    clock starts at the first report of the current head and survives a restart."""
+    settings = autopilot_settings(root)
+    if settings.get("dwell") is not True:
+        return 0
+    limits = {**DWELL_HOURS, **(settings.get("dwell_hours") or {})}
+    try:
+        reports = _report.read_reports(root, strict=True)
+        with _strict_record_reads():
+            snapshot = records(root)
+        entries = queue_load(root)
+    except (_report.ReportReadError, _QueueReadError, OSError, ValueError):
+        return 0  # the chain's snapshot holds say so; no clock runs on an unread snapshot
+    path = _queue_dir(root) / DWELL_FILE
+    try:
+        clocks = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        clocks = clocks if isinstance(clocks, dict) else {}
+    except (OSError, ValueError):
+        clocks = {}
+    now = time.time()
+    # read once, only when a record is judged (a fresh checkout's preview reads nothing)
+    windows = _veto_windows(root) if entries or any(not r.get("remote") for r in snapshot) else {}
+    seen: set[str] = set()
+    queued_branches = {_entry_branch(e) for e in entries}
+    waits: dict[str, str | None] = {}  # per branch: its owner wait, read once per tick
+    recorded: set[str] = set()
+    held = 0
+
+    def clock(scope: str, key: str, since: float, limit_key: str, subject: dict, detail: dict) -> None:
+        nonlocal held
+        seen.add(key)
+        first = clocks.setdefault(key, since)
+        if now - first < limits[limit_key] * 3600:
+            settle(root, "dwell", scope, "idle", dry_run=dry_run)
+            return
+        deliver_hold(root, scope, "dwell", {**detail, "since": int(first), "limit_hours": limits[limit_key]},
+                     stamp=[key, limit_key], source="dwell", subject=subject, dry_run=dry_run)
+        held += 1
+
+    for rec in snapshot:
+        if rec.get("remote") or rec.get("state") == "unknown" or rec.get("launch_refusal") or not rec.get("branch"):
+            continue
+        branch, scope = rec["branch"], _record_scope(rec)
+        rep = session_report(rec, reports)
+        state = rep.get("state") if rep is not None else "no-report"
+        head = _dwell_head(root, rec)
+        recorded.add(branch)
+        why = waits[branch] = _owner_wait(rec, rep, windows) or _open_decision(root, branch, head)
+        if why:
+            deliver_hold(root, scope, "owner-wait", {"branch": branch, "state": state, "why": why},
+                         stamp=[state, (rep or {}).get("epoch"), why], source="dwell",
+                         subject={"record": branch}, dry_run=dry_run)
+            held += 1
+            continue
+        if state not in limits or (state == "blocked" and branch in queued_branches):
+            settle(root, "dwell", scope, "idle", dry_run=dry_run)
+            continue
+        key = hold_id(f"record:{branch}", str(rec.get("phase")), head)  # one clock per head
+        # the head ages from its first report pinned to it (`head`, any state), else from the
+        # first tick that sees it; the current state's limit applies — a state change at the
+        # same head never resets the clock, an older head's report never ages a new one
+        since = min((int(r.get("epoch") or 0) for r in reports if r.get("worker") == branch
+                     and head and r.get("head") == head), default=now)
+        clock(scope, key, since, state, {"record": branch},
+              {"branch": branch, "phase": rec.get("phase"), "state": state, "head": head})
+    for entry in entries:
+        intent = entry.get("intent")
+        if intent and intent.get("state") not in ("pending", "attempting"):
+            continue
+        scope = _queue_scope(entry)
+        branch = _entry_branch(entry)
+        if branch and branch not in waits:  # queued work waits on the owner like its record would
+            head = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}")
+            waits[branch] = (_owner_wait({"branch": branch}, None, windows)
+                             or (_open_decision(root, branch, head) if head else None))
+        if branch and (why := waits[branch]):
+            if branch in recorded:  # its record's owner-wait says why
+                settle(root, "dwell", scope, "idle", dry_run=dry_run)
+            else:
+                deliver_hold(root, scope, "owner-wait", {"branch": branch, "state": "queued", "why": why},
+                             stamp=["queued", why], source="dwell", subject={"queue": scope}, dry_run=dry_run)
+                held += 1
+            continue
+        key = hold_id(scope, "queued", (intent or {}).get("state"))
+        since = (intent or {}).get("at") or now
+        clock(scope, key, since, "queued", {"queue": scope},
+              {"issue": entry.get("issue") or (intent or {}).get("start", {}).get("issue"),
+               "phase": entry.get("phase") or (intent or {}).get("start", {}).get("phase")})
+    if not dry_run:
+        kept = {k: v for k, v in clocks.items() if k in seen or now - float(v) < 14 * 86400}
+        try:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(kept, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return held
+
+
+def _autopilot_prompts(root: Path, *, dry_run: bool = False) -> list[dict]:
+    """`watch_prompts` with a disposition per outcome: an open dialog holds (someone must
+    answer it), a worker stopped on its dialog holds until the branch has work again, and
+    a dialog `watch_prompts` saw gone (the record lost its `pending_prompt`) settles."""
+    rows = watch_prompts(root, dry_run=dry_run)
+    try:
+        _prompt_dispositions(root, rows, dry_run=dry_run)
+    except Exception:  # noqa: BLE001 — visibility only: it never stops the tick before the chain
+        pass
+    return rows
+
+
+def _prompt_dispositions(root: Path, rows: list[dict], *, dry_run: bool) -> None:
+    for row in rows:
+        branch, scope = row.get("worker"), f"prompt:{row.get('worker')}"
+        detail = {"branch": branch, "phase": row.get("phase"), "target": row.get("target"), "since": row.get("since")}
+        if row.get("stopped"):
+            deliver_hold(root, scope, "prompt-stopped", detail, stamp=[row.get("since"), row.get("target")],
+                         source="prompt", subject={"successor": {"branch": branch}}, dry_run=dry_run)
+        else:
+            deliver_hold(root, scope, "prompt", detail, stamp=[row.get("since"), row.get("target")],
+                         source="prompt", subject={"record": branch}, dry_run=dry_run)
+    shown = {row.get("worker") for row in rows}
+    for held in open_holds(root):
+        branch = str(held.get("scope", "")).removeprefix("prompt:")
+        if held.get("source") != "prompt" or held.get("reason") != "prompt" or branch in shown:
+            continue
+        try:
+            found = _load_record(root, branch)
+        except (OSError, ValueError):
+            continue
+        if found is not None and not found[1].get("pending_prompt"):
+            settle(root, "prompt", held["scope"], "idle", dry_run=dry_run)
+
+
 TICK_STEPS = (
+    ("exit_holds", "_autopilot_exit_holds", "controller"),  # before anything retires a record
     ("review_handoffs", "_autopilot_review_handoffs", "controller"),
-    ("watch_prompts", "watch_prompts", "controller"),
+    ("watch_prompts", "_autopilot_prompts", "controller"),
     ("chain", "_run_chain_unlocked", "controller"),
+    ("dwell", "_autopilot_dwell", "controller"),
     ("tidy", "_autopilot_host_tidy", "controller"),
 )
 
@@ -7405,17 +8123,29 @@ def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
     if isinstance(tidy_hours, bool) or not math.isfinite(tidy_hours) or tidy_hours <= 0:
         print(f"dispatch: --tidy-hours must be a finite number > 0, got {tidy_hours!r}", file=sys.stderr)
         return 2
+    global _TICK, _PREVIEW
     try:
-        with _ChainLock(root):
+        # a dry run is a read-only preview: no folder, and no lock file where none exists yet
+        _PREVIEW = dry_run
+        lock = (contextlib.nullcontext() if dry_run and not (_queue_dir(root) / "chain.lock").exists()
+                else _ChainLock(root))
+        with lock:
             results = {}
-            for name, run, _actor in TICK_STEPS:
-                if name == "tidy":
-                    results[name] = globals()[run](root, dry_run=dry_run, tidy_hours=tidy_hours,
-                                                   purge_caches=purge_caches) if tidy else False
-                elif name == "chain":
-                    results[name] = globals()[run](root, dry_run=dry_run, service_tick=service_tick)
-                else:
-                    results[name] = globals()[run](root, dry_run=dry_run)
+            _TICK = _TickLog(dry_run)
+            try:
+                for name, run, _actor in TICK_STEPS:
+                    if name == "tidy":
+                        results[name] = globals()[run](root, dry_run=dry_run, tidy_hours=tidy_hours,
+                                                       purge_caches=purge_caches) if tidy else False
+                    elif name == "chain":
+                        results[name] = globals()[run](root, dry_run=dry_run, service_tick=service_tick)
+                    else:
+                        results[name] = globals()[run](root, dry_run=dry_run)
+                if not dry_run:
+                    _close_gone_holds(root)
+                _record_tick(root)
+            finally:
+                _TICK = None
             handoffs, tidied, rc = results["review_handoffs"], results["tidy"], results["chain"]
             if handoffs or tidied or dry_run:
                 print(f"dispatch: autopilot — {handoffs} codex handoff(s), host tidy={'yes' if tidied else 'no'}")
@@ -7423,6 +8153,8 @@ def autopilot(root: Path, *, dry_run: bool = False, tidy: bool = False,
     except _ChainBusy as exc:
         print(f"dispatch: {exc} — not stacking", file=sys.stderr)
         return 75
+    finally:
+        _PREVIEW = False
 
 
 class Row(NamedTuple):
@@ -7676,8 +8408,8 @@ def judge_owner_veto(ctx: ChainContext) -> Hold | Advance:
     return Advance(phase=state.target, effect="owner_veto_return")
 
 
-def owner_veto_return(ctx: ChainContext) -> None:
-    _owner_questions().veto_return(ctx, _this())
+def owner_veto_return(ctx: ChainContext) -> dict | None:
+    return _owner_questions().veto_return(ctx, _this())
 
 
 def judge_owner_proceed(ctx: ChainContext) -> Hold | Advance:
@@ -7689,8 +8421,8 @@ def judge_owner_proceed(ctx: ChainContext) -> Hold | Advance:
     return Advance(phase=ctx.record.get("phase"), effect="owner_proceed_resume")
 
 
-def owner_proceed_resume(ctx: ChainContext) -> None:
-    _owner_questions().proceed_resume(ctx, _this())
+def owner_proceed_resume(ctx: ChainContext) -> dict | None:
+    return _owner_questions().proceed_resume(ctx, _this())
 
 
 def owner_answered_question(root: Path, rec: dict, rep: dict | None):
@@ -7970,6 +8702,8 @@ class ChainProgress(NamedTuple):
     advance: Advance
     runs_gates: bool = False
     redirect: bool = False
+    failed: str = ""  # a step that went on but failed its own act (a queue add, an effect): held
+    handed: bool = False  # the failure already holds as the handoff's (`_successor_hold`)
 
 
 def _chain_worktree_clean(state: ChainProgress) -> ChainProgress | None:
@@ -8038,7 +8772,7 @@ def _chain_plan_review_tier(state: ChainProgress) -> ChainProgress | None:
     tier, cleared = plan_review_state(ctx.root, ctx.worktree, branch, allow_cap=state.row.name == "plan.planned")
     if tier is None or tier < 2 or cleared:
         return state
-    if tier < 3:
+    if tier < 3 and not autopilot_flag(ctx.root, "tier2_review"):
         print(f"dispatch: {branch} reported planned without a plan review — its Tier 2 plan "
               "session reviews the plan with a fresh subagent (refute.md, \"Refuting a plan\") "
               "and attests `attest.py --plan-review` (or records `skipped plan-review "
@@ -8120,14 +8854,44 @@ def _chain_offer(state: ChainProgress) -> ChainProgress | None:
         return None
     passed = "finished its quick run (review-pass)" if rec["phase"] == "execute" else "passed review"
     print(f"dispatch: {branch} {passed}, attestation on origin — a train candidate")
+    # no active train takes it (unarmed, absent, or a refusal not kept): landing is a lead act
+    # — the board names it until the attested tip is on an integration ref (no silent end);
+    # only a code or quick-review pass the offered tip itself records, with no block standing there
+    try:
+        ready = _tip_passed(ctx.root, branch, ctx.issue, tip)
+    except Exception:  # noqa: BLE001 — unproven is no offer on the board; the chain goes on unchanged
+        ready = False
+    if ready:
+        deliver_hold(ctx.root, f"ready:{branch}", "ready-to-land",
+                     {"branch": branch, "tip": tip, "phase": rec.get("phase"), **_finish_command(ctx.root, rec)},
+                     stamp=[branch, tip], source="land", subject={"land": {"branch": branch, "tip": tip}},
+                     dry_run=ctx.dry_run)
     return state
+
+
+def _tip_passed(root: Path, branch: str, issue: int, tip: str) -> bool:
+    """The offered tip added a code or quick-review `pass` for this issue and no block stands at it."""
+    added = "\n".join(ln[1:] for ln in _out(root, "show", "--format=", tip, "--", JOURNAL).splitlines()
+                      if ln.startswith("+") and not ln.startswith("+++"))
+    records, _errors = _review.parse_review_lines(added)
+    own = _own_review_keys(root, branch, issue, tip)
+    if not any(f.get("verdict") == "pass" and not f.get("work", "").endswith("-plan")
+               and _review._verdict_key(f.get("work", "")) in own for _ln, f in records):
+        return False
+    return _standing_review(root, branch, issue, tip=tip) == (None, False)
 
 
 def _chain_stop(state: ChainProgress) -> ChainProgress | None:
     ctx = state.ctx
     if state.advance.effect is not None:
-        globals()[state.advance.effect](ctx)
-        return None
+        with _teed_stderr() as said:
+            result = globals()[state.advance.effect](ctx)
+        if isinstance(result, dict) and result.get("phase"):
+            # it stopped the session, then could not queue the successor: the handoff holds
+            _successor_hold(ctx, result["phase"], str(result.get("why")), str(result.get("command")))
+            return state._replace(failed=_said(said) or "successor not queued", handed=True)
+        # an owner effect says its failure on stderr (not queued, changed, dropped): held
+        return state._replace(failed=_said(said)) if _said(said) else state
     with _strict_record_reads():
         rc = stop(ctx.root, ctx.record["branch"], force=False, keep_report=True)
     return state if rc == 0 else None
@@ -8135,8 +8899,8 @@ def _chain_stop(state: ChainProgress) -> ChainProgress | None:
 
 def _chain_queue(state: ChainProgress) -> ChainProgress:
     nxt, plan_review, lens = state.advance[:3]
-    if not nxt:
-        return state
+    if not nxt or state.advance.effect is not None:
+        return state  # a named effect queued (or failed to queue) its own work
     ctx = state.ctx
     root, rec, issue = ctx.root, ctx.record, ctx.issue
     branch = rec["branch"]
@@ -8150,22 +8914,91 @@ def _chain_queue(state: ChainProgress) -> ChainProgress:
                   (None if lens["harness"] == runtime_harness(load_policy(root), "review")
                    else lens["harness"]), cls=rec.get("cls"), lens=lens)
     except (OSError, SystemExit) as exc:
+        command = (f"dispatch.py queue add --issue {issue} --phase {nxt}"
+                   + (" --plan-review" if plan_review else "")
+                   + (f" --class {rec['cls']}" if rec.get("cls") else "")
+                   + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch}")
         print(f"dispatch: {branch} stopped, but {nxt} could not be queued ({exc}) — queue it by hand: "
-              f"dispatch.py queue add --issue {issue} --phase {nxt}"
-              + (" --plan-review" if plan_review else "")
-              + (f" --class {rec['cls']}" if rec.get("cls") else "")
-              + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch}", file=sys.stderr)
+              f"{command}", file=sys.stderr)
+        _successor_hold(ctx, nxt, str(exc), command, plan_review=bool(plan_review))
+        return state._replace(failed=f"{nxt} could not be queued: {exc}", handed=True)
     return state
+
+
+def _successor_hold(ctx: ChainContext, phase: str, why: str, command: str, *, plan_review: bool = False) -> None:
+    """The record is gone: the hold is the failed handoff's, and only the expected successor's
+    appearance (queued as that phase and mode, or its record under a new invocation) closes
+    it (`_close_gone_holds`)."""
+    rec = ctx.record
+    branch = rec["branch"]
+    deliver_hold(ctx.root, f"handoff:{branch}", "successor-not-queued",
+                 {"branch": branch, "phase": phase, "why": why, "command": command},
+                 stamp=[rec.get("started"), rec.get("invocation"), phase], source="handoff",
+                 subject={"successor": {"branch": branch, "phase": phase, "plan_review": plan_review,
+                                        "invocation": rec.get("invocation")}}, dry_run=ctx.dry_run)
+
+
+# A tail step that ends the run silently on stderr ends it without a failure: the dry run, a
+# session that changed under the tick (judged again next tick), an offer the train holds.
+_TAIL_IDLE = ("_chain_dry_run", "_chain_same_session", "_chain_offer")
 
 
 def _chain_tail(row: Row, ctx: ChainContext, advance: Advance) -> None:
     if advance.note:
         print(advance.note)
     state = ChainProgress(row, ctx, advance)
+    scope = _record_scope(ctx.record)
     for step in CHAIN_TAIL:
-        state = globals()[step.run](state)
-        if state is None:
-            break
+        with _teed_stderr() as said:
+            nxt = globals()[step.run](state)
+        if nxt is None:
+            why = _said(said)
+            if step.run in _TAIL_IDLE and not why:
+                settle(ctx.root, "chain", scope, "idle", dry_run=ctx.dry_run)
+            else:
+                _tail_hold(ctx, row, step.run, why)
+            return
+        state = nxt
+        if state.failed:
+            if not state.handed:  # a failed enqueue delivered its own handoff hold
+                _tail_hold(ctx, row, step.run, state.failed)
+            return
+    settle(ctx.root, "chain", scope, "advance" if advance.phase or advance.effect else "completed",
+           dry_run=ctx.dry_run)
+
+
+def _tail_hold(ctx: ChainContext, row: Row, step: str, why: str) -> None:
+    rec, rep = ctx.record, ctx.report
+    reason = "owner-effect" if step == "_chain_stop" and ctx.row is not None and ctx.row.when else (
+        "refused-" + step.removeprefix("_chain_").replace("_", "-"))
+    deliver_hold(ctx.root, _record_scope(rec), reason,
+                 {"row": row.name, "step": step, "why": why.removeprefix("dispatch: ") or None},
+                 stamp=[row.name, step, (rep or {}).get("epoch"), rec.get("started"), why],
+                 source="chain", subject={"record": rec.get("branch")}, dry_run=ctx.dry_run)
+
+
+# A judge's hold that is no hold: the worker or another host still has the turn, or the
+# work ended. Every other judge's hold is delivered (`deliver_hold`, visibility only).
+_IDLE_ROWS = ("remote", "remote.review", "no-report", "execute.quick.pushed")
+_DEFAULT_IDLE = ("started", "idle")
+_DEFAULT_COMPLETED = ("done",)
+
+
+def _chain_disposition(root: Path, row: Row, ctx: ChainContext, result: Hold) -> None:
+    rec, rep = ctx.record, ctx.report
+    state = (rep or {}).get("state") or "no-report"
+    scope = _record_scope(rec)
+    if row.name in _IDLE_ROWS or (row.name == "default" and state in _DEFAULT_IDLE):
+        return settle(root, "chain", scope, "idle", dry_run=ctx.dry_run)
+    if row.name == "default" and state in _DEFAULT_COMPLETED:
+        return settle(root, "chain", scope, "completed", dry_run=ctx.dry_run)
+    reason = "unmatched" if row.name == "default" else (result.reason or row.reason)
+    detail = {"row": row.name, "phase": rec.get("phase"), "state": state, "actor": result.actor,
+              "why": result.msg.removeprefix("dispatch: ").strip() or ctx.why or None,
+              **({"class": _report.blocked_class(rep)} if state == "blocked" else {})}
+    deliver_hold(root, scope, reason, detail, source="chain", subject={"record": rec.get("branch")},
+                 stamp=[row.name, state, (rep or {}).get("epoch"), rec.get("started"), rec.get("invocation"),
+                        detail["why"]], dry_run=ctx.dry_run)
 
 
 def _chain(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> int:
@@ -8173,22 +9006,38 @@ def _chain(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> 
         reports = _report.read_reports(root, strict=True)
     except _report.ReportReadError as exc:
         print(f"dispatch: report snapshot unknown — {exc}", file=sys.stderr)
+        deliver_hold(root, "repo:reports", "snapshot", str(exc), stamp=str(exc), source="snapshot",
+                     dry_run=dry_run)
         return 1
+    settle(root, "snapshot", "repo:reports", dry_run=dry_run)
     with _strict_record_reads():
         snapshot = records(root)
     if error := getattr(snapshot, "scan_error", None):
         print(f"dispatch: record scan failed — {error}", file=sys.stderr)
+        deliver_hold(root, "repo:records", "snapshot", str(error), stamp=str(error), source="snapshot",
+                     dry_run=dry_run)
         return 1
+    settle(root, "snapshot", "repo:records", dry_run=dry_run)
     for name, why in getattr(snapshot, "invalid", {}).items():
         print(f"dispatch: {name} — record unknown: {why}", file=sys.stderr)
+        deliver_hold(root, f"record:{name}", "unknown", why, stamp=str(why), source="chain",
+                     subject={"record": name}, dry_run=dry_run)
     for rec in snapshot:
+        if _TICK is not None:
+            _TICK.rows += 1
         if rec.get("launch_refusal"):
-            continue  # This is an offer for the steward, not a phase to advance.
+            # This is an offer for the steward, not a phase to advance: held on the board.
+            refusal = rec.get("launch_refusal")
+            deliver_hold(root, _record_scope(rec), "launch-refusal", refusal, source="chain",
+                         subject={"record": rec.get("branch")}, stamp=[rec.get("started"), refusal],
+                         dry_run=dry_run)
+            continue
         row, ctx = _chain_context(root, rec, reports, dry_run, service_tick=service_tick)
         result = globals()[row.judge](ctx)
         if isinstance(result, Hold):
             if result.msg:
                 print(result.msg, file=sys.stderr if result.stream == "stderr" else sys.stdout)
+            _chain_disposition(root, row, ctx, result)
         else:
             _chain_tail(row, ctx, result)
     return 0 if dry_run else drain(root, True)
