@@ -5496,6 +5496,10 @@ def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
         if not stopped:
             print("dispatch: the Codex run's outcome or owner is unknown — record and evidence kept", file=sys.stderr)
             return 3
+        try:  # U2.4: the exit receipt, read once more under the lock before the record goes
+            _exit_hold(root, rec, codex_run, dry_run=False)
+        except Exception:  # noqa: BLE001 — visibility only: never changes the stop
+            pass
         p.unlink()
         print(f"dispatch: stopped {branch}; the run's receipts stay in {rec['evidence']}")
         return 0
@@ -6132,8 +6136,8 @@ def _attempt_intent(root: Path, entries: list[dict], entry: dict) -> bool:
 
 
 def _queue_disposition(root: Path, entry: dict) -> None:
-    """A tagged entry the drain does not start: `held` and an `attempting` left without a live
-    worker each hold once; `pending` waits for the chain drain. No re-launch here."""
+    """A tagged entry the drain does not start: `held` and an `attempting` left behind each
+    hold once; `pending` waits for the chain drain. No re-launch here."""
     intent = entry["intent"]
     scope, state = _queue_scope(entry), intent.get("state")
     start = intent.get("start") or {}
@@ -6142,19 +6146,11 @@ def _queue_disposition(root: Path, entry: dict) -> None:
                                                      "why": intent.get("reason")},
                      stamp=[state, intent.get("reason")], source="drain", subject={"queue": scope})
     elif state == "attempting":
-        branch = start.get("branch")
-        try:
-            with _strict_record_reads():
-                loaded = _load_record(root, branch) if branch else None
-            live = bool(loaded) and _probe_liveness(dict(loaded[1])).get("state") == "live"
-        except (OSError, ValueError):
-            live = False  # cannot be told: held, never relaunched
-        if live:
-            settle(root, "drain", scope, "idle")
-        else:
-            deliver_hold(root, scope, "attempting", {"issue": start.get("issue"), "phase": start.get("phase"),
-                                                     "branch": branch, "why": "launch outcome unknown"},
-                         stamp=[state, intent.get("at")], source="drain", subject={"queue": scope})
+        # an attempt that never returned: no record names this intent, so no worker on the
+        # branch proves its launch — held until the entry itself changes, never relaunched
+        deliver_hold(root, scope, "attempting", {"issue": start.get("issue"), "phase": start.get("phase"),
+                                                 "branch": start.get("branch"), "why": "launch outcome unknown"},
+                     stamp=[state, intent.get("at")], source="drain", subject={"queue": scope})
     else:
         settle(root, "drain", scope, "idle")
 
@@ -7630,10 +7626,11 @@ def _close_gone_holds(root: Path) -> None:
         with _strict_record_reads():
             snapshot = records(root)
         records_ok = not getattr(snapshot, "scan_error", None)
-        invocations = {r.get("branch"): r.get("invocation") for r in snapshot}
+        by_branch = {r.get("branch"): r for r in snapshot}
+        invocations = {b: r.get("invocation") for b, r in by_branch.items()}
         branches = set(invocations) | set(getattr(snapshot, "invalid", {}))
     except (OSError, ValueError):
-        records_ok, branches, invocations = False, set(), {}
+        records_ok, branches, invocations, by_branch = False, set(), {}, {}
     try:
         entries = queue_load(root)
         queued = {_queue_scope(e) for e in entries}
@@ -7646,9 +7643,18 @@ def _close_gone_holds(root: Path) -> None:
         if isinstance(land := subject.get("land"), dict):
             return _landed(root, land.get("tip"))  # landed: the tip is on an integration ref
         if isinstance(successor := subject.get("successor"), dict):
-            # positive evidence of recovery only: the successor queued, or a record on the branch
-            return (records_ok and successor.get("branch") in branches) or (queue_ok and any(
-                _entry_branch(e) == successor.get("branch") for e in entries))
+            branch = successor.get("branch")
+            if "phase" not in successor:  # a stopped dialog: any work on the branch again
+                return (records_ok and branch in branches) or (queue_ok and any(
+                    _entry_branch(e) == branch for e in entries))
+            # positive evidence of the expected successor only: queued as that phase and
+            # plan-review mode, or a record of it carrying a replacement invocation
+            want = (successor["phase"], bool(successor.get("plan_review")))
+            rec = by_branch.get(branch) if records_ok else None
+            if rec is not None and (rec.get("phase"), bool(rec.get("plan_review"))) == want and (
+                    rec.get("invocation") and rec.get("invocation") != successor.get("invocation")):
+                return True
+            return queue_ok and any(_entry_branch(e) == branch and _entry_mode(e) == want for e in entries)
         if records_ok and "record" in subject:
             if subject["record"] not in branches:
                 return True
@@ -7657,6 +7663,11 @@ def _close_gone_holds(root: Path) -> None:
         return queue_ok and "queue" in subject and subject["queue"] not in queued
 
     _close_holds(root, gone, "subject gone")
+
+
+def _entry_mode(entry: dict) -> tuple[str | None, bool]:
+    start = (entry.get("intent") or {}).get("start") or {}
+    return entry.get("phase") or start.get("phase"), bool(entry.get("plan_review") or start.get("plan_review"))
 
 
 def _finish_command(root: Path, rec: dict) -> dict:
@@ -7816,6 +7827,20 @@ def _owner_wait(rec: dict, rep: dict | None, windows: dict[str, str] | str) -> s
     return None if state is None else ("veto window" if state == "open" else "veto window unknown")
 
 
+def _open_decision(root: Path, branch: str, head: str) -> str | None:
+    """Why the branch waits on an open owner question in its own plans at `head` (a waiting
+    `DECISION NEEDED (owner)` line), else None; plans that cannot be read are a wait too."""
+    oq = _owner_questions()
+    try:
+        texts = oq.own_plan_texts(root, head, branch, _this()) if head else None
+    except Exception as exc:  # noqa: BLE001 — unknown is a wait, never a clock
+        return f"own plans unreadable: {type(exc).__name__}"
+    if texts is None:
+        return "own plans unreadable"
+    return "open question" if any(ln.role == "waiting" and ln.open
+                                  for _rel, text in texts for ln in oq.q_lines(text)) else None
+
+
 def _dwell_head(root: Path, rec: dict) -> str:
     wt = rec.get("worktree")
     head = _out(Path(wt), "rev-parse", "HEAD") if wt and Path(wt).is_dir() else ""
@@ -7846,9 +7871,11 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
         clocks = {}
     now = time.time()
     # read once, only when a record is judged (a fresh checkout's preview reads nothing)
-    windows = _veto_windows(root) if any(not r.get("remote") for r in snapshot) else {}
+    windows = _veto_windows(root) if entries or any(not r.get("remote") for r in snapshot) else {}
     seen: set[str] = set()
     queued_branches = {_entry_branch(e) for e in entries}
+    waits: dict[str, str | None] = {}  # per branch: its owner wait, read once per tick
+    recorded: set[str] = set()
     held = 0
 
     def clock(scope: str, key: str, since: float, limit_key: str, subject: dict, detail: dict) -> None:
@@ -7868,7 +7895,10 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
         branch, scope = rec["branch"], _record_scope(rec)
         rep = session_report(rec, reports)
         state = rep.get("state") if rep is not None else "no-report"
-        if why := _owner_wait(rec, rep, windows):
+        head = _dwell_head(root, rec)
+        recorded.add(branch)
+        why = waits[branch] = _owner_wait(rec, rep, windows) or _open_decision(root, branch, head)
+        if why:
             deliver_hold(root, scope, "owner-wait", {"branch": branch, "state": state, "why": why},
                          stamp=[state, (rep or {}).get("epoch"), why], source="dwell",
                          subject={"record": branch}, dry_run=dry_run)
@@ -7877,7 +7907,6 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
         if state not in limits or (state == "blocked" and branch in queued_branches):
             settle(root, "dwell", scope, "idle", dry_run=dry_run)
             continue
-        head = _dwell_head(root, rec)
         key = hold_id(f"record:{branch}", str(rec.get("phase")), head)  # one clock per head
         # the head ages from its first report pinned to it (`head`, any state), else from the
         # first tick that sees it; the current state's limit applies — a state change at the
@@ -7891,6 +7920,19 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
         if intent and intent.get("state") not in ("pending", "attempting"):
             continue
         scope = _queue_scope(entry)
+        branch = _entry_branch(entry)
+        if branch and branch not in waits:  # queued work waits on the owner like its record would
+            head = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}")
+            waits[branch] = (_owner_wait({"branch": branch}, None, windows)
+                             or (_open_decision(root, branch, head) if head else None))
+        if branch and (why := waits[branch]):
+            if branch in recorded:  # its record's owner-wait says why
+                settle(root, "dwell", scope, "idle", dry_run=dry_run)
+            else:
+                deliver_hold(root, scope, "owner-wait", {"branch": branch, "state": "queued", "why": why},
+                             stamp=["queued", why], source="dwell", subject={"queue": scope}, dry_run=dry_run)
+                held += 1
+            continue
         key = hold_id(scope, "queued", (intent or {}).get("state"))
         since = (intent or {}).get("at") or now
         clock(scope, key, since, "queued", {"queue": scope},
@@ -8691,12 +8733,28 @@ def _chain_offer(state: ChainProgress) -> ChainProgress | None:
     passed = "finished its quick run (review-pass)" if rec["phase"] == "execute" else "passed review"
     print(f"dispatch: {branch} {passed}, attestation on origin — a train candidate")
     # no active train takes it (unarmed, absent, or a refusal not kept): landing is a lead act
-    # — the board names it until the attested tip is on an integration ref (no silent end)
-    deliver_hold(ctx.root, f"ready:{branch}", "ready-to-land",
-                 {"branch": branch, "tip": tip, "phase": rec.get("phase"), **_finish_command(ctx.root, rec)},
-                 stamp=[branch, tip], source="land", subject={"land": {"branch": branch, "tip": tip}},
-                 dry_run=ctx.dry_run)
+    # — the board names it until the attested tip is on an integration ref (no silent end);
+    # only a code or quick-review pass the offered tip itself records, with no block standing there
+    try:
+        ready = _tip_passed(ctx.root, branch, ctx.issue, tip)
+    except Exception:  # noqa: BLE001 — unproven is no offer on the board; the chain goes on unchanged
+        ready = False
+    if ready:
+        deliver_hold(ctx.root, f"ready:{branch}", "ready-to-land",
+                     {"branch": branch, "tip": tip, "phase": rec.get("phase"), **_finish_command(ctx.root, rec)},
+                     stamp=[branch, tip], source="land", subject={"land": {"branch": branch, "tip": tip}},
+                     dry_run=ctx.dry_run)
     return state
+
+
+def _tip_passed(root: Path, branch: str, issue: int, tip: str) -> bool:
+    """The offered tip added a code or quick-review `pass` and no block stands at it."""
+    added = "\n".join(ln[1:] for ln in _out(root, "show", "--format=", tip, "--", JOURNAL).splitlines()
+                      if ln.startswith("+") and not ln.startswith("+++"))
+    records, _errors = _review.parse_review_lines(added)
+    if not any(f.get("verdict") == "pass" and not f.get("work", "").endswith("-plan") for _ln, f in records):
+        return False
+    return _standing_review(root, branch, issue, tip=tip) == (None, False)
 
 
 def _chain_stop(state: ChainProgress) -> ChainProgress | None:
@@ -8738,20 +8796,22 @@ def _chain_queue(state: ChainProgress) -> ChainProgress:
                    + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch}")
         print(f"dispatch: {branch} stopped, but {nxt} could not be queued ({exc}) — queue it by hand: "
               f"{command}", file=sys.stderr)
-        _successor_hold(ctx, nxt, str(exc), command)
+        _successor_hold(ctx, nxt, str(exc), command, plan_review=bool(plan_review))
         return state._replace(failed=f"{nxt} could not be queued: {exc}", handed=True)
     return state
 
 
-def _successor_hold(ctx: ChainContext, phase: str, why: str, command: str) -> None:
-    """The record is gone: the hold is the failed handoff's, and only the successor's
-    appearance (queued, or a record on the branch) closes it (`_close_gone_holds`)."""
+def _successor_hold(ctx: ChainContext, phase: str, why: str, command: str, *, plan_review: bool = False) -> None:
+    """The record is gone: the hold is the failed handoff's, and only the expected successor's
+    appearance (queued as that phase and mode, or its record under a new invocation) closes
+    it (`_close_gone_holds`)."""
     rec = ctx.record
     branch = rec["branch"]
     deliver_hold(ctx.root, f"handoff:{branch}", "successor-not-queued",
                  {"branch": branch, "phase": phase, "why": why, "command": command},
                  stamp=[rec.get("started"), rec.get("invocation"), phase], source="handoff",
-                 subject={"successor": {"branch": branch, "phase": phase}}, dry_run=ctx.dry_run)
+                 subject={"successor": {"branch": branch, "phase": phase, "plan_review": plan_review,
+                                        "invocation": rec.get("invocation")}}, dry_run=ctx.dry_run)
 
 
 # A tail step that ends the run silently on stderr ends it without a failure: the dry run, a

@@ -437,7 +437,8 @@ def test_every_tick_exit_has_a_disposition(tick_case, monkeypatch):
     d.autopilot(root)
     assert "repo:queue" not in {h["scope"] for h in _open(d, root)}
 
-    # `attempting` left behind: held when no worker is live, idle when one is; never relaunched
+    # `attempting` left behind: held, also while a worker is live on the branch (that record
+    # names no intent: no proof of this launch); never relaunched
     records.clear()
     assert d._enqueue_start(root, _intent_payload(branch="43-x")) == 0
     entries = d.queue_load(root)
@@ -451,8 +452,10 @@ def test_every_tick_exit_has_a_disposition(tick_case, monkeypatch):
     monkeypatch.setattr(d, "_load_record", lambda *_a: (root, {"branch": "43-x"}))
     monkeypatch.setattr(d, "_probe_liveness", lambda r: {**r, "state": "live"})
     d.autopilot(root)
+    assert [h["reason"] for h in _open(d, root) if h["scope"].startswith("queue:")] == ["attempting"]
+    d._queue_save(root, [])  # the entry is gone: its hold closes
+    d.autopilot(root)
     assert not [h for h in _open(d, root) if h["scope"].startswith("queue:")]
-    d._queue_save(root, [])
 
     # an owner-resume drop: the entry is gone, the hold stays
     entry = {"issue": 44, "phase": "plan", "branch": "44-x", "resume": {"answer": "a" * 40, "blocked": [], "q": "q1"}}
@@ -571,6 +574,11 @@ def test_a_failed_successor_enqueue_holds_until_the_successor_exists(tick_case, 
     d.autopilot(root)  # no record, nothing queued: still held
     assert [h["id"] for h in _open(d, root) if h["source"] == "handoff"] == [held["id"]]
     monkeypatch.setattr(d, "start", lambda *_a, **_kw: 3)
+    # another phase on the branch is not the expected successor: a plan session leaves it held
+    assert d._enqueue_start(root, _intent_payload(issue=42, phase="plan", branch="work")) == 0
+    d.autopilot(root)
+    assert [h["id"] for h in _open(d, root) if h["source"] == "handoff"] == [held["id"]]
+    d._queue_save(root, [])  # one queued item per issue: the plan entry makes way
     assert d._enqueue_start(root, _intent_payload(issue=42, phase="execute", branch="work")) == 0
     d.autopilot(root)
     assert not [h for h in _open(d, root) if h["source"] == "handoff"]

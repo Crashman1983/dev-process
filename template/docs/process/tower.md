@@ -548,10 +548,11 @@ record scan or queue (scope `repo:<source>`), a record the chain cannot move
 (`unmatched`, `unknown`, `no-issue`, an owner row's hold, a refused tail
 step), an existing `launch_refusal`, a failed or refused review handoff, a
 successor the chain could not queue after it stopped a worker (`handoff:<branch>`,
-with the `queue add` command; closed once the branch has a queued entry or a
-record again), an open worker dialog and a worker stopped on one
+with the `queue add` command; closed once that successor is queued in its
+phase and plan-review mode, or its record runs under a new invocation), an open worker dialog and a worker stopped on one
 (`prompt:<branch>`), a drain launch refusal, an `attempting` queue entry
-without a live worker, a dropped owner resume, a review pass that no active
+(held until the entry itself changes), a dropped owner resume, a code or quick-review pass that
+the attested tip itself records, with no block standing there, and that no active
 train takes (`ready-to-land`, scope `ready:<branch>`, keyed to the attested
 tip and naming the `finish.py --apply --tests` command in the branch worktree —
 with the project's full-suite command in `--tests` when no `merge_suite` is
@@ -582,8 +583,10 @@ A head ages from its first report pinned to it (the report's `head`, any
 state), else from the first tick that sees it, against the current state's
 limit; the clock survives a restart and a state change at the same head, and
 an older head's report never ages a new one. An owner wait
-(`blocked --class decision`, or a veto window the `vetoable` section reads as
-open or unknown) runs no clock and gets one `owner-wait` hold.
+(`blocked --class decision`, an open `DECISION NEEDED … owner` question in the
+branch's own plans, or a veto window the `vetoable` section reads as open or
+unknown; plans that cannot be read count as a wait) runs no clock and gets one
+`owner-wait` hold, and work queued for that branch runs no clock either.
 `autopilot.tier2_review` (`true`): a locally routed plan session is told to
 leave the plan review to the controller (commit, report `planned`, stop; a
 remote plan keeps its own review); an uncleared Tier 2 plan goes to a

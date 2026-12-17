@@ -150,6 +150,34 @@ def test_dwell_never_fires_on_an_owner_wait(dwell_case, wait):
     assert waits[0]["detail"]["why"] == ("open question" if wait == "question" else "veto window")
 
 
+def test_dwell_an_open_owner_question_without_a_decision_report_is_an_owner_wait(dwell_case):
+    """AC-8: the plan already holds an open owner question (`ask` on an irreversible block left
+    a waiting `DECISION NEEDED … owner` line) while the latest report is still `started`: an
+    `owner-wait` hold, never a dwell alarm — and work queued for that branch runs no clock."""
+    import owner_questions as oq
+    d, root, rec, rep, _records, reports, _events, _flags = dwell_case
+    home = Path(d.__file__).parents[2]
+    (root / "docs/process").mkdir(parents=True)
+    shutil.copy(home / "docs/process/model-policy.json", root / "docs/process/model-policy.json")
+    plan = ".process-work/plans/2026-12-17-42-work.md"
+    (root / plan).parent.mkdir(parents=True)
+    (root / plan).write_text("# Feature\n\ntier: 1\nissue: #42\n\n## Decisions\n\n- DECISION 2026-12-17 x: start.\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "plan")
+    irreversible = _Q_BLOCK.replace("reversible: yes — the order is one line of code",
+                                    "reversible: no — the order is part of the data")
+    assert oq.ask(root, plan, irreversible.encode()) == oq.EXIT_WAITS  # waits for the owner
+    _stale_started(d, rec, rep, reports, root, hours=30)
+    d._queue_save(root, [{"issue": 42, "phase": "execute", "tier": 1, "branch": "work"}])
+    d.autopilot(root)
+    _age_clocks(d, root, 30)  # long past every limit, the queued entry's included
+    d.autopilot(root)
+    assert _holds(d, root, "dwell") == []
+    [held] = _holds(d, root, "owner-wait")
+    assert held["scope"] == "record:work" and held["detail"]["why"] == "open question"
+    assert held["detail"]["state"] == "started"
+
+
 def test_dwell_clocks_a_record_without_report_and_a_pending_queue_entry(dwell_case):
     """No report pinned to the head: the clock starts at the first tick that sees the head."""
     d, root, rec, rep, _records, reports, _events, _flags = dwell_case

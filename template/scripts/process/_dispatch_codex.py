@@ -533,7 +533,7 @@ def supervise(evidence: Path) -> int:
     used = 0
     status = "failed"
     observation: threading.Thread | None = None
-    start_head = _head(Path(config["cwd"]))  # the exit hold names where the run began (U2.4)
+    start_head = rec.get("start_head")  # the exit hold names where the run began (U2.4)
     # what any readable attempt stated before a retry reuses the result: no later attempt
     # drops it (code review round 1, ruling 4; owner 2026-12-15 for a BLOCKER)
     signals: dict = {"vetoes": [], "blockers": []}
@@ -559,6 +559,11 @@ def supervise(evidence: Path) -> int:
                 continue
 
     try:
+        if not start_head:  # best effort, never before the worker: a slow git costs the field only
+            try:
+                start_head = _head(Path(config["cwd"]))
+            except Exception:  # noqa: BLE001
+                start_head = None
         barrier = time.monotonic() + 10
         while not (evidence / "go").exists():
             if interrupted or time.monotonic() >= barrier:

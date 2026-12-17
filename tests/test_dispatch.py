@@ -834,12 +834,15 @@ def _commit_file(root, rel, text, msg):
     _git(root, "commit", "-q", "-m", msg)
 
 
+_REVIEW_LINE = "REVIEW work={} tier=3 reviewer=fresh model=cross independence=bundle,non-implementing verdict={} round={}"
+
+
 @pytest.fixture
 def offer_session(render, tmp_path, monkeypatch):
     out = render(tmp_path / "controller", {"project_name": "d", "modules": {}})
     mod = _load_dispatch(out)
     work = _origin_pair(tmp_path)
-    _commit_file(work, ".process-work/journal/review.md", "REVIEW work=w verdict=pass\n", "attest")
+    _commit_file(work, ".process-work/journal/review.md", _REVIEW_LINE.format("w", "pass", 1) + "\n", "attest")
     _git(work, "push", "-q", "origin", "w")
     tip = _git(work, "rev-parse", "HEAD").stdout.strip()
     # Chain still holds the real lock and reads the real origin, session and report.
@@ -930,6 +933,25 @@ def test_ready_to_land_holds_on_a_trainless_review_pass(offer_session, monkeypat
     _git(work, "push", "-q", "origin", "w:main")
     _git(work, "fetch", "-q", "origin")
     mod.autopilot(work)
+    assert mod.open_holds(work) == []
+
+
+@pytest.mark.parametrize("newer", [
+    _REVIEW_LINE.format("7", "block", 2),
+    _REVIEW_LINE.format("7-plan", "pass", 1),
+    _REVIEW_LINE.format("7", "block", 2) + "\n" + _REVIEW_LINE.format("w", "pass", 2),
+])
+def test_ready_to_land_needs_a_pass_at_the_offered_tip(offer_session, monkeypatch, capsys, newer):
+    """A stale review-pass report whose tip since recorded a newer BLOCK (or only a plan-review
+    pass) offers as before, but puts no `finish` command on the board."""
+    mod, work, _tip, record = offer_session
+    _commit_file(work, ".process-work/journal/review.md", _REVIEW_LINE.format("w", "pass", 1) + f"\n{newer}\n", "newer")
+    _git(work, "push", "-q", "origin", "w")
+    record()
+    monkeypatch.setattr(mod, "watch_prompts", lambda *_a, **_kw: [])
+    assert mod.autopilot(work) == 0
+    assert mod._load_record(work, "w") is None  # the legacy chain decision is unchanged
+    assert "train candidate" in capsys.readouterr().out
     assert mod.open_holds(work) == []
 
 
