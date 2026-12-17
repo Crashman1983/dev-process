@@ -42,6 +42,10 @@ at the merge. A plan reviewer re-found them by reading. This gate reads them:
   - a plan whose headings, sections or tables could read two ways
     (`markdown_read.ambiguity_problem`, #443) — the plan's text names the line.
   NOTE: an `[assumption]` left in a DECISION line.
+  PLAN FACTS (U8.3; NOTE in shadow, HARD with `checks.plan_facts` armed): each
+  `<path>:<line>[–<line>]` anchor in "Current state" lies inside its file at the
+  `Base:` commit, both range ends; each `[assumption]` names a spike task or a
+  DECISION. `report.py planned` reads `open_decisions` the same way.
 
 Bound are only plans the branch ADDS — absent at the integration ref, or below
 Tier 2 there (a stub raised here) — so a plan merged before this gate is
@@ -53,7 +57,8 @@ section only. Project data,
 `docs/process/plan-structure.local.json`, is read at the integration ref like
 every evidence rule (a branch cannot lift its own duty):
   {"sections": ["Anchor Delta"], "shall_words": ["shall"],
-   "story_id": "[A-Z]+-US-\\\\d+", "registry": "docs/feature-registry/*/*.json"}
+   "story_id": "[A-Z]+-US-\\\\d+", "registry": "docs/feature-registry/*/*.json",
+   "checks": {"fix_check": false, "ac_base": false, "plan_facts": false}}
 
 Fenced text is quotation and is not read; headings, sections and tables are read as
 rendered (`markdown_read`: no code block, no HTML comment). Stdlib only.

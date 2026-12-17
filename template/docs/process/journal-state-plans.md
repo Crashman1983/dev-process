@@ -112,6 +112,25 @@ stories instead: a story id the plan names must be a registered story, and a ref
 in the loose form of the pattern that the strict one refuses (`DOC-US-12` for
 three digits) fails as well.
 
+The same file arms the plan-quality checks, one at a time, with
+`"checks": {"fix_check": true, "ac_base": true, "plan_facts": true}`. Unset,
+each runs in shadow and only reports:
+
+- `plan_facts` — each backticked `<path>:<line>[–<line>]` anchor in the
+  "Current state" section lies inside its file at the commit the plan's
+  `Base:` line names; each `[assumption]` names a spike task or a DECISION;
+  `report.py planned` finds no open `DECISION NEEDED`.
+- `fix_check` (`fix_check.py`) — a fix keeps every `AC-<id>` and task id of
+  the blocked plan unless it strikes it or names it in `REPLAN … rebuild`,
+  and the tests its ROOT-CAUSE lines name stand green. Armed, the review
+  start and the bundle hold on a finding.
+- `ac_base` (`ac_base.py`) — each criterion's test fails on the base with an
+  assertion (or the `expect=<Exception>` its line declares) and passes on the
+  candidate; `[no-base: <reason>]` exempts a criterion for the review to judge.
+
+`consumers.py` lists who uses what a plan's fenced `consumers` block under
+`## Consumers` renames or removes; it is evidence and never blocks.
+
 **Plans have exactly one home.** Every presence guarantee downstream (review
 attestation, archive ritual, issue-before-code) keys on `.process-work/plans/`
 — a plan written anywhere else silently escapes all of them. This matters with
