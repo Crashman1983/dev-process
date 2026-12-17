@@ -1553,12 +1553,19 @@ _NOT_BATCH = {"lane-held": "lane", "load": "load", "load-stop": "load", "disk-fu
 
 def adaptive_settings(root: Path) -> dict | None:
     """{"max_aboard"} when `train.adaptive` is on in the checkout's testing config, else None.
-    An invalid config raises `testing_config.ConfigError` (the caller refuses)."""
+    Only the `train` block is read here: without it (or without a readable file) the train is
+    the base's, whatever else the file holds — the base's readers judge the rest. An invalid
+    `train` block raises `testing_config.ConfigError` (the caller refuses)."""
     import testing_config  # noqa: PLC0415
 
-    cfg = testing_config.load(root)
-    block = (cfg or {}).get("train") or {}
-    return {"max_aboard": block["max_aboard"]} if block.get("adaptive") else None
+    try:
+        data = json.loads((root / testing_config.CONFIG).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or "train" not in data:
+        return None
+    block = testing_config._train_block(data["train"])
+    return {"max_aboard": block["max_aboard"]} if block["adaptive"] else None
 
 
 def _last_adaptive(root: Path) -> dict | None:

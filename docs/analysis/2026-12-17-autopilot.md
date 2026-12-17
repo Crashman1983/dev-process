@@ -477,7 +477,7 @@ The release preflight runs the default, all-modules and copilot renders with the
 - [ ] **A3 · Harness parity and attest fixes** (AC-13, AC-20 first half).
   - U5 (flag `autopilot.harness_parity`); U1.7/U1.8 (flag `checks.attest_fixes`).
   - Needs A1's phase-aware lookup.
-- [ ] **A4 · Umbrella order, digest, adaptive train, shadow** (AC-12 order cases, AC-15 adaptive cases, AC-20 second half).
+- [x] **A4 · Umbrella order, digest, adaptive train, shadow** (AC-12 order cases, AC-15 adaptive cases, AC-20 second half).
   - U3.3, U3.5, U3.6 (flag `umbrella.cap_roll`), U7.1, U9.
 
 **Group B (spike first):**
