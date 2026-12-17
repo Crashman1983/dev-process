@@ -60,7 +60,8 @@ section only. Project data,
 every evidence rule (a branch cannot lift its own duty):
   {"sections": ["Anchor Delta"], "shall_words": ["shall"],
    "story_id": "[A-Z]+-US-\\\\d+", "registry": "docs/feature-registry/*/*.json",
-   "plan_quality": {"fix_check": false, "ac_base": false, "plan_facts": false}}
+   "plan_quality": {"fix_check": false, "ac_base": false, "plan_facts": false,
+                    "attest_fixes": false}}
 `plan_quality` arms the plan-quality checks (U8) one at a time; unset, each runs in
 shadow and only reports. It is read apart from the rest: the gate above never reads
 it (a legacy `checks` key stays ignored), and an unreadable or invalid block leaves
@@ -74,7 +75,11 @@ on the base with an assertion (or its `expect=<Exception>`) and pass on the
 candidate (`[no-base: <reason>]` exempts it); in shadow it reads the declarations only.
 Pytest only: armed, a named fix test of another runner holds ("named test not run:
 runner unsupported").
-`consumers.py` is evidence only.
+`consumers.py` is evidence only. `attest_fixes` (v2.135 U1.7/U1.8, read the same way)
+arms two attest fixes: `author_models` ignores review-phase report rows (#563), and a
+`skipped reviewer-unavailable work=<id>: head=<oid> — <reason>` lifts a single-family
+pass's cross-model duty only beside a cross-model pass of that work on the same artifact
+(#538); unarmed, attest reads neither.
 
 Fenced text is quotation and is not read; headings, sections and tables are read as
 rendered (`markdown_read`: no code block, no HTML comment). Stdlib only.
@@ -180,7 +185,7 @@ def load_data(root: Path, ref: str) -> tuple[dict, str]:
 
 # the plan-quality checks a project arms one at a time (`plan_quality` above); unset or
 # false: shadow — they report, never block
-CHECKS = ("fix_check", "ac_base", "plan_facts")
+CHECKS = ("fix_check", "ac_base", "plan_facts", "attest_fixes")
 POLICY_KEY = "plan_quality"
 
 

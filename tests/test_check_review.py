@@ -99,3 +99,19 @@ def test_confirmation_preserves_patch_bound_review_with_missing_head(render_git,
     history = check._history(root, "0" * 40, patch=patch)
     assert history.in_history is (kind in ("record", "pin"))
     assert not history.late
+
+
+def test_reviewer_unavailable_is_a_kind_of_the_shared_skip_grammar(render_ro):
+    """v2.135 U1.8 (#538) [R]: `reviewer-unavailable` parses through the one skip grammar and
+    rides an attestation as an appended record, like every skip; what it lifts is attest's
+    call, and only with `plan_quality.attest_fixes` armed (tests/test_attest_evidence.py).
+    The grammar is the one always-on part: an appended line of this kind is a record."""
+    check = load_script(render_ro({"project_name": "d"}) / "scripts/process/check_review.py")
+    head = "c" * 40
+    line = f"skipped reviewer-unavailable work=7-plan: head={head} — codex out of credits"
+    m = check.SKIP_LINE.search(line)
+    assert m and (m.group("kind"), m.group("work")) == ("reviewer-unavailable", "7-plan")
+    assert m.group("reason").startswith(f"head={head}")
+    assert "reviewer-unavailable" in check.SKIP_KINDS and check._record_line(line)
+    assert check.records_only("# Plan\n\ntier: 2\n", f"# Plan\n\ntier: 2\n\n{line}\n")
+    assert not check.SKIP_LINE.search("skipped reviewer-unavailable work=7: <reason>")

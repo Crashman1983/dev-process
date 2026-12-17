@@ -4902,3 +4902,108 @@ def test_report_new_uses_the_existing_tier2_post_pass_delta_rules(repo, case):
     path.write_text(path.read_text().replace("## Acceptance", "Observed the widget.\n\n## Acceptance"))
     result = _attest(repo, "--base", passed, "--head", head, "--with", FIX_REPORT, "--dry-run")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# --- v2.135 U1.7/U1.8 (#563, #538): attest fixes behind plan_quality.attest_fixes -------------
+
+def _arm_attest_fixes(repo):
+    """Arm the flag where it is read: at the integration target (main), never on the branch."""
+    _git(repo, "checkout", "-q", "main")
+    (repo / "docs/process/plan-structure.local.json").write_text(
+        json.dumps({"plan_quality": {"attest_fixes": True}}))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "arm attest_fixes")
+    _git(repo, "checkout", "-q", "7-widget")
+
+
+def _review_row(repo, model):
+    """A review session's own `pushed` row after its attest push (#563)."""
+    _row(repo, model)
+    path = Path(_git(repo, "rev-parse", "--git-common-dir"))
+    path = (path if path.is_absolute() else repo / path) / "process-tower/reports.jsonl"
+    lines = path.read_text().splitlines()
+    rec = {**json.loads(lines[-1]), "phase": "review"}
+    path.write_text("\n".join([*lines[:-1], json.dumps(rec)]) + "\n")
+
+
+def test_author_models_ignores_review_rows_when_armed(repo):
+    """AC-20 [R]: a review-phase `pushed` row is no author once `attest_fixes` is armed — the
+    same-family reviewer's earlier attest push no longer refuses the cross-model pass."""
+    _review_row(repo, "claude-opus-5")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr  # flag off: the base
+    _arm_attest_fixes(repo)
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 0 and "is not measured" in r.stderr, r.stderr
+
+
+def test_author_models_keeps_implementing_rows_when_armed(repo):
+    _arm_attest_fixes(repo)
+    _row(repo, "claude-opus-5")  # an execute row (no review phase) still counts
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
+
+
+def test_unavailable_skip_binds_work_phase_and_artifact(ev_mod):
+    ev = ev_mod[0]
+    head, other = "a" * 40, "b" * 40
+    plan = f"# Plan\n\nskipped reviewer-unavailable work=7: head={head} — codex out of credits\n"
+    assert ev.unavailable_heads([plan], {"7"}) == {head}
+    assert ev.unavailable_heads([plan], {"8"}) == frozenset()  # another work
+    assert ev.unavailable_heads([plan], ev.skip_ids({"7"}, True)) == frozenset()  # the plan phase
+    assert other not in ev.unavailable_heads([plan], {"7"})  # another artifact
+    unbound = "skipped reviewer-unavailable work=7: codex out of credits\n"  # no head: binds nothing
+    assert ev.unavailable_heads([unbound], {"7"}) == frozenset()
+    plan_phase = f"skipped reviewer-unavailable work=7-plan: head={head} — out\n"
+    assert ev.unavailable_heads([plan_phase], ev.skip_ids({"7"}, True)) == {head}
+
+
+def _single_family(repo, *extra):
+    return _attest(repo, *extra, independence="bundle,non-implementing,single-family")
+
+
+def _form_skip(repo, head, work="widget"):
+    plan = ".process-work/plans/2026-10-14-widget.md"
+    return subprocess.run([sys.executable, "scripts/process/form.py", "skip", "--plan", plan, "--kind",
+                           "reviewer-unavailable", "--work", work, "--head", head, "--reason",
+                           "codex out of credits"], cwd=repo, capture_output=True, text=True), plan
+
+
+def test_reviewer_unavailable_passes_tier2_only_with_a_cross_model_pass_on_the_artifact(repo):
+    """AC-20 [R]: armed, a bound `reviewer-unavailable` skip clears a Tier 2 single-family pass
+    only beside a cross-model pass of the work on the same base and head; alone it refuses."""
+    _arm_attest_fixes(repo)
+    head = _git(repo, "rev-parse", "HEAD")
+    written, plan = _form_skip(repo, head)
+    assert written.returncode == 0, written.stderr
+    assert f"skipped reviewer-unavailable work=widget: head={head} — codex out of credits" in (repo / plan).read_text()
+    r = _single_family(repo, "--with", _report(repo), "--with", plan)
+    assert r.returncode == 1 and "only beside a cross-model pass" in r.stderr, r.stderr
+    # the second family passes this very artifact (today's shard), then the single-family round stands
+    cross = _attest(repo, "--with", _report(repo), model="gpt-6.1-sol")
+    assert cross.returncode == 0, cross.stderr
+    r = _single_family(repo, "--with", _report(repo), "--with", plan)
+    assert r.returncode == 0, r.stderr
+
+
+def test_reviewer_unavailable_for_another_head_or_unarmed_lifts_nothing(repo):
+    plan = ".process-work/plans/2026-10-14-widget.md"
+    head = _git(repo, "rev-parse", "HEAD")
+    # unarmed: the writer refuses the kind, and a hand-written line lifts nothing
+    written, _ = _form_skip(repo, head)
+    assert written.returncode != 0 and "attest_fixes armed" in written.stdout + written.stderr
+    with (repo / plan).open("a") as fh:
+        fh.write(f"\nskipped reviewer-unavailable work=widget: head={head} — codex out of credits\n")
+    assert _attest(repo, "--with", _report(repo), model="gpt-6.1-sol").returncode == 0
+    r = _single_family(repo, "--with", _report(repo), "--with", plan)
+    assert r.returncode == 1 and "single-family without a reason" in r.stderr, r.stderr
+
+
+def test_reviewer_unavailable_for_another_head_lifts_nothing(repo):
+    _arm_attest_fixes(repo)
+    plan = ".process-work/plans/2026-10-14-widget.md"
+    with (repo / plan).open("a") as fh:  # armed, but bound to another artifact: as without it
+        fh.write(f"\nskipped reviewer-unavailable work=widget: head={_git(repo, 'rev-parse', 'main')} — out\n")
+    assert _attest(repo, "--with", _report(repo), model="gpt-6.1-sol").returncode == 0
+    r = _single_family(repo, "--with", _report(repo), "--with", plan)
+    assert r.returncode == 1 and "single-family without a reason" in r.stderr, r.stderr
