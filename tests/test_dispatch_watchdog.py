@@ -72,6 +72,21 @@ def test_dwell_fires_once_on_a_stale_started_and_a_restart_keeps_the_clock(dwell
     assert events == [("drain",)] * 3  # hold only: nothing stopped, nothing queued
 
 
+def test_dwell_a_state_change_at_the_same_head_keeps_the_clock(dwell_case):
+    """U4.1: the head ages from its first pinned report, against the current state's limit —
+    `started` 3 h ago (under its 4 h), then `blocked` at the same head now (2 h): held."""
+    d, root, rec, rep, _records, reports, _events, _flags = dwell_case
+    _stale_started(d, rec, rep, reports, root, hours=3)
+    d.autopilot(root)
+    assert _holds(d, root, "dwell") == []
+    blocked = d._report.write_report(root, "blocked", issue=42, note="red", worker="work", model="m",
+                                     blocked_class="red")
+    reports.append(blocked)
+    d.autopilot(root)
+    [held] = _holds(d, root, "dwell")
+    assert held["detail"]["state"] == "blocked" and held["detail"]["limit_hours"] == 2
+
+
 def test_dwell_under_the_limit_and_flag_off_do_nothing(dwell_case):
     d, root, rec, rep, _records, reports, _events, flags = dwell_case
     _stale_started(d, rec, rep, reports, root, hours=9)

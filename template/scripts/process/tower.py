@@ -2674,6 +2674,8 @@ def render(table: dict) -> str:
             why = (detail.get("why") or detail.get("state") or "") if isinstance(detail, dict) else (detail or "")
             lines.append(f"  - {h['id']} [{h.get('reason')}] {h.get('scope')}" + (f": {str(why)[:160]}" if why else "")
                          + ("" if (h.get("delivery") or {}).get("ok") else " (board only)"))
+            if isinstance(detail, dict) and detail.get("command"):  # the action, as the JSON names it
+                lines.append(f"      run: {detail['command']}")
     live = [v for v in table.get("vetoable") or [] if v.get("state") in ("open", "unknown")]
     if live:
         lines.append(f"decided on the recommendation, veto open ({len(live)}):")

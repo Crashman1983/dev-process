@@ -553,8 +553,10 @@ record again), an open worker dialog and a worker stopped on one
 (`prompt:<branch>`), a drain launch refusal, an `attempting` queue entry
 without a live worker, a dropped owner resume, a review pass that no active
 train takes (`ready-to-land`, scope `ready:<branch>`, keyed to the attested
-tip and naming `finish.py --apply --tests` in the branch worktree; landing
-stays a lead act, and the hold closes once the tip is on an integration ref),
+tip and naming the `finish.py --apply --tests` command in the branch worktree —
+with the project's full-suite command in `--tests` when no `merge_suite` is
+configured; landing stays a lead act, and the hold closes once the tip is on
+an integration ref),
 and a supervised execute that exited 0 dirty or without the result its
 record requires (scope `exit:<branch>`, bound to its invocation, start and
 exit heads and dirty paths; read before the chain can retire the record, and
@@ -576,17 +578,19 @@ every flag off, every decision is as before; a wrong value is refused.
 `dwell` hold, nothing else — the limits are `autopilot.dwell_hours` (defaults
 `started` 4, `no-report` 4, `planned`, `pushed`, `review-pass` 2, `blocked` 2
 when no next step is queued, `queued` 2 for a pending or attempting entry).
-The clock of a head starts at its first report pinned to that head (the
-report's `head`), else at the first tick that sees the head, and survives a
-restart; an older head's report never ages a new one. An owner wait
+A head ages from its first report pinned to it (the report's `head`, any
+state), else from the first tick that sees it, against the current state's
+limit; the clock survives a restart and a state change at the same head, and
+an older head's report never ages a new one. An owner wait
 (`blocked --class decision`, or a veto window the `vetoable` section reads as
 open or unknown) runs no clock and gets one `owner-wait` hold.
-`autopilot.tier2_review` (`true`): the plan session is told to leave the plan
-review to the controller (commit, report `planned`, stop); an uncleared Tier 2
-plan goes to a dispatched plan review as Tier 3 does; and a warm build is
-refused ("run the plan phase") while the branch's committed plan is an
-uncleared Tier 2 — whatever `--tier` says — or, without a plan, when Tier 2 is
-requested.
+`autopilot.tier2_review` (`true`): a locally routed plan session is told to
+leave the plan review to the controller (commit, report `planned`, stop; a
+remote plan keeps its own review); an uncleared Tier 2 plan goes to a
+dispatched plan review as Tier 3 does; and a warm build is refused ("run the
+plan phase") while the branch's committed Tier 2 plan is not a qualified
+Tier-2-Light plan — whatever `--tier` says, and even with a review pass — or,
+without a plan, when Tier 2 is requested.
 
 ### Project step for systemd user timers
 

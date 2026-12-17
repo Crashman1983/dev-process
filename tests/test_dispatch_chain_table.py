@@ -631,3 +631,33 @@ def test_a_malformed_exit_receipt_never_stops_the_chain(tick_case):
     assert ("stop",) in events and ("queue", 42, "execute", False) in events  # plan.planned, as the base
     assert [(h["scope"], h["reason"]) for h in _open(d, root) if h["source"] == "exit"] == [
         ("exit:8-x", "exit-unknown")]
+
+
+def test_a_torn_handoff_marker_never_stops_the_tick(tick_case):
+    """Flags off: an `autopilot-failed.marker` cut mid-character holds that invocation's
+    handoff, and the chain still decides as the base for the other work."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    evidence = root / "ev"
+    evidence.mkdir()
+    (evidence / "autopilot-failed.marker").write_bytes("exit 3 — ä".encode()[:-1])
+    records.append({"branch": "9-r", "phase": "review", "issue": 9, "started": 1, "harness": "codex",
+                    "invocation": "inv9", "evidence": str(evidence), "state": "gone"})
+    assert d.autopilot_settings(root) == {}
+    d.autopilot(root)
+    assert ("stop",) in events and ("queue", 42, "execute", False) in events  # plan.planned, as the base
+    [held] = [h for h in _open(d, root) if h["source"] == "handoff"]
+    assert held["scope"] == "record:9-r" and held["subject"] == {"record": "9-r", "invocation": "inv9"}
+
+
+def test_git_text_with_surrogates_holds_like_any_other(tick_case):
+    """Dispatch decodes Git text with `surrogateescape`: such a stamp and detail hash, store and
+    read back; a repeated hold adds nothing and the tick goes on."""
+    d, root, *_ = tick_case
+    odd = b"branch-\xff".decode("utf-8", "surrogateescape")
+    hid = d.deliver_hold(root, f"record:{odd}", "probe", {"why": odd}, stamp=[odd])
+    lines = _hold_lines(d, root)
+    assert d.deliver_hold(root, f"record:{odd}", "probe", {"why": odd}, stamp=[odd]) == hid
+    assert _hold_lines(d, root) == lines
+    [held] = [h for h in _open(d, root) if h["id"] == hid]
+    assert held["detail"]["why"] == odd
+    assert d.autopilot(root) == 0

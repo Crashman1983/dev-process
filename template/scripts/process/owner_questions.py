@@ -1551,7 +1551,9 @@ def return_brief(vetoes: tuple[Veto, ...]) -> str:
     return brief[:MAX_TEXT]
 
 
-def _requeue(ctx, d, phase: str, brief: str) -> None:
+def _requeue(ctx, d, phase: str, brief: str) -> dict | None:
+    """Stop the session and queue `phase`. A queue failure after the stop returns
+    {phase, why, command}: the controller holds the handoff until the successor exists."""
     rec, branch = ctx.record, ctx.record["branch"]
     with d._strict_record_reads():
         rc = d.stop(ctx.root, branch, force=False, keep_report=True)
@@ -1566,22 +1568,24 @@ def _requeue(ctx, d, phase: str, brief: str) -> None:
         d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=tier, branch=branch, plan_review=False,
                     brief=brief, cls=rec.get("cls"), harness=d.carried_harness(rec, phase))
     except (OSError, SystemExit) as exc:
+        command = (f"dispatch.py queue add --issue {ctx.issue} --phase {phase}"
+                   + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch} --brief "
+                   f"{json.dumps(brief, ensure_ascii=False)}")
         print(f"dispatch: {branch} stopped, but {phase} could not be queued ({exc}) — queue it by hand: "
-              f"dispatch.py queue add --issue {ctx.issue} --phase {phase}"
-              + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch} --brief "
-              f"{json.dumps(brief, ensure_ascii=False)}", file=sys.stderr)
-        return
+              f"{command}", file=sys.stderr)
+        return {"phase": phase, "why": str(exc), "command": command}
     print(f"dispatch: {branch} — {phase} queued again ({brief[:120]})")
+    return None
 
 
-def veto_return(ctx, d) -> None:
+def veto_return(ctx, d) -> dict | None:
     """`owner-veto.return`: stop the ended session, queue the deciding phase with the owner's words."""
     state = veto_state(ctx.root, ctx.record, ctx.report, d)
     if not isinstance(state, VetoState) or state.rework or not state.ended:
         print(f"dispatch: {ctx.record['branch']} — the owner veto changed under the tick; retried next tick",
               file=sys.stderr)
         return
-    _requeue(ctx, d, state.target, return_brief(state.vetoes))
+    return _requeue(ctx, d, state.target, return_brief(state.vetoes))
 
 
 def worker_wrote(rec: dict, rep: dict | None) -> bool:
@@ -1820,7 +1824,7 @@ def proceed_brief(qid: str, option: str, phase: str) -> str:
     return f"Owner question q={qid} proceeded on recommendation {option}; continue the {phase} phase with it."
 
 
-def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> None:
+def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> dict | None:
     """`owner-proceed.blocked`: convert the question, stop the parked session, queue the same phase."""
     rec, branch = ctx.record, ctx.record["branch"]
     state = proceed_state(ctx.root, rec, ctx.report, d)
@@ -1836,7 +1840,7 @@ def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> None:
             return
     else:
         option = _proceeded_option(ctx.worktree, state.id, branch, d)
-    _requeue(ctx, d, phase, proceed_brief(state.id, option, phase))
+    return _requeue(ctx, d, phase, proceed_brief(state.id, option, phase))
 
 
 def _proceeded_option(wt: Path, qid: str, branch: str, d) -> str:

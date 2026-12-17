@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -912,7 +913,19 @@ def test_ready_to_land_holds_on_a_trainless_review_pass(offer_session, monkeypat
     board = json.loads(tower.stdout)["board"]
     assert [(h["scope"], h["reason"]) for h in board] == [("ready:w", "ready-to-land")]
     assert board[0]["detail"]["tip"] == tip
-    assert board[0]["detail"]["command"] == f"cd {work} && uv run scripts/process/finish.py --apply --tests"
+    # a minimal project has no merge_suite: the command asks for the full-suite command
+    command = f'cd {shlex.quote(str(work))} && uv run scripts/process/finish.py --apply --tests "<full-suite command>"'
+    assert board[0]["detail"]["command"] == command
+    assert "no merge_suite is configured" in board[0]["detail"]["why"]
+    text = subprocess.run([sys.executable, str(Path(mod.__file__).parent / "tower.py")],
+                          cwd=work, capture_output=True, text=True, check=False).stdout
+    assert f"run: {command}" in text  # the text board shows the action too
+    # with a merge_suite, `--tests` alone runs it
+    (work / "docs/process").mkdir(parents=True, exist_ok=True)
+    (work / "docs/process/testing.local.json").write_text(json.dumps({"merge_suite": "make test"}))
+    assert mod._finish_command(work, {"worktree": str(work)})["command"] == (
+        f"cd {shlex.quote(str(work))} && uv run scripts/process/finish.py --apply --tests")
+    (work / "docs/process/testing.local.json").unlink()
     # landed (the tip is on the integration ref): the hold closes
     _git(work, "push", "-q", "origin", "w:main")
     _git(work, "fetch", "-q", "origin")
@@ -2921,10 +2934,10 @@ def _planned_branch(out: Path, tier: int, plan_pass: bool):
 
 
 def _chain_planned(mod, out, monkeypatch, *, phase="plan", plan_review=False, state="planned", branch="b",
-                   cls=None, classes=None, tick=False):
+                   cls=None, classes=None, tick=False, remote=False):
     now = time.time()
     rec = {"branch": branch, "issue": 7, "tier": None, "phase": phase, "started": now, "worktree": str(out),
-           "plan_review": plan_review, **({"cls": cls} if cls else {})}
+           "plan_review": plan_review, **({"cls": cls} if cls else {}), **({"remote": True} if remote else {})}
     queued = []
     monkeypatch.setattr(mod, "records", lambda root: [rec])
     monkeypatch.setattr(mod, "_load_record", lambda root, b: (None, rec))
@@ -2956,6 +2969,27 @@ def test_armed_tier2_plan_review_dispatched_through_the_tick(render, tmp_path, m
     (out / "docs/process/model-policy.local.json").write_text(json.dumps({"autopilot": {"tier2_review": armed}}))
     queued = _chain_planned(_load_dispatch(out), out, monkeypatch, tick=True)
     assert queued == ([("review", True)] if armed else [])
+
+
+def test_armed_tier2_keeps_the_remote_plan_route(render, tmp_path, monkeypatch):
+    """Armed, a remotely routed plan keeps today's prompt — the controller cannot hand a remote
+    plan to a dispatched review — and the tick leaves the remote record to its host."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _planned_branch(out, 2, plan_pass=False)
+    with (out / ".git/info/exclude").open("a") as fh:
+        fh.write("docs/process/model-policy.local.json\n")
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({"autopilot": {"tier2_review": True}}))
+    _git(out, "checkout", "-q", "main")
+    mod = _load_dispatch(out)
+    prompts = _started_prompts(mod, monkeypatch)
+    assert mod.start(out, issue=73, phase="plan", tier=None, branch="73-p", title=None, dry_run=True) == 0
+    assert "the controller dispatches the plan review" in prompts[-1]  # local: the handoff
+    real_pp = mod.phase_policy
+    monkeypatch.setattr(mod, "phase_policy", lambda policy, phase: {**real_pp(policy, phase), "remote": True})
+    mod.start(out, issue=74, phase="plan", tier=None, branch="74-p", title=None, dry_run=True)
+    assert "do not review the plan yourself" not in prompts[-1] and "/plan issue #74" in prompts[-1]
+    _git(out, "checkout", "-q", "b")
+    assert _chain_planned(mod, out, monkeypatch, tick=True, remote=True) == []
 
 
 @pytest.mark.parametrize("tier,plan_pass,queued", [
@@ -5760,6 +5794,37 @@ def test_owner_veto_returns_an_ended_session_once(q_case, capsys):
     assert q.d._chain(q.root) == 0 and q.events == [("drain",)]  # queued once
 
 
+def test_owner_veto_return_enqueue_failure_holds_the_handoff(q_case, monkeypatch):
+    """The real owner-veto return through the tick: the session is stopped, then its successor
+    cannot be queued. The effect returns the failure; the hold is the handoff's
+    (`handoff:<branch>`, with the `queue add` command), survives the tick that removed the
+    record, and closes only once the successor is queued."""
+    q = q_case
+    _qid, asked, _vetoed = _q_ask_and_veto(q)
+    q.rec["start_head"] = asked
+    q.d.stop = lambda *_a, **_kw: q.events.append(("stop",)) or q.records.clear() or 0
+
+    def refuse(*_a, **_kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(q.d, "queue_add", refuse)
+    monkeypatch.setattr(q.d, "auto_reap_worktrees", lambda *_a: [])
+    q.d.autopilot(q.root)
+    assert q.events[0] == ("stop",)
+    q.d.autopilot(q.root)
+    [held] = [h for h in q.d.open_holds(q.root) if h["source"] == "handoff"]
+    assert (held["scope"], held["reason"]) == ("handoff:7-feature", "successor-not-queued")
+    assert held["detail"]["phase"] == "plan" and "queue add --issue 7 --phase plan" in held["detail"]["command"]
+    assert not [h for h in q.d.open_holds(q.root) if h["scope"] == "record:7-feature"]  # not the removed record's
+    monkeypatch.setattr(q.d, "start", lambda *_a, **_kw: 3)
+    payload = {"issue": 7, "phase": "plan", "tier": None, "refs": [], "branch": "7-feature",
+               **{k: False for k in ("owner_approved", "plan_review", "stale_plan_ok", "warm", "fix")},
+               **{k: None for k in ("title", "harness", "cls", "track", "over_wip", "brief", "umbrella", "part")}}
+    assert q.d._enqueue_start(q.root, payload) == 0
+    q.d.autopilot(q.root)
+    assert not [h for h in q.d.open_holds(q.root) if h["source"] == "handoff"]
+
+
 @pytest.mark.parametrize("phase, state", [("review", "review-pass"), ("execute", "done")])
 def test_owner_veto_returns_a_later_phase_started_on_the_veto(q_case, phase, state):
     q = q_case
@@ -6745,6 +6810,18 @@ def test_warm_tier2_refused_when_armed(render, tmp_path, monkeypatch, capsys, ar
                      dry_run=True) == (3 if armed else 0)
     if armed:
         assert "run the plan phase" in capsys.readouterr().err
+
+    # armed, a reviewed full Tier 2 plan (not Tier-2-Light) still goes no warm build
+    _git(out, "checkout", "-q", "-b", "75-full")
+    (out / ".process-work/plans/2026-11-29-75-full.md").write_text("# Plan 75\n\ntier: 2\nissue: #75\n\n- [ ] task 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: 75")
+    _plan_pass(out, 2, work="75")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert mod.plan_review_state_at(out, tip, "75-full") == (2, True)  # a current review pass
+    _git(out, "checkout", "-q", "main")
+    assert mod.start(out, issue=75, phase="build", tier=2, branch="75-full", title=None,
+                     dry_run=True) == (3 if armed else 0)
 
     # armed, the planner leaves the plan review to the controller; flag off, its prompt is as before
     prompts = _started_prompts(mod, monkeypatch)
