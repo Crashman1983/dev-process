@@ -162,7 +162,7 @@ def test_an_unreadable_blocked_artifact_is_a_finding(tmp_path):
 
 # --- the phase-aware lookup and the repair-to-review boundary --------------------------
 
-def _plan_block_branch(out: Path, *, drop: bool) -> str:
+def _plan_block_branch(out: Path, *, drop: bool, report: str | None = None) -> str:
     from _helpers import init_repo
     init_repo(out)
     bare = out.parent / "origin.git"
@@ -176,6 +176,9 @@ def _plan_block_branch(out: Path, *, drop: bool) -> str:
     base, head = git_out(out, "rev-parse", "main"), git_out(out, "rev-parse", "HEAD")
     write(out, JOURNAL, f"REVIEW work=42-plan tier=2 reviewer=fresh model=gpt-5 independence=bundle,"
                         f"non-implementing verdict=block round=1 base={base} head={head} diff={'0' * 64}\n")
+    if report is not None:
+        write(out, ".process-work/reviews/42-plan-r1.md",
+              f"work: 42\nphase: plan\nverdict: block\nround: 1\nartifact: base={base} head={head}\n\n{report}\n")
     git(out, "add", "-A")
     git(out, "commit", "-q", "-m", "review: plan block 42")
     fixed = (PLAN.replace("- AC-2: When the user quits, the editor shall ask to save.\n", "")
@@ -238,3 +241,62 @@ def test_the_cli_is_shadow_unless_armed(tmp_path):
                            capture_output=True, text=True)
     assert shadow.returncode == 0 and "note (shadow)" in shadow.stderr, shadow.stderr
     assert armed.returncode == 1 and "T2" in armed.stderr, armed.stderr
+
+
+# --- code review r1 -----------------------------------------------------------------------
+
+OTHER_REL = ".process-work/plans/2026-12-01-43-other.md"
+OTHER = "# Other\n\n## Acceptance criteria\n\n- AC-2: When x, y shall z.\n\n## Tasks\n\n- [ ] **T2 · other** z\n"
+
+
+def test_r1_ids_are_compared_per_artifact_not_against_an_unrelated_plan(tmp_path):
+    """Finding 6: another plan that already names AC-2 and T2 is no successor, and its
+    REPLAN line excuses nothing in the reviewed plan; a Git rename is one."""
+    root, _blocked = _repo(tmp_path)
+    _fix(root, None, **{OTHER_REL: OTHER})
+    blocked = git_out(root, "rev-parse", "HEAD")
+    dropped = (PLAN.replace("- AC-2: When the user quits, the editor shall ask to save.\n", "")
+               .replace("- AC-2: `tests/test_editor.py::test_quit_asks`\n", "").replace("- [ ] **T2 · quit** ask\n", ""))
+    _fix(root, dropped, **{OTHER_REL: OTHER + "\nREPLAN work=43 round=1: rebuild — AC-2 and T2 go\n"})
+    found = fix_check.check(root, blocked=blocked).findings
+    assert any("AC-2" in f for f in found) and any("T2" in f for f in found), found
+    (tmp_path / "two").mkdir()
+    root2, blocked2 = _repo(tmp_path / "two")
+    git(root2, "mv", PLAN_REL, ".process-work/plans/2026-12-01-42-feature.md")
+    git(root2, "commit", "-q", "-m", "rename")
+    assert fix_check.check(root2, blocked=blocked2).findings == []
+
+
+def test_r1_a_plan_fix_start_reads_the_plan_review_report_and_holds_a_fix_without_a_named_test(render, tmp_path):
+    """Finding 7: the plan review's report names a test; an armed plan fix whose
+    ROOT-CAUSE lines name none is held at the review start."""
+    from test_dispatch import _load_dispatch
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _plan_block_branch(out, drop=False, report="FINDING: tests/test_editor.py::test_quit_asks is not planned")
+    _arm(out)
+    mod = _load_dispatch(out)
+    why = mod._fix_check_refusal(out, "42-feat", 42, plan_review=True, remote=False, run=False)
+    assert why and "name none" in why, why
+
+
+def _maintainer(*args, root):
+    return subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "tools/plan_quality.py"),
+                           *args, "--root", str(root)], capture_output=True, text=True)
+
+
+def test_r1_the_maintainer_fix_runs_the_whole_fix_check_on_its_plan(tmp_path):
+    """Finding 8: ids kept, but the plan's new ROOT-CAUSE line names a test that does not
+    stand, and a report naming a test is answered by none — both fail."""
+    root, _ = _repo(tmp_path)
+    rel = "docs/analysis/plan.md"
+    _fix(root, None, **{rel: PLAN})
+    blocked = git_out(root, "rev-parse", "HEAD")
+    _fix(root, None, **{rel: PLAN + "\nROOT-CAUSE work=42 round=1: cursor lost — sites: src/editor.py — "
+                                    "tests/test_editor.py::test_gone\n"})
+    r = _maintainer("fix", str(root / rel), "--blocked", blocked, root=root)
+    assert r.returncode == 1 and "test_gone" in r.stdout, r
+    _fix(root, None, **{rel: PLAN + "\n"})
+    report = tmp_path / "review.md"
+    report.write_text("FINDING: tests/test_editor.py::test_quit_asks fails\n")
+    r = _maintainer("fix", str(root / rel), "--blocked", blocked, "--report", str(report), root=root)
+    assert r.returncode == 1 and "name none" in r.stdout, r

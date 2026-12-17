@@ -1,6 +1,7 @@
 import argparse
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -3410,3 +3411,46 @@ def test_u8_the_plan_review_bundle_shows_the_plan_quality_sections_and_holds_onl
     assert "AC-1" in text.split("AC-BASE", 1)[1][:600]
     assert "**CONSUMERS**" in text and "remove widget:" in text, text[:3000]
     assert "advisory: renamed util.py -> helpers.py — not declared" in text, text[:3000]
+
+
+def test_r1_a_failed_measure_with_all_flags_off_is_a_visible_unknown_not_an_abort(render, tmp_path):
+    """Code review r1, finding 2: the code-review bundle measures in a temporary folder;
+    when none can be made the bundle is still built, the outcome listed as unknown."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _seed_repo(out)
+    (out / ".process-work/plans/2026-07-09-widget.md").write_text(
+        "# Plan\n\ntier: 2\nissue: #9\n\n## Acceptance criteria\n\n- AC-1: When x, y shall z.\n"
+        "- AC-1: `tests/test_widget.py::test_widget`\n")
+    write = out / "tests/test_widget.py"
+    write.parent.mkdir(parents=True, exist_ok=True)
+    write.write_text("import widget\n\n\ndef test_widget():\n    assert widget.widget() == 42\n")
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {"py": {
+        "paths": ["**"], "runner": [sys.executable, "-m", "pytest", "-q", "{paths}"], "full": None,
+        "tests": ["tests/test_*.py"], "unmapped": "skip"}}}))
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-q", "-m", "criteria", check=True)
+    inject = tmp_path / "inject"  # no temporary folder can be made in the bundle's process
+    inject.mkdir()
+    (inject / "sitecustomize.py").write_text(
+        "import tempfile\n\n\ndef _none(*_a, **_k):\n    raise OSError('no temporary folder')\n\n\n"
+        "tempfile.mkdtemp = _none\n")
+    env = {**os.environ, "PYTHONPATH": str(inject)}
+    r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--base", "main",
+                        "--skip-preflight"], cwd=out, capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert "**AC-BASE NOTE (shadow):**" in r.stdout and "AC-1: unknown — the measurement failed" in r.stdout, \
+        r.stdout[:3000]
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_r1_the_supervised_bundle_runs_admission_and_keeps_its_bytes(render, tmp_path, armed):
+    """Code review r1, finding 3: `--supervised` runs the same admission; an armed hold
+    stops it, a note goes to stderr, the bundle text carries no new section."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _quality_repo(out, armed=armed)
+    r = _run(out, "--base", "main", "--plan", "widget", "--plan-review", "--skip-preflight", "--supervised")
+    if armed:
+        assert r.returncode == 1 and not r.stdout and "AC-BASE HOLD:" in r.stderr, r
+    else:
+        assert r.returncode == 0 and "AC-BASE NOTE (shadow):" in r.stderr, r.stderr
+        assert "AC-BASE" not in r.stdout and "CONSUMERS" not in r.stdout

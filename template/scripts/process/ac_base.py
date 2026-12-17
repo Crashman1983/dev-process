@@ -23,7 +23,9 @@ line declares as `expect=<ExceptionType>` — and passes at the candidate. `base
 `candidate-red` are findings. A collection or setup error, a failed import of a copied
 file, a missing case, a skip or an ambiguous identity is `unknown`; `[no-base: …]`
 criteria are listed without a measure and judged in review. A symlink or a non-test
-file in the copy is refused.
+file in the copy, or a symlink in a folder above a copied file, is refused. Each
+criterion is read again here: an empty `[no-base: ]` is refused and a criterion whose
+proof resolves to no test is `unknown`; a measurement that fails is `unknown`.
 
 Shadow by default: the bundle lists the outcomes. With `checks.ac_base` armed
 (`docs/process/plan-structure.local.json`, read at the integration ref) any outcome but
@@ -193,7 +195,8 @@ def _run_side(tree: Path, stack: dict, file: str, out: Path) -> tuple[int | None
     import red_evidence  # noqa: PLC0415
     import test_select  # noqa: PLC0415
     if not test_select._uses_pytest(stack):
-        return None, None, f"the {stack['name']} runner gives no JUnit report this tool reads"
+        return None, None, (f"the {stack['name']} runner is not supported (pytest only) — "
+                            f"declare `[no-base: runner unsupported]` for the review to judge")
     argv = [*test_select._argv(stack, [file]), "-p", "no:cacheprovider", f"--junitxml={out}"]
     env = {k: v for k, v in os.environ.items() if k not in _ENV_DROP}
     out.unlink(missing_ok=True)
@@ -269,16 +272,38 @@ def _cache_path(root: Path, key: str) -> Path | None:
 
 
 def measure(root: Path, text: str, *, base: str, candidate: str = "HEAD",
-            cfg: dict | None = None, policy: dict | None = None) -> list[Result]:
+            cfg: dict | None = None, policy: dict | None = None, rel: str | None = None,
+            keys: set[str] | None = None) -> list[Result]:
     """Code-review admission: each criterion measured at the merge base of `candidate` and
-    `base` (with the candidate's test files copied in) and at the candidate."""
+    `base` (with the candidate's test files copied in) and at the candidate. `rel`: the
+    plan is read at the candidate commit, so its declarations are the reviewed revision's.
+    `keys`: measure only these criteria (`16` for AC-16).
+    A measurement that fails is `unknown` for every criterion, never an exception."""
+    try:
+        if rel is not None:
+            shown = _git(root, "show", f"{candidate}:{rel}")
+            if shown.returncode != 0:
+                return [Result("?", UNKNOWN, f"{rel} is not committed at {candidate} — nothing measured")]
+            text = shown.stdout
+        return _measure(root, text, base=base, candidate=candidate, cfg=cfg, policy=policy or DEFAULTS,
+                        keys=keys)
+    except Exception as exc:  # noqa: BLE001 — a measure that cannot run is unknown, never a pass
+        why = f"the measurement failed ({type(exc).__name__}: {str(exc)[:120]})"
+        try:
+            return ([Result(c.key, UNKNOWN, why) for c in criteria(text) if keys is None or c.key in keys]
+                    or [Result("?", UNKNOWN, why)])
+        except Exception:  # noqa: BLE001
+            return [Result("?", UNKNOWN, why)]
+
+
+def _measure(root: Path, text: str, *, base: str, candidate: str, cfg: dict | None,
+             policy: dict, keys: set[str] | None) -> list[Result]:
     import test_select  # noqa: PLC0415
     import testing_config  # noqa: PLC0415
-    policy = policy or DEFAULTS
     cand = _sha(root, candidate)
     target = _sha(root, base)
     fork = _git(root, "merge-base", cand, target).stdout.strip() if cand and target else ""
-    crits = criteria(text)
+    crits = [c for c in criteria(text) if keys is None or c.key in keys]
     if not fork:
         return [Result(c.key, UNKNOWN, f"no merge base of {candidate} and {base}") for c in crits]
     cfg = cfg if cfg is not None else testing_config.config_at(root, cand)
@@ -287,12 +312,14 @@ def measure(root: Path, text: str, *, base: str, candidate: str = "HEAD",
     out: list[Result] = []
     todo: list[tuple[Criterion, list[tuple[str, str]], dict]] = []
     for c in crits:
-        if c.no_base is not None:
-            out.append(Result(c.key, NO_BASE_V, c.no_base or "no reason given"))
+        if c.no_base is not None:  # read again here: plan admission's check is not trusted
+            out.append(Result(c.key, NO_BASE_V, c.no_base) if c.no_base
+                       else Result(c.key, REFUSED, "`[no-base: ]` names no reason"))
             continue
         tests = [t for ref in c.refs for t in _tests(ref)]
         if not tests:
-            continue  # no proof: the plan-structure gate's finding
+            out.append(Result(c.key, UNKNOWN, "no proof resolves to a test reference (`<path>::<test>`)"))
+            continue
         product = [f for f, _ in tests if not in_test_root(f, policy)]
         if product:
             out.append(Result(c.key, REFUSED, f"{product[0]} is not under the test roots"))
@@ -346,12 +373,16 @@ def _measure_trees(root: Path, fork: str, cand: str, files: dict[str, bytes],
                         for c, _t, _s in todo]
             red_evidence._link_dependencies(root, trees[side])
         for rel, data in files.items():
-            dest = trees["base"] / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.is_symlink() or (dest.exists() and not dest.is_file()):
-                return [Result(c.key, REFUSED, f"the copy is refused: {rel} is no regular file at base")
-                        for c, _t, _s in todo]
-            dest.write_bytes(data)
+            # every component, checked before a directory is made: a symlinked parent at base
+            # would carry the write outside the worktree
+            parts = Path(rel).parts
+            steps = [trees["base"].joinpath(*parts[:n]) for n in range(1, len(parts) + 1)]
+            if any(p.is_symlink() for p in steps) or any(p.exists() and not p.is_dir() for p in steps[:-1]) \
+                    or (steps[-1].exists() and not steps[-1].is_file()):
+                return [Result(c.key, REFUSED, f"the copy is refused: {rel} or a folder above it is no "
+                                               f"regular file or folder at base") for c, _t, _s in todo]
+            steps[-1].parent.mkdir(parents=True, exist_ok=True)
+            steps[-1].write_bytes(data)
         runs: dict[tuple[str, str, str], tuple[int | None, dict | None, str]] = {}
         out: list[Result] = []
         for c, tests, stack in todo:

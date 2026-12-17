@@ -805,38 +805,57 @@ def _plan_quality(root: Path, resolved: str | None, plan_texts: dict[Path, str],
     import consumers  # noqa: PLC0415
     import fix_check  # noqa: PLC0415
     out: list[str] = []
-    block = fix_check.standing_block(root, work, plan=plan_review)
-    if block is not None:
-        match = None if plan_review else _review_gate.blocking_report(root, tip="HEAD", block=block)
+    plans = {_rel(root, p): t for p, t in plan_texts.items()
+             if t and not p.name.startswith(_review_gate.DESIGN_DOC_PREFIX)}
+
+    def fix() -> None:
+        block = fix_check.standing_block(root, work, plan=plan_review)
+        if block is None:
+            return
+        match = _review_gate.blocking_report(root, tip="HEAD", block=block, plan=plan_review)
         armed, result, _why = fix_check.gate(root, block, block_report=match[1] if match else None)
         if result.findings:
             out.append(_quality_section("FIX-CHECK", armed, result.findings))
         if result.signals:
             out.append("**FIX-CHECK SIGNALS:**\n" + "\n".join(f"- {x}" for x in result.signals) + "\n")
-    plans = {_rel(root, p): t for p, t in plan_texts.items()
-             if t and not p.name.startswith(_review_gate.DESIGN_DOC_PREFIX)}
-    if plans:
+
+    def acb() -> None:
         armed = cps.check_armed(root, "ac_base")[0]
         if plan_review:
             found = [f for rel, t in plans.items() for f in ac_base.admission_findings(rel, t)]
             if found:
                 out.append(_quality_section("AC-BASE", armed, found))
         elif resolved is not None:
-            results = {rel: ac_base.measure(root, t, base=resolved) for rel, t in plans.items()}
+            results = {rel: ac_base.measure(root, t, base=resolved, rel=rel) for rel, t in plans.items()}
             listed = [f"{rel}: {line}" for rel, rs in results.items() for line in ac_base.lines(rs)]
             if listed:
                 out.append(_quality_section(
                     "AC-BASE", armed and any(ac_base.holds(rs) for rs in results.values()), listed, armed))
-    if plan_review and plans:
+
+    def facts() -> None:
         fork = _fork(root, resolved) if resolved else None
-        facts = [f for rel, t in plans.items() for f in cps.plan_facts(root, rel, t, admission=fork).findings]
-        if facts:
-            out.append(_quality_section("PLAN-FACTS", cps.check_armed(root, "plan_facts")[0], facts))
-    for rel, t in plans.items():
-        ev = consumers.evidence(root, t, base=resolved)
-        if consumers.block(t) is not None or any(line.startswith("advisory:") for line in ev):
-            out.append(f"**CONSUMERS** ({rel}, `consumers.py`, evidence only):\n"
-                       + "\n".join(f"- {line}" for line in ev) + "\n")
+        found = [f for rel, t in plans.items() for f in cps.plan_facts(root, rel, t, admission=fork).findings]
+        if found:
+            out.append(_quality_section("PLAN-FACTS", cps.check_armed(root, "plan_facts")[0], found))
+
+    def users() -> None:
+        for rel, t in plans.items():
+            ev = consumers.evidence(root, t, base=resolved)
+            if consumers.block(t) is not None or any(line.startswith("advisory:") for line in ev):
+                out.append(f"**CONSUMERS** ({rel}, `consumers.py`, evidence only):\n"
+                           + "\n".join(f"- {line}" for line in ev) + "\n")
+
+    checks = [("FIX-CHECK", "fix_check", fix)]
+    checks += [("AC-BASE", "ac_base", acb)] if plans else []
+    checks += [("PLAN-FACTS", "plan_facts", facts)] if plan_review and plans else []
+    checks += [("CONSUMERS", None, users)]
+    for name, key, run in checks:
+        try:
+            run()
+        except Exception as exc:  # noqa: BLE001 — a check that cannot run is visible; it holds only armed
+            why = f"{name.lower()} could not run ({type(exc).__name__}: {str(exc)[:120]})"
+            armed = bool(key) and cps.check_armed(root, key)[0]
+            out.append(_quality_section(name, armed, [why]) if key else f"**{name}:** {why}\n")
     return out
 
 
@@ -1261,7 +1280,7 @@ def _check_plan_forms(root: Path, plan_texts: dict[Path, str], *, plan_review: b
 
 def _build(root: Path, base: str | None, plan_filter: str | None, since: str | None,
            plans: list[Path] | None, declared_tier: int | None, plan_review: bool, *,
-           work: str | None, supervised: bool = False) -> tuple[str, list[Path]]:
+           work: str | None, supervised: bool = False, held: list[str] | None = None) -> tuple[str, list[Path]]:
     """`supervised`: the Codex and Antigravity review's bundle — the previous release's, word for
     word (owner decision "Supervised input = previous release"): the judgment rule without C,
     the Tier 2 attack on code and plan alike, and the full report grammar of the previous
@@ -1368,9 +1387,16 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         rec_warn = _fix_round_record_warning(root, resolved, round_work, tier)
         if rec_warn:
             add(rec_warn)
-    if not supervised:  # the supervised input is the previous release's, word for word
-        for section in _plan_quality(root, resolved, plan_texts, round_work, plan_review):
+    # admission runs for every bundle; the supervised input is the previous release's, word for
+    # word, so there its sections go to `held` (an armed hold) or stderr (a note), not the text
+    for section in _plan_quality(root, resolved, plan_texts, round_work, plan_review):
+        if not supervised:
             add(section)
+        elif held is not None and section.startswith(HOLD_MARKS):
+            held.append(section)
+        else:
+            for ln in section.splitlines():
+                print(f"make_review_bundle: {ln.replace('**', '')}", file=sys.stderr)
 
     if not plan_review:
         # read where attest reads it: at the fork point the REVIEW_ARTIFACT names, not main's tip
@@ -2125,8 +2151,9 @@ def main(argv: list[str]) -> int:
             print(detail, file=sys.stderr)
             return status
     try:
+        held_sections: list[str] = []
         text, included = _build(root, base, plan_filter, since, None, declared_tier, plan_review, work=work,
-                                supervised=supervised)
+                                supervised=supervised, held=held_sections)
     except (FormContractError, _rules.RuleFileError) as exc:
         print(f"make_review_bundle: {exc}", file=sys.stderr)
         return 2
@@ -2138,13 +2165,13 @@ def main(argv: list[str]) -> int:
                                                                "**FIX-PASS WARNING:**", "**ROUND-CAP WARNING:**",
                                                                "**MISSING RECORD WARNING:**", "DELTA_TOUCHES "))):
         print("make_review_bundle: " + warn.replace("**", ""), file=sys.stderr)
-    held = [n for n, ln in enumerate(preamble_lines) if ln.startswith(HOLD_MARKS)]
+    held = held_sections + ["\n".join(itertools.takewhile(str.strip, preamble_lines[n:]))
+                            for n, ln in enumerate(preamble_lines) if ln.startswith(HOLD_MARKS)]
     if held:
         # no bundle is written: the held sections' findings go to stderr, the only place they show
         print("make_review_bundle: blocked by an armed plan-quality check — no bundle written", file=sys.stderr)
-        for n in held:
-            for ln in itertools.takewhile(str.strip, preamble_lines[n:]):
-                print(f"make_review_bundle: {ln.replace('**', '')}", file=sys.stderr)
+        for ln in (ln for section in held for ln in section.splitlines() if ln.strip()):
+            print(f"make_review_bundle: {ln.replace('**', '')}", file=sys.stderr)
         return 1
     if strict_records and any(ln.startswith("**MISSING RECORD WARNING:**") for ln in preamble_lines):
         print("make_review_bundle: blocked by --strict-records — commit the missing fix-round "

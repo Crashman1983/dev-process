@@ -6,21 +6,28 @@ shadow and arm them per project (`checks.*`); this repository runs them armed on
 plans under `docs/analysis/` and their fix rounds (MAINTAINING.md, "Weg einer Änderung"):
 
     uv run tools/plan_quality.py facts   <plan>                    # before the plan review
-    uv run tools/plan_quality.py fix     <plan> --blocked <commit> # before each round after a block
-    uv run tools/plan_quality.py ac-base <plan> --base <ref>       # before the code review
+    uv run tools/plan_quality.py fix     <plan> --blocked <commit> --report <review.md>
+                                                                   # before each round after a block
+    uv run tools/plan_quality.py ac-base <plan> --base <ref> [--only AC-16,AC-17]
+                                                                   # before the code review
 
 - `facts`: anchors in "Current state" against the `Base:` commit (a path is also tried
   under `template/scripts/process/` and `template/`, the short form these plans use),
   each `[assumption]` names a spike or DECISION, no open `DECISION NEEDED`.
-- `fix`: no `AC-<id>` or task id of the plan at the blocked commit is gone at HEAD
-  without a strike or a `REPLAN … rebuild` naming it.
+- `fix`: `fix_check.py`'s armed check on this plan: no `AC-<id>` or task id of the plan
+  at the blocked commit is gone at HEAD without a strike or a `REPLAN … rebuild` naming
+  it; each test the plan's new `ROOT-CAUSE` lines name stands and runs green (`uv run
+  pytest`); a blocking review report (`--report`) that names a test needs one named.
 - `ac-base`: each criterion's test fails at the merge base with an assertion and passes
-  at HEAD, run with `uv run pytest`.
+  at HEAD, run with `uv run pytest`; the plan is read at HEAD. The plan's AC table under
+  `## Acceptance and independent enforcement` is read as the criteria section. No
+  criterion found is a failure, never an OK.
 
 Exit 1 on any finding.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -38,17 +45,27 @@ def facts(root: Path, rel: str, text: str) -> list[str]:
     return found.findings + found.signals + cps.open_decisions([(rel, text)])
 
 
-def fix(root: Path, rel: str, text: str, blocked: str) -> list[str]:
+def fix(root: Path, rel: str, blocked: str, report: str | None) -> list[str]:
     import fix_check
-    shown = subprocess.run(["git", "-C", str(root), "show", f"{blocked}:{rel}"], capture_output=True, text=True)
-    if shown.returncode != 0:
-        return [f"{rel} cannot be read at {blocked} — the fix is unchecked"]
-    return fix_check.dropped_ids({rel: shown.stdout}, {rel: text}, blocked)
+    return fix_check.check(root, blocked=blocked, block_report=report, run=True, paths=(rel,),
+                           stacks=[STACK]).findings
 
 
-def ac_base(root: Path, text: str, base: str) -> list[str]:
+# this repository's plans title their criteria section so; the shared parser reads it as one
+_AC_HEADING = re.compile(r"^## Acceptance and independent enforcement[ \t]*$", re.MULTILINE)
+
+
+def ac_base(root: Path, rel: str, base: str, only: set[str]) -> list[str]:
     import ac_base as acb
-    return acb.lines(acb.holds(acb.measure(root, text, base=base, cfg={"stacks": [STACK]})))
+    shown = subprocess.run(["git", "-C", str(root), "show", f"HEAD:{rel}"], capture_output=True, text=True)
+    if shown.returncode != 0:
+        return [f"{rel} is not committed at HEAD — nothing measured"]
+    text = _AC_HEADING.sub("## Acceptance criteria", shown.stdout)
+    keys = {x.removeprefix("AC-") for x in only} if only else None
+    results = acb.measure(root, text, base=base, cfg={"stacks": [STACK]}, keys=keys)
+    if not results:
+        return [f"{rel}: no criterion found{' of ' + ', '.join(sorted(only)) if only else ''} — nothing measured"]
+    return acb.lines(acb.holds(results))
 
 
 def main(argv: list[str]) -> int:
@@ -58,6 +75,8 @@ def main(argv: list[str]) -> int:
     p.add_argument("plan")
     p.add_argument("--blocked")
     p.add_argument("--base")
+    p.add_argument("--report", help="fix: the blocking review report")
+    p.add_argument("--only", default="", help="ac-base: the criteria to measure, e.g. AC-16,AC-17")
     p.add_argument("--root", default=str(REPO))
     a = p.parse_args(argv)
     root = Path(a.root).resolve()
@@ -65,8 +84,10 @@ def main(argv: list[str]) -> int:
     text = (root / rel).read_text(encoding="utf-8")
     if a.mode == "fix" and not a.blocked or a.mode == "ac-base" and not a.base:
         p.error(f"{a.mode} needs {'--blocked' if a.mode == 'fix' else '--base'}")
-    found = (facts(root, rel, text) if a.mode == "facts" else fix(root, rel, text, a.blocked)
-             if a.mode == "fix" else ac_base(root, text, a.base))
+    report = Path(a.report).read_text(encoding="utf-8") if a.report else None
+    only = {x.strip() for x in a.only.split(",") if x.strip()}
+    found = (facts(root, rel, text) if a.mode == "facts" else fix(root, rel, a.blocked, report)
+             if a.mode == "fix" else ac_base(root, rel, a.base, only))
     for line in found:
         print(line)
     print(f"plan-quality {a.mode}: {'FAILED' if found else 'OK'}", file=sys.stderr)

@@ -216,3 +216,77 @@ def test_the_cli_shadow_reports_and_armed_blocks(tmp_path):
                            capture_output=True, text=True)
     assert shadow.returncode == 0 and "note (shadow)" in shadow.stderr, shadow.stderr
     assert armed.returncode == 1 and "FAILED" in armed.stderr, armed.stderr
+
+
+# --- code review r1 ---------------------------------------------------------------------
+
+def test_r1_a_symlinked_folder_above_a_copied_file_is_refused_and_nothing_is_written_outside(tmp_path):
+    """Finding 1: the base has `tests/data` as a symlink out of the tree; the candidate
+    makes it a folder of test files. The copy may not follow the link."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root, _base, _cand = _repo(tmp_path)
+    git(root, "checkout", "-q", "main")
+    os.symlink(str(outside), root / "tests/data")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "data link")
+    git(root, "checkout", "-q", "feature")
+    git(root, "rebase", "-q", "main")
+    git(root, "rm", "-q", "tests/data")
+    write(root, "tests/data/test_x.py", "def test_x():\n    assert True\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "data folder")
+    plan = "## Acceptance criteria\n\n- AC-1: `tests/test_add.py::test_add`\n"
+    [result] = ac_base.measure(root, plan, base="main", cfg=CFG)
+    assert result.verdict == ac_base.REFUSED and "tests/data/test_x.py" in result.reason, result
+    assert list(outside.iterdir()) == []
+
+
+def test_r1_measurement_revalidates_declarations_and_a_failed_measure_is_unknown(tmp_path, monkeypatch):
+    """Finding 5: an empty `[no-base: ]` and a proof that names no test hold at measurement.
+    Finding 2: a measure that cannot run is `unknown` for every criterion, never an exception."""
+    root, _base, _cand = _repo(tmp_path)
+    plan = ("## Acceptance criteria\n\n- AC-1: When x, y shall z. [no-base: ]\n- AC-1: `tests/test_add.py::test_add`\n"
+            "- AC-2: When x, y shall z.\n- AC-2: the reviewer looks at it\n"
+            "- AC-3: When x, y shall z.\n- AC-3: `tests/test_add.py::test_add`\n")
+    got = {r.key: r for r in ac_base.measure(root, plan, base="main", cfg=CFG, keys={"1", "2"})}
+    assert got["1"].verdict == ac_base.REFUSED and "names no reason" in got["1"].reason, got
+    assert got["2"].verdict == ac_base.UNKNOWN and "no proof" in got["2"].reason, got
+    assert set(got) == {"1", "2"} and all(r in ac_base.holds(list(got.values())) for r in got.values())
+
+    def broken(*_a, **_k):
+        raise FileNotFoundError("no temporary folder")
+    monkeypatch.setattr(ac_base.tempfile, "mkdtemp", broken)
+    [r3] = ac_base.measure(root, plan, base="main", cfg=CFG, keys={"3"})
+    assert r3.verdict == ac_base.UNKNOWN and "measurement failed" in r3.reason, r3
+
+
+def test_r1_the_plan_is_read_at_the_candidate_commit(tmp_path):
+    """Finding 5: the exemption is the reviewed revision's — a working-tree edit to the plan
+    adds none."""
+    root, _base, _cand = _repo(tmp_path)
+    (root / "plan.md").write_text(PLAN.replace("When two numbers are added, calc shall return their sum.",
+                                               "When added. [no-base: edited later]"))
+    [r1] = ac_base.measure(root, "", base="main", cfg=CFG, rel="plan.md", keys={"1"})
+    assert r1.verdict == ac_base.ACCEPTED, r1
+    git(root, "checkout", "--", "plan.md")
+
+
+def _maintainer(*args, root):
+    return subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "tools/plan_quality.py"),
+                           *args, "--root", str(root)], capture_output=True, text=True)
+
+
+def test_r1_the_maintainer_ac_base_fails_when_it_finds_no_criterion_and_reads_the_enforcement_table(tmp_path):
+    """Finding 4: zero criteria is a failure, and the maintainer plans' table heading is read."""
+    root, _base, _cand = _repo(tmp_path)
+    (root / "docs").mkdir()
+    write(root, "docs/none.md", "# Plan\n\nNo criteria here.\n")
+    write(root, "docs/table.md", "# Plan\n\n## Acceptance and independent enforcement\n\n| AC | What | Test |\n"
+                                 "|---|---|---|\n| AC-1 | When x, y shall z. | `tests/test_nowhere.py` (new) |\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "docs")
+    none = _maintainer("ac-base", str(root / "docs/none.md"), "--base", "main", root=root)
+    assert none.returncode == 1 and "no criterion found" in none.stdout, none
+    table = _maintainer("ac-base", str(root / "docs/table.md"), "--base", "main", root=root)
+    assert table.returncode == 1 and "AC-1: unknown" in table.stdout, table

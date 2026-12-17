@@ -9,11 +9,13 @@ repair-to-review boundary (`dispatch.py start --phase review`) and in every bund
 
 (a) **Dropped ids** — an `AC-<id>` (`attest_evidence.criteria_rows`, all three proof
     formats) or a task id (`check_plan_structure.task_ids`) of a plan or `tasks.md` at
-    the blocked commit that no plan or `tasks.md` at the fix head still names. A moved
-    id is kept. Declared removals cover only the ids they name: a struck criterion
-    (`struck — …`, `moved to #N`), a task marked `struck:` or `moved: #N`, and a
-    `REPLAN … rebuild` line naming the id. `sites: none` keeps its own meaning — no
-    code defect — and excuses no id.
+    the blocked commit that its successor at the fix head (same path, else its Git
+    rename) no longer names. An id moved into an artifact the fix adds is kept; an
+    unrelated plan naming the same id is no successor. Declared removals, read in the
+    successor only, cover only the ids they name: a struck criterion (`struck — …`,
+    `moved to #N`), a task marked `struck:` or `moved: #N`, and a `REPLAN … rebuild`
+    line naming the id. `sites: none` keeps its own meaning — no code defect — and
+    excuses no id.
 (b) **Named tests** — each test the round's new `ROOT-CAUSE` lines name stands at head
     (`attest_evidence.test_status`) and, where asked, runs green there (the stack runner,
     as `ac_base.py` runs it). A round whose blocking report names a test and whose
@@ -106,15 +108,36 @@ def declared(texts: list[str]) -> set[str]:
     return out
 
 
-def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str) -> list[str]:
-    """Findings for ids of `before`'s artifacts that no artifact of `after` names and no
-    removal declares."""
-    present: set[str] = set()
-    for text in after.values():
-        present |= set(ids_of(text))
-    excused = declared(list(after.values()))
+def successors(root: Path, blocked: str, head: str) -> dict[str, str]:
+    """old path → new path of the artifacts Git sees renamed between the two commits."""
+    out = _git_bytes(root, "diff", "-M", "-z", "--name-status", blocked, head, "--", *ARTIFACT_DIRS)
+    parts = [p.decode("utf-8", "surrogateescape") for p in (out or b"").split(b"\0")]
+    renamed, i = {}, 0
+    while i < len(parts) - 1:
+        status = parts[i]
+        if status.startswith(("R", "C")):
+            renamed[parts[i + 1]] = parts[i + 2]
+            i += 3
+        else:
+            i += 2
+    return renamed
+
+
+def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str,
+                renamed: dict[str, str] | None = None) -> list[str]:
+    """Findings for ids of each artifact of `before` that its successor at `after` (the
+    same path, else its Git rename) no longer names and no removal in that successor
+    declares. An id moved into an artifact the fix adds is kept; another artifact that
+    already stood naming the same id is no successor."""
+    renamed = renamed or {}
+    added = [text for rel, text in after.items() if rel not in before and rel not in renamed.values()]
+    moved: set[str] = set()
+    for text in added:
+        moved |= set(ids_of(text))
     out = []
     for rel, text in sorted(before.items()):
+        succ = after.get(rel, after.get(renamed.get(rel, ""), ""))
+        present, excused = set(ids_of(succ)) | moved, declared([succ])
         for ident, line in sorted(ids_of(text).items(), key=lambda kv: kv[1]):
             if ident not in present and ident not in excused:
                 out.append(f"{rel}:{line}: {ident} stood at the blocked artifact {blocked[:12]} and is gone "
@@ -123,9 +146,11 @@ def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str) -> 
     return out
 
 
-def _root_causes(root: Path, ref: str) -> set[str] | None:
+def _root_causes(root: Path, ref: str, paths: tuple[str, ...] | None = None) -> set[str] | None:
+    """The ROOT-CAUSE lines at `ref`: the records', or (`paths`) those files' own."""
     import check_review  # noqa: PLC0415
-    texts = check_review.record_texts(root, ref=ref)
+    texts = (check_review.record_texts(root, ref=ref) if paths is None
+             else [(rel, t) for rel in paths if (t := _show(root, ref, rel)) is not None])
     if texts is None:
         return None
     return {m.group(0).strip() for _rel, t in texts for m in ROOT_CAUSE_LINE.finditer(readable(t))}
@@ -165,14 +190,23 @@ def _signals(root: Path, blocked: str, head: str, before: dict[str, str], after:
 
 
 def check(root: Path, *, blocked: str, head: str = "HEAD", block_report: str | None = None,
-          policy: dict | None = None, run: bool = False) -> Report:
-    """The fix since `blocked` (the standing block's reviewed commit) up to `head`."""
+          policy: dict | None = None, run: bool = False, paths: tuple[str, ...] | None = None,
+          stacks: list[dict] | None = None) -> Report:
+    """The fix since `blocked` (the standing block's reviewed commit) up to `head`.
+    `paths`: compare these files only and read their ROOT-CAUSE lines (a repository
+    without the process journal); `stacks`: the runners, else `testing.local.json`'s."""
     policy = policy or DEFAULTS
-    before, after = _artifacts(root, blocked), _artifacts(root, head)
+
+    def read(ref: str) -> dict[str, str] | None:
+        if paths is None:
+            return _artifacts(root, ref)
+        texts = {rel: _show(root, ref, rel) for rel in paths}
+        return None if None in texts.values() else texts
+    before, after = read(blocked), read(head)
     if before is None or after is None:
         return Report([f"the plans at {blocked[:12]} or {head} cannot be read — the fix is unchecked"], [])
-    findings = dropped_ids(before, after, blocked)
-    new, old = _root_causes(root, head), _root_causes(root, blocked)
+    findings = dropped_ids(before, after, blocked, successors(root, blocked, head))
+    new, old = _root_causes(root, head, paths), _root_causes(root, blocked, paths)
     if new is None or old is None:
         return Report(findings + ["the ROOT-CAUSE records cannot be read — the named tests are unchecked"], [])
     tests: list[tuple[str, str]] = []
@@ -193,14 +227,14 @@ def check(root: Path, *, blocked: str, head: str = "HEAD", block_report: str | N
         if why:
             findings.append(f"named test {file}::{name}: {why}")
     if run and tests and not any(f.startswith("named test") for f in findings):
-        findings += _run_green(root, head, tests)
+        findings += _run_green(root, head, tests, stacks)
     if block_report and _NAMES_A_TEST.search(block_report) and not tests and not no_code:
         findings.append("the blocking review names a test, the fix's ROOT-CAUSE lines name none")
     known = f"{block_report or ''} {sites_text}"
     return Report(findings, _signals(root, blocked, head, before, after, known))
 
 
-def _run_green(root: Path, head: str, tests: list[tuple[str, str]]) -> list[str]:
+def _run_green(root: Path, head: str, tests: list[tuple[str, str]], stacks: list[dict] | None = None) -> list[str]:
     """Each named test runs green at head through the stack runner (`ac_base`'s run)."""
     import shutil  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
@@ -209,7 +243,8 @@ def _run_green(root: Path, head: str, tests: list[tuple[str, str]]) -> list[str]
     import red_evidence  # noqa: PLC0415
     import test_select  # noqa: PLC0415
     import testing_config  # noqa: PLC0415
-    stacks = (testing_config.config_at(root, head) or {}).get("stacks") or []
+    if stacks is None:
+        stacks = (testing_config.config_at(root, head) or {}).get("stacks") or []
     tmp = Path(tempfile.mkdtemp(prefix="fix-check-"))
     tree = tmp / "head"
     out: list[str] = []

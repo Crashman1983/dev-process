@@ -7021,8 +7021,8 @@ def _fix_check_refusal(root: Path, branch: str, issue: int, *, plan_review: bool
                                             phase="plan" if plan_review else "execute")
         if block is None:
             return None
-        match = (_review.blocking_report(root, tip=tip, block=block)
-                 if not plan_review and not ambiguous else None)
+        match = (_review.blocking_report(root, tip=tip, block=block, plan=plan_review)
+                 if not ambiguous else None)
         armed, result, why = fix_check.gate(root, block, head=tip, block_report=match[1] if match else None,
                                             run=run)
     except Exception as exc:  # noqa: BLE001 — a check that cannot run is unknown, never a pass
