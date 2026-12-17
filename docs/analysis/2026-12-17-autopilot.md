@@ -8,7 +8,7 @@ Route per [MAINTAINING.md, "Weg einer Änderung"](../../MAINTAINING.md#weg-einer
 - Codex code review in a fresh session.
 - Claude builds and fixes.
 
-The release is cut as an umbrella of nine parts (U1–U9) with a fixed cut order (Cut list). Parts land in the order of the Tasks section.
+The release is cut as an umbrella of nine parts (U1–U9) with a cut rule (Cut rule). Parts land in the order of the Tasks section.
 
 ## Goal
 
@@ -54,7 +54,7 @@ The verbatim answers are in Decisions.
 
 ## Current state (file:line on the base, paths under `template/scripts/process/` unless noted)
 
-**Chain.** `CHAIN_ROWS` is at `dispatch.py:7335–7368`. The first match wins (`_chain_select`, 7388–7415). The catch-all `Row("default", …, "steward", "steward", "judge_hold")` is at 7367. `judge_hold` (7516–7522) returns an empty `Hold`: nothing is printed and nothing is persisted. Holds are visible only in the read-only `controller_view` (8118ff). `autopilot()` (7285–7309) runs `TICK_STEPS` (7277–7282) under `_ChainLock` (7099–7102).
+**Chain.** `CHAIN_ROWS` is at `dispatch.py:7335–7368`. The first match wins (`_chain_select`, 7388–7415). The catch-all `Row("default", …, "steward", "steward", "judge_hold")` is at 7367. `judge_hold` (7516–7522) returns an empty `Hold` except for some `unknown` diagnostics; nothing is persisted. Chain-tail refusals (7859–7871, 7966–7975) and queue errors only print. Holds are visible only in the read-only `controller_view` (8118ff). `autopilot()` (7285–7309) runs `TICK_STEPS` (7277–7282) under `_ChainLock` (7099–7102).
 
 **Silent ends today:**
 - **Plan-review block and code-review block:** the review writes `blocked` (4918–4919) → `default`.
@@ -68,7 +68,7 @@ The verbatim answers are in Decisions.
 
 **Execute handoff.** The controller pushes only after review handoffs: `_autopilot_review_handoffs` skips `phase != "review"` (7165). Execute workers push and report themselves (#556).
 
-**Tower and decisions.** A worker writes `DECISION NEEDED` and `report.py blocked --class decision`. `decision_channel` is static per policy (4049–4059). The code has no active-controller concept and no cold start (#566, #567). `tower.py wait` (2731–2775) only wakes a caller that already runs.
+**Tower and decisions.** A worker writes `DECISION NEEDED` and `report.py blocked --class decision`. `decision_channel` is static per policy (4049–4059); a configured channel reaches the prompt today (`tests/test_dispatch.py::test_the_policy_decision_channel_reaches_the_prompt`). The code has no active-controller concept and no cold start (#566, #567). `tower.py wait` (2731–2775) only wakes a caller that already runs.
 
 **Next package.** Nothing picks the next approved issue (#568). The queue is filled only by `start`/`queue add` and the chain's own advance.
 
@@ -121,7 +121,7 @@ The verbatim answers are in Decisions.
 - **#477:** AC-1 to AC-3 are done (167–168, 360–376, 3856–3888). Review effort defaults are `medium` (`docs/process/model-policy.codex.json:8`, `model-policy.antigravity.json:9–10`, `model-policy.json.jinja:10–11`).
 - **#491:** done (1167–1284, 5213–5290). Remaining: own-settings runs are never stopped (5261).
 - **#565:** `prepare_review` (`_dispatch_codex.py:691–737`) never passes `--since`. Claude, Copilot and interactive agy decide the delta from prose.
-- **#563:** `attest_evidence.author_models` counts review-phase `pushed` rows as authors.
+- **#563:** `attest_evidence.author_models` counts review-phase `pushed` rows as authors; `relation()` already says `unknown` for an empty author set (438–469).
 
 **Downstream evidence (one project, orientation only, never a template threshold).** 109 recent review blockers from 19 work items:
 
@@ -137,271 +137,282 @@ Caveats:
 
 ## Design
 
-### U1 · Chain rows: no silent hold
+Each mechanism has a flag in project config (`autopilot.*`, `train.*`), off by default, unless Activation order lists it as always on. With every flag off, decisions are the base's (AC-19).
 
-1. **Persisted holds.**
-   - Every `Hold` with a reason becomes one record in `<queue_dir>/holds.jsonl`, keyed by record, row, reason and the report's timestamp. A repeated tick does not duplicate it.
-   - `judge_hold` keeps its decision but always carries a reason: the default row gives `reason=unmatched`, with the record state.
-   - The Tower `controller` section and `tower.py --section holds` (new) list open holds. A hold closes when the record's report changes.
-2. **New rows**, all before `default`:
+### U1 · Chain: no silent end, bounded repair (flag `autopilot.repair`; holds always on)
 
-   | Row | Match | Action |
+1. **One hold path for every terminal outcome.**
+   - Holds come from three sources:
+     - a row judge's `Hold`;
+     - a chain-tail refusal (`_chain_plan_gates`, `_chain_worktree_clean`, a queue error; `dispatch.py:7859–7871, 7966–7975, 8010–8078`);
+     - a launch refusal in drain.
+   - All three go through one function, `deliver_hold(record, reason, detail)`.
+   - Persistence:
+     - It appends to `<queue_dir>/holds.jsonl`.
+     - Identity is record, reason, and the report's or queue entry's timestamp, so a repeated tick adds nothing.
+     - A hold carries its recipient: the controller lease holder if `autopilot.lease` is armed, otherwise the policy `decision_channel`, otherwise the Tower board.
+     - It records `delivered_at` once the recipient path accepted it. The board always shows it.
+   - A hold closes when the record's report changes, the record is stopped, or a later hold supersedes it.
+   - Before an advance removes a source record (`stop` in `CHAIN_TAIL`, 7375–7385), the intended queue entry is written first. A failed enqueue leaves the record and delivers a hold, and the record is never lost.
+   - `judge_hold` keeps its existing reasons and diagnostics for `unknown` (7516–7522). The default row adds `reason=unmatched` with the record state.
+2. **Priority before any repair.** Rows are ordered so that these states are matched first and never repaired:
+   - stop, or a steward/operator hold;
+   - an unresolved or unreadable owner question or veto (the existing owner rows, 7340–7347);
+   - `blocked --class decision`;
+   - an infra refusal (`autopilot-failed.marker`, 7217–7246).
+
+   The same predicates are checked again under the branch lock immediately before launch.
+3. **Repair rows** (armed by `autopilot.repair`). Each needs a *verified* trigger:
+
+   | Row | Verified trigger | Action |
    |---|---|---|
-   | `review.plan.blocked` | review, blocked, plan_review | Queue a plan revision (phase `plan`, fix report = the block). From round 2 on, the planner runs in a fresh session (`fresh=True`). |
-   | `review.blocked` | review, blocked | Queue execute with `fix_report`, the existing repair path (2238–2248). Fresh session from round 2. The cap is checked first: at the cap, the row holds with `reason=round-cap` and owner question (single-plan work) or rolls (umbrella part, U3). |
-   | `execute.rebuild` | execute, pushed, REPLAN rebuild without plan pass | Queue the plan review (the advance that `judge_pushed` only describes today). |
-   | `execute.conflict` | execute, pushed, review conflict | Queue execute with intent `rebase` (worker work). On the second conflict on the same head: hold and deliver once. |
-   | `train.dropped` | blocked, note `dropped from train` | Queue execute with `fix_report` = the drop note. A re-review counts only when it blocks (round rule unchanged). |
-   | `handoff.rejected` | blocked, class `infra`, `autopilot-failed.marker` | Hold, deliver once. |
-   | `worker.silent` | `no-report`, `started` past its dwell limit, or `unknown` | Hold, deliver once. Never restart automatically (a worker may still write). |
+   | `review.plan.blocked` | an attested `REVIEW work=<id>-plan … verdict=block` line committed for the current plan head | queue plan revision with a typed intent `{kind: plan-fix, report, head}`; fresh session from round 2; `PLAN_ROUND_CAP` applies (`check_review.py:2399`) |
+   | `review.blocked` | an attested code `REVIEW … verdict=block` for the current head | queue execute with `{kind: code-fix, report, head}` on the existing repair path (2238–2248); fresh session from round 2; at `ROUND_CAP` a single-plan work delivers a hold plus the existing owner round-cap question; an umbrella part rolls (U3.6) |
+   | `train.dropped` | a train `blocked` report whose tip equals the branch tip, read from reports independent of live session records (`train.py:7005–7019`) | queue execute `{kind: train-fix, signature, head}` |
+   | conflict / rebuild | dispatched by `judge_pushed` *after* its origin and task checks (7653–7674), not by new rows ahead of it | conflict: `{kind: rebase, head}`; rebuild: queue the plan review (the advance it only describes today) |
 
-3. **Tier 2 plan review dispatched.**
-   - `_chain_plan_review_tier` returns `redirect=True` for Tier 2 as for Tier 3. Tier-2-Light keeps its skip line.
-   - The Tier 2 warm prompt (2209–2216) and `workflow.md.jinja:45` say "dispatched plan-review session, one family is enough". The fresh subagent of the plan session goes away.
-   - The plan-review cell is unchanged, so the policy decides the model.
-4. **#563.** `author_models` ignores rows of non-implementing phases (review, plan_review). It reports `unknown` instead of `same` when no implementing row remains.
+   - **Queue intent.** The queue entry carries the typed intent, and the dispatched prompt reads it. The plan prompt gains the fix-report branch it lacks today (2204–2207).
+   - **Repair attempt bound** (shipped with the rows, not later). Train-fix and rebase repairs are counted per failure signature: the red test ids or conflict paths, normalised. The count is kept across successor heads in `<queue_dir>/repairs.jsonl`. A second repair for the same signature delivers a hold instead. Review-round counting is unchanged.
+4. **Tier 2 plan review dispatched** (armed with `autopilot.repair`).
+   - `_chain_plan_review_tier` (7917–7932) redirects Tier 2 to the dispatched plan review on the plan-review cell, as it does for Tier 3.
+   - Warm `--phase build` for a Tier 2 plan that is not Tier-2-Light is refused with the hint "run the plan phase" when armed. Tier-2-Light keeps warm build. Flag off keeps today's warm prompt (2208–2223).
+5. **#563** (always on). `author_models` ignores non-implementing phases (review, plan_review). `relation()` already returns `unknown` for an empty set (`attest_evidence.py:438–469`), so the only change is the filter.
+6. **#538** (always on, attest). A journal skip `skipped review … reviewer-unavailable` is read like the replan and class-test skips (`attest_evidence.py:686–689`). At Tier 2 it is accepted only together with a later cross-model pass on the same head.
 
-### U2 · Execute handoff and worker exit (#556, #570)
+### U2 · Execute publication and worker exit (#556, #570; flag `autopilot.execute_publish`)
 
-1. **Controller handoff.**
-   - Applies after a supervised execute run that exited 0, has a readable result, has a clean worktree and has a head ahead of base.
-   - The controller certifies on the configured test lane: `test_select.py run --class push`, the same as `pre_push`.
-   - It pushes through the normal hooks and reports `pushed` only after the remote tip equals the head.
-   - A one-shot marker per invocation stops a second push or report.
-   - It holds with a reason on red, dirty, diverged or missing result.
-   - `_autopilot_review_handoffs` (7158) gets a sibling `_autopilot_execute_handoffs` in `TICK_STEPS`.
-2. **Exit without result.**
-   - Applies to a supervised execute with exit 0 and either no readable envelope or a dirty tree.
-   - It gets a hold bound to invocation, start head, exit head and dirty paths (from `terminal.json`, `_dispatch_codex.py:633–639`), delivered once.
-   - No automatic commit, certification, push or reuse of an earlier pass. Deduplicated by invocation.
+1. **One publisher per invocation, chosen at launch.**
+   - Armed, for eligible local supervised execute runs (not quick, not warm), the prompt tells the worker to commit, then write a structured completion result (schema like the review result: invocation, exit commit, a digest of the result) and exit. The worker neither pushes nor reports.
+   - Every other route keeps its current contract (2208–2248).
+2. **Controller publication** (`_autopilot_execute_handoffs`, a `TICK_STEPS` sibling of review handoffs at 7158).
+   - Preconditions: a readable completion result bound to the invocation; the exit commit equals the worktree head; a clean tree; the head is ahead of base.
+   - Under the branch lock, the controller rechecks stop, veto and holds (as the review publisher does, `_dispatch_codex.py:1471–1492`). It then pushes the exact OID through `publish_guard.push_argv` (`publish_guard.py:67–80`), with the normal pre-push hook as the certification boundary (no separate test call).
+   - After that it verifies the remote tip, rechecks stop, and appends `pushed` keyed by invocation.
+   - **Recovery** on restart: an invocation-keyed `pushed` report or a remote tip equal to the exit commit means done. Otherwise it retries once, and a second failure delivers a hold.
+3. **Exit without result** (always on, hold only). A supervised execute that exits 0 with no readable completion result or with a dirty tree gets one delivered hold. The hold is bound to invocation, start head, exit head and dirty paths (`terminal.json`, `_dispatch_codex.py:633–639`). Nothing is committed, certified or pushed.
 
-### U3 · Tower, questions, next package and the effort layer (#566, #567, #568 part)
+### U3 · Tower, questions, next package, effort layer
 
-1. **Active controller.**
-   - A lease file `<common>/process-tower/controller.json` holds harness, session and expiry.
-   - It is taken by `dispatch.py controller claim` and renewed by every tick that the controller runs.
-   - `decision_channel` resolves from the lease at dispatch time instead of from static policy (4049–4059). Without a live lease the channel is `report.py`, as today.
-   - A handover moves pending questions to the new holder and notifies live workers once. The Tower shows recipient and delivery.
-2. **Bounded cold start (#567, opt-in per host).**
-   - Trigger: after a tick, an unresolved `blocked --class decision` exists and no live lease.
-   - Action: start one configured Tower turn (`tower.cold_start.command` in project config) under a claim lease. At most one per question, bounded retry, and a receipt.
-   - The answer goes back through `report.py` and the owner-question path. Off by default.
-3. **Owner questions collected.**
-   - Owner-only questions from all parts of one umbrella, or all work of one tick, go out in one digest (`owner_questions.py digest`, which renders the existing questions).
-   - Each keeps its recommendation and veto window. Nothing is answered on the owner's behalf.
-4. **Next package.**
-   - Readiness is one state per issue, a label from project config: `ready-for-agent` or `ready-for-human`. Release approval stays the existing owner act.
-   - After a tick with free capacity (new policy key `autopilot.max_parallel`, default 2; no such limit exists today), the controller starts the plan phase of the oldest ready issue with no open blockers. Inside an umbrella it starts the next part in umbrella order.
-   - Off by default (`autopilot.next_package`).
-5. **Umbrella order and waiting.**
-   - `umbrella-part` gains `after=<part>[,<part>]`, validated acyclic.
-   - A part whose predecessors are not landed is in state `waiting`: its own row, no dwell clock, shown in the Tower.
-6. **Cap roll in an umbrella.**
-   - When a part's `rounds=` cap is reached, U1's `review.blocked` row writes `umbrella-drop: <part> — round cap, rolls to next release` on the lead branch through the existing policy route, and informs the owner.
-   - This is the rule the umbrella plan already states (`journal-state-plans.md`, "Several plans, one release": "a plan that is not ready at the cap rolls to the next release").
-   - It writes no owner `DECISION` line. Single-plan work keeps the owner round-cap question (`attest.py:523–542`).
+1. **Active controller** (flag `autopilot.lease`).
+   - A lease `<common>/process-tower/controller.json` holds harness, session, generation and expiry.
+   - Claim, renewal and delivery are fenced by generation: a holder whose generation is stale can neither renew nor deliver.
+   - Armed: `decision_channel` resolves from the live lease at dispatch time. With no live lease it falls back to the policy `decision_channel`, then to `report.py`. Disarmed, policy lookup is unchanged (4049–4059).
+   - A handover moves undelivered questions to the new holder and notifies live workers once. The Tower shows recipient and delivery.
+2. **Cold start** (#567, flag `autopilot.cold_start`, per host).
+   - Trigger: after a tick, a `blocked --class decision` has no delivery because no live lease exists.
+   - Action: start one configured Tower turn (`tower.cold_start.command`), claiming the lease first. One turn per question id. A failed turn is retried once at the next tick, then a hold is delivered on the board.
+   - Owner-only questions stay on the owner route and never go to a cold-started turn.
+3. **Owner questions collected** (always on, rendering only). `owner_questions.py digest` renders all open owner questions of one umbrella, or of one tick, as one message. Each keeps its recommendation and veto window, and nothing is answered on the owner's behalf.
+4. **Next package** (flag `autopilot.next_package`).
+   - Candidates: open issues that carry the project's readiness label (`autopilot.ready_label`, default `ready-for-agent`, set by the owner as the approval act). The issue has no queue entry, record, open branch or merged work, and has no open blockers.
+   - Capacity is `autopilot.max_parallel` (a new key, default 2).
+   - The controller claims a candidate through the existing tagged queue path (`_enqueue_start`, 5810) under the queue lock, then starts its plan phase. Inside an umbrella, the next part in `after=` order is taken.
+   - A refused candidate gets a delivered hold and is skipped, so the next candidate proceeds.
+5. **Umbrella order** (always on for umbrellas that declare it). `umbrella-part` gains `after=<part>[,…]`, validated acyclic.
+   - **Waiting.** A part whose predecessors are not landed is `waiting`: its own row, no dwell clock, shown in the Tower.
+   - **Landing order.** `check_range` (`umbrella.py:471ff`) refuses a landing before its predecessors, including a manual `finish`.
+   - **Dropped predecessor.** Its dependents get one delivered hold with an owner question: "roll the dependents too (recommended), or drop the dependency". They do not wait forever.
+6. **Cap roll in an umbrella** (armed with `autopilot.repair`). When a part's `rounds=` cap is reached, the lead branch gets `umbrella-drop: <part> — round cap, rolls to next release` through the existing policy route, and the owner is informed. This is the rule the umbrella plan already states (`journal-state-plans.md`, "Several plans, one release"). No owner `DECISION` line is written. Single-plan work keeps the owner round-cap question (`attest.py:523–542`).
 
-### U4 · Watchdog: dwell limits and budgets
+### U4 · Watchdog (flags `autopilot.dwell`, `autopilot.budget`)
 
-1. **Dwell limit per state.**
-   - A table in project config, `autopilot.dwell`, defaults from general practice:
-     - `started` 4 h;
-     - `planned`, `pushed` and `review-pass` 2 h each without progress;
-     - `blocked` 2 h without a queued next step.
-   - A tick step `watch_dwell` compares the report age against the table. Past the limit it writes a hold with `reason=dwell` and delivers it once.
-   - **Never on owner waits:** open owner question, veto window, LIVE-ACCEPT pending, owner round-cap question, umbrella `waiting`. These are matched first and have no clock (AC-6).
+1. **Dwell limit.**
+   - A table in project config holds the limits. Defaults are general practice: `started` 4 h; `planned`, `pushed` and `review-pass` 2 h; `blocked` 2 h without a queued next step.
+   - A tick step `watch_dwell` compares against the *first* report of the current head, not the latest, so restarts do not reset it. Past the limit it delivers a hold with `reason=dwell`.
+   - It never runs on an owner wait: open owner question, veto window, pending LIVE-ACCEPT, owner round-cap question, umbrella `waiting`. These match first and carry no clock. The veto deadline (`owner_questions.py:826`) stays its own clock.
 2. **Budget per issue and per umbrella.**
-   - Sources:
-     - tokens from `issue_token_usage` (2616): fresh, cached and output counted apart;
-     - wall time from the issue's phase history (2319ff).
-   - The limits sit in project config (`autopilot.budget.issue`, `autopilot.budget.umbrella`) and have no template defaults; unset means off.
-   - Reaching 100 % holds the next start of that issue or part, with `reason=budget`, and informs the owner. Raising a budget is the owner's decision (MAINTAINING.md, Grenzen).
-   - A reservation is atomic per start, so two starts cannot both pass the last slot.
-3. **Zero idle model calls.**
-   - Every tick appends one observation: rows run, model calls started, holds.
-   - A tick with no state change and a model call is a finding.
+   - Limits come from project config and have no template default.
+   - Spent = reconciled usage from transcripts (`issue_token_usage`, 2616: fresh, cached and output apart) plus wall time from the phase history.
+   - **Admission**, under the existing start lock (3666–3702): `spent + open reservations + autopilot.budget.per_start` must stay ≤ limit for both the issue and its umbrella in one locked write to `<common>/process-budget.json`. The reservation is keyed by invocation.
+   - **Reconciliation** at invocation end replaces the reservation by the measured usage. Unknown usage (no transcript) is charged at `per_start` and marked `unknown`. A crashed invocation's reservation expires with its deadline.
+   - Reaching the limit holds the next start with `reason=budget` and informs the owner. Raising a budget is the owner's call.
+   - The overrun is bounded by one running phase, and this is stated in the Tower.
+3. **Zero idle model calls** (always on, observation only). Each tick appends rows run, model calls started and holds. A tick without a state change that started a model call is a finding.
 
 ### U5 · Harness parity
 
-1. **#565.** `prepare_review` gains `since`. The dispatcher derives it from the previous blocking review of the same work and phase (`_standing_review` 6955, `_review.blocking_report` 4032) and records `rec["delta"]`. It falls back to a full bundle when lineage is missing or gate code changed. `prompt_for` names the same choice for Claude, agy and Copilot instead of the prose rule.
-2. **#476.** A `codex` command word in a local review cell is supervised like a Codex harness (3915, 4130, 4410). A test asserts the `; attest:` note. Remote outcome stays out of scope (Non-goals).
-3. **#477.** Review and plan-review effort defaults become `high` in the three policy files. The issue closes on its existing tests.
-4. **#491.** Own-settings runs are stopped after the grace period like granted runs (5261), and the issue closes.
+1. **#565** (always on). `prepare_review` gains `since`, derived by the dispatcher from the previous blocking review of the same work and phase (`_standing_review` 6955, `_review.blocking_report` 4032) and recorded in `rec["delta"]`. It falls back to a full bundle without lineage or when gate code changed. `prompt_for` passes the same choice to Claude, agy and Copilot. This is the delta rule the prose already states, now chosen once.
+2. **#476** (always on). A `codex` command word in a local review cell is supervised like the Codex harness (3915, 4130, 4410). The test at `tests/test_dispatch.py:1508` changes accordingly. A test asserts the `; attest:` note.
+3. **#477.** Review and plan-review effort defaults become `high` in the three policy files. This is a policy default, named in the migration notes. A project keeps `medium` through its `*.local.json`.
+4. **#491** (flag `autopilot.stop_own_settings`). Own-settings agy runs stop after the grace period like granted runs (5261).
 
 ### U6 · Check once, read the receipt
 
-1. **One key owner.**
-   - `certificate.py` evidence gains `env=`: a toolchain fingerprint (interpreter version, runner version, lockfile hashes), shaped like `lane_suffix`.
-   - `pre_push.py:599` and `train._suite_key` (2611) derive from `certificate.evidence_hash` instead of building their own.
-2. **Stations read.**
-   - The bundle preflight and `finish` read the gate stamp and certificate for the identical tree before running. `finish` already does this for the suite.
-   - The nightly keeps running fully: it is the safety net.
-3. **Umbrella integration.**
-   - The suite on the integration target after the last part lands is the authoritative run. It is named in the Tower `umbrellas` section.
-   - When it is red, the first part whose landing turned the integration target red owns it.
-   - The rule: walk the landed parts in landing order with their recorded merge certificates. If none can be identified, the lead owns it.
+1. **Toolchain in the test key** (always on). `certificate.py` evidence gains `env=`: interpreter version, runner version and lockfile hashes, shaped like `lane_suffix`. The train memo already uses `evidence_hash` (`train.py:2603–2618`), and `pre_push`'s "proved" part adds `env=` the same way (599). Receipt kinds (push, merge, selected) and their scopes stay distinct.
+2. **Gate reuse** (flag `checks.reuse_gates`). The bundle preflight and `finish` may skip the process gates only on an *affirmative* gate stamp whose inputs match the station:
+   - the full HEAD tree, including `.process-work/`;
+   - the effective gate mode;
+   - the comparison base and route.
+
+   The `gate_runner` stamp (`gate_runner.py:28–30, 645ff`) is extended with base, mode and route, and records the result. A red, unknown or mismatched stamp reruns.
+3. **Nightly** unchanged: it always runs fully.
+4. **Umbrella integration** (always on).
+   - The last part's `finish --apply --tests` runs the merge suite on the combined tree (integration target plus the last part) *before* it publishes, so a red leaves the target unchanged. A full matching merge certificate is reused.
+   - A red there belongs to the last part.
+   - Projects without a train use the same finish route.
 
 ### U7 · Train
 
-1. **Adaptive size.**
-   - `departure()` gets `max_aboard`, taken in boarding order. The rest wait for the next train.
-   - k = clamp(floor(ln 0.5 / ln p), 1, `train.max_aboard`), where p is the per-passenger first-run green rate over the last 20 rounds in `phases.jsonl`. Rounds red for environment, lane, load, disk or base reasons are excluded.
-   - `plan` prints k and p.
-   - Off by default (`train.adaptive`). When off, today's behaviour holds.
-2. **Flakes never hide a change.**
-   - The set of test files the board range touches goes into `flakes.session_problem` and `plan_narrow`. A failed id in that set never heals; its session runs whole and red stays red.
-   - The same check runs in the whole-suite FLAKY branch (7450). That branch also writes ledger entries.
-3. **Quarantine as data.**
-   - `<common>/process-quarantine.json` holds: test id, issue, expiry (at most 14 days), and an author who is not the branch author.
-   - It is read on branch-push runs only. The test still runs, and its result is reported and logged but not gating.
-   - The merge boundary, the train and the nightly ignore the list.
-   - An expired entry, a closed issue or a diff-touched test gates normally and says why.
-   - The Tower lists entries. Off by default.
+1. **Adaptive size** (flag `train.adaptive`).
+   - Applied at the batched boarding selection, not in `departure()`: `max_aboard = k` passengers in boarding order, the rest ride the next train. The armed single-passenger route (`train.py:5294–5360`) is unchanged.
+   - p = first-run green rounds ÷ rounds, over the last 20 rounds in `phases.jsonl`. Rounds red for environment, lane, load, disk or base reasons are excluded.
+   - k:
+     - no eligible history → today's behaviour (no cap);
+     - p = 1 → `train.max_aboard`;
+     - p = 0 → 1;
+     - otherwise clamp(floor(ln 0.5 / ln p), 1, `train.max_aboard`).
+   - The departure threshold uses min(`min_candidates`, k). `plan` prints k and p.
+2. **Touched tests never heal** (always on, it removes a false green).
+   - The first red is attributed before *any* heal, certify or merge path, including the quiet-load path (7403–7427) and the whole-suite FLAKY branch (7450–7487).
+   - A failed id in a file the board range touches stays red.
+   - If failure identities cannot be established, the round stays red.
+   - The whole-suite FLAKY path writes ledger entries.
+3. **Quarantine** (flag `train.quarantine`).
+   - Entries live in `<common>/process-quarantine.json`: test id, issue, expiry of at most 14 days, and an author who is not the branch author.
+   - Read on branch-push runs only. The test still runs and its result is logged, but it does not gate.
+   - A run in which quarantine suppressed a failure writes **no** stamp and **no** certificate. Nothing reusable carries the suppressed red past expiry or into another checkout.
+   - The merge boundary, the train and the nightly ignore the list. An expired entry, a closed issue or a diff-touched test gates normally.
 
 ### U8 · Plan quality at the source
 
 1. **Fix discipline.**
-   - **Repair rule.** `rules/phase-repair.md` is rewritten as four questions, replacing today's paragraph and shorter than it:
-     - Which test reproduces the finding red before you change anything?
-     - Where else does the same failure class occur, with the search command and its hits?
-     - Does your change touch anything a finding does not name?
-     - After the fix, do the plan's sections, ACs and tasks still stand?
-   - **Check `fix_check.py` (new),** run by the dispatcher after a fix execute and before the review is queued, and by `make_review_bundle --since`:
-     - (a) The plan compared at the fix head with the plan at the last reviewed head: no section, AC row, task or transition removed without a `REPLAN … rebuild` line, and no truncated last line.
-     - (b) The changed lines lie in files a finding names, or in files the ROOT-CAUSE `--sites` lists. A larger change needs `REPLAN … increment|rebuild`.
-     - (c) Each named test in the fix report exists and runs green at head. The process gates run (receipt reuse, U6).
-   - **Arming.** Shadow first: warn and log. Armed, it holds the review queue with the reason.
-   - **#552 AC-4.** "Re-check what the fix broke" is (a) plus (c).
-2. **Acceptance tests fail on the base.**
-   - `ac_base.py` (new) reuses `red_evidence.py`'s runner on the plan's `AC-<id>: <path>::<test>` rows (`attest_evidence.criteria_rows`).
-   - Each AC test runs at the merge base with the new tests copied in, and must not pass there.
-   - It runs once per plan revision, before the first code review, and its receipt is keyed by tree (U6).
-   - A test that passes on the base is a finding in the bundle (`ac-vacuous`). Armed, it blocks the review queue.
-   - ACs marked `[no-base]` with a reason are skipped and listed, for a new file with no prior behaviour.
-3. **Facts and decisions before the plan.**
-   - **Plan rule.** `rules/phase-plan.md` gains one question: "Which decisions does this plan depend on, and is each one written as a `DECISION` line or `DECISION NEEDED`?" The plan phase writes decisions as it resolves them. Owner questions keep their path. It replaces, and does not add, the current "assumption" sentence.
-   - **Check:** `check_plan_structure.py` gains:
-     - (a) an anchor arm, ported from `tools/map_anchors.py`: each `path:line` exists and is in range; each named test exists;
-     - (b) each `[assumption]` names a spike task or a `DECISION`;
-     - (c) a plan reaches `planned` only without `DECISION NEEDED`.
-   - Shadow first: warn. Armed: hard.
-4. **Consumer search by tool.**
-   - `consumers.py <symbol|path>` (new) prints the search command and hits for definitions, imports (also `import … as`, re-exports, string paths) and calls. It covers Python and JS/TS by default, and is extensible by project config.
-   - `check_plan_structure.py` requires `## Consumers` when the plan renames or removes a named path or symbol. The section must carry the command, and the hit count must match a re-run.
-   - Shadow first, then hard.
+   - **Repair rule** (always on). `rules/phase-repair.md` keeps every existing duty: ROOT-CAUSE with `--sites`, differential test, staged repair, REPLAN, attest dry-run. It phrases them as questions and adds three:
+     - "Which test reproduces the finding red before you change anything?"
+     - "Where else does the same failure class occur — search command and hits?"
+     - "Do the plan's ACs and tasks still stand after your fix?"
+   - The rule file may not grow in words (AC-14).
+   - **`fix_check.py`** (new; shadow always, armed by `checks.fix_check`). It runs after a fix execute and in `make_review_bundle --since`, against the exact blocked artifact (the head of the blocking review):
+     - (a) **Plan integrity.** No AC id, task id or transition id present at the blocked head is missing at the fix head without a `REPLAN … rebuild` line. A moved id is fine. A last line that ends without punctuation and is shorter than before is a truncation.
+     - (b) **Named tests.** Each named test in the fix report exists and runs green at head. The process gates run, with the receipt reused under U6.2.
+     - (c) **Fix spread** (signal only, never blocks). Changed hunks outside the files the findings and ROOT-CAUSE sites name are listed in the bundle for the reviewer.
+   - Armed, (a) and (b) hold the review queue with the reason.
+   - This covers #552 AC-4.
+2. **Acceptance tests fail on the base** (`ac_base.py`, new; shadow always, armed by `checks.ac_base`).
+   - Each runnable `AC-<id>: <path>::<test>` must resolve to one test case.
+   - The case runs at the merge base with the declared test-side files copied in, then at the candidate head. It reuses `red_evidence.py`'s runner and refusal logic: collection, setup or missing results are **unknown**, never red (`red_evidence.py:467–518`). The JUnit/pytest evidence is reused.
+   - Pass condition: a measured failure in the test body on the base and a pass at head.
+   - The proof is keyed by both trees, the case and the runner inputs.
+   - A criterion that cannot show a base failure (for example a new file with no prior behaviour) carries `[no-base: <reason>]`. It is listed, gets no red/green receipt, and is judged in review.
+   - Test names that do not exist yet are resolved at review admission, not at plan time.
+3. **Facts and decisions before the plan** (shadow always, armed by `checks.plan_facts`).
+   - `rules/phase-plan.md` replaces its assumption sentence with: "Which decisions does this plan depend on — each written as `DECISION` or `DECISION NEEDED`?"
+   - `check_plan_structure.py` gains three checks:
+     - (a) **Anchors.** Anchors in the plan's "Current state" section are checked against the plan's declared base ref: the file exists and the line is in range. This is ported from `tools/map_anchors.py:29–111`.
+     - (b) **Assumptions.** Each `[assumption]` names a spike task or a DECISION.
+     - (c) **Open decisions.** `planned` needs no unresolved `DECISION NEEDED`, using the owner-question parser (`owner_questions.py:81–83`).
+4. **Consumer search by tool** (`consumers.py`, new; always on as evidence).
+   - For each path or symbol a plan declares renamed or removed, it lists normalised matches: definitions, imports including `import … as`, re-exports, string paths, and calls. Python and JS/TS are covered, and projects can add languages in config.
+   - The list is attached to the plan bundle for the reviewer. `check_plan_structure` requires `## Consumers` to carry the command, and the reviewer compares the matches.
 
 ### U9 · Shadow measures (none can block)
 
-These are added to `process_kpis.py` and to observation events:
+These measures go into `process_kpis.py` and observation events:
 
-1. **blocker-with-red-test:** a blocker finding whose ID has a ROOT-CAUSE or red-evidence line.
-2. **cap-2-would-stop:** work items with a third blocking code round, and what that round found.
-3. **size against rounds (#331):** per review range, `review_size`, joined to rounds per part and per umbrella.
-4. **lead time from approval to main with its wait share:** `flow_items` gets an approval anchor (the plan-review pass, or the start for Tier 0–1), reusing `wait_s` and `owner_wait`.
-5. **changed-only would drop:** blockers in round 2 and later on lines unchanged since round 1 (`_blocks_since_round1`). This also validates `origin=` (#380).
-6. **rejected-points repeat:** a finding whose text matches a finding the same work already rejected (a residual or a disputed block).
-7. **two axes:** the share of blockers that are standards-only (no AC, invariant or plan link).
-8. **vertical slices:** for umbrella parts, findings that name a file owned by another part.
+1. **blocker-with-red-test:** a blocker finding whose id has a ROOT-CAUSE or red-evidence line.
+2. **cap-2-would-stop:** work items that had a third blocking code round, and what that round found.
+3. **size vs rounds (#331):** review-range size joined to rounds per part and per umbrella.
+4. **lead time from approval to main, with its wait share:** `flow_items` gets an approval anchor, either the readiness label time or the plan-review pass, and reuses `wait_s` and `owner_wait`.
+5. **changed-only would drop:** blockers from round 2 on that sit on lines unchanged since round 1 (`_blocks_since_round1`). This also checks the `origin=` tags (#380).
+6. **rejected-points repeat:** a finding whose normalised text matches one the same work already rejected.
+7. **two axes:** the share of blockers with no AC, invariant or plan link.
+8. **vertical slices:** findings in umbrella parts that name a file owned by another part.
 9. **#553 I2:** the invariant measurement over existing evidence.
 
 ## Acceptance and independent enforcement
 
-Every AC test must fail on the base (U8.2, applied to this plan).
+Each AC names an executable case: `file::test`, added by the task. Every new case must fail on the base. ACs run through the real entry points: the `autopilot` tick, `drain`, the pre-push hook, `finish`, and train boarding.
 
 | ID | Criterion | Proof |
 |---|---|---|
-| AC-1 | No chain state ends silent: a fixture per row of U1.2 plus `default` yields either an advance or a persisted hold with a reason. A repeated tick adds no second hold, and a changed report closes it. | `tests/test_dispatch_chain_table.py` |
-| AC-2 | Plan-review and code-review blocks queue the repair phase. From round 2 on the session is fresh. At the code cap a single-plan work holds with an owner question. An umbrella part writes its drop line and no owner DECISION. | same, `tests/test_umbrella.py` |
-| AC-3 | A Tier 2 plan without a plan pass is redirected to a dispatched plan review on the plan-review cell. Tier-2-Light still skips. Tier 3 is unchanged. | `tests/test_dispatch_chain_table.py`, `tests/test_dispatch_enqueue.py` |
-| AC-4 | A supervised execute that is clean, readable and ahead is certified, pushed and reported once. Red, dirty, diverged or missing result holds with a reason. A restart does not push twice. | `tests/test_dispatch_codex.py` |
-| AC-5 | Exit 0 with no result or a dirty tree gives exactly one hold with invocation, heads and dirty paths. Nothing is committed or pushed. | same |
-| AC-6 | A dwell limit never fires on an open owner question, a veto window, a pending LIVE-ACCEPT, an owner round-cap question or an umbrella `waiting` part. It fires once on a stale `started`. | `tests/test_dispatch_watchdog.py` (new) |
-| AC-7 | A budget at 100 % holds the next start. Two concurrent starts cannot both pass the last slot. With no budget configured, nothing changes. | same |
-| AC-8 | Decision questions go to the leased controller. A lapsed lease falls back to `report.py`. A handover moves pending questions and notifies once. A cold start, when armed, runs at most one turn per question. | `tests/test_dispatch_tower.py` (new) |
-| AC-9 | With `next_package` armed, the oldest ready, unblocked issue starts its plan within `max_parallel`. Umbrella `after=` order holds. A cyclic `after=` is refused. | `tests/test_dispatch_enqueue.py`, `tests/test_umbrella.py` |
-| AC-10 | The fix-review delta is chosen by the dispatcher for Codex and Claude alike. It falls back to a full bundle without lineage or on gate code. A `codex` cell command in a review is supervised. | `tests/test_dispatch_codex.py`, `tests/test_dispatch_harness.py` |
-| AC-11 | `env=` changes the key, so a different toolchain misses the certificate. `pre_push` and the train use the certificate's key. A matching receipt skips a re-run in preflight and finish. | `tests/test_certificate.py`, `tests/test_pre_push.py` |
-| AC-12 | Adaptive k follows p and excludes environment reds. When off, boarding is unchanged. A failed test in a touched file never heals, on either path. Quarantine never applies at merge, train or nightly, nor to an expired or touched entry. | `tests/test_train.py`, `tests/test_flakes.py` |
-| AC-13 | `fix_check` flags a dropped section, AC or task, a truncated plan, a change outside the named files and the ROOT-CAUSE sites without REPLAN, and a named test that is red or missing. | `tests/test_fix_check.py` (new) |
-| AC-14 | `ac_base` flags an AC test that passes on the base, and skips `[no-base]` with a reason. The repair and plan rule files are shorter than on the base. | `tests/test_ac_base.py` (new), `tests/test_phase_rules.py` |
-| AC-15 | The anchor arm flags a missing file, a line out of range or an unknown test. `DECISION NEEDED` stops `planned`. An `[assumption]` without a spike or DECISION is flagged. | `tests/test_plan_structure.py` |
-| AC-16 | `consumers.py` finds aliased imports, re-exports and string paths. A rename without a matching `## Consumers` is flagged. | `tests/test_consumers.py` (new) |
-| AC-17 | Every U9 measure is computed on a fixture journal, and none appears in any gate's exit code. | `tests/test_telemetry.py` |
-| AC-18 | `author_models` ignores review-phase rows and says `unknown` when no author row remains. A recorded reviewer-unavailable journal skip is accepted with a later cross-model pass at Tier 2 (#538). | `tests/test_attest_evidence.py` |
-| AC-19 | Generic: U1, U3, U4, U7 and U8 run on two synthetic project shapes (a library without UI or train, and a web service with train) in addition to the stock render. | `tests/test_autopilot_shapes.py` (new) |
+| AC-1 | A tick over a fixture per terminal outcome either advances or delivers exactly one hold with a reason. The outcomes covered are: every U1.3 row, `default`, a failed tail check, a damaged queue, a failed enqueue (the record survives) and a refused launch. A repeated tick adds nothing. A changed report closes the hold. | `tests/test_dispatch_chain_table.py::test_every_terminal_outcome_advances_or_holds_once` |
+| AC-2 | None of these is repaired: an unanswered decision, an owner veto, a stop, a steward hold followed by a drop, an infra refusal on either review row, or a train report on a review row without an attested block. A stop arriving between selection and launch prevents the launch. | `tests/test_dispatch_chain_table.py::test_repair_never_overrides_owner_stop_or_infra` |
+| AC-3 | An attested plan or code block queues its typed repair. From round 2 on the session is fresh. At the code cap, single-plan work gets a hold plus an owner question, and an umbrella part writes its drop line and no owner DECISION. | `…::test_attested_block_queues_typed_repair`, `tests/test_umbrella.py::test_cap_rolls_part_without_owner_decision` |
+| AC-4 | The second train-fix or rebase repair for the same failure signature delivers a hold, including across a new head and for a drop read after the record was removed. | `tests/test_dispatch_train_drop.py::test_repeated_signature_holds` |
+| AC-5 | Armed: a Tier 2 plan without a pass is redirected to the dispatched plan review, and a warm Tier 2 build is refused. Tier-2-Light and Tier 3 are unchanged, and everything is unchanged with the flag off. | `tests/test_dispatch_chain_table.py::test_tier2_plan_review_dispatched`, `tests/test_dispatch.py::test_warm_tier2_refused_when_armed` |
+| AC-6 | Armed publication covers four cases. (a) A worker under a controller-mode prompt neither pushes nor reports. (b) The controller pushes the exact OID through the real hook and reports once. (c) A stop during the hook prevents the push and the report. (d) A crash after the push, or a worker that already published, is recognised on restart, with no second push or report. Red, dirty, diverged or unknown-tip runs hold. | `tests/test_dispatch_codex.py::test_execute_publication_*` |
+| AC-7 | Exit 0 with no completion result or with a dirty tree gives one hold with invocation, heads and dirty paths, and nothing is pushed. | `tests/test_dispatch_codex.py::test_exit_without_result_holds_once` |
+| AC-8 | Dwell never fires on any owner wait or umbrella `waiting`. It fires once on a stale `started`, and a restart does not reset the clock. | `tests/test_dispatch_watchdog.py` (new) |
+| AC-9 | Two concurrent starts for parts of one umbrella cannot both pass the last budget slot. A crash releases the reservation at its deadline. Unknown usage is charged at `per_start`. With no budget set, nothing changes. | same |
+| AC-10 | Armed lease: a stale-generation holder can neither renew nor deliver, a handover during delivery delivers once, and with no live lease the policy channel is used. Disarmed: `tests/test_dispatch.py::test_the_policy_decision_channel_reaches_the_prompt` is unchanged. A cold start runs one turn per question and never receives an owner-only question. | `tests/test_dispatch_tower.py` (new) |
+| AC-11 | Armed next package: only labelled, unclaimed, uncompleted, unblocked issues are taken, claimed before launch, within `max_parallel`. A refused candidate gets a hold, and the next candidate starts. | `tests/test_dispatch_enqueue.py::test_next_package_*` |
+| AC-12 | Umbrella order: a cyclic `after=` is refused, a manual `finish` before a predecessor lands is refused, and a dropped predecessor gives its dependents one owner-question hold. The last part's red combined suite leaves the target unchanged. | `tests/test_umbrella.py`, `tests/test_finish.py` |
+| AC-13 | The fix-review delta is chosen by the dispatcher alike for Codex and Claude, with a full bundle when lineage is missing or gate code changed. A `codex` cell review is supervised, and the attest note is asserted. | `tests/test_dispatch_codex.py`, `tests/test_dispatch_harness.py` |
+| AC-14 | `env=` changes the key. Gate reuse never happens on a red stamp, on a changed base, mode or route, or on a `.process-work/`-only edit that turns a gate red. Test reuse never happens on a narrower suite or another lane. | `tests/test_certificate.py`, `tests/test_pre_push_reuse.py` |
+| AC-15 | Adaptive boarding: the actual passenger list is capped at k and the overflow rides next. With no history behaviour is today's, and p = 1 and p = 0 give their defined values. Touched tests never heal on any path, including the quiet-load path. A run where quarantine suppressed a failure writes no stamp or certificate, so an exact-head push after expiry runs and gates. | `tests/test_train.py`, `tests/test_flakes.py`, `tests/test_pre_push.py` |
+| AC-16 | `fix_check` flags a dropped AC, task or transition id and a truncation, and accepts a moved id. A red or missing named test is flagged. The spread signal never blocks. | `tests/test_fix_check.py` (new) |
+| AC-17 | `ac_base`: a body failure on the base plus a pass at head is accepted. A collection error, setup error, missing case or skip is unknown. A pass on the base is flagged. `[no-base]` needs a reason. The repair and plan rule files do not grow in words. | `tests/test_ac_base.py` (new), `tests/test_phase_rules.py` |
+| AC-18 | Anchors outside "Current state" are ignored. Inside it, a missing file and a line out of range are flagged. An answered `DECISION NEEDED` passes and an open one stops `planned`. `consumers.py` finds aliased imports and re-exports, and the bundle lists them. | `tests/test_plan_structure.py`, `tests/test_consumers.py` (new) |
+| AC-19 | With every flag off, an upgrade from the previous tag of a minimal render (no UI, device, train or telemetry) and of the stock render makes the same chain and train decisions on a fixture journal. The two exceptions are the always-on items listed in Activation order. | `tests/test_autopilot_shapes.py` (new) |
+| AC-20 | `author_models` ignores review rows. A reviewer-unavailable skip passes Tier 2 only with a later cross-model pass on the same head. Every U9 measure computes on a fixture and appears in no exit code. | `tests/test_attest_evidence.py`, `tests/test_telemetry.py` |
 
 Independent enforcement:
-- The chain table test (AC-1) is a closed list: a new state without a row fails it.
-- The release preflight runs the default, all-modules and copilot renders with their gates, and `copier update` from the previous tag.
+- AC-1 is a closed list: a new report state without a row fails it.
+- The release preflight runs the default, all-modules and copilot renders with their gates, plus `copier update` from the previous tag.
 
 ## Tasks, in order (umbrella parts; each runs only the tests its ACs name, plus `tests/test_core_docs.py`)
 
-- [ ] **T1 · U1 chain rows and persisted holds** (AC-1, AC-2 single-plan, AC-3, AC-18).
-  - Files: `dispatch.py` (7312–7415, 7516–7522, 7917–7932, 2209–2216); `tower.py` (holds section); `attest_evidence.py` (`author_models`; journal skips `:686–689` for #538); `workflow.md.jinja:45`.
-- [ ] **T2 · U2 execute handoff and exit hold** (AC-4, AC-5).
-  - Files: `dispatch.py` (`TICK_STEPS`, new `_autopilot_execute_handoffs`); `_dispatch_codex.py` (handoff path, `terminal.json` reader).
-- [ ] **T3 · U8 plan quality** (AC-13–AC-16).
-  - Files: new `fix_check.py`, `ac_base.py` and `consumers.py`; `check_plan_structure.py`; `rules/phase-repair.md`; `rules/phase-plan.md`; dispatcher hook after fix execute; `make_review_bundle.py` `--since` path.
-  - Lands early so the remaining parts are built under it (shadow).
-- [ ] **T4 · U4 watchdog** (AC-6, AC-7). `dispatch.py` new `watch_dwell` tick step; budget reservation; config schema.
-- [ ] **T5 · U3 tower, questions, next package, umbrella order** (AC-2 umbrella, AC-8, AC-9). `dispatch.py`, `umbrella.py`, `owner_questions.py`, `tower.py`.
-- [ ] **T6 · U5 harness parity** (AC-10). `_dispatch_codex.py:691–737`, `dispatch.py:3915, 4130, 4410, 5261`; policy files; review adapters.
-- [ ] **T7 · U6 receipts** (AC-11). `certificate.py`, `pre_push.py`, `train.py:2611`, `make_review_bundle.py:164`, `finish.py`.
-- [ ] **T8 · U7 train** (AC-12). `train.py:1518–1541, 7450–7487`, `flakes.py`, quarantine reader, Tower.
-- [ ] **T9 · U9 shadow measures** (AC-17). `process_kpis.py`, `observe_events.py`.
-- [ ] **T10 · Shapes and package** (AC-19).
-  - Release notes in EN and DE, with a "Für <Projekt>" migration section: new config keys, the Tier 2 plan-review route and the holds file.
-  - Correct the target-picture label.
+- [ ] **T1 · U1 + U5.1/U5.2** (AC-1–AC-5, AC-13, AC-20 first half). `dispatch.py` rows, holds, tail, queue intent, repair bounds, Tier 2 redirect and warm refusal; `attest_evidence.py`; `_dispatch_codex.py:691–737`; `workflow.md.jinja:45`.
+- [ ] **T2 · U8** (AC-16–AC-18). New files `fix_check.py`, `ac_base.py`, `consumers.py`; `check_plan_structure.py`; `rules/phase-repair.md`, `rules/phase-plan.md`; dispatcher hook; `make_review_bundle.py`. Lands early so the rest is built under it in shadow.
+- [ ] **T3 · U2** (AC-6, AC-7). `dispatch.py` prompt route and `_autopilot_execute_handoffs`; `_dispatch_codex.py` completion schema and reader; `publish_guard.py` reuse.
+- [ ] **T4 · U4** (AC-8, AC-9).
+- [ ] **T5 · U3** (AC-10–AC-12). `dispatch.py`, `umbrella.py`, `owner_questions.py`, `tower.py`, `finish.py`.
+- [ ] **T6 · U6 + U5.3/U5.4** (AC-14). `certificate.py`, `pre_push.py`, `gate_runner.py`, `make_review_bundle.py:164`, `finish.py`, policy files.
+- [ ] **T7 · U7** (AC-15). `train.py` boarding selection and red paths, `flakes.py`, `pre_push.py`, `test_select.py`.
+- [ ] **T8 · U9** (AC-20 second half).
+- [ ] **T9 · Shapes and package** (AC-19). Release notes in EN and DE, with a "Für <Projekt>" migration section listing every flag and its off baseline, the effort default and the holds file. Correct the target-picture label.
 
-Implementation runs at most two implementer agents at once, on disjoint parts.
+At most two implementer agents at once, on disjoint parts.
 
 ## Activation order
 
-Everything ships in this release, but a tag is not an activation. Decision-changing mechanisms are armed one at a time per project. Each arm gets a 14-day observation window, recorded in project config with its date.
+A tag is not an activation. Each flag is armed per project, one at a time, with a 14-day window recorded in project config. Rollback is unsetting the flag.
 
-**Always on, not decision-changing:**
-- persisted holds and their delivery (visibility only);
-- #563;
-- U5 parity;
-- the U6 key consolidation;
-- the flake touched-file rule (it only removes a false green);
-- U9 shadows;
-- U8 checks in shadow mode.
+**Always on** (no decision-changing effect, or it removes a false green):
+- holds and their delivery;
+- U1.5 (#563);
+- U1.6 (#538);
+- U2.3 exit hold;
+- U3.3 digest rendering;
+- U3.5 order, only where declared;
+- U5.1 and U5.2;
+- U6.1 key;
+- U6.4;
+- U7.2;
+- U8 checks in shadow;
+- U8.4 evidence;
+- U9;
+- U4.3 observation.
 
-**Armed in this order**, each opt-in:
-1. U1 repair rows and the dispatched Tier 2 plan review.
-2. U2 execute handoff.
-3. U8 fix check armed.
-4. U8 `ac_base` armed.
-5. U4 dwell and budget.
-6. U3 next package and cold start.
-7. U7 adaptive train.
-8. U7 quarantine.
-9. U8 anchor and consumer checks armed.
+U5.3 is a policy default named in the migration notes.
+
+**Armed in this order.** Safety and its prerequisites come before what consumes them:
+1. `autopilot.dwell` and `autopilot.budget`
+2. `autopilot.repair`: repair rows with their bounds, Tier 2 plan review, cap roll
+3. `checks.fix_check`
+4. `checks.ac_base`
+5. `autopilot.execute_publish`
+6. `autopilot.lease`
+7. `autopilot.next_package`
+8. `autopilot.cold_start`
+9. `checks.reuse_gates`
+10. `train.adaptive`
+11. `train.quarantine`
+12. `checks.plan_facts`
+13. `autopilot.stop_own_settings`
 
 ## Risks
 
-- **A repair row loops.** Bounded by the unchanged round caps, the dwell limits and the budget. A row never restarts a silent worker.
-- **Controller push.** It certifies before the push, uses a one-shot marker, verifies the remote tip, and never pushes a dirty or diverged tree.
-- **`fix_check` (b) is too strict for a legitimate wider fix.** The REPLAN increment line is the documented exit, and the check starts in shadow.
-- **`ac_base` cost.** It runs once per plan revision, is receipt-keyed and is selected to the AC tests only.
-- **Scope.** Nine parts. The cut list is fixed, and parts that leak in review twice are cut, not argued.
+- **A repair loops.** It is bounded by the unchanged caps, the per-signature repair bound (shipped with the rows), the dwell limit (armed first) and the budget.
+- **Controller push.** One publisher per invocation, the exact OID, the normal hook, a lock-held recheck of stop and veto, and invocation-keyed recovery.
+- **Over-blocking checks.** `fix_check` (c) and the consumer list are signals only. `ac_base` has an explicit `[no-base]` exit. Everything starts in shadow.
+- **Scope.** Nine parts. See the cut rule.
 
-## Cut list (first cut first)
+## Cut rule
 
-1. U9 items 6–8 (rejected-points, two axes, vertical slices).
-2. U7.3 quarantine data (the touched-file rule stays).
-3. U3.2 cold start (#567).
-4. U6.1 `env=` key (the stations-read part stays).
-5. U7.1 adaptive train.
-6. U3.4 next package.
-
-**Never cut:**
-- U1;
-- U2;
-- U4 owner-wait exemption and budget;
-- U8.1 and U8.2;
-- AC-1, AC-6, AC-13, AC-14.
+Every part is owner scope. A part that leaks in code review twice is not cut silently. The lead brings it to the owner with a recommendation to roll it to the next release. The lead's own discretionary pieces may be cut without asking, first cut first:
+1. U3.3 digest grouping across ticks (per-umbrella grouping stays).
+2. U6.1 `env=` on `pre_push` (the certificate key stays).
+3. U8.4 language extensions beyond Python and JS/TS.
 
 ## Decisions
 
@@ -422,3 +433,26 @@ DECISION 2026-12-17 owner: "los gehts" — start planning this release.
   - move #537, #536, #372, #369, #354, #294, #275, #268, #267 to the next release;
   - close #483 as delivered by the structural rebuild, its word aim missed and recorded there.
 - Lead 2026-12-17: Pocock's skills informed U8 as method only, no text is taken: decision frontier ("grilling"), pre-agreed test seams and anti-patterns ("tdd"), reproduce first ("diagnosing-bugs"), and checks before rules ("retro").
+
+## Plan review round 1 — answers
+
+Codex review r1 (not-ready, 9 BLOCKER, 5 MAJOR, 1 MINOR) and refute r1 (refuted, 12 scenarios). All accepted unless noted; the design sections above carry the change.
+
+| Finding | Answer |
+|---|---|
+| R1, F5 holds incomplete | U1.1: one `deliver_hold` for judge, tail, queue and launch outcomes; intent written before `stop`; identity, recipient, delivery, closure; AC-1 through the real tick incl. damaged queue. |
+| R2, F4 repair over owner/infra states | U1.2 priority list, rechecked under the branch lock before launch; repair rows need an attested block line for the current head; AC-2. |
+| R3, F6 loops, overlapping rows | Conflict and rebuild stay in `judge_pushed` after its checks; typed queue intent; per-signature repair bound across heads, shipped with the rows; drops read from reports; AC-4. |
+| R4, F1–F3 publication | U2 rewritten: one publisher chosen at launch, structured completion result, exact-OID push through `publish_guard` with the normal hook as certification, lock-held stop/veto recheck, invocation-keyed recovery; no `test_select --class push`; AC-6. |
+| R5, F9 receipt reuse | U6 narrowed: `env=` in the test key only, kinds and scopes stay distinct; gate reuse only on an affirmative stamp matching full tree, mode, base and route; negative ACs (AC-14). |
+| R6, F10 quarantine | A run that suppressed a failure writes no stamp or certificate; touched-file attribution before every heal/certify/merge path incl. quiet load; AC-15. |
+| R7, F12 `ac_base` | Measured body failure on base plus pass at head, collection/setup/missing = unknown via `red_evidence`; keyed by both trees and case; `[no-base: reason]` without receipt; AC-17. |
+| R8 activation | Dwell and budget armed first; repair bounds ship with the rows; armed warm Tier 2 build is refused (lighter than rerouting it); AC-5. |
+| R9, F7 umbrella | `after=` enforced at landing incl. manual `finish`; dropped predecessor → one owner-question hold for dependents; authoritative combined suite runs in the last part's `finish` before publication; AC-12. |
+| R10 budget/lease | Reservation under the start lock for issue and umbrella together, reconciled per invocation, unknown charged at `per_start`, expiry at deadline; lease generation fencing; AC-9, AC-10. |
+| R11 next package | Only labelled, unclaimed, uncompleted, unblocked issues; claim through the tagged queue before launch; refused candidate held and skipped; the label is the owner's approval act; AC-11. |
+| R12 U8 contracts | Repair rule keeps every existing duty (no growth); `fix_check` compares stable ids against the blocked head, moves allowed, spread is a signal only; anchors only in "Current state" against the base ref; future test names resolved at review admission; owner-question parser for open decisions; consumer matches go to the reviewer, no count equality. |
+| R13 opt-in and cut | Every behaviour-changing mechanism has a flag and off baseline (Activation order); AC-19 upgrade fixture with flags off; cut list replaced by a cut rule — owner scope is never cut without the owner. |
+| R14, F11 adaptive | Cap at the batched boarding selection; armed single-passenger route unchanged; no-history, p=1, p=0 defined; AC-15 on the passenger list. |
+| R15 baseline wording | Corrected in Current state; #563 is a filter only; #477 effort default is a migration-noted policy default; #491 behind a flag. |
+| F8 decision channel | Lease routing is its own flag; disarmed, policy lookup is unchanged; the existing live-channel test stays (AC-10). |
