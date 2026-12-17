@@ -3068,3 +3068,91 @@ def test_fallback_check_long_valid_places_are_kept_and_distinct(mods):
     caught = [{"line": "same title", "finding": {**_finding("blocker", "same title"), "at": at}} for at in places]
     carried = codex._carried({**PASS, "verdict": "block", "findings": []}, caught)
     assert [f["at"] for f in carried] == places
+
+
+# --- v2.135 U5.1 (#565): the review delta is navigation, the same for every harness ---------
+
+def _arm_parity(out: Path, **extra) -> None:
+    local = out / "docs/process/model-policy.local.json"
+    with (out / ".git/info/exclude").open("a") as fh:  # the reviewed worktree stays clean
+        fh.write("\n/docs/process/model-policy.local.json\n")
+    data = json.loads(local.read_text()) if local.is_file() else {}
+    data.update({"autopilot": {"harness_parity": True}}, **extra)
+    local.write_text(json.dumps(data))
+
+
+def _blocked_then_fixed(out: Path) -> str:
+    """A standing code block of work 7 at the current head, then a fix commit on top:
+    the blocked (reviewed) OID."""
+    base, blocked = _git(out, "rev-parse", "main"), _git(out, "rev-parse", "HEAD")
+    journal = out / ".process-work/journal/2026-10-16.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(f"REVIEW work=7 tier=2 reviewer=fresh model=gpt-6-sol independence=bundle,non-implementing,"
+                       f"cross-model verdict=block round=1 base={base} head={blocked} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: block 7")
+    (out / "widget.py").write_text("def widget():\n    return 42  # fixed\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "fix: widget")
+    _git(out, "push", "-q", "origin", "7-widget")
+    return blocked
+
+
+def test_review_delta_navigation(review_repo, tmp_path, monkeypatch):
+    """AC-13 [R]: armed, the standing block's reviewed OID is recorded as `delta` alike for a
+    Codex and a Claude review and named in both prompts; the bundle and its obligations stay
+    full. Flag off: no `delta`, no sentence."""
+    out, d, codex = review_repo(PASS)
+    blocked = _blocked_then_fixed(out)
+    head = _git(out, "rev-parse", "HEAD")
+    choice = {"since": blocked, "why": "standing block"}
+    assert d.review_delta(out, "7-widget", 7, plan_review=False, head=head) == choice
+    # no lineage: the blocked head itself, or no standing block
+    assert d.review_delta(out, "7-widget", 7, plan_review=False, head=blocked)["since"] is None
+    assert d.review_delta(out, "7-widget", 7, plan_review=True, head=head)["since"] is None
+
+    # the bundle is built exactly as without `since`: same diff, gate duty and refute duty
+    plain = codex.prepare_review(out, tmp_path / "a", tier=2, plan_review=False, plan_paths=[], work="7")
+    nav = codex.prepare_review(out, tmp_path / "b", tier=2, plan_review=False, plan_paths=[], work="7",
+                               since=blocked)
+    assert "delta" not in plain and nav["delta"] == choice
+    assert nav["binding"]["diff_sha256"] == plain["binding"]["diff_sha256"]
+    full, navigated = (Path(r["binding"]["bundle"]).read_text() for r in (plain, nav))
+    assert full == navigated and "Delta re-review" not in navigated
+    assert (json.loads(Path(nav["schema"]).read_text()) == json.loads(Path(plain["schema"]).read_text()))
+    note = codex.delta_note(blocked)
+    assert note in codex.review_prompt(nav) and note not in codex.review_prompt(plain)
+    claude_prompt = d.prompt_for("review", 7, 2, "7-widget", "claude-opus-5", delta=blocked)
+    assert note in claude_prompt and note not in d.prompt_for("review", 7, 2, "7-widget", "claude-opus-5")
+
+    # through `start`: a Codex run and a Claude run record the same choice
+    launched: list[list[str]] = []
+
+    def fake_launch(parent, argv, cwd, env, metadata, **_k):
+        launched.append(argv)
+        return {**metadata, "pid": os.getpid(), "invocation": uuid_hex(), "evidence": str(tmp_path)}
+    monkeypatch.setattr(codex, "launch", fake_launch)
+    monkeypatch.setattr(codex, "activate", lambda rec: None)
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "claude").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def start(**k) -> dict:
+        d._record_path(out, "7-widget").unlink(missing_ok=True)
+        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False, **k) == 0
+        return d._load_record(out, "7-widget")[1]
+    off_codex = start(harness="codex")
+    assert "delta" not in off_codex and note not in launched[-1][-1]  # flag off: the base's start
+    assert "delta" not in start()
+    _arm_parity(out)
+    armed = start(harness="codex")
+    assert armed["delta"] == choice and note in launched[-1][-1]
+    claude = start()
+    assert claude["delta"] == choice and claude.get("harness") is None
+
+
+def uuid_hex() -> str:
+    import uuid
+    return uuid.uuid4().hex

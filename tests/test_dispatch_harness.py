@@ -1034,3 +1034,111 @@ def test_f_launch_refusal_binds_only_an_eligible_invocation(review_repo, tmp_pat
         assert row["head"] == rec["start_head"] == _git_out(out, "rev-parse", "HEAD")
         assert row["invocation"] == rec["invocation"]
         assert "dispatch.py fallback --work 7" in err
+
+
+# --- v2.135 U5.2 (#476): a `codex` cell of a local review is supervised -----------------------
+
+def test_codex_cell_supervised(review_repo, tmp_path, monkeypatch):
+    """AC-13 [R]: armed `autopilot.harness_parity`, a review cell of the base policy whose command
+    word is `codex` runs under the Codex supervisor like `--harness codex`: schema, handoff,
+    attest, and the handoff's `; attest:` note on its report. Flag off: the base's unsupervised
+    start, unchanged."""
+    from test_dispatch_codex import PASS, _wait
+    out, d, codex = review_repo(PASS)
+    binary = tmp_path / "bin" / "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    cell = {"model": "gpt-6-sol", "command": f"{binary} exec --model {{model}} --sandbox read-only {{prompt}}"}
+    local = out / "docs/process/model-policy.local.json"
+    with (out / ".git/info/exclude").open("a") as fh:
+        fh.write("\n/docs/process/model-policy.local.json\n")
+    local.write_text(json.dumps({"tiers": {"2": {**pol["tiers"]["2"], "review": cell}}}))
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    spawned: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def popen(argv, *a, **k):
+        if "exec" in argv and any(Path(str(a)).name == "codex" for a in argv[:6]):  # `nice -n N env` wraps it
+            spawned.append(list(argv))
+            argv = ["true"]
+        return real_popen(argv, *a, **k)
+    monkeypatch.setattr(d.subprocess, "Popen", popen)
+
+    def start() -> dict:
+        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False) == 0
+        return d._load_record(out, "7-widget")[1]
+    off = start()  # flag off: the base's unsupervised local cell
+    assert "invocation" not in off and off.get("harness") is None and len(spawned) == 1
+    assert "--output-schema" not in spawned[-1]
+    d._record_path(out, "7-widget").unlink()
+
+    local.write_text(json.dumps({"tiers": {"2": {**pol["tiers"]["2"], "review": cell}},
+                                 "autopilot": {"harness_parity": True}}))
+    rec = start()
+    assert rec["harness"] == "codex" and rec["invocation"] and rec["harness_source"] == "base"
+    assert len(spawned) == 1  # the supervisor runs it, not the plain launch
+    _wait(codex, d, rec, "completed")
+    assert d.handoff(out, "7-widget") == 0
+    row = [r for r in d._report.read_reports(out) if r.get("state") == "review-pass"][-1]
+    assert row["note"].startswith("Codex pass attested") and "; attest: " in row["note"]
+    journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
+    assert "REVIEW work=7 tier=2" in journal and "model=gpt-6-sol" in journal
+
+
+def test_codex_cell_with_other_flags_is_refused_when_armed(review_repo, tmp_path, monkeypatch, capsys):
+    """Armed, a `codex` cell outside the verified CLI shape never falls back to an
+    unsupervised run: the start is refused."""
+    from test_dispatch_codex import PASS
+    out, d, _codex = review_repo(PASS)
+    binary = tmp_path / "bin" / "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    cell = {"model": "gpt-6-sol",
+            "command": f"{binary} exec --model {{model}} --sandbox read-only --full-auto {{prompt}}"}
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps(
+        {"tiers": {"2": {**pol["tiers"]["2"], "review": cell}}, "autopilot": {"harness_parity": True}}))
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    real_popen = subprocess.Popen
+
+    def popen(argv, *a, **k):
+        if "exec" in argv and any(Path(str(x)).name == "codex" for x in argv[:6]):
+            pytest.fail("an unsupervised codex cell")
+        return real_popen(argv, *a, **k)
+    monkeypatch.setattr(d.subprocess, "Popen", popen)
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False) == 3
+    assert "the Codex command must be" in capsys.readouterr().err
+
+
+def test_an_own_settings_agy_run_is_stopped_after_the_grace_period(mods, tmp_path, monkeypatch):
+    """v2.135 U5.4 (#491) [P]: an agy run whose command passes its own `--settings` is started
+    with `grants: "own-settings"` and, like a granted run, stopped once its dialog outstays the
+    grace period — already so on the base (the plan's "never stopped" did not hold); kept."""
+    out, d, _codex = mods(AGY_ONLY)
+    for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                 ["add", "-A"], ["commit", "-q", "-m", "base"]):
+        subprocess.run(["git", *args], cwd=out, check=True, capture_output=True)
+    bin_dir = tmp_path / "bin"
+    _fake_bin(bin_dir, "agy")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    pol = json.loads((out / d.POLICY).read_text())  # an agy-only render: the base policy is agy's
+    own = pol["phases"]["brainstorm"]["command"].replace("{settings}", "/own/settings.json")
+    (out / d.LOCAL_POLICY).write_text(json.dumps({"phases": {"brainstorm": {"command": own}}}))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    for name, value in (("ensure_worktree", lambda *a: wt), ("sync_worktree", lambda *a: None),
+                        ("held_lanes", lambda _: set()), ("disk_refusal", lambda _: None),
+                        ("override_refusal", lambda *a: None), ("_tmux_start", lambda *a, **k: ("@5", None))):
+        monkeypatch.setattr(d, name, value)
+    assert d.start(out, issue=9, phase="brainstorm", tier=2, branch="9-ag", title=None, dry_run=False) == 0
+    rec = d._load_record(out, "9-ag")[1]
+    assert rec["grants"] == "own-settings" and "grant_file" not in rec
+    d._write_record(out, "9-ag", {**rec, "pending_prompt": {"target": "npm publish --tag next", "text": "t",
+                                                            "since": 1}})
+    state = {"pane": "live"}
+    monkeypatch.setattr(d, "_screen", lambda w: COMMAND_DIALOG)
+    monkeypatch.setattr(d, "_pane_state", lambda w: state["pane"])
+
+    def tmux(*a):
+        state["pane"] = "gone"
+        return subprocess.CompletedProcess(a, 0, "", "")
+    monkeypatch.setattr(d, "_tmux", tmux)
+    rows = d.watch_prompts(out)
+    assert rows and rows[0]["stopped"] is True and not d._record_path(out, "9-ag").exists()

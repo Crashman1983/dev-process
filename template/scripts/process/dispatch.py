@@ -2137,11 +2137,49 @@ TEMP_SPACE = ("Temp space: never put checkouts, worktrees or build output on a t
               "them when the run ends (docs/process/testing.md, Temp space).")
 
 
+def _harness_parity(root: Path) -> bool:
+    """U5 (#565, #476): `autopilot.harness_parity` in the base model policy with its local
+    overlay — never a harness variant, so `--harness`, a cell or a route cannot hide it. Off by
+    default; anything but `true`, or a policy that cannot be read, is off."""
+    try:
+        block = load_policy(root).get("autopilot")
+    except SystemExit:
+        return False
+    return isinstance(block, dict) and block.get("harness_parity") is True
+
+
+def review_delta(root: Path, branch: str, issue: int, *, plan_review: bool, head: str | None) -> dict:
+    """U5.1 (#565): where a re-review may look first — the standing block's reviewed OID
+    (`_standing_review`, the plan's `-plan` block for a plan review), as `{"since", "why"}`.
+    Navigation only: the bundle and every obligation stay full. No `since` without a single
+    standing block whose head is a strict ancestor of `head`, or when gate code changed on the
+    branch or since the block (`_dispatch_codex.gate_code`, true when it cannot tell)."""
+    import _dispatch_codex as codex_run  # noqa: PLC0415
+    if not head or not _review.GIT_SHA.fullmatch(head):
+        return {"since": None, "why": "no reviewed head"}
+    try:
+        block, ambiguous = _standing_review(root, branch, issue, tip=head,
+                                            phase="plan" if plan_review else "execute")
+    except Exception as exc:  # noqa: BLE001 — unreadable lineage is no lineage
+        return {"since": None, "why": f"lineage unreadable ({type(exc).__name__})"}
+    since = str((block or {}).get("head") or "")
+    if block is None or ambiguous:
+        return {"since": None, "why": "no single standing block"}
+    if not _review.GIT_SHA.fullmatch(since) or since == head \
+            or _git(root, "merge-base", "--is-ancestor", since, head).returncode != 0:
+        return {"since": None, "why": "the blocked head is no ancestor of the reviewed head"}
+    base = _integration_base(root, head)
+    if not base or codex_run.gate_code(root, base, head) or codex_run.gate_code(root, since, head):
+        return {"since": None, "why": "gate code changed (or the base is unknown)"}
+    return {"since": since, "why": "standing block"}
+
+
 def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str, remote: bool = False,
                channel: str | None = None, effort: str | None = None, attests: bool = True,
                plan_review: bool = False, plan_paths: list[str] | tuple[str, ...] = (),
                quick: bool = False, warm: bool = False, brief: str | None = None,
-               refs: list[str] | tuple[str, ...] = (), fix_report: str | None = None) -> str:
+               refs: list[str] | tuple[str, ...] = (), fix_report: str | None = None,
+               delta: str | None = None) -> str:
     """The start prompt. `attests=False`: a cell on another harness (a Codex
     review runs read-only) reports its verdict as text; the steward attests.
     `quick`: a Tier 0/1 execute without an own plan runs /quick (#376).
@@ -2246,6 +2284,9 @@ def prompt_for(phase: str, issue: int, tier: int | None, branch: str, model: str
                 f"the last task is pushed. The duties before `pushed` are in /execute. Fixing a "
                 f"review round: {process_rules.flat('phase-repair')}"
                 + tail + context_extra)
+    if delta:  # U5.1: the same navigation sentence every harness gets (`review_delta`)
+        import _dispatch_codex as codex_run  # noqa: PLC0415
+        tail = " " + codex_run.delta_note(delta) + tail
     if plan_review:
         verdict = ("attest each plan's pass with `attest.py --plan-review` and report `review-pass`, or report "
                    "`blocked` with the findings" if attests else
@@ -4058,6 +4099,17 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     cell_word = os.path.basename(_command_word(
         build_argv(policy, model, "", branch, issue, phase, effort, cell.command)))
     word = "" if remote else cell_word
+    parity = phase == "review" and not lens and _harness_parity(root)
+    if parity and not codex and cell_word == "codex" and not remote:
+        # U5.2 (#476): a `codex` cell of a local review runs under the Codex supervisor —
+        # its strict CLI shape or no start (`_dispatch_codex.executable`), never unsupervised
+        codex = True
+        why = _model_unclassed(root, model)
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
+    delta = review_delta(root, branch, issue, plan_review=plan_review,
+                         head=reviewed_tip(root, branch, remote=remote, fetch=False)) if parity else None
     other_harness = bool(word) and word != "claude"
     if channel and other_harness:
         print(f"dispatch: decision_channel omitted: `{word}` cell has no live channel; reports via report.py")
@@ -4086,7 +4138,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     try:
         prompt = prompt_for(phase, issue, tier, branch, model, remote=remote, channel=channel, effort=effort,
                             attests=not other_harness, plan_review=plan_review, plan_paths=plan_paths,
-                            quick=quick, warm=warm, brief=clean_brief, refs=clean_refs, fix_report=fix_report)
+                            quick=quick, warm=warm, brief=clean_brief, refs=clean_refs, fix_report=fix_report,
+                            **({"delta": delta["since"]} if delta and delta["since"] else {}))
     except ValueError as exc:  # a rule file missing or from another release (process_rules.RuleFileError)
         print(f"dispatch: not starting — {exc}", file=sys.stderr)
         return 3
@@ -4287,7 +4340,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"harness": harness} if harness else {}),
                **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
                **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
-               **({"track": track} if track else {})}
+               **({"track": track} if track else {}), **({"delta": delta} if delta else {})}
         if runner == "tmux":
             # some hand-over CLIs refuse to start without a terminal (observed
             # downstream: a cloud-session start exited at once when detached) —
@@ -4389,7 +4442,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"author_models": route.get("author_models", [])} if route else {}),
            **({"lens": lens} if lens else {}), **({"plan_paths": plan_paths} if plan_review else {}),
            **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
-           **({"grants": grants_mode} if grants_mode == "own-settings" else {})}
+           **({"grants": grants_mode} if grants_mode == "own-settings" else {}),
+           **({"delta": delta} if delta else {})}
     rec["started"] = started_at
     if _fallback:
         rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
@@ -4419,7 +4473,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 work = review_work(root, head0, branch, issue, plan_paths)
                 review = codex_run.prepare_review(wt, _records_dir(root) / "codex", tier=tier,
                                                   plan_review=plan_review, plan_paths=plan_paths,
-                                                  work=None if plan_review else work)
+                                                  work=None if plan_review else work,
+                                                  **({"since": delta["since"]} if delta else {}))
                 rec.update(review)
                 if review["binding"]["head"] != head0:
                     raise ValueError("the worktree moved while the bundle was built")
