@@ -387,7 +387,10 @@ reversible; unsure, malformed or unreadable waits as an open `DECISION NEEDED
 <date> owner:` with a `blocked` report, as before. The window is
 `owner_veto_hours` (policy, default 24, 1–336) from the proceed; the merge
 does not wait for it. The tower's `vetoable` section shows each proceeded
-question with its commands. Only `owner_questions.py veto <id>` and
+question with its commands. `owner_questions.py digest [--umbrella <stem>]`
+puts every open owner question in one message: the proceeded ones with their
+veto window, the waiting ones and the holds that ask the owner, each with its
+recommendation. It only reads; it answers nothing. Only `owner_questions.py veto <id>` and
 `owner_questions.py answer <id> [--option <L>]`, with the owner's own words
 (`--text` or `--stdin`, `--via session|bridge|…`), write an `owner` line for
 a question id — a q-id `owner` line never backs a round cap, a review waiver

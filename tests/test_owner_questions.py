@@ -1065,3 +1065,40 @@ def test_missing_pin_confirmation_rejects_malformed_candidate(repo):
     assert "candidate confirmation contents changed" in result.stderr
     assert git_out(repo, "rev-parse", "HEAD") == tip
     assert git_out(repo, "status", "--porcelain") == ""
+
+
+# --- U3.3: the digest — the open owner questions as one message, nothing answered ---------
+
+
+def test_digest_renders_open_questions_as_one_message_and_answers_nothing(oq, repo, capsys):
+    assert _ask(oq, repo) == 0  # proceeds on A, veto window open
+    waits = BLOCK.replace("Which list order does the overview use?", "Ship the export now?").replace(
+        "one line of code", "one line of code; the deploy")
+    assert _ask(oq, repo, waits) == 3
+    d = oq._dispatch()
+    d.deliver_hold(repo, "umbrella:2026-07-04-package/a", "dropped-predecessor", {
+        "umbrella": "2026-07-04-package", "question": "a was dropped — what happens to b?",
+        "options": [{"label": "A", "text": "roll b too"}, {"label": "B", "text": "drop the dependency"}],
+        "recommendation": "A"}, stamp=["a", ["b"]], source="umbrella-order")
+    holds = d.common_dir(repo) / d.DISPATCH_DIR / "queue" / "holds.jsonl"
+    before = (git_out(repo, "rev-parse", "HEAD"), git_out(repo, "status", "--porcelain"),
+              (repo / PLAN).read_bytes(), holds.read_bytes())
+    capsys.readouterr()
+    result = oq.digest(repo, now=NOW)
+    kinds = {i["kind"]: i for i in result["items"]}
+    assert set(kinds) == {"veto-window", "waiting", "hold"}, result
+    assert kinds["veto-window"]["veto_until"] == "2026-12-10T1200Z"
+    assert kinds["veto-window"]["recommendation"].startswith("A")
+    assert kinds["waiting"]["question"] == "Ship the export now?" and kinds["waiting"]["recommendation"].startswith("A")
+    assert kinds["hold"]["recommendation"] == "A"
+    text = oq.render_digest(result)
+    assert text.startswith("owner questions — all open (3), one message")
+    assert "veto until 2026-12-10T1200Z" in text and "waits for the owner" in text
+    assert text.count("recommendation: A") == 3
+    assert oq.main(["--root", str(repo), "digest"]) == 0
+    assert "Ship the export now?" in capsys.readouterr().out
+    after = (git_out(repo, "rev-parse", "HEAD"), git_out(repo, "status", "--porcelain"),
+             (repo / PLAN).read_bytes(), holds.read_bytes())
+    assert after == before  # nothing answered, nothing written
+    unknown = oq.digest(repo, umbrella="2026-07-04-none")
+    assert unknown["items"] == [] and "no readable umbrella" in unknown["problem"]

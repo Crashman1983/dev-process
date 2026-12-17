@@ -6,6 +6,7 @@
     uv run scripts/process/owner_questions.py answer <id> (--text T | --stdin) [--option L] [--via WORD]
     uv run scripts/process/owner_questions.py confirm <work> --examples [--risk CLASS] [--digest HEX] [--via WORD]
     uv run scripts/process/owner_questions.py confirm --missing-pin SHA --work WORK [--digest HEX] [--via WORD]
+    uv run scripts/process/owner_questions.py digest [--umbrella STEM] [--json]
 
 A worker that needs an owner decision writes the question in the owner's form
 (docs/process/tower.md, "A worker's decision partner") and runs `ask`. A reversible
@@ -2113,6 +2114,80 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
     return sorted(rows.values(), key=lambda r: (order.get(r["state"], 9), r["until"], r["id"]))
 
 
+# --- U3.3: the open owner questions as one message (rendering only) --------------------------
+
+def _options(options) -> list[dict]:
+    return [o._asdict() if isinstance(o, Option) else dict(o) for o in options or ()]
+
+
+def digest(root: Path, *, umbrella: str | None = None, now: _dt.datetime | None = None) -> dict:
+    """Every open owner question this clone can see, as one list: decisions taken on the
+    recommendation inside their veto window (`vetoable`), questions that wait for the owner
+    (an open `DECISION NEEDED … owner: … — q=` line in a worktree's plans), and holds that
+    carry an owner question. `umbrella` keeps those of one umbrella's parts. Reads only:
+    nothing is answered, nothing is written."""
+    d = _dispatch()
+    items: list[dict] = []
+    for row in vetoable(root, now):
+        if row["id"] and row["state"] in ("open", "unknown"):
+            items.append({"kind": "veto-window", "id": row["id"], "branch": row["branch"], "plan": row["plan"],
+                          "question": row["question"], "options": row["options"],
+                          "recommendation": row["recommendation"], "proceeded_on": row["chosen"],
+                          "veto_until": row["until"], "state": row["state"], "commands": row["commands"]})
+    seen = {item["id"] for item in items}
+    for branch, wt in sorted(d._worktrees(root).items()):
+        if branch.startswith("owner-veto/") or not Path(wt).is_dir():
+            continue
+        for rel, text in _review.record_texts(Path(wt), PLAN_KINDS) or []:
+            for line in q_lines(text):
+                if line.role != "waiting" or not line.open or line.id in seen:
+                    continue
+                seen.add(line.id)
+                block = block_after(fenced_lines(text)[0], line.line)
+                items.append({"kind": "waiting", "id": line.id, "branch": branch, "plan": rel,
+                              "question": line.question, "options": _options(block.options),
+                              "recommendation": block.recommendation, "veto_until": "", "state": "waits",
+                              "commands": [f'answer {line.id} --text "<the owner\'s words>"']})
+    for hold in d.open_holds(root):
+        detail = hold.get("detail")
+        if isinstance(detail, dict) and isinstance(detail.get("question"), str):
+            items.append({"kind": "hold", "id": hold["id"], "scope": hold.get("scope"), "umbrella": detail.get("umbrella"),
+                          "question": detail["question"], "options": _options(detail.get("options")),
+                          "recommendation": str(detail.get("recommendation") or ""), "veto_until": "",
+                          "state": "held", "commands": [detail["command"]] if detail.get("command") else []})
+    if umbrella is not None:
+        policies = d._umbrella_policies(root) or {}
+        if umbrella not in policies:
+            return {"umbrella": umbrella, "items": [], "problem": f"no readable umbrella {umbrella!r}"}
+        branches = {part.branch for part in policies[umbrella].parts.values()}
+        items = [i for i in items if i.get("branch") in branches or i.get("umbrella") == umbrella]
+    return {"umbrella": umbrella, "items": items}
+
+
+def render_digest(result: dict) -> str:
+    items = result["items"]
+    scope = f"umbrella {result['umbrella']}" if result.get("umbrella") else "all open"
+    if result.get("problem"):
+        return f"owner questions — {scope}: {result['problem']}"
+    if not items:
+        return f"owner questions — {scope}: none open"
+    lines = [f"owner questions — {scope} ({len(items)}), one message; nothing here answers them:"]
+    for n, item in enumerate(items, 1):
+        where = item.get("branch") or item.get("scope") or ""
+        window = (f"proceeded on {item['proceeded_on']}, veto until {item['veto_until']}" if item["kind"] == "veto-window"
+                  else "waits for the owner")
+        lines.append(f"{n}. {item['question']} [{window}] ({where}{', ' + item['plan'] if item.get('plan') else ''})")
+        for option in item["options"]:
+            lines.append(f"   - option {option.get('key') or option.get('label')}: "
+                         f"{option.get('label') if option.get('key') else option.get('text', '')}"
+                         + (f" — {option['effect']}" if option.get("effect") else ""))
+        if item["recommendation"]:
+            lines.append(f"   recommendation: {item['recommendation']}")
+        for command in item["commands"]:
+            lines.append(f"   action: {command}" if item["kind"] == "hold" else f"   owner_questions.py {command}")
+    return "\n".join(lines)
+
+
 # --- CLI --------------------------------------------------------------------------------------
 
 def _input(args) -> bytes | None:
@@ -2156,9 +2231,16 @@ def main(argv: list[str]) -> int:
     c.add_argument("--risk", choices=_hold.RISKS[1:])
     c.add_argument("--digest", help="digest printed by the preview")
     c.add_argument("--via", help="how the confirmation reached the tool: session, bridge, steward, …")
+    g = sub.add_parser("digest", help="the open owner questions of one umbrella, or all, as one message")
+    g.add_argument("--umbrella", metavar="STEM")
+    g.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     root = Path(args.root).resolve()
     root = Path(_out(root, "rev-parse", "--show-toplevel") or root)  # from a subdirectory too
+    if args.command == "digest":
+        result = digest(root, umbrella=args.umbrella)
+        print(json.dumps(result, indent=2) if args.json else render_digest(result))
+        return EXIT_REFUSED if result.get("problem") else 0
     if args.command == "confirm":
         work = args.work or args.pin_work
         if not work or (args.work and args.pin_work) or (args.examples and args.pin_work):

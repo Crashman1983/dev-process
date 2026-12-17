@@ -1121,5 +1121,7 @@ def test_after_order_dropped_predecessor_holds_once(repo, tmp_path, order):
     assert "roll b too" in detail["options"][0]["text"] and "drop the dependency" in detail["options"][1]["text"]
     rows = (root / ".git/process-dispatch/queue/holds.jsonl").read_text().splitlines()
     assert sum('"dropped-predecessor"' in row and '"kind": "hold"' in row for row in rows) == 1
+    asked = json.loads(cli(repo, tmp_path, "owner_questions", "digest", "--umbrella", STEM, "--json").stdout)
+    assert [i["kind"] for i in asked["items"]] == ["hold"] and asked["items"][0]["recommendation"] == "A"
     landing = _land(repo, tmp_path, "42-beta", B, B_PLAN, "frontend/app.py")
     assert landing.returncode != 0 and "a dropped" in landing.stdout, landing.stdout + landing.stderr
