@@ -266,7 +266,7 @@ def test_remote_review_hold_names_the_rows_actor(chain_case):
 
 def test_tick_steps_order_and_exit_code(chain_case, monkeypatch):
     d, root, *_, events = chain_case
-    names = ("exit_holds", "review_handoffs", "watch_prompts", "chain", "umbrella_order", "dwell", "tidy")
+    names = ("exit_holds", "review_handoffs", "watch_prompts", "chain", "umbrella", "dwell", "tidy")
     assert tuple(step[0] for step in d.TICK_STEPS) == names
     for name, run, _ in d.TICK_STEPS:
         monkeypatch.setattr(d, run, lambda *_a, name=name, **kw: events.append(name) or 7)

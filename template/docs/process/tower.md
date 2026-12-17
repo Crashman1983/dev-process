@@ -586,7 +586,8 @@ state), else from the first tick that sees it, against the current state's
 limit; the clock survives a restart and a state change at the same head, and
 an older head's report never ages a new one. An owner wait
 (`blocked --class decision`, or a veto window the `vetoable` section reads as
-open or unknown) runs no clock and gets one `owner-wait` hold.
+open or unknown) runs no clock and gets one `owner-wait` hold, and so does a
+`waiting` umbrella part (docs/process/umbrella.md).
 `autopilot.tier2_review` (`true`): a locally routed plan session is told to
 leave the plan review to the controller (commit, report `planned`, stop; a
 remote plan keeps its own review); an uncleared Tier 2 plan goes to a
@@ -594,6 +595,15 @@ dispatched plan review as Tier 3 does; and a warm build is refused ("run the
 plan phase") while the branch's committed Tier 2 plan is not a qualified
 Tier-2-Light plan — whatever `--tier` says, and even with a review pass — or,
 without a plan, when Tier 2 is requested.
+
+**Umbrella flag (`umbrella` in the policy, off by default).**
+`umbrella.cap_roll` (`true`): at a part's `rounds=` cap the tick prepares the
+drop through the existing policy route, a lead branch
+`umbrella-roll/<umbrella>-<part>` with the one line
+`umbrella-drop: <part> — round cap, rolls to next release`. It tells the owner
+with one `cap-roll` hold that carries the landing command. Nothing is
+published, and no owner `DECISION` is written. Single-plan work keeps its
+owner round-cap question.
 
 ### Project step for systemd user timers
 

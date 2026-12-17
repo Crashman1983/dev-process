@@ -254,6 +254,7 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
                          f"efforts ({'|'.join(EFFORTS)}), got {defaults!r}")
     _check_review_routing(data.get("review_routing"), name)
     _check_autopilot(data.get("autopilot"), name)
+    _check_umbrella_flags(data.get("umbrella"), name)
     if harness == "antigravity" or "allow_extra" in data:
         check_allow_extra(data.get("allow_extra"), name)
     for key in ("stale_minutes", "prompt_minutes", "grant_grace_minutes", "hold_alarm_minutes"):
@@ -7442,6 +7443,30 @@ def _check_autopilot(block: object, name: str) -> None:
                              f"({'|'.join((*AUTOPILOT_FLAGS, 'dwell_hours'))})")
 
 
+UMBRELLA_FLAGS = ("cap_roll",)  # v2.135 U3.6, off by default
+
+
+def _check_umbrella_flags(block: object, name: str) -> None:
+    if block is None:
+        return
+    if not isinstance(block, dict):
+        raise SystemExit(f"dispatch: {name} `umbrella` must be an object")
+    for key, value in block.items():
+        if key not in UMBRELLA_FLAGS:
+            raise SystemExit(f"dispatch: {name} `umbrella.{key}` is not a known key ({'|'.join(UMBRELLA_FLAGS)})")
+        if not isinstance(value, bool):
+            raise SystemExit(f"dispatch: {name} `umbrella.{key}` must be true or false, got {value!r}")
+
+
+def umbrella_flag(root: Path, name: str) -> bool:
+    """`umbrella.<name>` of the policy. Absent or unreadable: off — the base."""
+    try:
+        block = load_policy(root).get("umbrella")
+    except SystemExit:
+        return False
+    return isinstance(block, dict) and block.get(name) is True
+
+
 def autopilot_settings(root: Path) -> dict:
     """The policy's `autopilot` block. Absent or unreadable: every flag off — the base."""
     try:
@@ -7949,16 +7974,22 @@ def _prompt_dispositions(root: Path, rows: list[dict], *, dry_run: bool) -> None
 
 # --- U3.5: umbrella order (acts only where an umbrella declares `after=`) -------------------
 
-def _umbrella_policies(root: Path) -> dict | None:
-    """The committed umbrella policies with their order states; None when there are none or
-    they cannot be read (the tower names an unreadable policy; nothing here guesses)."""
+def _umbrella_snapshot(root: Path) -> tuple[_umbrella.Snapshot, dict] | None:
+    """The integration snapshot and the committed umbrella policies with their order states;
+    None when there are none or they cannot be read (the tower names an unreadable policy;
+    nothing here guesses)."""
     try:
         if not process_git.repo_probe(root):
             return None
         snapshot = _umbrella.probe(root, tip=None)
-        return _umbrella.authority(root, snapshot, errors={}) if snapshot.active else None
+        return (snapshot, _umbrella.authority(root, snapshot, errors={})) if snapshot.active else None
     except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError):
         return None
+
+
+def _umbrella_policies(root: Path) -> dict | None:
+    found = _umbrella_snapshot(root)
+    return found[1] if found else None
 
 
 def _umbrella_waiting(root: Path) -> set[object]:
@@ -7968,12 +7999,16 @@ def _umbrella_waiting(root: Path) -> set[object]:
     return {key for p in _umbrella.all_parts(policies) if p.waiting for key in (p.branch, p.issue)}
 
 
-def _autopilot_umbrella_order(root: Path, *, dry_run: bool = False) -> int:
-    """A dropped predecessor gives its open dependents one hold carrying an owner question:
-    roll the dependents too (recommended) or drop the dependency. Visibility only."""
-    policies = _umbrella_policies(root)
-    if policies is None:
+def _autopilot_umbrella(root: Path, *, dry_run: bool = False) -> int:
+    """U3.5: a dropped predecessor gives its open dependents one hold carrying an owner
+    question — roll the dependents too (recommended) or drop the dependency; visibility only.
+    U3.6 (flag `umbrella.cap_roll`): a part at its `rounds=` cap rolls."""
+    found = _umbrella_snapshot(root)
+    if found is None:
         return 0
+    snapshot, policies = found
+    if umbrella_flag(root, "cap_roll"):
+        _umbrella_cap_rolls(root, snapshot, policies, dry_run=dry_run)
     current: set[str] = set()
     for stem, policy in policies.items():
         for pred in sorted({name for part in policy.parts.values() for name in part.dropped}):
@@ -7999,12 +8034,49 @@ def _autopilot_umbrella_order(root: Path, *, dry_run: bool = False) -> int:
     return len(current)
 
 
+def _umbrella_cap_rolls(root: Path, snapshot, policies: dict, *, dry_run: bool) -> None:
+    """At a part's `rounds=` cap the controller writes `umbrella-drop: <part> — round cap,
+    rolls to next release` through the existing policy route — a lead branch with the one
+    edit, checked by the lead rule — and tells the owner with one hold carrying the landing
+    command. No owner `DECISION` is written; a dry run writes nothing. Single-plan work keeps
+    its owner round-cap question."""
+    for part in _umbrella.all_parts(policies):
+        if part.state != "open" or part.rounds is None:
+            continue
+        scope = f"umbrella:{part.umbrella}/{part.id}"
+        try:
+            tip = (_umbrella.commit_at(root, f"refs/heads/{part.branch}")
+                   or _umbrella.commit_at(root, f"refs/remotes/origin/{part.branch}"))
+            blocking = _umbrella.round_state(root, tip, part).blocking if tip else 0
+        except _review.GitReadError:
+            continue  # the tower names an unreadable journal; no roll on a guess
+        if blocking < part.rounds:
+            continue
+        detail = {"umbrella": part.umbrella, "part": part.id, "blocking_rounds": blocking, "cap": part.rounds,
+                  "line": f"umbrella-drop: {part.id} — {_umbrella.ROLL_REASON}"}
+        branch = _umbrella.roll_branch(part)
+        if not dry_run:
+            try:
+                branch, commit = _umbrella.prepare_cap_roll(root, snapshot, part)
+                detail["commit"] = commit
+            except (_umbrella.PolicyError, _review.GitReadError) as exc:
+                deliver_hold(root, scope, "cap-roll-refused", {**detail, "why": str(exc)},
+                             stamp=[blocking, str(exc)], source="umbrella-cap", subject=None)
+                continue
+        deliver_hold(root, scope, "cap-roll", {
+            **detail, "branch": branch,
+            "why": f"{part.umbrella}/{part.id} reached its cap ({blocking}/{part.rounds} blocking code rounds) "
+                   f"and rolls to the next release — for your information, nothing to decide",
+            "command": f"git switch {branch} && uv run scripts/process/finish.py --apply"},
+            stamp=[blocking, part.rounds], source="umbrella-cap", dry_run=dry_run)
+
+
 TICK_STEPS = (
     ("exit_holds", "_autopilot_exit_holds", "controller"),  # before anything retires a record
     ("review_handoffs", "_autopilot_review_handoffs", "controller"),
     ("watch_prompts", "_autopilot_prompts", "controller"),
     ("chain", "_run_chain_unlocked", "controller"),
-    ("umbrella_order", "_autopilot_umbrella_order", "controller"),
+    ("umbrella", "_autopilot_umbrella", "controller"),
     ("dwell", "_autopilot_dwell", "controller"),
     ("tidy", "_autopilot_host_tidy", "controller"),
 )

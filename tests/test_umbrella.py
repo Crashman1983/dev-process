@@ -1125,3 +1125,48 @@ def test_after_order_dropped_predecessor_holds_once(repo, tmp_path, order):
     assert [i["kind"] for i in asked["items"]] == ["hold"] and asked["items"][0]["recommendation"] == "A"
     landing = _land(repo, tmp_path, "42-beta", B, B_PLAN, "frontend/app.py")
     assert landing.returncode != 0 and "a dropped" in landing.stdout, landing.stdout + landing.stderr
+
+
+# --- U3.6 cap roll (`umbrella.cap_roll`, off by default) --------------------------------------
+
+ROLL = f"umbrella-roll/{STEM}-a"
+ROLL_LINE = "umbrella-drop: a — round cap, rolls to next release"
+
+
+@pytest.mark.parametrize("armed", [True, False])
+def test_cap_rolls_part_without_owner_decision(repo, tmp_path, armed):
+    root, origin, git = repo
+    register(repo, following="41-alpha")
+    write(root, J + "/2026-07-04.md", review("41", 1) + review("alpha", 2))  # 2/2 blocking code rounds
+    commit(git, "two blocking rounds")
+    git("checkout", "-q", "main")
+    target = _remote(origin, "main")
+    local = root / "docs/process/model-policy.local.json"
+    if armed:
+        local.write_text(json.dumps({"umbrella": {"cap_roll": True}}))
+    dry = cli(repo, tmp_path, "dispatch", "autopilot", "--dry-run")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert git("branch", "--list", ROLL).stdout == ""  # a dry run writes nothing
+    for _ in range(2):
+        r = cli(repo, tmp_path, "dispatch", "autopilot")
+        assert r.returncode == 0, r.stdout + r.stderr
+    board = tower(repo, tmp_path, "--section", "board")["board"]
+    rolled = [h for h in board if h.get("reason", "").startswith("cap-roll")]
+    if not armed:
+        assert rolled == [] and git("branch", "--list", ROLL).stdout == ""
+        return
+    assert [h["reason"] for h in rolled] == ["cap-roll"], rolled
+    assert rolled[0]["detail"]["command"].startswith(f"git switch {ROLL}")
+    diff = git("diff", f"{target}..{ROLL}").stdout
+    assert f"+{ROLL_LINE}" in diff and "DECISION" not in diff
+    assert git("diff", "--name-only", f"{target}..{ROLL}").stdout.split() == [POLICY]
+    assert _remote(origin, "main") == target  # nothing published by the tick
+    holds = (root / ".git/process-dispatch/queue/holds.jsonl").read_text()
+    assert "DECISION" not in holds and "round-cap" not in holds
+    local.unlink()
+    git("checkout", "-q", ROLL)
+    landed = cli(repo, tmp_path, "finish", "--apply")
+    assert landed.returncode == 0, landed.stdout + landed.stderr
+    assert ROLL_LINE in git("show", f"origin/main:{POLICY}").stdout
+    part = tower(repo, tmp_path, "--section", "umbrellas")["umbrellas"][0]["parts"][0]
+    assert part["state"] == "dropped"
