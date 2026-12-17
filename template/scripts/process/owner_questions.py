@@ -2144,10 +2144,14 @@ def digest(root: Path, *, umbrella: str | None = None, now: _dt.datetime | None 
                     continue
                 seen.add(line.id)
                 block = block_after(fenced_lines(text)[0], line.line)
+                options = _options(block.options)
+                labels = [o.key for o in block.options]
+                pick = next((x for x in labels if x and block.recommendation.upper().startswith(x.upper())),
+                            labels[0] if labels else "<L>")  # a waiting question needs `--option`
                 items.append({"kind": "waiting", "id": line.id, "branch": branch, "plan": rel,
-                              "question": line.question, "options": _options(block.options),
+                              "question": line.question, "options": options,
                               "recommendation": block.recommendation, "veto_until": "", "state": "waits",
-                              "commands": [f'answer {line.id} --text "<the owner\'s words>"']})
+                              "commands": [f'answer {line.id} --option {pick} --text "<the owner\'s words>"']})
     for hold in d.open_holds(root):
         detail = hold.get("detail")
         if isinstance(detail, dict) and isinstance(detail.get("question"), str):

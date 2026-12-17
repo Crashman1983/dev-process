@@ -1133,29 +1133,43 @@ ROLL = f"umbrella-roll/{STEM}-a"
 ROLL_LINE = "umbrella-drop: a — round cap, rolls to next release"
 
 
-@pytest.mark.parametrize("armed", [True, False])
-def test_cap_rolls_part_without_owner_decision(repo, tmp_path, armed):
+def _ticks(repo, tmp_path, n=2):
+    for _ in range(n):
+        r = cli(repo, tmp_path, "dispatch", "autopilot")
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _rolled(repo, tmp_path):
+    board = tower(repo, tmp_path, "--section", "board")["board"]
+    return [h for h in board if h.get("reason", "").startswith("cap-roll")]
+
+
+@pytest.mark.parametrize("mode", ["code", "plan", "off", "legacy"])
+def test_cap_rolls_part_without_owner_decision(repo, tmp_path, mode):
+    """At the plan or the code cap the part rolls through the lead route; off (and a policy that
+    carries other `umbrella` metadata) the tick and dispatch stay the base's."""
     root, origin, git = repo
     register(repo, following="41-alpha")
-    write(root, J + "/2026-07-04.md", review("41", 1) + review("alpha", 2))  # 2/2 blocking code rounds
+    work = "alpha-plan" if mode == "plan" else "alpha"
+    write(root, J + "/2026-07-04.md", review(work.replace("alpha", "41"), 1) + review(work, 2))  # 2/2 blocks
     commit(git, "two blocking rounds")
     git("checkout", "-q", "main")
     target = _remote(origin, "main")
     local = root / "docs/process/model-policy.local.json"
-    if armed:
-        local.write_text(json.dumps({"umbrella": {"cap_roll": True}}))
+    local.write_text(json.dumps({"umbrella": {"cap_roll": True} if mode in ("code", "plan")
+                                 else {"lead": "release"} if mode == "legacy" else {"cap_roll": False}}))
     dry = cli(repo, tmp_path, "dispatch", "autopilot", "--dry-run")
     assert dry.returncode == 0, dry.stdout + dry.stderr
     assert git("branch", "--list", ROLL).stdout == ""  # a dry run writes nothing
-    for _ in range(2):
-        r = cli(repo, tmp_path, "dispatch", "autopilot")
-        assert r.returncode == 0, r.stdout + r.stderr
-    board = tower(repo, tmp_path, "--section", "board")["board"]
-    rolled = [h for h in board if h.get("reason", "").startswith("cap-roll")]
-    if not armed:
+    _ticks(repo, tmp_path)
+    rolled = _rolled(repo, tmp_path)
+    if mode in ("off", "legacy"):
         assert rolled == [] and git("branch", "--list", ROLL).stdout == ""
+        status = cli(repo, tmp_path, "dispatch", "policy")
+        assert status.returncode == 0 and "SystemExit" not in status.stderr, status.stdout + status.stderr
         return
     assert [h["reason"] for h in rolled] == ["cap-roll"], rolled
+    assert rolled[0]["detail"]["phase"] == mode
     assert rolled[0]["detail"]["command"].startswith(f"git switch {ROLL}")
     diff = git("diff", f"{target}..{ROLL}").stdout
     assert f"+{ROLL_LINE}" in diff and "DECISION" not in diff
@@ -1170,3 +1184,37 @@ def test_cap_rolls_part_without_owner_decision(repo, tmp_path, armed):
     assert ROLL_LINE in git("show", f"origin/main:{POLICY}").stdout
     part = tower(repo, tmp_path, "--section", "umbrellas")["umbrellas"][0]["parts"][0]
     assert part["state"] == "dropped"
+
+
+@pytest.mark.parametrize("how", ["stale", "foreign"])
+def test_cap_roll_never_advertises_a_stale_or_foreign_branch(repo, tmp_path, how):
+    root, origin, git = repo
+    register(repo, following="41-alpha")
+    write(root, J + "/2026-07-04.md", review("41", 1) + review("alpha", 2))
+    commit(git, "two blocking rounds")
+    git("checkout", "-q", "main")
+    local = root / "docs/process/model-policy.local.json"
+    if how == "stale":
+        local.write_text(json.dumps({"umbrella": {"cap_roll": True}}))
+        _ticks(repo, tmp_path, 1)
+        assert [h["reason"] for h in _rolled(repo, tmp_path)] == ["cap-roll"]
+        write(root, "notes.md", "main moved on\n")
+        git("add", "notes.md")
+        git("commit", "-qm", "main moves on")
+        git("push", "-q", "--no-verify", "origin", "main")
+    else:
+        git("checkout", "-qb", ROLL, "origin/main")
+        write(root, POLICY, POLICY_TEXT + "umbrella-drop: b — something else\n")
+        commit(git, "another edit at the roll name")
+        git("checkout", "-q", "main")
+        local.write_text(json.dumps({"umbrella": {"cap_roll": True}}))
+    _ticks(repo, tmp_path)
+    rolled = _rolled(repo, tmp_path)
+    assert [h["reason"] for h in rolled] == ["cap-roll-stale"], rolled
+    command = rolled[0]["detail"]["command"]
+    assert command.startswith(f"git branch -D {ROLL}") and "finish" not in command
+    git("branch", "-D", ROLL)
+    _ticks(repo, tmp_path, 1)
+    rolled = _rolled(repo, tmp_path)
+    assert [h["reason"] for h in rolled] == ["cap-roll"], rolled
+    assert git("rev-parse", f"{ROLL}^").stdout == git("rev-parse", "origin/main").stdout

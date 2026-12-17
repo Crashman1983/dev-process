@@ -5973,9 +5973,8 @@ def _shadow_changed_only(root: Path) -> dict:
     if "not_read" in since:
         return {"unavailable": since["not_read"]}
     late = _blockers_by_work(root, "origin", "plan")
-    total = since.get("total", {})
-    return {"code_unchanged": total.get("unchanged", 0), "code_changed": total.get("changed", 0),
-            "code_unmeasured": sum(total.get("unmeasured", {}).values()),
+    return {"code_unchanged": since["unchanged"], "code_changed": since["changed"],
+            "code_unmeasured": sum(since["unmeasured"].values()),
             "plan_late": None if isinstance(late, str) else sum(c.get("late", 0) for c in late.values())}
 
 
@@ -6026,18 +6025,27 @@ def _shadow_i2(root: Path, now: datetime) -> dict:
     new, no conflicting attempt and no later failure on that path. Anything else gets no credit."""
     import observe_events
 
+    def path_of(row: dict) -> tuple:
+        return tuple(row.get(k) for k in ("id", "owner", "check", "route", "env"))
+
     records, _coverage = observe_events.read(root, now - timedelta(days=365), now + timedelta(days=1))
-    rows, _unkeyed = _keyed_observations([r for r in records if r["kind"] == "invariant"])
+    invariant = [r for r in records if r["kind"] == "invariant"]
+    rows, _unkeyed = _keyed_observations(invariant)
     paths: dict[tuple, list[dict]] = defaultdict(list)
     conflicting = 0
     for row in rows:
         if row["conflicting"]:
             conflicting += 1
             continue
-        paths[tuple(row.get(k) for k in ("id", "owner", "check", "route", "env"))].append(row)
+        paths[path_of(row)].append(row)
+    # a conflicting attempt leaves its paths unresolved: none of them earns credit
+    unresolved = {path_of(r) for r in invariant
+                  if r.get("attempt") in {row["attempt"] for row in rows if row["conflicting"]}}
     ids = {row.get("id") for row in rows if not row["conflicting"]}
     matched: set = set()
     for path, runs in paths.items():
+        if path in unresolved:
+            continue
         runs.sort(key=lambda r: _when(r["at"]) or datetime.min.replace(tzinfo=timezone.utc))
         for i, old in enumerate(runs):
             if old.get("replay") != "old" or old["result"] != "fail":

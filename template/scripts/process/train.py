@@ -1610,30 +1610,33 @@ def _adaptive_board(cands: list[dict], state: dict, now: float | None = None) ->
         state["overflow"].append({"branch": c["branch"], "first_offered": offered.get(c["branch"], now)})
 
 
-def _adaptive_row(state: dict, stamp: str, aboard: list[str], result: str, rounds: list[dict]) -> dict:
-    """The phases row's `adaptive` block: k this round, the first run's verdict and red cause,
-    and the k the next train starts from."""
-    first = rounds[0] if rounds else {}
-    path = str(first.get("red_path") or "")
-    rule = (first.get("offender") or {}).get("rule") if isinstance(first.get("offender"), dict) else None
-    if not rounds:
-        verdict, cause = "none", None
-    elif path == "green" and len(rounds) == 1:
-        verdict, cause = "green", None
-    elif result == "environment" or path in _NOT_BATCH:
-        verdict, cause = "red", _NOT_BATCH.get(path, "environment")
-    elif path.startswith("dropped:") or (rule and rule != "unattributed"):
-        verdict, cause = "red", "batch"
-    else:
-        verdict, cause = "red", "unknown"
+def _adaptive_row(state: dict, stamp: str, first: dict | None, rounds: list[dict]) -> dict:
+    """The phases row's `adaptive` block: k this round, the first attempt's verdict (recorded at
+    its boundary, with the passengers that rode it) and the cause of a red, and the k the next
+    train starts from. Only a clean green first attempt that rode at least k raises k; only a
+    red the train attributed to a passenger (an offender rule other than `unattributed`)
+    halves it; everything else — an unattributed drop, an environment stop, a rebuild after a
+    passenger hold, no attempt — keeps it."""
+    first = first or {}
+    head = rounds[0] if rounds else {}
+    path = str(head.get("red_path") or "")
+    offender = head.get("offender") if isinstance(head.get("offender"), dict) else {}
+    rule = offender.get("rule")
+    verdict = first.get("verdict") or "none"
+    passengers = int(first.get("passengers") or 0)
     k = state["k"]
-    if verdict == "green" and len(aboard) >= k:
-        nxt = min(k + 1, state["max_aboard"])
-    elif cause == "batch":
-        nxt = max(1, k // 2)
-    else:
-        nxt = k
-    return {"round": stamp, "k": k, "next_k": nxt, "max_aboard": state["max_aboard"], "passengers": len(aboard),
+    nxt, cause = k, None
+    if verdict == "green":
+        if path == "green" and len(rounds) == 1:
+            nxt = min(k + 1, state["max_aboard"]) if passengers >= k else k
+        else:
+            cause = "rebuilt"  # green, then rebuilt (a passenger held during the run): no signal
+    elif verdict != "none":
+        if rule and rule != "unattributed":
+            nxt, cause = max(1, k // 2), "batch"
+        else:
+            cause = "unattributed" if rule == "unattributed" else _NOT_BATCH.get(path, "unknown")
+    return {"round": stamp, "k": k, "next_k": nxt, "max_aboard": state["max_aboard"], "passengers": passengers,
             "first_run": verdict, "red_cause": cause, "overflow": state["overflow"]}
 
 
@@ -3640,7 +3643,7 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
     if "preboard_checks" in outcome:
         row["preboard_checks"] = outcome["preboard_checks"]
     if isinstance(outcome.get("adaptive"), dict):  # U7.1: only with `train.adaptive` on
-        row["adaptive"] = _adaptive_row(outcome["adaptive"], stamp, aboard, result, row["rounds"])
+        row["adaptive"] = _adaptive_row(outcome["adaptive"], stamp, outcome.get("first_attempt"), row["rounds"])
     if outcome.get("unattributed"):
         # #535 T3: who left unblamed — the next train's cap reads it (`_unattributed_before`)
         row["unattributed"] = [dict(e) for e in outcome["unattributed"]]
@@ -7333,6 +7336,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     return 1
             else:
                 state, merged, branch = run_judged(aboard, kind="first")
+                if outcome is not None and outcome.get("adaptive") and "first_attempt" not in outcome:
+                    # U7.1: the first attempt's verdict and who rode it, at its boundary
+                    outcome["first_attempt"] = {"verdict": state, "passengers": len(aboard)}
             aboard = merged
             with contextlib.suppress(Exception):
                 _shadow_note(shadow_t0)

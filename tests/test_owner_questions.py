@@ -2,6 +2,7 @@
 import datetime as dt
 import importlib.util
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -1100,5 +1101,9 @@ def test_digest_renders_open_questions_as_one_message_and_answers_nothing(oq, re
     after = (git_out(repo, "rev-parse", "HEAD"), git_out(repo, "status", "--porcelain"),
              (repo / PLAN).read_bytes(), holds.read_bytes())
     assert after == before  # nothing answered, nothing written
+    [command] = kinds["waiting"]["commands"]
+    assert " --option A " in command
+    args = shlex.split(command.replace("<the owner's words>", "yes, ship it"))
+    assert oq.main(["--root", str(repo), *args]) == 0, capsys.readouterr()  # the rendered command answers
     unknown = oq.digest(repo, umbrella="2026-07-04-none")
     assert unknown["items"] == [] and "no readable umbrella" in unknown["problem"]

@@ -1932,6 +1932,10 @@ def test_old_code_blocks_are_judged_by_the_tree_not_by_ancestry(render, tmp_path
     assert "old-code blocks (rounds >= 2): 4/9 (44 %) unchanged since round 1; not measured: " \
            "no-at 1, no-place 1, no-line 1, not-code 1, outside 2" in text, text
     assert "    round 2: 4/9 (44 %)" in text
+    shadow = _kpis(out, "shadow", "--json")  # U9.5 reads the same counts
+    assert shadow.returncode == 0, shadow.stderr
+    assert json.loads(shadow.stdout)["changed_only_would_drop"] == {
+        "code_unchanged": 4, "code_changed": 5, "code_unmeasured": 6, "plan_late": 0}
 
 
 def test_old_code_survives_a_rebase_and_names_a_missing_commit(render, tmp_path):
@@ -5393,8 +5397,13 @@ def test_shadow_i2_credits_only_a_matched_repair(capture_kpis):
     row("fails-again", "fail", None, new, 1)
     row("backwards", "fail", "old", new, 3)
     row("backwards", "pass", "new", old, 2)
+    row("conflicted", "fail", "old", old, 3)
+    row("conflicted", "pass", "new", new, 2)
+    row("conflicted", "pass", None, new, 1, attempt="twice")  # one attempt, two contradictory records
+    row("conflicted", "fail", None, new, 1, attempt="twice")
     got = kpis._shadow_i2(root, now)
-    assert got["matched"] == 1 and got["aggregate_pairs"] == 4 and got["no_credit"] == 3
+    assert got["conflicting"] == 1
+    assert got["matched"] == 1 and got["aggregate_pairs"] == 5 and got["no_credit"] == 4
 
 
 def test_shadow_command_exits_0_and_names_what_it_cannot_read(render, tmp_path):

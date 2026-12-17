@@ -583,9 +583,10 @@ def _check_part(root: Path, snapshot: Snapshot, part: Part, open_parts: list[Par
 
 
 class Rounds(NamedTuple):
-    blocking: int
+    blocking: int  # distinct blocking code rounds (the local cap of `dispatch start`)
     plan: dict | None
     code: dict | None
+    plan_blocking: int = 0  # distinct blocking plan rounds (`<work>-plan`; the cap roll reads both)
 
 
 def round_state(root: Path, tip: str, part: Part) -> Rounds:
@@ -621,8 +622,10 @@ def round_state(root: Path, tip: str, part: Part) -> Rounds:
         row = latest.get(phase)
         return {"round": int(row["round"]), "verdict": row["verdict"]} if row else None
 
-    blocks = {int(row["round"]) for row in phases["code"] if row["verdict"] == "block"}
-    return Rounds(len(blocks), observation("plan"), observation("code"))
+    def blocks(phase: str) -> int:
+        return len({int(row["round"]) for row in phases[phase] if row["verdict"] == "block"})
+
+    return Rounds(blocks("code"), observation("plan"), observation("code"), blocks("plan"))
 
 
 # --- U3.6: a part at its `rounds=` cap rolls to the next release (flag `umbrella.cap_roll`) ---
@@ -644,35 +647,45 @@ def _plumb(root: Path, *args: str, stdin: bytes | None = None, env: dict | None 
     return result.stdout.decode("utf-8", "replace").strip()
 
 
+class StaleRoll(PolicyError):
+    """The roll branch exists but is not exactly the drop on the current target."""
+
+
 def prepare_cap_roll(root: Path, snapshot: Snapshot, part: Part) -> tuple[str, str]:
     """The existing policy route, prepared: a lead branch from the integration target whose one
     commit appends `umbrella-drop: <part> — round cap, rolls to next release` to the committed
     umbrella file, checked by the lead rule (`check_range`). Lands only through finish. An
-    existing branch is kept as it is. Returns (branch, commit); raises
-    PolicyError or GitReadError — nothing else is written then."""
+    existing branch counts only when it is exactly that commit on the current target (one
+    parent, the target; the expected tree); else StaleRoll, and nothing is rewritten. Returns
+    (branch, commit); raises PolicyError or GitReadError — nothing else is written then."""
     import os  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
 
     branch = roll_branch(part)
     ref = f"refs/heads/{branch}"
+    path = f"{DIRECTORY}/{part.umbrella}.md"
+    entry = snapshot.target_entries.get(path)
+    if entry is None or snapshot.target is None:
+        raise PolicyError(f"{path} is not on {snapshot.target_ref}")
+    text = review._blob_texts(root, [entry.oid], strict=True)[entry.oid]
+    line = f"umbrella-drop: {part.id} — {ROLL_REASON}"
+    blob = _plumb(root, "hash-object", "-w", "--stdin",
+                  stdin=(text + ("" if text.endswith("\n") else "\n") + line + "\n").encode("utf-8"))
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        _plumb(root, "read-tree", snapshot.target, env=env)
+        _plumb(root, "update-index", "--cacheinfo", f"{entry.mode},{blob},{path}", env=env)
+        tree = _plumb(root, "write-tree", env=env)
     commit = commit_at(root, ref)
-    if commit is None:
-        path = f"{DIRECTORY}/{part.umbrella}.md"
-        entry = snapshot.target_entries.get(path)
-        if entry is None or snapshot.target is None:
-            raise PolicyError(f"{path} is not on {snapshot.target_ref}")
-        text = review._blob_texts(root, [entry.oid], strict=True)[entry.oid]
-        line = f"umbrella-drop: {part.id} — {ROLL_REASON}"
-        blob = _plumb(root, "hash-object", "-w", "--stdin",
-                      stdin=(text + ("" if text.endswith("\n") else "\n") + line + "\n").encode("utf-8"))
-        with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
-            _plumb(root, "read-tree", snapshot.target, env=env)
-            _plumb(root, "update-index", "--cacheinfo", f"{entry.mode},{blob},{path}", env=env)
-            tree = _plumb(root, "write-tree", env=env)
-        commit = _plumb(root, "commit-tree", tree, "-p", snapshot.target, "-m",
-                        f"umbrella: {part.umbrella}/{part.id} — {ROLL_REASON}")
-        landed = probe(root, commit)
-        check_range(root, landed, branch, snapshot.target)  # the lead rule, before any ref exists
-        _plumb(root, "update-ref", ref, commit, "0" * len(commit))  # create only, never overwrite
-    return branch, commit  # an existing branch stays as it is: finish checks it when it lands
+    if commit is not None:
+        parents = _plumb(root, "rev-list", "--parents", "-n", "1", commit).split()[1:]
+        if parents != [snapshot.target] or _plumb(root, "rev-parse", f"{commit}^{{tree}}") != tree:
+            raise StaleRoll(f"{branch} is not the drop of {part.id} on the current "
+                            f"{snapshot.target_ref} (stale or other content)")
+        return branch, commit
+    commit = _plumb(root, "commit-tree", tree, "-p", snapshot.target, "-m",
+                    f"umbrella: {part.umbrella}/{part.id} — {ROLL_REASON}")
+    landed = probe(root, commit)
+    check_range(root, landed, branch, snapshot.target)  # the lead rule, before any ref exists
+    _plumb(root, "update-ref", ref, commit, "0" * len(commit))  # create only, never overwrite
+    return branch, commit

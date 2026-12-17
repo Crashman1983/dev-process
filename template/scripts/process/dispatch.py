@@ -7447,15 +7447,13 @@ UMBRELLA_FLAGS = ("cap_roll",)  # v2.135 U3.6, off by default
 
 
 def _check_umbrella_flags(block: object, name: str) -> None:
-    if block is None:
-        return
+    """Only the keys this release owns (`UMBRELLA_FLAGS`) are judged; any other `umbrella` content
+    a policy already carries stays the base's business."""
     if not isinstance(block, dict):
-        raise SystemExit(f"dispatch: {name} `umbrella` must be an object")
-    for key, value in block.items():
-        if key not in UMBRELLA_FLAGS:
-            raise SystemExit(f"dispatch: {name} `umbrella.{key}` is not a known key ({'|'.join(UMBRELLA_FLAGS)})")
-        if not isinstance(value, bool):
-            raise SystemExit(f"dispatch: {name} `umbrella.{key}` must be true or false, got {value!r}")
+        return
+    for key in UMBRELLA_FLAGS:
+        if key in block and not isinstance(block[key], bool):
+            raise SystemExit(f"dispatch: {name} `umbrella.{key}` must be true or false, got {block[key]!r}")
 
 
 def umbrella_flag(root: Path, name: str) -> bool:
@@ -7877,10 +7875,23 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
     waiting = _umbrella_waiting(root)  # U3.5: a part waiting for a predecessor has no clock
     held = 0
 
-    def clock(scope: str, key: str, since: float, limit_key: str, subject: dict, detail: dict) -> None:
+    def waited(*names: object) -> bool:
+        """U3.5: a waiting part has no clock; the last tick that saw it waiting is kept, so its
+        clock starts when the wait ended (its predecessor landed), never earlier."""
+        hit = [n for n in names if n is not None and n in waiting]
+        for n in hit:
+            clocks[f"waiting:{n}"] = now
+            seen.add(f"waiting:{n}")
+        return bool(hit)
+
+    def wait_end(*names: object) -> float:
+        return max((float(clocks.get(f"waiting:{n}", 0)) for n in names if n is not None), default=0.0)
+
+    def clock(scope: str, key: str, since: float, limit_key: str, subject: dict, detail: dict,
+              after: float = 0.0) -> None:
         nonlocal held
         seen.add(key)
-        first = clocks.setdefault(key, since)
+        first = clocks[key] = max(clocks.setdefault(key, since), after)
         if now - first < limits[limit_key] * 3600:
             settle(root, "dwell", scope, "idle", dry_run=dry_run)
             return
@@ -7900,7 +7911,7 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
                          subject={"record": branch}, dry_run=dry_run)
             held += 1
             continue
-        if state not in limits or (state == "blocked" and branch in queued_branches) or branch in waiting:
+        if waited(branch) or state not in limits or (state == "blocked" and branch in queued_branches):
             settle(root, "dwell", scope, "idle", dry_run=dry_run)
             continue
         head = _dwell_head(root, rec)
@@ -7911,21 +7922,24 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
         since = min((int(r.get("epoch") or 0) for r in reports if r.get("worker") == branch
                      and head and r.get("head") == head), default=now)
         clock(scope, key, since, state, {"record": branch},
-              {"branch": branch, "phase": rec.get("phase"), "state": state, "head": head})
+              {"branch": branch, "phase": rec.get("phase"), "state": state, "head": head},
+              after=wait_end(branch))
     for entry in entries:
         intent = entry.get("intent")
         if intent and intent.get("state") not in ("pending", "attempting"):
             continue
         scope = _queue_scope(entry)
         issue = entry.get("issue") or ((intent or {}).get("start") or {}).get("issue")
-        if waiting and (_entry_branch(entry) in waiting or (str(issue).isdigit() and int(issue) in waiting)):
+        names = (_entry_branch(entry), int(issue) if str(issue).isdigit() else None)
+        if waited(*names):
             settle(root, "dwell", scope, "idle", dry_run=dry_run)
             continue
         key = hold_id(scope, "queued", (intent or {}).get("state"))
         since = (intent or {}).get("at") or now
         clock(scope, key, since, "queued", {"queue": scope},
               {"issue": entry.get("issue") or (intent or {}).get("start", {}).get("issue"),
-               "phase": entry.get("phase") or (intent or {}).get("start", {}).get("phase")})
+               "phase": entry.get("phase") or (intent or {}).get("start", {}).get("phase")},
+              after=wait_end(*names))
     if not dry_run:
         kept = {k: v for k, v in clocks.items() if k in seen or now - float(v) < 14 * 86400}
         try:
@@ -8047,25 +8061,36 @@ def _umbrella_cap_rolls(root: Path, snapshot, policies: dict, *, dry_run: bool) 
         try:
             tip = (_umbrella.commit_at(root, f"refs/heads/{part.branch}")
                    or _umbrella.commit_at(root, f"refs/remotes/origin/{part.branch}"))
-            blocking = _umbrella.round_state(root, tip, part).blocking if tip else 0
+            rounds = _umbrella.round_state(root, tip, part) if tip else None
         except _review.GitReadError:
             continue  # the tower names an unreadable journal; no roll on a guess
-        if blocking < part.rounds:
+        # the cap holds per phase: plan rounds (`<work>-plan`) and code rounds, each on its own
+        at_cap = [(phase, n) for phase, n in (("plan", rounds.plan_blocking if rounds else 0),
+                                             ("code", rounds.blocking if rounds else 0)) if n >= part.rounds]
+        if not at_cap:
             continue
-        detail = {"umbrella": part.umbrella, "part": part.id, "blocking_rounds": blocking, "cap": part.rounds,
-                  "line": f"umbrella-drop: {part.id} — {_umbrella.ROLL_REASON}"}
+        phase, blocking = at_cap[0]
+        detail = {"umbrella": part.umbrella, "part": part.id, "phase": phase, "blocking_rounds": blocking,
+                  "cap": part.rounds, "line": f"umbrella-drop: {part.id} — {_umbrella.ROLL_REASON}"}
         branch = _umbrella.roll_branch(part)
         if not dry_run:
             try:
                 branch, commit = _umbrella.prepare_cap_roll(root, snapshot, part)
                 detail["commit"] = commit
+            except _umbrella.StaleRoll as exc:
+                deliver_hold(root, scope, "cap-roll-stale", {
+                    **detail, "branch": branch, "why": str(exc),
+                    "command": f"git branch -D {branch}  # the next tick prepares it again on the current target"},
+                    stamp=[blocking, str(exc), _umbrella.commit_at(root, f"refs/heads/{branch}")],
+                    source="umbrella-cap", subject=None)
+                continue
             except (_umbrella.PolicyError, _review.GitReadError) as exc:
                 deliver_hold(root, scope, "cap-roll-refused", {**detail, "why": str(exc)},
                              stamp=[blocking, str(exc)], source="umbrella-cap", subject=None)
                 continue
         deliver_hold(root, scope, "cap-roll", {
             **detail, "branch": branch,
-            "why": f"{part.umbrella}/{part.id} reached its cap ({blocking}/{part.rounds} blocking code rounds) "
+            "why": f"{part.umbrella}/{part.id} reached its cap ({blocking}/{part.rounds} blocking {phase} rounds) "
                    f"and rolls to the next release — for your information, nothing to decide",
             "command": f"git switch {branch} && uv run scripts/process/finish.py --apply"},
             stamp=[blocking, part.rounds], source="umbrella-cap", dry_run=dry_run)

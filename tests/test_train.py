@@ -7186,24 +7186,32 @@ def test_adaptive_mixed_size_history_rises_by_one_and_halves(render, tmp_path):
     assert state["k"] == 3  # the newest adaptive row, not the legacy sizes around it
     assert t.adaptive_state(out, {"max_aboard": 2})["k"] == 2  # a lowered ceiling caps it
     green = [{"red_path": "green", "runs": {}}]
-    assert t._adaptive_row(state, "e", ["x", "y", "z"], "green", green)["next_k"] == 4
-    assert t._adaptive_row(state, "e", ["x", "y"], "green", green)["next_k"] == 3  # not full: kept
+
+    def first(verdict, n):
+        return {"verdict": verdict, "passengers": n}
+
+    assert t._adaptive_row(state, "e", first("green", 3), green)["next_k"] == 4
+    assert t._adaptive_row(state, "e", first("green", 2), green)["next_k"] == 3  # not full: kept
     full = {**state, "k": 6}
-    assert t._adaptive_row(full, "e", list("abcdef"), "green", green)["next_k"] == 6  # at the ceiling
-    batch = t._adaptive_row(state, "e", list("xyz"), "green", [{"red_path": "dropped:y", "runs": {}},
-                                                                  {"red_path": "green", "runs": {}}])
+    assert t._adaptive_row(full, "e", first("green", 6), green)["next_k"] == 6  # at the ceiling
+    rebuilt = t._adaptive_row(state, "e", first("green", 3), green + green)  # a passenger held mid-run
+    assert (rebuilt["first_run"], rebuilt["red_cause"], rebuilt["next_k"]) == ("green", "rebuilt", 3)
+    blamed = [{"red_path": "dropped:y", "offender": {"rule": "bisect", "candidate": "y"}}, {"red_path": "green"}]
+    batch = t._adaptive_row(state, "e", first("red", 3), blamed)
     assert (batch["first_run"], batch["red_cause"], batch["next_k"]) == ("red", "batch", 1)
-    assert t._adaptive_row({**state, "k": 1}, "e", ["x"], "red", [{"red_path": "dropped:x"}])["next_k"] == 1
-    blamed = [{"red_path": None, "offender": {"rule": "new-test", "candidate": "x"}}]
-    assert t._adaptive_row(state, "e", ["x"], "red", blamed)["red_cause"] == "batch"
+    assert t._adaptive_row({**state, "k": 1}, "e", first("red", 1), blamed)["next_k"] == 1
+    then_stop = blamed[:1] + [{"red_path": "environment"}]  # a proven batch red, then a stop
+    assert t._adaptive_row(state, "e", first("red", 3), then_stop)["next_k"] == 1
     for path, cause in [("lane-held", "lane"), ("load-stop", "load"), ("disk-full", "disk"),
                         ("base-red", "base"), ("suite-aborted", "environment")]:
-        row = t._adaptive_row(state, "e", list("xyz"), "environment", [{"red_path": path}])
+        row = t._adaptive_row(state, "e", first("red", 3), [{"red_path": path}])
         assert (row["red_cause"], row["next_k"]) == (cause, 3), path
-    unattributed = [{"red_path": "red", "offender": {"rule": "unattributed", "candidate": "x"}}]
-    assert t._adaptive_row(state, "e", list("xyz"), "red", unattributed)["next_k"] == 3
+    unattributed = [{"red_path": "dropped:x", "offender": {"rule": "unattributed", "candidate": "x"}}]
+    row = t._adaptive_row(state, "e", first("red", 3), unattributed)
+    assert (row["red_cause"], row["next_k"]) == ("unattributed", 3)
     healed = [{"red_path": "flaky", "runs": {}}]
-    assert t._adaptive_row(state, "e", list("xyz"), "green", healed)["first_run"] == "red"
+    assert t._adaptive_row(state, "e", first("red", 3), healed)["next_k"] == 3
+    assert t._adaptive_row(state, "e", None, [])["first_run"] == "none"
 
 
 def test_adaptive_runs_halve_after_a_batch_red_then_rise_after_green(render, tmp_path):
@@ -7254,6 +7262,21 @@ def test_adaptive_overflow_boards_first_by_first_offer_time(render, tmp_path):
         "k": 2, "next_k": 1, "overflow": left}}) + "\n")
     by = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
     assert [b for b, c in by.items() if c["eligible"]] == ["yank"]
+
+
+def test_adaptive_hold_rebuild_after_a_green_first_attempt_keeps_k(render, tmp_path):
+    """A green first attempt rebuilt because a passenger was held during the run is no red:
+    the first attempt's verdict and riders are recorded at its boundary; k stays."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 2})
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _branch(out, "beta", {"src/b.py": "b\n"})
+    r, row, _log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --class wait --worker beta --note 'wait'"))
+    assert r.returncode == 0 and row["held"] == ["beta"], r.stdout + r.stderr
+    got = row["adaptive"]
+    assert (got["k"], got["passengers"], got["first_run"], got["red_cause"], got["next_k"]) == (
+        2, 2, "green", "rebuilt", 2), got
 
 
 @pytest.mark.parametrize("block", [{"adaptive": True, "max_aboard": 0}, {"adaptive": True, "max_aboard": 21},

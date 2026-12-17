@@ -506,10 +506,12 @@ a day downstream, with five reviewed candidates waiting.
 **Adaptive size (opt-in).** With `"train": {"adaptive": true}` in
 `docs/process/testing.local.json`, at most k passengers board a batched
 train. k starts at `train.max_aboard`, an integer from 1 to 20, default 4.
-A first run that is green with k aboard raises k by one, up to the ceiling.
-A first run that is red and blames a passenger halves k, down to 1. A red
-caused by the environment, the lane, the load, the disk or the base, or one
-that cannot be attributed, keeps k. The train departs at the lower of
+The first attempt's verdict and riders are recorded when it ends. A green
+first attempt with k aboard that lands as it ran raises k by one, up to the
+ceiling. A red first attempt that the train attributes to a passenger halves
+k, down to 1. Everything else keeps k: a red caused by the environment, the
+lane, the load, the disk or the base, a drop left unattributed, and a green
+attempt rebuilt because a passenger was held during the run. The train departs at the lower of
 `--min-candidates` and k. `plan` prints k. Passengers that did not fit board
 first next time, in the order they were first offered. Each run's phases row
 keeps k, the next k, the passengers, the first run's verdict, the red cause
