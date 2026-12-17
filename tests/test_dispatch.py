@@ -842,7 +842,7 @@ def offer_session(render, tmp_path, monkeypatch):
     out = render(tmp_path / "controller", {"project_name": "d", "modules": {}})
     mod = _load_dispatch(out)
     work = _origin_pair(tmp_path)
-    _commit_file(work, ".process-work/journal/review.md", _REVIEW_LINE.format("w", "pass", 1) + "\n", "attest")
+    _commit_file(work, ".process-work/journal/review.md", _REVIEW_LINE.format("7", "pass", 1) + "\n", "attest")
     _git(work, "push", "-q", "origin", "w")
     tip = _git(work, "rev-parse", "HEAD").stdout.strip()
     # Chain still holds the real lock and reads the real origin, session and report.
@@ -939,13 +939,18 @@ def test_ready_to_land_holds_on_a_trainless_review_pass(offer_session, monkeypat
 @pytest.mark.parametrize("newer", [
     _REVIEW_LINE.format("7", "block", 2),
     _REVIEW_LINE.format("7-plan", "pass", 1),
-    _REVIEW_LINE.format("7", "block", 2) + "\n" + _REVIEW_LINE.format("w", "pass", 2),
+    _REVIEW_LINE.format("7", "block", 2) + "\n" + _REVIEW_LINE.format("9", "pass", 2),
+    "UNRELATED",
 ])
 def test_ready_to_land_needs_a_pass_at_the_offered_tip(offer_session, monkeypatch, capsys, newer):
     """A stale review-pass report whose tip since recorded a newer BLOCK (or only a plan-review
     pass) offers as before, but puts no `finish` command on the board."""
     mod, work, _tip, record = offer_session
-    _commit_file(work, ".process-work/journal/review.md", _REVIEW_LINE.format("w", "pass", 1) + f"\n{newer}\n", "newer")
+    if newer == "UNRELATED":  # the tip records only another issue's pass (verify A2 finding 4)
+        body = _REVIEW_LINE.format("8", "pass", 1) + "\n"
+    else:
+        body = _REVIEW_LINE.format("7", "pass", 1) + f"\n{newer}\n"
+    _commit_file(work, ".process-work/journal/review.md", body, "newer")
     _git(work, "push", "-q", "origin", "w")
     record()
     monkeypatch.setattr(mod, "watch_prompts", lambda *_a, **_kw: [])

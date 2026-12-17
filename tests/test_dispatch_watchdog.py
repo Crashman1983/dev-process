@@ -178,6 +178,25 @@ def test_dwell_an_open_owner_question_without_a_decision_report_is_an_owner_wait
     assert held["detail"]["state"] == "started"
 
 
+def test_dwell_a_bare_decision_needed_line_is_an_owner_wait(dwell_case):
+    """AC-8: a committed `DECISION NEEDED … owner` line without ` — q=<id>` still asks the
+    owner: an `owner-wait` hold, never a dwell alarm (verify A2 finding 5)."""
+    d, root, rec, rep, _records, reports, _events, _flags = dwell_case
+    plan = ".process-work/plans/2026-12-17-42-work.md"
+    (root / plan).parent.mkdir(parents=True)
+    (root / plan).write_text("# Feature\n\ntier: 1\nissue: #42\n\n## Decisions\n\n"
+                             "- DECISION NEEDED 2026-12-17 owner: which order ships first?\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "plan")
+    _stale_started(d, rec, rep, reports, root, hours=30)
+    d.autopilot(root)
+    _age_clocks(d, root, 30)
+    d.autopilot(root)
+    assert _holds(d, root, "dwell") == []
+    [held] = _holds(d, root, "owner-wait")
+    assert held["detail"]["why"] == "open question"
+
+
 def test_dwell_clocks_a_record_without_report_and_a_pending_queue_entry(dwell_case):
     """No report pinned to the head: the clock starts at the first tick that sees the head."""
     d, root, rec, rep, _records, reports, _events, _flags = dwell_case

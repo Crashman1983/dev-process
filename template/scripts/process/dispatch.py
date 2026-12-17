@@ -7051,20 +7051,7 @@ def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None
     """The routing verdict and whether equally ranked blocks disagree on the report binding."""
     if not tip:
         return None, False
-    own_ids: set[str] = {str(issue)}
-    branch_plans = set(own_plans_at(root, tip, branch, include_base=False))
-    all_plans = own_plans_at(root, tip, branch, include_base=True)
-    for rel in all_plans:
-        is_branch_own = rel in branch_plans
-        norm_rel = rel[: -len("tasks.md")] + "plan.md" if rel.endswith("/tasks.md") else rel
-        text = _out(root, "show", f"{tip}:{norm_rel}")
-        if not text:
-            continue
-        ids = _review._plan_work_ids(_review.plan_stem(norm_rel), _review.readable(text), include_dedated=True)
-        # Base-modified plans (e.g. an epic plan on main) only join own_ids if they name this issue
-        if is_branch_own or str(issue) in ids:
-            own_ids.update(ids)
-    own_keys = {_review._verdict_key(w) for w in own_ids if w and not str(w).endswith("-plan")}
+    own_keys = _own_review_keys(root, branch, issue, tip)
     names = [n for n in _out(root, "ls-tree", "-r", "--name-only", tip, "--", _review.JOURNAL_DIR).splitlines()
              if n.endswith(".md")]
     all_fields: list[dict] = []
@@ -7084,6 +7071,24 @@ def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None
                 for f in all_fields
                 if _review._verdict_rank(f) == rank and _review._verdict_key(f["work"]) in own_keys}
     return winner, len(bindings) != 1
+
+
+def _own_review_keys(root: Path, branch: str, issue: int, tip: str) -> set:
+    """The verdict keys of this issue's code work at `tip`: the issue and its own plans' work ids."""
+    own_ids: set[str] = {str(issue)}
+    branch_plans = set(own_plans_at(root, tip, branch, include_base=False))
+    all_plans = own_plans_at(root, tip, branch, include_base=True)
+    for rel in all_plans:
+        is_branch_own = rel in branch_plans
+        norm_rel = rel[: -len("tasks.md")] + "plan.md" if rel.endswith("/tasks.md") else rel
+        text = _out(root, "show", f"{tip}:{norm_rel}")
+        if not text:
+            continue
+        ids = _review._plan_work_ids(_review.plan_stem(norm_rel), _review.readable(text), include_dedated=True)
+        # Base-modified plans (e.g. an epic plan on main) only join own_ids if they name this issue
+        if is_branch_own or str(issue) in ids:
+            own_ids.update(ids)
+    return {_review._verdict_key(w) for w in own_ids if w and not str(w).endswith("-plan")}
 
 
 def _has_surrogate(text: str) -> bool:
@@ -7837,8 +7842,10 @@ def _open_decision(root: Path, branch: str, head: str) -> str | None:
         return f"own plans unreadable: {type(exc).__name__}"
     if texts is None:
         return "own plans unreadable"
-    return "open question" if any(ln.role == "waiting" and ln.open
-                                  for _rel, text in texts for ln in oq.q_lines(text)) else None
+    if any(ln.role == "waiting" and ln.open for _rel, text in texts for ln in oq.q_lines(text)):
+        return "open question"
+    # a bare `DECISION NEEDED` line (no ` — q=<id>`) asks the owner too, until marked answered
+    return "open question" if any(_review.open_questions(text) for _rel, text in texts) else None
 
 
 def _dwell_head(root: Path, rec: dict) -> str:
@@ -8748,11 +8755,13 @@ def _chain_offer(state: ChainProgress) -> ChainProgress | None:
 
 
 def _tip_passed(root: Path, branch: str, issue: int, tip: str) -> bool:
-    """The offered tip added a code or quick-review `pass` and no block stands at it."""
+    """The offered tip added a code or quick-review `pass` for this issue and no block stands at it."""
     added = "\n".join(ln[1:] for ln in _out(root, "show", "--format=", tip, "--", JOURNAL).splitlines()
                       if ln.startswith("+") and not ln.startswith("+++"))
     records, _errors = _review.parse_review_lines(added)
-    if not any(f.get("verdict") == "pass" and not f.get("work", "").endswith("-plan") for _ln, f in records):
+    own = _own_review_keys(root, branch, issue, tip)
+    if not any(f.get("verdict") == "pass" and not f.get("work", "").endswith("-plan")
+               and _review._verdict_key(f.get("work", "")) in own for _ln, f in records):
         return False
     return _standing_review(root, branch, issue, tip=tip) == (None, False)
 
