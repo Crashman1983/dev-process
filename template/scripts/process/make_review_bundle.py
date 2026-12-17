@@ -820,27 +820,36 @@ def _plan_quality(root: Path, resolved: str | None, plan_texts: dict[Path, str],
             out.append("**FIX-CHECK SIGNALS:**\n" + "\n".join(f"- {x}" for x in result.signals) + "\n")
 
     def acb() -> None:
+        # shadow, plan review and code review alike: the declarations only. The measure runs
+        # tests and takes time — only an armed check may spend it.
         armed = cps.check_armed(root, "ac_base")[0]
-        if plan_review:
+        if plan_review or not armed:
             found = [f for rel, t in plans.items() for f in ac_base.admission_findings(rel, t)]
             if found:
                 out.append(_quality_section("AC-BASE", armed, found))
-        elif resolved is not None:
-            results = {rel: ac_base.measure(root, t, base=resolved, rel=rel) for rel, t in plans.items()}
-            listed = [f"{rel}: {line}" for rel, rs in results.items() for line in ac_base.lines(rs)]
-            if listed:
-                out.append(_quality_section(
-                    "AC-BASE", armed and any(ac_base.holds(rs) for rs in results.values()), listed, armed))
+            return
+        results = {rel: (ac_base.measure(root, t, base=resolved, rel=rel) if resolved else
+                         [ac_base.Result("?", ac_base.UNKNOWN, "the comparison ref cannot be resolved")])
+                   for rel, t in plans.items()}
+        listed = [f"{rel}: {line}" for rel, rs in results.items() for line in ac_base.lines(rs)]
+        if listed:
+            out.append(_quality_section(
+                "AC-BASE", any(ac_base.holds(rs) for rs in results.values()), listed, armed))
 
     def facts() -> None:
         fork = _fork(root, resolved) if resolved else None
-        found = [f for rel, t in plans.items() for f in cps.plan_facts(root, rel, t, admission=fork).findings]
-        if found:
-            out.append(_quality_section("PLAN-FACTS", cps.check_armed(root, "plan_facts")[0], found))
+        armed = cps.check_armed(root, "plan_facts")[0]
+        for rel, t in plans.items():
+            got = cps.plan_facts(root, rel, t, admission=fork)
+            if got.findings:
+                out.append(_quality_section("PLAN-FACTS", armed, got.findings))
+            out.append(f"**PLAN-FACTS** ({rel}): anchors {got.verdict}"
+                       + "".join(f"\n- {x}" for x in got.signals) + "\n")
 
     def users() -> None:
+        fork = _fork(root, resolved) if resolved else None  # the review's own range, not main's tip
         for rel, t in plans.items():
-            ev = consumers.evidence(root, t, base=resolved)
+            ev = consumers.evidence(root, t, base=fork)
             if consumers.block(t) is not None or any(line.startswith("advisory:") for line in ev):
                 out.append(f"**CONSUMERS** ({rel}, `consumers.py`, evidence only):\n"
                            + "\n".join(f"- {line}" for line in ev) + "\n")

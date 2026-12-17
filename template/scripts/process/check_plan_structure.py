@@ -65,7 +65,9 @@ above; `fix_check` (`fix_check.py`) holds the review start and the bundle when a
 fix drops an `AC-<id>` or task id unstruck, or a ROOT-CAUSE test is not green;
 `ac_base` (`ac_base.py`) holds the bundle when a criterion's test does not fail
 on the base with an assertion (or its `expect=<Exception>`) and pass on the
-candidate (`[no-base: <reason>]` exempts it). `consumers.py` is evidence only.
+candidate (`[no-base: <reason>]` exempts it); in shadow it reads the declarations only.
+Pytest only: a named fix test of another runner is a signal, verified in review.
+`consumers.py` is evidence only.
 
 Fenced text is quotation and is not read; headings, sections and tables are read as
 rendered (`markdown_read`: no code block, no HTML comment). Stdlib only.

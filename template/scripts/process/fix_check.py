@@ -127,22 +127,28 @@ def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str,
                 renamed: dict[str, str] | None = None) -> list[str]:
     """Findings for ids of each artifact of `before` that its successor at `after` (the
     same path, else its Git rename) no longer names and no removal in that successor
-    declares. An id moved into an artifact the fix adds is kept; another artifact that
-    already stood naming the same id is no successor."""
+    declares. An id another artifact gains in the same fix is moved, once per gain; an
+    artifact that already named the id is no successor."""
+    from collections import Counter  # noqa: PLC0415
     renamed = renamed or {}
-    added = [text for rel, text in after.items() if rel not in before and rel not in renamed.values()]
-    moved: set[str] = set()
-    for text in added:
-        moved |= set(ids_of(text))
+    source = {new: old for old, new in renamed.items()}
+    # ids each artifact of `after` gained in the fix — each can take in one lost id
+    gained: Counter[str] = Counter()
+    for rel, text in after.items():
+        gained.update(set(ids_of(text)) - set(ids_of(before.get(source.get(rel, rel), ""))))
     out = []
     for rel, text in sorted(before.items()):
         succ = after.get(rel, after.get(renamed.get(rel, ""), ""))
-        present, excused = set(ids_of(succ)) | moved, declared([succ])
+        present, excused = set(ids_of(succ)), declared([succ])
         for ident, line in sorted(ids_of(text).items(), key=lambda kv: kv[1]):
-            if ident not in present and ident not in excused:
-                out.append(f"{rel}:{line}: {ident} stood at the blocked artifact {blocked[:12]} and is gone "
-                           f"at the fix head — restore it, strike it with a reason, or name it in a "
-                           f"`REPLAN … rebuild` line")
+            if ident in present or ident in excused:
+                continue
+            if gained[ident] > 0:  # moved: another artifact of this fix gained it
+                gained[ident] -= 1
+                continue
+            out.append(f"{rel}:{line}: {ident} stood at the blocked artifact {blocked[:12]} and is gone "
+                       f"at the fix head — restore it, strike it with a reason, or name it in a "
+                       f"`REPLAN … rebuild` line")
     return out
 
 
@@ -189,19 +195,28 @@ def _signals(root: Path, blocked: str, head: str, before: dict[str, str], after:
     return out
 
 
+def _same_work(a: str, b: str) -> bool:
+    return _verdict_key(a.removesuffix("-plan")) == _verdict_key(b.removesuffix("-plan"))
+
+
 def check(root: Path, *, blocked: str, head: str = "HEAD", block_report: str | None = None,
           policy: dict | None = None, run: bool = False, paths: tuple[str, ...] | None = None,
-          stacks: list[dict] | None = None) -> Report:
+          stacks: list[dict] | None = None, work: str | None = None, round_: str | None = None,
+          rewrite=None) -> Report:
     """The fix since `blocked` (the standing block's reviewed commit) up to `head`.
     `paths`: compare these files only and read their ROOT-CAUSE lines (a repository
-    without the process journal); `stacks`: the runners, else `testing.local.json`'s."""
+    without the process journal); `stacks`: the runners, else `testing.local.json`'s;
+    `work`/`round_`: only the ROOT-CAUSE lines of the blocked work and round count;
+    `rewrite`: applied to each artifact's text before it is read."""
     policy = policy or DEFAULTS
 
     def read(ref: str) -> dict[str, str] | None:
         if paths is None:
             return _artifacts(root, ref)
         texts = {rel: _show(root, ref, rel) for rel in paths}
-        return None if None in texts.values() else texts
+        if None in texts.values():
+            return None
+        return {rel: rewrite(t) for rel, t in texts.items()} if rewrite else texts
     before, after = read(blocked), read(head)
     if before is None or after is None:
         return Report([f"the plans at {blocked[:12]} or {head} cannot be read — the fix is unchecked"], [])
@@ -214,7 +229,7 @@ def check(root: Path, *, blocked: str, head: str = "HEAD", block_report: str | N
     sites_text = ""
     for line in sorted(new - old):
         m = ROOT_CAUSE_LINE.match(line)
-        if not m:
+        if not m or work and not _same_work(m["work"], work) or round_ and m["round"] != str(round_):
             continue
         _cause, sites, named = root_cause_parts(m["text"])
         if sites is not None and sites.lower().startswith("none"):
@@ -226,16 +241,20 @@ def check(root: Path, *, blocked: str, head: str = "HEAD", block_report: str | N
         why = test_status(root, head, file, name, policy)
         if why:
             findings.append(f"named test {file}::{name}: {why}")
+    signals: list[str] = []
     if run and tests and not any(f.startswith("named test") for f in findings):
-        findings += _run_green(root, head, tests, stacks)
+        ran, signals = _run_green(root, head, tests, stacks)
+        findings += ran
     if block_report and _NAMES_A_TEST.search(block_report) and not tests and not no_code:
         findings.append("the blocking review names a test, the fix's ROOT-CAUSE lines name none")
     known = f"{block_report or ''} {sites_text}"
-    return Report(findings, _signals(root, blocked, head, before, after, known))
+    return Report(findings, signals + _signals(root, blocked, head, before, after, known))
 
 
-def _run_green(root: Path, head: str, tests: list[tuple[str, str]], stacks: list[dict] | None = None) -> list[str]:
-    """Each named test runs green at head through the stack runner (`ac_base`'s run)."""
+def _run_green(root: Path, head: str, tests: list[tuple[str, str]],
+               stacks: list[dict] | None = None) -> tuple[list[str], list[str]]:
+    """(findings, signals): each named test runs green at head through the stack runner
+    (`ac_base`'s run, pytest only); a test of another runner is a signal to verify in review."""
     import shutil  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
 
@@ -248,20 +267,24 @@ def _run_green(root: Path, head: str, tests: list[tuple[str, str]], stacks: list
     tmp = Path(tempfile.mkdtemp(prefix="fix-check-"))
     tree = tmp / "head"
     out: list[str] = []
+    signals: list[str] = []
     try:
         if ac_base._git(root, "worktree", "add", "--detach", "-q", str(tree), head).returncode != 0:
-            return [f"no worktree at {head} — the named tests did not run"]
+            return [f"no worktree at {head} — the named tests did not run"], []
         red_evidence._link_dependencies(root, tree)
         for n, (file, name) in enumerate(tests):
             stack = test_select._stack_of(stacks, file)
             if stack is None:
                 out.append(f"named test {file}::{name}: no test stack runs it")
                 continue
+            if not test_select._uses_pytest(stack):
+                signals.append(f"named test {file}::{name}: runner unsupported, verify in review")
+                continue
             _code, outcomes, problem = ac_base._run_side(tree, stack, file, tmp / f"{n}.xml")
             occ, why = ac_base._one(outcomes, file, name, stack["cwd"]) if not problem else (None, problem)
             if occ is None or occ.state != red_evidence.PASSED:
                 out.append(f"named test {file}::{name} is not green at head: {why or occ.state}")
-        return out
+        return out, signals
     finally:
         ac_base._git(root, "worktree", "remove", "--force", str(tree))
         ac_base._git(root, "worktree", "prune")
@@ -288,15 +311,21 @@ def standing_block(root: Path, works: set[str], *, plan: bool, tip: str = "HEAD"
 def gate(root: Path, block: dict | None, *, head: str = "HEAD", block_report: str | None = None,
          armed: bool | None = None, run: bool = True) -> tuple[bool, Report, str]:
     """(armed, report, why armed) of the fix against a standing block; an empty report
-    without one. The named tests run only when armed and `run` (a dry run runs none)."""
+    without one. The named tests run only when armed and `run` (a dry run runs none).
+    Only the block's own work and round count; no single report bound to the block
+    (`block_report` None: missing or ambiguous) is a finding — it holds when armed."""
     if not block or not block.get("head"):
         return False, Report([], []), ""
     why = ""
     if armed is None:
         import check_plan_structure  # noqa: PLC0415
         armed, why = check_plan_structure.check_armed(root, "fix_check")
-    return armed, check(root, blocked=block["head"], head=head, block_report=block_report,
-                        run=armed and run), why
+    result = check(root, blocked=block["head"], head=head, block_report=block_report, run=armed and run,
+                   work=block.get("work"), round_=block.get("round"))
+    if block_report is None:
+        result.findings.append("no single committed review report is bound to the standing block — "
+                               "the fix cannot be checked against it")
+    return armed, result, why
 
 
 def main(argv: list[str]) -> int:

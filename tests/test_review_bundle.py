@@ -3413,11 +3413,17 @@ def test_u8_the_plan_review_bundle_shows_the_plan_quality_sections_and_holds_onl
     assert "advisory: renamed util.py -> helpers.py — not declared" in text, text[:3000]
 
 
-def test_r1_a_failed_measure_with_all_flags_off_is_a_visible_unknown_not_an_abort(render, tmp_path):
-    """Code review r1, finding 2: the code-review bundle measures in a temporary folder;
-    when none can be made the bundle is still built, the outcome listed as unknown."""
-    out = render(tmp_path, {"project_name": "d", "modules": {}})
+def _measure_repo(out: Path, tmp_path: Path, *, armed: bool) -> dict:
+    """A code-review branch whose plan names one runnable criterion; the env breaks
+    `tempfile.mkdtemp` in the bundle's process, so a measure that runs says so."""
     _seed_repo(out)
+    if armed:  # read at the integration ref
+        _git(out, "checkout", "-q", "main", check=True)
+        (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"checks": {"ac_base": True}}))
+        _git(out, "add", "-A", check=True)
+        _git(out, "commit", "-qm", "arm ac_base", check=True)
+        _git(out, "checkout", "-q", "feat", check=True)
+        _git(out, "rebase", "-q", "main", check=True)
     (out / ".process-work/plans/2026-07-09-widget.md").write_text(
         "# Plan\n\ntier: 2\nissue: #9\n\n## Acceptance criteria\n\n- AC-1: When x, y shall z.\n"
         "- AC-1: `tests/test_widget.py::test_widget`\n")
@@ -3434,12 +3440,39 @@ def test_r1_a_failed_measure_with_all_flags_off_is_a_visible_unknown_not_an_abor
     (inject / "sitecustomize.py").write_text(
         "import tempfile\n\n\ndef _none(*_a, **_k):\n    raise OSError('no temporary folder')\n\n\n"
         "tempfile.mkdtemp = _none\n")
-    env = {**os.environ, "PYTHONPATH": str(inject)}
+    return {**os.environ, "PYTHONPATH": str(inject)}
+
+
+def test_r1_an_armed_measure_that_fails_is_a_visible_unknown_not_an_abort(render, tmp_path):
+    """Code review r1, finding 2: no temporary folder for the measure — the armed bundle
+    names the outcome unknown and holds; it never aborts with an exception."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    env = _measure_repo(out, tmp_path, armed=True)
     r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--base", "main",
                         "--skip-preflight"], cwd=out, capture_output=True, text=True, env=env)
+    assert r.returncode == 1 and "AC-1: unknown — the measurement failed" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+def test_r2_with_all_flags_off_the_code_review_bundle_measures_nothing(render, tmp_path, supervised):
+    """Code review r2, finding 1: in shadow the bundle reads the declarations only — the
+    supervised code-review path included; no measure runs, so none can fail or time out."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    env = _measure_repo(out, tmp_path, armed=False)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--base", "main",
+                        "--skip-preflight", *(["--supervised"] if supervised else [])],
+                       cwd=out, capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
-    assert "**AC-BASE NOTE (shadow):**" in r.stdout and "AC-1: unknown — the measurement failed" in r.stdout, \
-        r.stdout[:3000]
+    assert "measurement failed" not in r.stdout + r.stderr and "AC-BASE" not in r.stdout + r.stderr
+
+
+def test_r2_the_plan_review_bundle_shows_the_plan_facts_verdict_and_its_signals(render, tmp_path):
+    """Code review r2, finding 10: a plan without `Base:` is unchecked — said in the bundle."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _quality_repo(out, armed=False)
+    text = _run(out, "--base", "main", "--plan", "widget", "--plan-review", "--skip-preflight").stdout
+    assert "**PLAN-FACTS** (.process-work/plans/2026-07-09-widget.md): anchors unchecked" in text, text[:3000]
+    assert "no `Base:` line with a commit in backticks" in text
 
 
 @pytest.mark.parametrize("armed", [False, True])

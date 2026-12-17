@@ -208,7 +208,8 @@ def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -
     """Plan facts (U8.3 c): `planned` needs no open `DECISION NEEDED` in the branch's own plans,
     owner and non-owner questions alike (`check_review.open_questions`, the classification
     `blocked --class decision` reads). Shadow unless `checks.plan_facts` is armed: then a note
-    only. Plans that cannot be read refuse only when armed (fail closed)."""
+    only. Another checkout's worker (`--worker <branch>`) is read at its branch tip
+    (`refs/heads/<worker>`). Plans that cannot be read refuse only when armed (fail closed)."""
     branch, head = checkout
     try:
         import check_plan_structure as cps
@@ -216,13 +217,14 @@ def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -
         import owner_questions as oq
 
         armed, problem = cps.check_armed(root, "plan_facts")
-        plans = (oq.own_plan_texts(root, head, worker)
-                 if branch and branch == worker and review.GIT_SHA.fullmatch(head) else None)
+        if branch != worker:
+            head = _git(root, "rev-parse", "--verify", "-q", f"refs/heads/{worker}^{{commit}}") if worker else ""
+        plans = oq.own_plan_texts(root, head, worker) if worker and review.GIT_SHA.fullmatch(head or "") else None
     except (Exception, SystemExit) as exc:
         armed, problem, plans = True, f"plan facts unreadable ({type(exc).__name__})", None
     if plans is None:
-        return (f"the branch's plans cannot be read for open decisions{f' ({problem})' if problem else ''}"
-                if armed and branch == worker else None)
+        return (f"the plans of {worker or 'this worker'} cannot be read for open decisions"
+                f"{f' ({problem})' if problem else ''}" if armed else None)
     found = cps.open_decisions(plans)
     if not found:
         return None

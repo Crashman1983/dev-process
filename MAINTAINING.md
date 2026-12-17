@@ -134,8 +134,9 @@ Der bestehende Weg, unverändert:
    fragt danach. Ein Gate gibt es dafür nicht.
    **Planqualität, blockierend.** Auf eigenen Plänen laufen die
    Planqualitäts-Prüfungen des Templates scharf (`tools/plan_quality.py`):
-   `facts <plan>` vor dem Plan-Review, `fix <plan> --blocked <geprüfter Commit>`
-   vor jeder Runde nach einem Block, `ac-base <plan> --base main` vor dem
+   `facts <plan> --base <Fork-Commit>` vor dem Plan-Review, `fix <plan> --blocked
+   <geprüfter Commit> --report <Review-Bericht>` vor jeder Runde nach einem Block,
+   `ac-base <plan> --base main` vor dem
    Code-Review. Ein Befund hält die Runde. Projekte bekommen dieselben
    Prüfungen im Schatten und schalten sie einzeln scharf (`checks.*` in
    `plan-structure.local.json`).

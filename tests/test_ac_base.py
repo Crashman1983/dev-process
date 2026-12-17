@@ -290,3 +290,32 @@ def test_r1_the_maintainer_ac_base_fails_when_it_finds_no_criterion_and_reads_th
     assert none.returncode == 1 and "no criterion found" in none.stdout, none
     table = _maintainer("ac-base", str(root / "docs/table.md"), "--base", "main", root=root)
     assert table.returncode == 1 and "AC-1: unknown" in table.stdout, table
+
+
+# --- code review r2 -----------------------------------------------------------------------
+
+def test_r2_a_parametrized_reference_is_unknown_never_matched_to_another_case(tmp_path):
+    """Finding 2: `[old]` fails at base, only `[new]` passes at the candidate — a proof
+    naming `test_w[old]` is unknown, never accepted."""
+    root, _base, _cand = _repo(tmp_path)
+    write(root, "tests/test_w.py", "import calc\nimport pytest\n\n\n@pytest.mark.parametrize('k', ['old', 'new'])\n"
+                                   "def test_w(k):\n    assert calc.add(1, 2) == 3 or k == 'never'\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "param")
+    plan = "## Acceptance criteria\n\n- AC-1: When x, y shall z.\n- AC-1: `tests/test_w.py::test_w[old]`\n"
+    [r] = ac_base.measure(root, plan, base="main", cfg=CFG)
+    assert r.verdict == ac_base.UNKNOWN and "parametrized" in r.reason, r
+
+
+def test_r2_nothing_is_cached_and_an_unresolved_comparison_is_unknown(tmp_path):
+    """Finding 3: no receipt is kept. Finding 4: a comparison ref that does not resolve is
+    unknown; plan admission needs a proof or a reasoned exemption."""
+    root, _base, _cand = _repo(tmp_path)
+    plan = "## Acceptance criteria\n\n- AC-1: When x, y shall z.\n- AC-1: `tests/test_add.py::test_add`\n"
+    assert ac_base.measure(root, plan, base="main", cfg=CFG)[0].verdict == ac_base.ACCEPTED
+    common = Path(git_out(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    assert not (common / "process-ac-base").exists()
+    [r] = ac_base.measure(root, plan, base="no-such-ref", cfg=CFG)
+    assert r.verdict == ac_base.UNKNOWN, r
+    bare = "## Acceptance criteria\n\n- AC-1: When x, y shall z.\n- AC-1: the reviewer checks it\n"
+    assert any("names no test reference" in f for f in ac_base.admission_findings("p.md", bare))

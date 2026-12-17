@@ -100,3 +100,15 @@ def test_the_cli_never_blocks(tmp_path):
     r = subprocess.run([sys.executable, str(TEMPLATE_SCRIPTS / "consumers.py"), "plan.md", str(root)],
                        capture_output=True, text=True)
     assert r.returncode == 0 and "consumers: remove parse_order:" in r.stdout, r
+
+
+def test_r2_a_removed_export_lists_the_uses_it_still_has(tmp_path):
+    """Finding 11: the advisory searches a removed symbol's consumers."""
+    root, base = _repo(tmp_path)
+    write(root, "orders/parse.py", "def legacy_total(xs):\n    return sum(xs)\n")
+    write(root, "app/use.py", "from orders.parse import parse_order as po\n\n\ndef run(raw):\n    return po(raw)\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "drop parse_order")
+    joined = "\n".join(consumers.evidence(root, "# Plan\n", base=base))
+    assert "exported `parse_order` removed — not declared; still used: " in joined, joined
+    assert "app/use.py:1" in joined and "orders/__init__.py" in joined, joined

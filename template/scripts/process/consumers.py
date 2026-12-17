@@ -17,7 +17,8 @@ imports (`import … as`, `from … import … as`, `import { … as … }`, `re
 (`export … from`, `__all__`), string paths and calls. "No block" is said apart from
 "zero hits". With `--base` it also lists, as advisory input, what Git sees renamed or
 deleted (`git diff -M --name-status`) and the exported symbols removed from changed
-Python and JS/TS files, where no declaration names them. Evidence only: nothing here
+Python and JS/TS files, where no declaration names them — with the uses a removed symbol
+still has at `--head`. `--base` is the review's fork point. Evidence only: nothing here
 blocks. Stdlib only.
 """
 from __future__ import annotations
@@ -144,7 +145,8 @@ def _exports(rel: str, text: str) -> set[str]:
 
 
 def advisory(root: Path, base: str, head: str, decls: list[Declaration] | None) -> list[str]:
-    """Renames, deletions and removed exported symbols Git sees that no declaration names."""
+    """Renames, deletions and removed exported symbols Git sees that no declaration names;
+    a removed symbol still used at `head` lists its uses (`search`)."""
     named = {d.target for d in decls or []} | {_keys(d.target)[0] for d in decls or []}
     r = _git(root, "diff", "-M", "--name-status", base, head, "--")
     out = []
@@ -161,7 +163,11 @@ def advisory(root: Path, base: str, head: str, decls: list[Declaration] | None) 
             if old.returncode == 0 and new.returncode == 0:
                 for name in sorted(_exports(path, old.stdout) - _exports(new_path, new.stdout) - named):
                     if not name.startswith("_"):
-                        out.append(f"{path}: exported `{name}` removed — not declared")
+                        hits = search(root, Declaration("remove", name), head)
+                        uses = [h for k, v in sorted(hits.items()) if k != "definition" for h in v]
+                        out.append(f"{path}: exported `{name}` removed — not declared"
+                                   + (f"; still used: {', '.join(uses[:5])}{' …' if len(uses) > 5 else ''}"
+                                      if uses else ""))
     return out
 
 

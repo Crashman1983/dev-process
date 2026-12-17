@@ -29,15 +29,13 @@ proof resolves to no test is `unknown`; a measurement that fails is `unknown`.
 
 Shadow by default: the bundle lists the outcomes. With `checks.ac_base` armed
 (`docs/process/plan-structure.local.json`, read at the integration ref) any outcome but
-`accepted` and `no-base` holds admission. Results are
-cached under the Git common dir by both commit ids, the copied bytes and the runner
-inputs. Stdlib only.
+`accepted` and `no-base` holds admission; the bundle measures only then — in shadow it
+reads the declarations. Nothing is cached: each admission measures afresh. A parametrized
+reference or case (`test_x[a]`) is `unknown`: one function names several cases. Stdlib only.
 """
 from __future__ import annotations
 
 import fnmatch
-import hashlib
-import json
 import os
 import re
 import shutil
@@ -55,11 +53,11 @@ from attest_evidence import (  # noqa: E402  (one reading of criteria and test r
 from check_review import fenced_lines  # noqa: E402
 
 EXPECT = re.compile(r"\bexpect=(?P<exc>[A-Za-z_][\w.]*)")
+_PARAM_REF = re.compile(r"::[^\s`|]*\[")
 NO_BASE = re.compile(r"\[no-base:[ \t]*(?P<reason>[^\]\n]*)\]")
 ACCEPTED, BASE_PASS, CANDIDATE_RED, UNKNOWN, NO_BASE_V, REFUSED = (
     "accepted", "base-pass", "candidate-red", "unknown", "no-base", "refused")
 HOLDS = (BASE_PASS, CANDIDATE_RED, UNKNOWN, REFUSED)
-CACHE = "process-ac-base"
 _ENV_DROP = ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_WORKER_COUNT",
              "PYTEST_XDIST_TESTRUNUID", "PYTEST_CURRENT_TEST", "PYTEST_PLUGINS")
 
@@ -131,6 +129,10 @@ def admission_findings(rel: str, text: str, policy: dict | None = None) -> list[
         if c.no_base is not None:
             if not c.no_base:
                 out.append(f"{rel}:{c.line}: AC-{c.key} `[no-base: …]` names no reason")
+            continue
+        if not any(_tests(ref) for ref in c.refs):
+            out.append(f"{rel}:{c.line}: AC-{c.key} names no test reference (`<path>::<test>`) and no "
+                       f"`[no-base: <reason>]`")
             continue
         for ref in c.refs:
             tests = _tests(ref)
@@ -217,6 +219,8 @@ def _one(outcomes: dict | None, file: str, name: str, cwd: str):
     hits = [occ for case, occs in outcomes.items() if _matches(case, file, name, cwd) for occ in occs]
     if not hits:
         return None, f"{file}::{name} is missing from the run"
+    if any("[" in case.name for case, occs in outcomes.items() if _matches(case, file, name, cwd)):
+        return None, f"{file}::{name} runs as a parametrized case (ambiguous identity)"
     if len(hits) > 1:
         return None, f"{file}::{name} names {len(hits)} cases (ambiguous identity)"
     return hits[0], ""
@@ -264,11 +268,6 @@ def _overlay(root: Path, base: str, cand: str, policy: dict) -> tuple[dict[str, 
             continue
         files[rel] = data.stdout
     return files, refused
-
-
-def _cache_path(root: Path, key: str) -> Path | None:
-    common = _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
-    return Path(common) / CACHE / f"{key}.json" if common else None
 
 
 def measure(root: Path, text: str, *, base: str, candidate: str = "HEAD",
@@ -327,6 +326,10 @@ def _measure(root: Path, text: str, *, base: str, candidate: str, cfg: dict | No
         if refused:
             out.append(Result(c.key, REFUSED, f"the copy is refused: {refused[0]}"))
             continue
+        param = [ref for ref in c.refs if _PARAM_REF.search(ref)]
+        if param:
+            out.append(Result(c.key, UNKNOWN, f"`{param[0]}` names a parametrized case (ambiguous identity)"))
+            continue
         nameless = [f for f, n in tests if not n]
         if nameless:
             out.append(Result(c.key, UNKNOWN, f"{nameless[0]} names no test (ambiguous identity)"))
@@ -337,27 +340,7 @@ def _measure(root: Path, text: str, *, base: str, candidate: str, cfg: dict | No
                                               f"({testing_config.CONFIG})"))
             continue
         todo.append((c, tests, stack))
-    if not todo:
-        return out
-    digest = hashlib.sha256(b"".join(p.encode() + b"\0" + hashlib.sha256(b).digest()
-                                     for p, b in sorted(files.items()))).hexdigest()
-    key = hashlib.sha256(json.dumps(
-        [fork, cand, digest, [(c.key, t, s["name"], s["runner"], s["cwd"], c.expect) for c, t, s in todo]],
-        sort_keys=True).encode()).hexdigest()
-    cache = _cache_path(root, key)
-    if cache is not None and cache.is_file():
-        try:
-            return out + [Result(*r) for r in json.loads(cache.read_text(encoding="utf-8"))]
-        except (OSError, ValueError, TypeError):
-            pass
-    measured = _measure_trees(root, fork, cand, files, todo)
-    if cache is not None:
-        try:
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_text(json.dumps([list(r) for r in measured]), encoding="utf-8")
-        except OSError:
-            pass
-    return out + measured
+    return out + (_measure_trees(root, fork, cand, files, todo) if todo else [])
 
 
 def _measure_trees(root: Path, fork: str, cand: str, files: dict[str, bytes],

@@ -149,7 +149,8 @@ def test_signals_never_block(tmp_path):
         "|---|---|---|---|\n| open | quit | asks | tests/test_editor.py::test_quit_asks |\n\n## Tasks\n\n" \
         "- [ ] **T1 · cursor** keep it\n- [ ] **T2 · quit** ask\n"
     _fix(root, truncated, **{"src/other.py": "x = 1\n"})
-    armed, report, _why = fix_check.gate(root, {"head": blocked}, armed=True, run=False)
+    armed, report, _why = fix_check.gate(root, {"head": blocked}, armed=True, run=False,
+                                         block_report="FINDING: the dialog is missing")
     assert armed and report.findings == []
     joined = " ".join(report.signals)
     assert "fix spread" in joined and "src/other.py" in joined and "Transitions" in joined, report.signals
@@ -226,7 +227,7 @@ def test_the_review_start_holds_an_armed_plan_fix_that_drops_a_criterion(render,
 def test_an_armed_plan_fix_that_keeps_its_ids_passes_the_boundary(render, tmp_path):
     from test_dispatch import _load_dispatch
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
-    _plan_block_branch(out, drop=False)
+    _plan_block_branch(out, drop=False, report="FINDING: the dialog is not planned")
     _arm(out)
     mod = _load_dispatch(out)
     assert mod._fix_check_refusal(out, "42-feat", 42, plan_review=True, remote=False, run=False) is None
@@ -300,3 +301,58 @@ def test_r1_the_maintainer_fix_runs_the_whole_fix_check_on_its_plan(tmp_path):
     report.write_text("FINDING: tests/test_editor.py::test_quit_asks fails\n")
     r = _maintainer("fix", str(root / rel), "--blocked", blocked, "--report", str(report), root=root)
     assert r.returncode == 1 and "name none" in r.stdout, r
+
+
+# --- code review r2 -----------------------------------------------------------------------
+
+def test_r2_an_armed_fix_without_a_bound_report_holds_and_only_its_own_root_causes_count(tmp_path):
+    """Finding 5: no report bound to the block is a finding; a `sites: none` line of another
+    work or round does not answer this block's named test."""
+    root, blocked = _repo(tmp_path)
+    block = {"head": blocked, "work": "42", "round": "1"}
+    _fix(root, PLAN, **{JOURNAL: "ROOT-CAUSE work=99 round=1: other — sites: none — no code defect\n"
+                                 "ROOT-CAUSE work=42 round=2: later — sites: none — no code defect\n"})
+    _armed, unbound, _ = fix_check.gate(root, block, armed=True, run=False)
+    assert any("no single committed review report" in f for f in unbound.findings), unbound
+    _armed, bound, _ = fix_check.gate(root, block, armed=True, run=False,
+                                      block_report="FINDING: tests/test_editor.py::test_quit_asks fails")
+    assert any("name none" in f for f in bound.findings), bound
+
+
+def test_r2_an_id_moved_into_an_existing_plan_is_moved_and_one_gain_covers_one_loss(tmp_path):
+    """Finding 8: AC-2 leaves the reviewed plan and the other, already existing plan gains
+    it — moved, not dropped. Two plans losing the same id against one gain: one finding."""
+    root, _ = _repo(tmp_path)
+    other = "# Other\n\n## Acceptance criteria\n\n- AC-9: When x, y shall z.\n"
+    _fix(root, None, **{OTHER_REL: other})
+    blocked = git_out(root, "rev-parse", "HEAD")
+    without = (PLAN.replace("- AC-2: When the user quits, the editor shall ask to save.\n", "")
+               .replace("- AC-2: `tests/test_editor.py::test_quit_asks`\n", ""))
+    _fix(root, without, **{OTHER_REL: other + "- AC-2: When the user quits, the editor shall ask to save.\n"})
+    assert fix_check.check(root, blocked=blocked).findings == []
+    before = {"a.md": "- AC-3: x\n", "b.md": "- AC-3: x\n", "c.md": "- AC-1: y\n"}
+    after = {"a.md": "", "b.md": "", "c.md": "- AC-1: y\n- AC-3: x\n"}
+    assert len(fix_check.dropped_ids(before, after, "0" * 40)) == 1
+
+
+def test_r2_a_named_test_of_another_runner_is_a_signal_to_verify_in_review(tmp_path):
+    """Finding 9: armed, a non-pytest named test is not held — a visible signal."""
+    root, _ = _repo(tmp_path)
+    js = {"name": "web", "paths": ["**"], "tests": ["tests/**"], "cwd": ".",
+          "runner": ["npx", "vitest", "run", "{paths}"], "full": None, "timeout": 60.0}
+    findings, signals = fix_check._run_green(root, "HEAD", [("tests/test_editor.py", "test_cursor_kept")], [js])
+    assert findings == [] and "runner unsupported, verify in review" in signals[0], signals
+
+
+def test_r2_the_maintainer_fix_reads_the_enforcement_table(tmp_path):
+    """Finding 7: a criterion dropped from the maintainer plans' AC table is found."""
+    root, _ = _repo(tmp_path)
+    rel = "docs/analysis/plan.md"
+    table = ("# Plan\n\n## Acceptance and independent enforcement\n\n| AC | What | Test |\n|---|---|---|\n"
+             "| AC-1 | When x, y shall z. | `tests/test_editor.py::test_cursor_kept` |\n"
+             "| AC-2 | When q, y shall z. | `tests/test_editor.py::test_quit_asks` |\n")
+    _fix(root, None, **{rel: table})
+    blocked = git_out(root, "rev-parse", "HEAD")
+    _fix(root, None, **{rel: table.rsplit("| AC-2", 1)[0]})
+    r = _maintainer("fix", str(root / rel), "--blocked", blocked, root=root)
+    assert r.returncode == 1 and "AC-2" in r.stdout, r

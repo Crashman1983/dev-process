@@ -1298,3 +1298,36 @@ def test_plan_facts_an_open_decision_stops_planned(render, tmp_path, who, armed)
         assert r.returncode == 2 and "refusing `planned`" in r.stderr and "Which order" in r.stderr, r.stderr
     else:
         assert r.returncode == 0 and "plan facts, shadow" in r.stderr, r.stderr
+
+
+def test_plan_facts_r2_planned_for_another_checkouts_worker_reads_that_branch(render, tmp_path):
+    """Code review r2, finding 6: `report.py planned --worker <branch>` run from a checkout
+    on another branch reads the worker's plans at `refs/heads/<worker>`; armed, the open
+    decision there refuses."""
+    out = _repo(render(tmp_path, {"project_name": "demo"}), {"checks": {"plan_facts": True}})
+    _git(out, "checkout", "-qb", "7-editor")
+    _plan(out, GOOD + "\n- DECISION NEEDED 2026-12-09 owner: Which order does the list use?\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "plan")
+    _git(out, "checkout", "-q", "feature")
+    env = {k: v for k, v in os.environ.items() if k != "PROCESS_WORKER"}
+    script = str(out / "scripts/process/report.py")
+    r = subprocess.run([sys.executable, script, "planned", "--issue", "7", "--worker", "7-editor"],
+                       cwd=out, capture_output=True, text=True, env=env)
+    assert r.returncode == 2 and "Which order" in r.stderr, r.stderr
+
+
+def test_plan_facts_r2_the_maintainer_facts_route_compares_the_base_with_its_pinned_commit(tmp_path):
+    """Code review r2, finding 10: a `Base:` that is valid but not the comparison commit
+    fails the maintainer route; the matching one passes."""
+    root, sha = _facts_repo(tmp_path)
+    (root / "docs").mkdir()
+    (root / "docs/plan.md").write_text(_facts_plan(sha, "- `src/app.py:3`\n"))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "plan")
+    tool = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools/plan_quality.py"), "facts",
+            str(root / "docs/plan.md"), "--root", str(root)]
+    same = subprocess.run([*tool, "--base", sha], capture_output=True, text=True)
+    stale = subprocess.run([*tool, "--base", "HEAD"], capture_output=True, text=True)
+    assert same.returncode == 0, same.stdout + same.stderr
+    assert stale.returncode == 1 and "plan admission compares against" in stale.stdout, stale.stdout
