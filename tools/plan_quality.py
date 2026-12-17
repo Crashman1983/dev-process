@@ -70,6 +70,8 @@ def ac_base(root: Path, rel: str, base: str, only: set[str]) -> list[str]:
     results = acb.measure(root, text, base=base, cfg={"stacks": [STACK]}, keys=keys)
     if not results:
         return [f"{rel}: no criterion found{' of ' + ', '.join(sorted(only)) if only else ''} — nothing measured"]
+    for line in acb.lines(results):
+        print(f"ac-base: {line}", file=sys.stderr)
     return acb.lines(acb.holds(results))
 
 
