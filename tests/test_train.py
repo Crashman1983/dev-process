@@ -7153,3 +7153,188 @@ def test_p9b_armed_authorization_refuses_missing_head(render, tmp_path, monkeypa
 
     assert "review-head-unreadable" in (train._armed_authorize(context) or "")
     assert _git(out, "rev-parse", "main").stdout.strip() == base
+
+
+# --- U7.1 adaptive train (`train.adaptive`, off by default) ---------------------------------
+
+
+def _adaptive_config(out: Path, block: dict | None) -> None:
+    cfg = out / "docs/process/testing.local.json"
+    data = json.loads(cfg.read_text()) if cfg.is_file() else {}
+    if block is None:
+        data.pop("train", None)
+    else:
+        data["train"] = block
+    _main_commit(out, {"docs/process/testing.local.json": json.dumps(data)}, "train config")
+
+
+def _phase_rows(out: Path) -> list[dict]:
+    return [json.loads(line) for line in (out / ".git/process-train/phases.jsonl").read_text().splitlines()]
+
+
+def test_adaptive_mixed_size_history_rises_by_one_and_halves(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    t = _load_train(out)
+    d = out / ".git/process-train"
+    d.mkdir(parents=True, exist_ok=True)
+    rows = [{"stamp": "a", "result": "green", "aboard": 7}, {"stamp": "b", "result": "red", "aboard": 1},
+            {"stamp": "c", "result": "green", "aboard": 3, "adaptive": {"k": 4, "next_k": 3, "overflow": []}},
+            {"stamp": "d", "result": "green", "aboard": 9}, "torn"]
+    (d / "phases.jsonl").write_text("".join((json.dumps(r) if isinstance(r, dict) else r) + "\n" for r in rows))
+    state = t.adaptive_state(out, {"max_aboard": 6})
+    assert state["k"] == 3  # the newest adaptive row, not the legacy sizes around it
+    assert t.adaptive_state(out, {"max_aboard": 2})["k"] == 2  # a lowered ceiling caps it
+    green = [{"red_path": "green", "runs": {}}]
+
+    def first(verdict, n):
+        return {"verdict": verdict, "boarded": n, "passengers": n}
+
+    assert t._adaptive_row(state, "e", first("green", 3), green)["next_k"] == 4
+    assert t._adaptive_row(state, "e", first("green", 2), green)["next_k"] == 3  # not full: kept
+    full = {**state, "k": 6}
+    assert t._adaptive_row(full, "e", first("green", 6), green)["next_k"] == 6  # at the ceiling
+    rebuilt = t._adaptive_row(state, "e", first("green", 3), green + green)  # a passenger held mid-run
+    assert (rebuilt["first_run"], rebuilt["red_cause"], rebuilt["next_k"]) == ("green", "rebuilt", 3)
+    blamed = [{"red_path": "dropped:y", "offender": {"rule": "bisect", "candidate": "y"}}, {"red_path": "green"}]
+    batch = t._adaptive_row(state, "e", first("red", 3), blamed)
+    assert (batch["first_run"], batch["red_cause"], batch["next_k"]) == ("red", "batch", 1)
+    assert t._adaptive_row({**state, "k": 1}, "e", first("red", 1), blamed)["next_k"] == 1
+    then_stop = blamed[:1] + [{"red_path": "environment"}]  # a proven batch red, then a stop
+    assert t._adaptive_row(state, "e", first("red", 3), then_stop)["next_k"] == 1
+    for path, cause in [("lane-held", "lane"), ("load-stop", "load"), ("disk-full", "disk"),
+                        ("base-red", "base"), ("suite-aborted", "environment")]:
+        row = t._adaptive_row(state, "e", first("red", 3), [{"red_path": path}])
+        assert (row["red_cause"], row["next_k"]) == (cause, 3), path
+    unattributed = [{"red_path": "dropped:x", "offender": {"rule": "unattributed", "candidate": "x"}}]
+    row = t._adaptive_row(state, "e", first("red", 3), unattributed)
+    assert (row["red_cause"], row["next_k"]) == ("unattributed", 3)
+    healed = [{"red_path": "flaky", "runs": {}}]
+    assert t._adaptive_row(state, "e", first("red", 3), healed)["next_k"] == 3
+    assert t._adaptive_row(state, "e", None, [])["first_run"] == "none"
+    conflicted = t._adaptive_row(state, "e", {"verdict": "green", "boarded": 3, "passengers": 2}, green)
+    assert (conflicted["red_cause"], conflicted["next_k"]) == ("conflicts", 3)
+    aborted = t._adaptive_row(state, "e", first("aborted", 3), blamed)
+    assert (aborted["red_cause"], aborted["next_k"]) == ("aborted", 3)
+
+
+def test_adaptive_runs_halve_after_a_batch_red_then_rise_after_green(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 4})
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _branch(out, "beta", {"src/b.py": "b\n"})
+    _branch(out, "bad", {"src/BROKEN": "x\n"})
+    r = _train(out, "run", "--force", "--suite", "test ! -e src/BROKEN")
+    assert r.returncode == 0, r.stdout + r.stderr
+    first = _phase_rows(out)[-1]["adaptive"]
+    assert (first["k"], first["passengers"], first["first_run"], first["red_cause"], first["next_k"]) == (
+        4, 3, "red", "batch", 2)
+    for name in ("gamma", "delta", "echo"):
+        _branch(out, name, {f"src/{name}.py": "x\n"})
+    plan = json.loads(_train(out, "plan", "--json").stdout)
+    assert plan["adaptive"]["k"] == 2 and sum(c["eligible"] for c in plan["candidates"]) == 2
+    assert plan["ready"] is True  # the threshold is min(min_candidates 3, k 2)
+    assert "adaptive train: k=2 (max 4)" in _train(out, "plan").stdout
+    r = _train(out, "run", "--suite", "true")
+    assert r.returncode == 0 and "departing" in r.stdout, r.stdout + r.stderr
+    second = _phase_rows(out)[-1]["adaptive"]
+    assert (second["k"], second["passengers"], second["first_run"], second["next_k"]) == (2, 2, "green", 3)
+    landed = set(_phase_rows(out)[-1]["branches"])
+    left = {o["branch"] for o in second["overflow"]}
+    assert len(landed) == 2 and left and not left & landed  # who did not fit rides next time
+
+
+def test_adaptive_overflow_boards_first_by_first_offer_time(render, tmp_path):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 5})
+    for name in ("alpha", "yank", "zulu"):
+        _branch(out, name, {f"src/{name}.py": "x\n"})
+    d = out / ".git/process-train"
+    d.mkdir(parents=True, exist_ok=True)
+    left = [{"branch": "zulu", "first_offered": 200}, {"branch": "yank", "first_offered": 100}]
+    (d / "phases.jsonl").write_text(json.dumps({"stamp": "s", "result": "green", "aboard": 4, "adaptive": {
+        "k": 2, "next_k": 2, "overflow": left}}) + "\n")
+    plan = json.loads(_train(out, "plan", "--json").stdout)
+    by = {c["branch"]: c for c in plan["candidates"]}
+    assert by["yank"]["eligible"] and by["zulu"]["eligible"] and not by["alpha"]["eligible"]
+    assert "boards first on the next one" in by["alpha"]["reasons"][-1]
+    assert plan["adaptive"]["overflow"][0]["branch"] == "alpha"
+    # one seat: the earliest offer boards
+    (d / "phases.jsonl").write_text(json.dumps({"stamp": "s", "result": "red", "aboard": 2, "adaptive": {
+        "k": 2, "next_k": 1, "overflow": left}}) + "\n")
+    by = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
+    assert [b for b, c in by.items() if c["eligible"]] == ["yank"]
+
+
+def test_adaptive_hold_rebuild_after_a_green_first_attempt_keeps_k(render, tmp_path):
+    """A green first attempt rebuilt because a passenger was held during the run is no red:
+    the first attempt's verdict and riders are recorded at its boundary; k stays."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 2})
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _branch(out, "beta", {"src/b.py": "b\n"})
+    r, row, _log = _held_run(out, _suite_reporting(out, tmp_path, "blocked --class wait --worker beta --note 'wait'"))
+    assert r.returncode == 0 and row["held"] == ["beta"], r.stdout + r.stderr
+    got = row["adaptive"]
+    assert (got["k"], got["passengers"], got["first_run"], got["red_cause"], got["next_k"]) == (
+        2, 2, "green", "rebuilt", 2), got
+
+
+@pytest.mark.parametrize("case", ["conflict", "aborted"])
+def test_adaptive_conflicted_or_aborted_first_attempt_keeps_k(render, tmp_path, case):
+    """The first attempt is recorded as it ran, before the abort rule: one passenger that
+    conflicts at staging, or a run that aborts and is green on its retry, says nothing about
+    the size — k stays."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 2})
+    if case == "conflict":
+        _branch(out, "alpha", {"src/x.py": "a\n"})
+        _branch(out, "beta", {"src/x.py": "b\n"})
+        suite = "true"
+    else:
+        _branch(out, "alpha", {"src/a.py": "a\n"})
+        _branch(out, "beta", {"src/b.py": "b\n"})
+        mark = tmp_path / "aborted-once"
+        script = tmp_path / "suite.sh"
+        script.write_text(f"if [ ! -e {mark} ]; then touch {mark}; exit 75; fi\nexit 0\n")
+        suite = f"sh {script}"
+    r = _train(out, "run", "--force", "--suite", suite)
+    assert r.returncode == 0, r.stdout + r.stderr
+    got = _phase_rows(out)[-1]["adaptive"]
+    want = ("green", "conflicts", 1) if case == "conflict" else ("aborted", "aborted", 2)
+    assert (got["first_run"], got["red_cause"], got["passengers"], got["next_k"]) == (*want, 2), got
+
+
+@pytest.mark.parametrize("block", [{"adaptive": True, "max_aboard": 0}, {"adaptive": True, "max_aboard": 21},
+                                   {"adaptive": True, "max_aboard": "4"}, {"adaptive": True, "max_aboard": True},
+                                   {"adaptive": "yes"}, {"adaptive": True, "size": 3}])
+def test_adaptive_invalid_max_aboard_refused(render, tmp_path, block):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, block)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    for args in (("plan",), ("run", "--force", "--suite", "true")):
+        r = _train(out, *args)
+        assert r.returncode == 2 and "train" in r.stderr, (args, r.stdout + r.stderr)
+    assert _git(out, "log", "--oneline", "main").stdout.count("train: merge") == 0
+
+
+@pytest.mark.parametrize("block", [None, {"adaptive": False, "max_aboard": 1}])
+def test_adaptive_flag_off_unchanged(render, tmp_path, block):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    if block is not None:
+        _adaptive_config(out, block)
+    for name in ("alpha", "beta"):
+        _branch(out, name, {f"src/{name}.py": "x\n"})
+    plan = json.loads(_train(out, "plan", "--json").stdout)
+    assert "adaptive" not in plan and all(c["eligible"] for c in plan["candidates"])
+    assert plan["ready"] is False and "waiting for 3" in plan["why"]  # the base threshold
+    assert "adaptive" not in _train(out, "plan").stdout
+    r = _train(out, "run", "--force", "--suite", "true")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "adaptive" not in _phase_rows(out)[-1]

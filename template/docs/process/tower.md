@@ -387,7 +387,10 @@ reversible; unsure, malformed or unreadable waits as an open `DECISION NEEDED
 <date> owner:` with a `blocked` report, as before. The window is
 `owner_veto_hours` (policy, default 24, 1–336) from the proceed; the merge
 does not wait for it. The tower's `vetoable` section shows each proceeded
-question with its commands. Only `owner_questions.py veto <id>` and
+question with its commands. `owner_questions.py digest [--umbrella <stem>]`
+puts every open owner question in one message: the proceeded ones with their
+veto window, the waiting ones and the holds that ask the owner, each with its
+recommendation. It only reads; it answers nothing. Only `owner_questions.py veto <id>` and
 `owner_questions.py answer <id> [--option <L>]`, with the owner's own words
 (`--text` or `--stdin`, `--via session|bridge|…`), write an `owner` line for
 a question id — a q-id `owner` line never backs a round cap, a review waiver
@@ -586,7 +589,9 @@ an older head's report never ages a new one. An owner wait
 (`blocked --class decision`, an open `DECISION NEEDED … owner` question in the
 branch's own plans, or a veto window the `vetoable` section reads as open or
 unknown; plans that cannot be read count as a wait) runs no clock and gets one
-`owner-wait` hold, and work queued for that branch runs no clock either.
+`owner-wait` hold, and work queued for that branch runs no clock either. A
+`waiting` umbrella part (docs/process/umbrella.md) runs no clock either; once its
+predecessor lands, its clock starts at the end of the wait.
 `autopilot.tier2_review` (`true`): a locally routed plan session is told to
 leave the plan review to the controller (commit, report `planned`, stop; a
 remote plan keeps its own review); an uncleared Tier 2 plan goes to a
@@ -594,6 +599,18 @@ dispatched plan review as Tier 3 does; and a warm build is refused ("run the
 plan phase") while the branch's committed Tier 2 plan is not a qualified
 Tier-2-Light plan — whatever `--tier` says, and even with a review pass — or,
 without a plan, when Tier 2 is requested.
+
+**Umbrella flag (`umbrella` in the policy, off by default).**
+`umbrella.cap_roll` (`true`): at a part's `rounds=` cap the tick raises one
+`cap-roll` hold. It carries the line
+`umbrella-drop: <part> — round cap, rolls to next release` and the command to
+land it through the normal lead route; the tick writes nothing else — no
+branch, no owner `DECISION`. Only origin's evidence counts: the part's branch
+on origin carries a standing `block` for that phase (plan or code) and at
+least `rounds=` blocking rounds of it, a local-only block counts for nothing.
+A part the owner holds (an open or unknown veto window, a
+`blocked --class decision` report) gets no hold. The hold closes once its
+trigger clears. Single-plan work keeps its owner round-cap question.
 
 ### Project step for systemd user timers
 

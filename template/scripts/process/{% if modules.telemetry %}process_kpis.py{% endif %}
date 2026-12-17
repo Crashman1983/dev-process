@@ -67,6 +67,7 @@ difference. See "honest ceiling" in the module doc.
   process_kpis.py judge        [--since DATE --until DATE] [--json]
   process_kpis.py yield         [--json]
   process_kpis.py waste         [--json]
+  process_kpis.py shadow        [--json]          # U9 shadow measures; decide nothing, always exit 0
   process_kpis.py report                        # cost, cfr, clusters, share, flow, losses, nodes,
                                                 # baseline, works, load, size
 
@@ -5866,6 +5867,289 @@ def attest_table(root: Path, since: datetime, until: datetime, *, baseline: dict
     return result
 
 
+# --- shadow: measures that decide nothing (U9) --------------------------------------
+# Each measure reads existing records only and never reaches an exit code: `shadow`
+# returns 0 whatever it finds, and a measure that cannot be read says why instead.
+_NAMES_TEST = re.compile(r"(?:\btests?/|::|\btest_\w)")
+_TASK_LINE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+(?P<text>.+)$", re.MULTILINE)
+
+
+_FINDING_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*FINDING\s+(\S+=.*)$", re.MULTILINE)
+_FINDING_KEYS = {"sev", "action", "issue", "gate", "origin", "kind", "by", "class", "rule", "at"}
+
+
+def _core_findings(text: str) -> list[dict]:
+    """The FINDING lines of a report read without the github-issues checker: the keys up to
+    the title, a known `sev=` and `action=`, a title. A malformed line is skipped."""
+    out = []
+    for match in _FINDING_LINE.finditer(text):
+        fields: dict[str, str] = {}
+        tokens = match.group(1).split()
+        i = 0
+        for i, token in enumerate(tokens):
+            name, eq, value = token.partition("=")
+            if not eq or name not in _FINDING_KEYS or not value or name in fields:
+                break
+            fields[name] = value
+        else:
+            i = len(tokens)
+        title = " ".join(tokens[i:])
+        if title and fields.get("sev") in ("blocker", "major", "minor", "nit") \
+                and fields.get("action") in ("fix", "accept", "follow-up"):
+            out.append({**fields, "title": title})
+    return out
+
+
+def _shadow_reports(root: Path) -> list[Report] | str:
+    """`_review_reports`, or — without the github-issues FINDING checker — the same reports
+    read directly (the core header reader, `_core_findings`), so U9 never depends on it."""
+    got = _review_reports(root)
+    if not isinstance(got, str) or got != _NO_FINDING_READER:
+        return got
+    import check_review as _review
+
+    out: list[Report] = []
+    rdir = root / ".process-work/reviews"
+    for p in sorted(rdir.glob("*.md")) if rdir.is_dir() else ():
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        head = _review.report_header(text)
+        works = [w.lstrip("#") for w in head.get("work", [])] or ["(no work: header)"]
+        out.append(Report(works, _report_round(p.name, head), _core_findings(_review._unfenced(text)), None))
+    return out
+
+
+def _norm_title(title: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", title.lower()).split())
+
+
+def _median(values: list) -> float | None:
+    return statistics.median(values) if values else None
+
+
+def _shadow_blocker_red_test(reports: list[Report]) -> dict:
+    """1 · Blockers that name a test (title or `at=`) — the "blocker with a red test" rule's reach."""
+    blockers = [f for r in reports for f in r.findings if f["sev"] == "blocker"]
+    named = sum(bool(_NAMES_TEST.search(f"{f.get('title', '')} {f.get('at', '')}")) for f in blockers)
+    return {"blockers": len(blockers), "with_test": named,
+            "share": round(named / len(blockers), 2) if blockers else None}
+
+
+def _shadow_cap2(rounds: dict[str, dict]) -> dict:
+    """2 · Code works a cap of two blocked rounds would have stopped, and how many passed later."""
+    code = {w: e for w, e in rounds.items() if not w.endswith("-plan")}
+    stopped = [w for w, e in code.items() if {1, 2} <= e["blocked"]]
+    passed = [w for w in stopped if code[w]["pass_round"] is not None and code[w]["pass_round"] > 2]
+    return {"works": len(code), "would_stop": len(stopped), "passed_later": len(passed)}
+
+
+def _shadow_size(rows: list[dict]) -> dict:
+    """3 · Code rounds by product-line size step (#331)."""
+    steps: dict[str, list] = {s: [] for s in SIZE_STEPS}
+    unsized = 0
+    for row in rows:
+        if row.get("product_lines") is None or row.get("code_rounds") is None:
+            unsized += 1
+            continue
+        steps[_size_step(int(row["product_lines"]))].append(row["code_rounds"])
+    return {"by_size": {s: {"works": len(v), "code_rounds_median": _median(v)} for s, v in steps.items()},
+            "unsized": unsized}
+
+
+def _plan_approvals(root: Path) -> dict[str, datetime] | None:
+    """`<id>-plan` work → commit time of its first committed passing REVIEW line."""
+    import check_review as review
+
+    log = _git_out(root, "log", "--all", "--reverse", "--format=%x00%cI", "-p", "--no-renames",
+                   "--no-ext-diff", "--no-textconv", "-U0", "--", review.JOURNAL_DIR,
+                   timeout=_HISTORY_TIMEOUT)
+    if log is None:
+        return None
+    out: dict[str, datetime] = {}
+    for chunk in log.split("\0")[1:]:
+        stamp, _, patch = chunk.partition("\n")
+        when = _when(stamp)
+        if when is None:
+            continue
+        added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and "REVIEW" in line)
+        for _ln, rec in review.parse_review_lines(added)[0]:
+            work = rec["work"].lstrip("#")
+            if work.endswith("-plan") and rec.get("verdict") == "pass" and (work not in out or when < out[work]):
+                out[work] = when
+    return out
+
+
+def _shadow_approval_lead(root: Path, items: list[dict], plans: list[tuple[str, str]]) -> dict:
+    """4 · Lead time from plan approval (first committed plan pass) to main, and its wait share."""
+    approvals = _plan_approvals(root)
+    if approvals is None:
+        return {"unavailable": "git history of the review journal could not be read"}
+    leads, shares, missing = [], [], Counter()
+    for it in items:
+        merged = _when(it["merged"]["value"])
+        if merged is None:
+            continue
+        seen = [approvals[f"{i.lstrip('#')}-plan"] for i in _issue_ids(it["issue"], plans)
+                if f"{i.lstrip('#')}-plan" in approvals]
+        if not seen:
+            missing["no plan pass"] += 1
+            continue
+        start = min(seen)
+        if start >= merged:
+            missing["approved after merge"] += 1
+            continue
+        lead = (merged - start).total_seconds()
+        leads.append(lead / 3600)
+        idle = it.get("idle_spans")
+        if idle is None:
+            missing["idle spans missing"] += 1
+            continue
+        waited = _seconds([(max(a, start), min(b, merged)) for a, b in idle if max(a, start) < min(b, merged)])
+        shares.append(waited / lead)
+    return {"works": len(leads), "lead_h_median": _median([round(v, 1) for v in leads]),
+            "wait_share_median": None if not shares else round(_median(shares), 2),
+            "unmeasured": dict(missing)}
+
+
+def _shadow_changed_only(root: Path) -> dict:
+    """5 · Blockers a changed-only judge would drop: code blockers on lines unchanged since
+    round 1, and plan blockers found late (#380)."""
+    since = _blocks_since_round1(root)
+    if "not_read" in since:
+        return {"unavailable": since["not_read"]}
+    late = _blockers_by_work(root, "origin", "plan")
+    return {"code_unchanged": since["unchanged"], "code_changed": since["changed"],
+            "code_unmeasured": sum(since["unmeasured"].values()),
+            "plan_late": None if isinstance(late, str) else sum(c.get("late", 0) for c in late.values())}
+
+
+def _shadow_rejected_repeat(reports: list[Report]) -> dict:
+    """6 · Findings a later round raises again after an earlier round accepted (rejected) them."""
+    accepted: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
+    later: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
+    for r in reports:
+        if r.round is None:
+            continue
+        for f in r.findings:
+            key = (r.round, _norm_title(f.get("title", "")), f.get("at") or "-")
+            for w in r.works:
+                later[w].append(key)
+                if f["action"] == "accept":
+                    accepted[w].append(key)
+    repeats = 0
+    for w, rejected in accepted.items():
+        for rnd, title, at in rejected:
+            repeats += any(r2 > rnd and (t2 == title or (at != "-" and a2 == at)) for r2, t2, a2 in later[w])
+    n = sum(len(v) for v in accepted.values())
+    return {"rejected": n, "repeated": repeats, "share": round(repeats / n, 2) if n else None}
+
+
+def _shadow_two_axes(reports: list[Report]) -> dict:
+    """7 · Blockers on both axes: what kind of defect (`kind=`) × which round brought it (`origin=`)."""
+    cells: Counter = Counter()
+    for r in reports:
+        for f in r.findings:
+            if f["sev"] == "blocker":
+                cells[f"{f.get('kind') or '-'}×{f.get('origin') or '-'}"] += 1
+    n = sum(cells.values())
+    both = sum(v for k, v in cells.items() if "-" not in k.split("×"))
+    return {"blockers": n, "cells": dict(sorted(cells.items())), "both_share": round(both / n, 2) if n else None}
+
+
+def _shadow_slices(plans: list[tuple[str, str]]) -> dict:
+    """8 · Vertical slices: the share of plan task lines that name their test."""
+    tasks = [m.group("text") for _rel, text in plans for m in _TASK_LINE.finditer(text)]
+    named = sum(bool(_NAMES_TEST.search(t)) for t in tasks)
+    return {"plans": len(plans), "tasks": len(tasks), "with_test": named,
+            "share": round(named / len(tasks), 2) if tasks else None}
+
+
+def _shadow_i2(root: Path, now: datetime) -> dict:
+    """9 · #553 I2: a repair counts only as a matched pair — an old failure and a later new pass of
+    the same id with the same owner, check, route and environment, the old head an ancestor of the
+    new, no conflicting attempt and no later failure on that path. Anything else gets no credit."""
+    import observe_events
+
+    def path_of(row: dict) -> tuple:
+        return tuple(row.get(k) for k in ("id", "owner", "check", "route", "env"))
+
+    records, _coverage = observe_events.read(root, now - timedelta(days=365), now + timedelta(days=1))
+    invariant = [r for r in records if r["kind"] == "invariant"]
+    rows, _unkeyed = _keyed_observations(invariant)
+    paths: dict[tuple, list[dict]] = defaultdict(list)
+    conflicting = 0
+    for row in rows:
+        if row["conflicting"]:
+            conflicting += 1
+            continue
+        paths[path_of(row)].append(row)
+    # a conflicting attempt leaves its paths unresolved: none of them earns credit
+    unresolved = {path_of(r) for r in invariant
+                  if r.get("attempt") in {row["attempt"] for row in rows if row["conflicting"]}}
+    ids = {row.get("id") for row in rows if not row["conflicting"]}
+    matched: set = set()
+    for path, runs in paths.items():
+        if path in unresolved:
+            continue
+        runs.sort(key=lambda r: _when(r["at"]) or datetime.min.replace(tzinfo=timezone.utc))
+        for i, old in enumerate(runs):
+            if old.get("replay") != "old" or old["result"] != "fail":
+                continue
+            for j in range(i + 1, len(runs)):
+                new = runs[j]
+                if new.get("replay") != "new" or new["result"] != "pass":
+                    continue
+                if any(r["result"] != "pass" for r in runs[j + 1:]):
+                    continue  # a remaining or inconclusive later run on this path: no credit
+                got = _git_run(root, "merge-base", "--is-ancestor", old["head"], new["head"])
+                if got is not None and got[0] == 0:  # unrelated or unknown revisions: no credit
+                    matched.add(path[0])
+                    break
+            if path[0] in matched:
+                break
+    old_ids = {r.get("id") for r in rows if not r["conflicting"] and r.get("replay") == "old" and r["result"] == "fail"}
+    new_ids = {r.get("id") for r in rows if not r["conflicting"] and r.get("replay") == "new" and r["result"] == "pass"}
+    return {"ids": len(ids), "matched": len(matched), "aggregate_pairs": len(old_ids & new_ids),
+            "no_credit": len((old_ids & new_ids) - matched), "conflicting": conflicting}
+
+
+def shadow_table(root: Path, *, now: datetime | None = None) -> dict:
+    """The nine U9 shadow measures; each one that cannot be read says why. Decides nothing."""
+    now = now or datetime.now(timezone.utc)
+    out: dict[str, object] = {}
+    reports = _shadow_reports(root)
+    no_reports = reports if isinstance(reports, str) else None
+
+    def measure(name: str, fn, *, needs_reports: bool = False) -> None:
+        if needs_reports and no_reports:
+            out[name] = {"unavailable": no_reports}
+            return
+        try:
+            out[name] = fn()
+        except Exception as exc:  # noqa: BLE001 — a shadow measure never fails the command
+            out[name] = {"unavailable": f"{type(exc).__name__}: {exc}"}
+
+    state: dict = {}
+
+    def items() -> list[dict]:
+        if "items" not in state:
+            state["items"] = _merged_in(flow_items(root, now=now), *_ALL_TIME)
+        return state["items"]
+
+    measure("blocker_red_test", lambda: _shadow_blocker_red_test(reports), needs_reports=True)
+    measure("cap2_would_stop", lambda: _shadow_cap2(_review_rounds(root)))
+    measure("size_vs_rounds", lambda: _shadow_size(works_table(root, items=items())["rows"]))
+    measure("approval_lead", lambda: _shadow_approval_lead(root, items(), _plans(root)))
+    measure("changed_only_would_drop", lambda: _shadow_changed_only(root))
+    measure("rejected_repeat", lambda: _shadow_rejected_repeat(reports), needs_reports=True)
+    measure("two_axes", lambda: _shadow_two_axes(reports), needs_reports=True)
+    measure("vertical_slices", lambda: _shadow_slices(_plans(root)))
+    measure("i2_matched_repair", lambda: _shadow_i2(root, now))
+    return out
+
+
 def _capture_result(name: str, result: dict, as_json: bool) -> int:
     if as_json:
         print(json.dumps(result, indent=2))
@@ -7291,6 +7575,7 @@ def main() -> int:
     judge.add_argument("--until", type=_capture_time)
     judge.add_argument("--json", action="store_true")
     sub.add_parser("yield").add_argument("--json", action="store_true")
+    sub.add_parser("shadow").add_argument("--json", action="store_true")
     waste = sub.add_parser("waste")
     waste.add_argument("--since", type=_capture_time)
     waste.add_argument("--until", type=_capture_time)
@@ -7377,6 +7662,8 @@ def main() -> int:
         return _capture_result("judge", result, args.json)
     if args.cmd == "yield":
         return _capture_result("yield", yield_table(ROOT), args.json)
+    if args.cmd == "shadow":
+        return _capture_result("shadow", shadow_table(ROOT), args.json)
     if args.cmd == "waste":
         if args.since is not None and args.until is not None and args.since >= args.until:
             p.error("--since must precede --until")

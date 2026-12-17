@@ -254,3 +254,50 @@ def test_a_failed_channel_stays_on_the_board_and_is_retried(dwell_case, monkeypa
     assert len(path.read_text().splitlines()) == len(rows) + 1
     [held] = [h for h in d.open_holds(root) if h["id"] == hid]
     assert held["delivery"]["via"] == "channel" and held["delivery"]["ok"] is True
+
+
+def _umbrella_commit(root, files: dict, message: str):
+    _git(root, "checkout", "-q", "main")
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+        _git(root, "add", rel)
+    _git(root, "commit", "-q", "-m", message)
+    _git(root, "push", "-q", "--no-verify", "origin", "main")
+    _git(root, "checkout", "-q", "42-beta")
+
+
+def test_dwell_never_fires_on_a_waiting_umbrella_part(dwell_case):
+    """U3.5: a part whose predecessor has not landed is `waiting` — no clock runs on it; once
+    the predecessor lands, its clock starts at the first tick that sees that, not at its old
+    report and not at the last tick that saw it waiting (a gap longer than the limit)."""
+    d, root, rec, rep, _records, reports, _events, _flags = dwell_case
+    origin = root.parent / f"{root.name}-origin.git"
+    _git(root.parent, "init", "-q", "--bare", str(origin))
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "push", "-q", "--no-verify", "origin", "main")
+    _git(root, "checkout", "-q", "-b", "42-beta", "work")
+    _umbrella_commit(root, {".process-work/umbrellas/2026-07-04-package.md": (
+        "# Package\n\n"
+        "umbrella-part: a issue=#41 branch=41-alpha plan=2026-07-04-alpha owns=app/\n"
+        "umbrella-part: b issue=#42 branch=42-beta plan=2026-07-04-beta owns=frontend/ after=a\n")},
+        "register umbrella")
+    then = int(time.time()) - 5 * 3600  # a `started` report 5 h old, past the 4 h limit
+    rec.update(branch="42-beta", phase="execute", started=then)
+    written = d._report.write_report(root, "started", issue=42, note="", worker="42-beta", model="m")
+    rep.clear()
+    rep.update({**written, "epoch": then})
+    reports[:] = [dict(rep)]
+    assert d._umbrella_waiting(root) == {"42-beta", 42}
+    d.autopilot(root)
+    d.autopilot(root)
+    assert _holds(d, root, "dwell") == []
+    _age_clocks(d, root, 10)  # the controller is off overnight, longer than the 4 h limit
+    _umbrella_commit(root, {".process-work/plans/archive/2026-07-04-alpha.md":
+                            "# Alpha\n\ntier: 1\nissue: #41\n\n- [x] Implement\n"}, "a lands")
+    assert d._umbrella_waiting(root) == set()
+    d.autopilot(root)
+    assert _holds(d, root, "dwell") == []  # the clock starts at the first tick that sees the wait over
+    _age_clocks(d, root, 5)
+    d.autopilot(root)
+    assert len(_holds(d, root, "dwell")) == 1

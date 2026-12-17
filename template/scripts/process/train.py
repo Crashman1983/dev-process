@@ -1541,6 +1541,109 @@ def departure(cands: list[dict], root: Path, *, min_candidates: int, max_wait_ho
     return False, f"{len(aboard)} aboard, oldest {oldest} h — waiting for {min_candidates} or {max_wait_hours} h"
 
 
+# --- U7.1: the adaptive train (`train.adaptive` in the testing config, off) ---------------------
+# Additive increase, multiplicative decrease over the batched boarding selection: k starts at
+# `train.max_aboard`; a first-run green round with k aboard raises it by one, a first-run red
+# the batch is blamed for (not the environment, lane, load, disk or base) halves it, anything
+# else keeps it. k and why are kept in the phases row (`adaptive`); who did not fit boards
+# first next time, by first offer time. The armed single-passenger route is not touched.
+_NOT_BATCH = {"lane-held": "lane", "load": "load", "load-stop": "load", "disk-full": "disk",
+              "environment": "environment", "suite-aborted": "environment", "base-red": "base"}
+
+
+def adaptive_settings(root: Path) -> dict | None:
+    """{"max_aboard"} when `train.adaptive` is on in the checkout's testing config, else None.
+    Only the `train` block is read here: without it (or without a readable file) the train is
+    the base's, whatever else the file holds — the base's readers judge the rest. An invalid
+    `train` block raises `testing_config.ConfigError` (the caller refuses)."""
+    import testing_config  # noqa: PLC0415
+
+    try:
+        data = json.loads((root / testing_config.CONFIG).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or "train" not in data:
+        return None
+    block = testing_config._train_block(data["train"])
+    return {"max_aboard": block["max_aboard"]} if block["adaptive"] else None
+
+
+def _last_adaptive(root: Path) -> dict | None:
+    """The newest phases row's `adaptive` block; None when there is none or the rows cannot be
+    read (k then starts at the ceiling)."""
+    try:
+        lines = (_train_dir(root) / PHASES_FILE).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("adaptive"), dict):
+            return row["adaptive"]
+    return None
+
+
+def adaptive_state(root: Path, settings: dict) -> dict:
+    """{k, max_aboard, overflow}: k from the newest row's `next_k` within the ceiling."""
+    ceiling = settings["max_aboard"]
+    last = _last_adaptive(root) or {}
+    k = last.get("next_k")
+    k = min(k, ceiling) if type(k) is int and k >= 1 else ceiling
+    overflow = [o for o in last.get("overflow") or [] if isinstance(o, dict) and isinstance(o.get("branch"), str)]
+    return {"k": k, "max_aboard": ceiling, "overflow": overflow}
+
+
+def _adaptive_board(cands: list[dict], state: dict, now: float | None = None) -> None:
+    """Seat at most k: last train's overflow first (by first offer time), then the oldest.
+    Who does not fit stays behind with a reason and its first offer time."""
+    now = time.time() if now is None else now
+    offered = {o["branch"]: o.get("first_offered") or now for o in state["overflow"]}
+    eligible = sorted((c for c in cands if c["eligible"]),
+                      key=lambda c: (c["branch"] not in offered, offered.get(c["branch"], 0),
+                                     -(c.get("hours_waiting") or 0), c["branch"]))
+    state["overflow"] = []
+    for c in eligible[state["k"]:]:
+        c["eligible"] = False
+        c["reasons"].append(f"the adaptive train takes {state['k']} this time — boards first on the next one")
+        state["overflow"].append({"branch": c["branch"], "first_offered": offered.get(c["branch"], now)})
+
+
+def _adaptive_row(state: dict, stamp: str, first: dict | None, rounds: list[dict]) -> dict:
+    """The phases row's `adaptive` block: k this round, the first attempt's verdict (recorded at
+    its boundary, with the passengers that rode it) and the cause of a red, and the k the next
+    train starts from. Only a clean green first attempt that rode at least k raises k; only a
+    red the train attributed to a passenger (an offender rule other than `unattributed`)
+    halves it; everything else — an aborted or conflicted first attempt, an unattributed
+    drop, an environment stop, a rebuild after a passenger hold, no attempt — keeps it."""
+    first = first or {}
+    head = rounds[0] if rounds else {}
+    path = str(head.get("red_path") or "")
+    offender = head.get("offender") if isinstance(head.get("offender"), dict) else {}
+    rule = offender.get("rule")
+    verdict = first.get("verdict") or "none"
+    passengers = int(first.get("passengers") or 0)
+    k = state["k"]
+    nxt, cause = k, None
+    if verdict in ("green", "red") and passengers < int(first.get("boarded", passengers)):
+        cause = "conflicts"  # who rode is not who boarded: no signal on the size
+    elif verdict not in ("green", "red", "none"):
+        cause = verdict  # aborted (or another run state): no signal on the size
+    elif verdict == "green":
+        if path == "green" and len(rounds) == 1:
+            nxt = min(k + 1, state["max_aboard"]) if passengers >= k else k
+        else:
+            cause = "rebuilt"  # green, then rebuilt (a passenger held during the run): no signal
+    elif verdict != "none":
+        if rule and rule != "unattributed":
+            nxt, cause = max(1, k // 2), "batch"
+        else:
+            cause = "unattributed" if rule == "unattributed" else _NOT_BATCH.get(path, "unknown")
+    return {"round": stamp, "k": k, "next_k": nxt, "max_aboard": state["max_aboard"], "passengers": passengers,
+            "first_run": verdict, "red_cause": cause, "overflow": state["overflow"]}
+
+
 def plan(root: Path, *, min_candidates: int, max_wait_hours: float, frontend_lane: bool = False) -> dict:
     local = local_integration(root)
     if local is None:
@@ -1577,9 +1680,14 @@ def plan(root: Path, *, min_candidates: int, max_wait_hours: float, frontend_lan
                 print(f"train: published review pointer unavailable — {exc}", file=sys.stderr)
                 origin_reports = None
         cands = candidates(root, local, base, snapshot, pinned=pinned, origin_reports=origin_reports)
+    adaptive = None
+    if not frontend_lane and (settings := adaptive_settings(root)) is not None:
+        adaptive = adaptive_state(root, settings)
+        _adaptive_board(cands, adaptive)
+        min_candidates = min(min_candidates, adaptive["k"])
     ready, why = departure(cands, root, min_candidates=min_candidates, max_wait_hours=max_wait_hours)
     return {"integration": local, "base": base, **snapshot, "candidates": cands, "ready": ready, "why": why,
-            "fetch_problem": fetch_problem}
+            "fetch_problem": fetch_problem, **({"adaptive": adaptive} if adaptive else {})}
 
 
 # --- the run -------------------------------------------------------------------------------
@@ -3538,6 +3646,8 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
         row.update(shadow=True, departure_id=departure_id)
     if "preboard_checks" in outcome:
         row["preboard_checks"] = outcome["preboard_checks"]
+    if isinstance(outcome.get("adaptive"), dict):  # U7.1: only with `train.adaptive` on
+        row["adaptive"] = _adaptive_row(outcome["adaptive"], stamp, outcome.get("first_attempt"), row["rounds"])
     if outcome.get("unattributed"):
         # #535 T3: who left unblamed — the next train's cap reads it (`_unattributed_before`)
         row["unattributed"] = [dict(e) for e in outcome["unattributed"]]
@@ -5104,6 +5214,8 @@ def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] |
                         return 2, f"train armed: departure refused before any attempt — {exc}"
                 return 0, _armed_offer(root, common, local, state, pin, review)
             minimum, hours = _comparison_thresholds()
+            if (settings := adaptive_settings(root)) is not None:  # U7.1: the same threshold as `run`
+                minimum = min(minimum, adaptive_state(root, settings)["k"])
             sha, board = _comparison_board(root, local, pin)
             lanes = (testing_config.lane_status(root, env=git_environment(), checked=True)
                      if any(c["eligible"] for c in board) else [])
@@ -5858,6 +5970,7 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     planned = time.monotonic() - started  # a departing run logs it as `plan`, the others print it
     aboard = [c["branch"] for c in p["candidates"] if c["eligible"]]
     behind = left_behind(p)
+    adaptive = p.get("adaptive")
     if not aboard:
         _stay(root, f"train: {p['why']} — nothing to do (planning took {planned:.1f} s)", behind)
         return 0
@@ -5935,6 +6048,8 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
               file=sys.stderr)
         return 75
     outcome["started"] = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    if adaptive:
+        outcome["adaptive"] = adaptive
     ready = False
     try:
         if config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha:
@@ -7224,7 +7339,12 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     _cleanup(root, stamp)
                     return 1
             else:
-                state, merged, branch = run_judged(aboard, kind="first")
+                state, merged, branch = attempt(aboard, kind="first")
+                if outcome is not None and outcome.get("adaptive") and "first_attempt" not in outcome:
+                    # U7.1: the first attempt as it ran, before the abort rule retries it
+                    outcome["first_attempt"] = {"verdict": state, "boarded": len(aboard),
+                                                "passengers": len(merged)}
+                state, merged, branch = abort_rule(aboard, state, merged, branch, kind="first")
             aboard = merged
             with contextlib.suppress(Exception):
                 _shadow_note(shadow_t0)
@@ -8043,6 +8163,9 @@ def left_behind(p: dict) -> list[str]:
 
 def render_plan(p: dict) -> str:
     lines = [f"train plan — base {p['base']}: {'READY' if p['ready'] else 'hold'} ({p['why']})"]
+    if a := p.get("adaptive"):
+        lines.append(f"  adaptive train: k={a['k']} (max {a['max_aboard']})"
+                     + (f"; next time first: {', '.join(o['branch'] for o in a['overflow'])}" if a["overflow"] else ""))
     for c in p["candidates"]:
         lines += _candidate_lines(c)
     lines += _no_lead_lines(p)
@@ -8199,7 +8322,13 @@ def main(argv: list[str]) -> int:
             # a fresh repo without commits: nothing can board yet — a state, not an error
             print("train plan: hold — no local main/master branch yet (no commits)")
             return 0
-        result = plan(root, min_candidates=min_candidates, max_wait_hours=a.max_wait_hours)
+        import testing_config  # noqa: PLC0415
+
+        try:
+            result = plan(root, min_candidates=min_candidates, max_wait_hours=a.max_wait_hours)
+        except testing_config.ConfigError as exc:
+            print(f"train: {exc} — fix it first", file=sys.stderr)
+            return 2
         # computed here, not in plan(): `run` calls plan() and must not pay for the hint (#379)
         result["conflicts"] = conflict_hints(root, result["candidates"])
         from risks import Snapshot, collect, deploy_result, is_object_id  # noqa: PLC0415

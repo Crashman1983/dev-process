@@ -254,6 +254,7 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
                          f"efforts ({'|'.join(EFFORTS)}), got {defaults!r}")
     _check_review_routing(data.get("review_routing"), name)
     _check_autopilot(data.get("autopilot"), name)
+    _check_umbrella_flags(data.get("umbrella"), name)
     if harness == "antigravity" or "allow_extra" in data:
         check_allow_extra(data.get("allow_extra"), name)
     for key in ("stale_minutes", "prompt_minutes", "grant_grace_minutes", "hold_alarm_minutes"):
@@ -7558,6 +7559,28 @@ def _check_autopilot(block: object, name: str) -> None:
                              f"({'|'.join((*AUTOPILOT_FLAGS, 'dwell_hours'))})")
 
 
+UMBRELLA_FLAGS = ("cap_roll",)  # v2.135 U3.6, off by default
+
+
+def _check_umbrella_flags(block: object, name: str) -> None:
+    """Only the keys this release owns (`UMBRELLA_FLAGS`) are judged; any other `umbrella` content
+    a policy already carries stays the base's business."""
+    if not isinstance(block, dict):
+        return
+    for key in UMBRELLA_FLAGS:
+        if key in block and not isinstance(block[key], bool):
+            raise SystemExit(f"dispatch: {name} `umbrella.{key}` must be true or false, got {block[key]!r}")
+
+
+def umbrella_flag(root: Path, name: str) -> bool:
+    """`umbrella.<name>` of the policy. Absent or unreadable: off — the base."""
+    try:
+        block = load_policy(root).get("umbrella")
+    except SystemExit:
+        return False
+    return isinstance(block, dict) and block.get(name) is True
+
+
 def autopilot_settings(root: Path) -> dict:
     """The policy's `autopilot` block. Absent or unreadable: every flag off — the base."""
     try:
@@ -7998,12 +8021,36 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
     queued_branches = {_entry_branch(e) for e in entries}
     waits: dict[str, str | None] = {}  # per branch: its owner wait, read once per tick
     recorded: set[str] = set()
+    known = _umbrella_waiting(root)  # U3.5: a part waiting for a predecessor has no clock
+    waiting = known or set()
     held = 0
 
-    def clock(scope: str, key: str, since: float, limit_key: str, subject: dict, detail: dict) -> None:
+    def waited(*names: object) -> bool:
+        """U3.5: a waiting part has no clock. Its clock starts at the first tick that reads the
+        policies and sees the wait over (`cleared:`), never earlier; while they cannot be read,
+        a part last seen waiting still waits."""
+        names = tuple(n for n in names if n is not None)
+        hit = [n for n in names if n in waiting]
+        marked = [n for n in names if f"waiting:{n}" in clocks]
+        for n in hit or (marked if known is None else ()):
+            clocks[f"waiting:{n}"] = now
+            seen.add(f"waiting:{n}")
+        if hit or (marked and known is None):
+            return True
+        for n in marked:
+            del clocks[f"waiting:{n}"]
+            clocks[f"cleared:{n}"] = now
+            seen.add(f"cleared:{n}")
+        return False
+
+    def wait_end(*names: object) -> float:
+        return max((float(clocks.get(f"cleared:{n}", 0)) for n in names if n is not None), default=0.0)
+
+    def clock(scope: str, key: str, since: float, limit_key: str, subject: dict, detail: dict,
+              after: float = 0.0) -> None:
         nonlocal held
         seen.add(key)
-        first = clocks.setdefault(key, since)
+        first = clocks[key] = max(clocks.setdefault(key, since), after)
         if now - first < limits[limit_key] * 3600:
             settle(root, "dwell", scope, "idle", dry_run=dry_run)
             return
@@ -8026,7 +8073,7 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
                          subject={"record": branch}, dry_run=dry_run)
             held += 1
             continue
-        if state not in limits or (state == "blocked" and branch in queued_branches):
+        if waited(branch) or state not in limits or (state == "blocked" and branch in queued_branches):
             settle(root, "dwell", scope, "idle", dry_run=dry_run)
             continue
         key = hold_id(f"record:{branch}", str(rec.get("phase")), head)  # one clock per head
@@ -8036,7 +8083,8 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
         since = min((int(r.get("epoch") or 0) for r in reports if r.get("worker") == branch
                      and head and r.get("head") == head), default=now)
         clock(scope, key, since, state, {"record": branch},
-              {"branch": branch, "phase": rec.get("phase"), "state": state, "head": head})
+              {"branch": branch, "phase": rec.get("phase"), "state": state, "head": head},
+              after=wait_end(branch))
     for entry in entries:
         intent = entry.get("intent")
         if intent and intent.get("state") not in ("pending", "attempting"):
@@ -8047,6 +8095,8 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
             head = _out(root, "rev-parse", "--verify", "-q", f"{branch}^{{commit}}")
             waits[branch] = (_owner_wait({"branch": branch}, None, windows)
                              or (_open_decision(root, branch, head) if head else None))
+        issue = entry.get("issue") or ((intent or {}).get("start") or {}).get("issue")
+        names = (branch, int(issue) if str(issue).isdigit() else None)
         if branch and (why := waits[branch]):
             if branch in recorded:  # its record's owner-wait says why
                 settle(root, "dwell", scope, "idle", dry_run=dry_run)
@@ -8055,11 +8105,15 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
                              stamp=["queued", why], source="dwell", subject={"queue": scope}, dry_run=dry_run)
                 held += 1
             continue
+        if waited(*names):
+            settle(root, "dwell", scope, "idle", dry_run=dry_run)
+            continue
         key = hold_id(scope, "queued", (intent or {}).get("state"))
         since = (intent or {}).get("at") or now
         clock(scope, key, since, "queued", {"queue": scope},
               {"issue": entry.get("issue") or (intent or {}).get("start", {}).get("issue"),
-               "phase": entry.get("phase") or (intent or {}).get("start", {}).get("phase")})
+               "phase": entry.get("phase") or (intent or {}).get("start", {}).get("phase")},
+              after=wait_end(*names))
     if not dry_run:
         kept = {k: v for k, v in clocks.items() if k in seen or now - float(v) < 14 * 86400}
         try:
@@ -8106,11 +8160,130 @@ def _prompt_dispositions(root: Path, rows: list[dict], *, dry_run: bool) -> None
             settle(root, "prompt", held["scope"], "idle", dry_run=dry_run)
 
 
+# --- U3.5: umbrella order (acts only where an umbrella declares `after=`) -------------------
+
+def _umbrella_snapshot(root: Path) -> tuple[_umbrella.Snapshot, dict] | None:
+    """The integration snapshot and the committed umbrella policies with their order states;
+    None when there are none or they cannot be read (the tower names an unreadable policy;
+    nothing here guesses)."""
+    try:
+        if not process_git.repo_probe(root):
+            return None
+        snapshot = _umbrella.probe(root, tip=None)
+        return (snapshot, _umbrella.authority(root, snapshot, errors={})) if snapshot.active else None
+    except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError):
+        return None
+
+
+def _umbrella_policies(root: Path) -> dict | None:
+    found = _umbrella_snapshot(root)
+    return found[1] if found else None
+
+
+def _umbrella_waiting(root: Path) -> set[object] | None:
+    """The branches and issues of open parts that wait for a predecessor: no dwell clock runs
+    on them. None when the umbrella policies cannot be read (or there are none)."""
+    policies = _umbrella_policies(root)
+    if policies is None:
+        return None
+    return {key for p in _umbrella.all_parts(policies) if p.waiting for key in (p.branch, p.issue)}
+
+
+def _autopilot_umbrella(root: Path, *, dry_run: bool = False) -> int:
+    """U3.5: a dropped predecessor gives its open dependents one hold carrying an owner
+    question — roll the dependents too (recommended) or drop the dependency; visibility only.
+    U3.6 (flag `umbrella.cap_roll`): a part at its `rounds=` cap rolls."""
+    found = _umbrella_snapshot(root)
+    if found is None:
+        return 0
+    _snapshot, policies = found
+    if umbrella_flag(root, "cap_roll"):
+        _umbrella_cap_rolls(root, policies, dry_run=dry_run)
+    current: set[str] = set()
+    for stem, policy in policies.items():
+        for pred in sorted({name for part in policy.parts.values() for name in part.dropped}):
+            dependents = sorted(part.id for part in policy.parts.values() if pred in part.dropped)
+            scope = f"umbrella:{stem}/{pred}"
+            current.add(scope)
+            names = ", ".join(dependents)
+            drop_lines = "; ".join(f"umbrella-drop: {d} — {pred} was dropped, rolls with it" for d in dependents)
+            deliver_hold(root, scope, "dropped-predecessor", {
+                "umbrella": stem, "predecessor": pred, "dependents": dependents,
+                "why": f"{pred} was dropped; {names} cannot land after it",
+                "question": f"{stem}: {pred} was dropped — what happens to {names}, which land after it?",
+                "options": [{"label": "A", "text": f"roll {names} too (a lead edit adds {drop_lines})"},
+                            {"label": "B", "text": f"drop the dependency (a lead edit removes {pred} from "
+                                                   f"the after= of {names})"}],
+                "recommendation": "A",
+                "command": "a lead branch with the one policy edit, landed with finish.py --apply "
+                           "(docs/process/umbrella.md)",
+            }, stamp=[pred, dependents], source="umbrella-order", dry_run=dry_run)
+    for held in open_holds(root):
+        if held.get("source") == "umbrella-order" and held.get("scope") not in current:
+            settle(root, "umbrella-order", held["scope"], "idle", dry_run=dry_run)
+    return len(current)
+
+
+def _umbrella_cap_rolls(root: Path, policies: dict, *, dry_run: bool) -> None:
+    """At a part's `rounds=` cap the tick raises one `cap-roll` hold carrying the line
+    `umbrella-drop: <part> — round cap, rolls to next release` and how to land it through the
+    normal lead route. It writes nothing else: no branch, no owner `DECISION`. Eligible only
+    on origin's evidence: the part's branch on origin carries a standing `block` for that
+    phase (plan or code) and at least `rounds=` blocking rounds of it; the part is not held
+    for the owner (an open or unknown veto window, a `blocked --class decision` report). The
+    hold closes once that no longer holds; an unreadable input keeps it as it is."""
+    windows = _veto_windows(root)
+    try:
+        reports = _report.read_reports(root, strict=True)
+    except (_report.ReportReadError, OSError, ValueError):
+        reports = None
+    keep: set[str] = set()
+    for part in _umbrella.all_parts(policies):
+        if part.state != "open" or part.rounds is None:
+            continue
+        scope = f"umbrella:{part.umbrella}/{part.id}"
+        try:
+            tip = _umbrella.commit_at(root, f"refs/remotes/origin/{part.branch}")  # never a local-only block
+            rounds = _umbrella.round_state(root, tip, part) if tip else None
+        except _review.GitReadError:
+            keep.add(scope)  # unknown: a hold already raised stays, none is raised on a guess
+            continue
+        if isinstance(windows, str) or reports is None:
+            keep.add(scope)
+            continue
+        latest = max((r for r in reports if r.get("worker") == part.branch),
+                     key=lambda r: int(r.get("epoch") or 0), default=None)
+        if part.branch in windows or (latest is not None and latest.get("state") == "blocked"
+                                      and _report.blocked_class(latest) == "decision"):
+            continue  # the owner holds the part: no roll
+        at_cap = [(phase, n) for phase, n, seen in (
+            ("plan", rounds.plan_blocking, rounds.plan), ("code", rounds.blocking, rounds.code))
+            if seen and seen["verdict"] == "block" and n >= part.rounds] if rounds else []
+        if not at_cap:
+            continue
+        phase, blocking = at_cap[0]
+        keep.add(scope)
+        line = _umbrella.roll_line(part)
+        deliver_hold(root, scope, "cap-roll", {
+            "umbrella": part.umbrella, "part": part.id, "phase": phase, "blocking_rounds": blocking,
+            "cap": part.rounds, "line": line, "evidence": f"origin/{part.branch} {tip}",
+            "why": f"{part.umbrella}/{part.id} reached its cap ({blocking}/{part.rounds} blocking {phase} rounds "
+                   f"on origin, the last one standing) and rolls to the next release — nothing to decide",
+            "command": f"on a lead branch from origin's integration branch, append `{line}` to "
+                       f"{_umbrella.DIRECTORY}/{part.umbrella}.md, commit, and land it with "
+                       f"`uv run scripts/process/finish.py --apply` (docs/process/umbrella.md)"},
+            stamp=[phase, blocking, part.rounds, tip], source="umbrella-cap", dry_run=dry_run)
+    for held in open_holds(root):
+        if held.get("source") == "umbrella-cap" and held.get("scope") not in keep:
+            settle(root, "umbrella-cap", held["scope"], "idle", dry_run=dry_run)
+
+
 TICK_STEPS = (
     ("exit_holds", "_autopilot_exit_holds", "controller"),  # before anything retires a record
     ("review_handoffs", "_autopilot_review_handoffs", "controller"),
     ("watch_prompts", "_autopilot_prompts", "controller"),
     ("chain", "_run_chain_unlocked", "controller"),
+    ("umbrella", "_autopilot_umbrella", "controller"),
     ("dwell", "_autopilot_dwell", "controller"),
     ("tidy", "_autopilot_host_tidy", "controller"),
 )

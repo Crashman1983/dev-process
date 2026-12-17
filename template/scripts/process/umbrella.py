@@ -45,6 +45,11 @@ class Part:
     rounds: int | None
     state: str = "open"
     grants: list[str] = field(default_factory=list)
+    # U3.5: the parts that must land first (`after=`); `waiting` is set by `authority` to
+    # the open part's predecessors not landed yet — `dropped` names the dropped ones
+    after: tuple[str, ...] = ()
+    waiting: tuple[str, ...] = ()
+    dropped: tuple[str, ...] = ()
 
     @property
     def plans(self) -> tuple[str, str]:
@@ -240,7 +245,7 @@ def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
                 ident, *tokens = body.split()
                 fields = _fields(tokens)
                 if (not PART_ID.fullmatch(ident) or ident in policy.parts
-                        or fields.keys() - {"issue", "branch", "plan", "owns", "rounds"}
+                        or fields.keys() - {"issue", "branch", "plan", "owns", "rounds", "after"}
                         or not {"issue", "branch", "plan", "owns"} <= fields.keys()):
                     raise PolicyError("invalid or duplicate part declaration")
                 value = fields["issue"].removeprefix("#")
@@ -259,7 +264,11 @@ def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
                     value = fields["rounds"]
                     if not re.fullmatch(r"[0-9]+", value) or not 1 <= (rounds := int(value)) <= 20:
                         raise PolicyError("rounds must be an integer from 1 to 20")
-                policy.parts[ident] = Part(stem, ident, issue, branch, plan, owns, rounds)
+                after = tuple(fields["after"].split(",")) if "after" in fields else ()
+                if (any(not PART_ID.fullmatch(name) for name in after) or len(set(after)) != len(after)
+                        or ident in after):
+                    raise PolicyError("after= names other part ids, each once")
+                policy.parts[ident] = Part(stem, ident, issue, branch, plan, owns, rounds, after=after)
             elif kind == "umbrella-drop":
                 ident, reason = _reason(body)
                 if not PART_ID.fullmatch(ident) or ident in policy.drops:
@@ -284,6 +293,7 @@ def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
             raise PolicyError(f"{stem}.md:{number}: {exc or 'invalid declaration'}") from exc
     if not policy.parts or policy.drops.keys() - policy.parts.keys():
         raise PolicyError(f"{stem}.md: expected at least one part and known drop recipients")
+    _check_order(stem, policy)
     for (key, path) in grants:
         kind, recipient = key
         if kind == "branch":
@@ -293,6 +303,37 @@ def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
         else:
             raise PolicyError(f"{stem}.md: unknown part grant recipient {recipient!r}")
     return policy
+
+
+def _check_order(stem: str, policy: Policy) -> None:
+    """U3.5: every `after=` names a part of the same umbrella, and the order has no cycle."""
+    for part in policy.parts.values():
+        if unknown := [name for name in part.after if name not in policy.parts]:
+            raise PolicyError(f"{stem}.md: part {part.id!r} is after unknown part(s) {', '.join(unknown)}")
+    done: set[str] = set()
+
+    def visit(ident: str, path: list[str]) -> None:
+        if ident in path:
+            cycle = " -> ".join([*path[path.index(ident):], ident])
+            raise PolicyError(f"{stem}.md: the after= order is cyclic ({cycle})")
+        if ident in done:
+            return
+        for name in policy.parts[ident].after:
+            visit(name, [*path, ident])
+        done.add(ident)
+
+    for ident in policy.parts:
+        visit(ident, [])
+
+
+def _order_states(policy: Policy) -> None:
+    """An open part waits while a predecessor has not landed; a dropped predecessor never
+    lands, so its dependents wait until a lead edit drops them too or removes the `after=`."""
+    for part in policy.parts.values():
+        if part.state != "open" or not part.after:
+            continue
+        part.waiting = tuple(n for n in part.after if policy.parts[n].state != "landed")
+        part.dropped = tuple(n for n in part.after if policy.parts[n].state == "dropped")
 
 
 def _regular(entry: Entry, path: str) -> None:
@@ -385,6 +426,8 @@ def authority(root: Path, snapshot: Snapshot, *, errors: dict | None = None) -> 
         for part in parts:
             part.state = "unknown"
             errors[part.branch] = str(exc)
+        for policy in policies.values():
+            _order_states(policy)
         return policies
     for part in parts:
         active, archive = part.plans
@@ -399,6 +442,8 @@ def authority(root: Path, snapshot: Snapshot, *, errors: dict | None = None) -> 
                 raise review.GitReadError(str(exc)) from exc
             part.state = "unknown"
             errors[part.branch] = str(exc)
+    for policy in policies.values():
+        _order_states(policy)
     return policies
 
 
@@ -474,6 +519,11 @@ def check_range(root: Path, snapshot: Snapshot, branch: str, fork: str, *, landi
     bound = next((p for p in parts if p.branch == branch), None)
     if landing and bound and bound.state != "open":
         raise PolicyError(f"{branch} belongs to a {bound.state} part")
+    if landing and bound and bound.waiting:
+        dropped = f" ({', '.join(bound.dropped)} dropped: drop this part too or remove the after=)" \
+            if bound.dropped else ""
+        raise PolicyError(f"{bound.umbrella}/{bound.id} lands after {', '.join(bound.waiting)}, "
+                          f"which has not landed{dropped}")
     if fork == snapshot.tip:
         return CheckedRange(set(), set())
     paths = review.paths_in_flight(root, snapshot.tip, base=fork, strict=True, no_renames=True)
@@ -533,9 +583,10 @@ def _check_part(root: Path, snapshot: Snapshot, part: Part, open_parts: list[Par
 
 
 class Rounds(NamedTuple):
-    blocking: int
+    blocking: int  # distinct blocking code rounds (the local cap of `dispatch start`)
     plan: dict | None
     code: dict | None
+    plan_blocking: int = 0  # distinct blocking plan rounds (`<work>-plan`; the cap roll reads both)
 
 
 def round_state(root: Path, tip: str, part: Part) -> Rounds:
@@ -571,5 +622,16 @@ def round_state(root: Path, tip: str, part: Part) -> Rounds:
         row = latest.get(phase)
         return {"round": int(row["round"]), "verdict": row["verdict"]} if row else None
 
-    blocks = {int(row["round"]) for row in phases["code"] if row["verdict"] == "block"}
-    return Rounds(len(blocks), observation("plan"), observation("code"))
+    def blocks(phase: str) -> int:
+        return len({int(row["round"]) for row in phases[phase] if row["verdict"] == "block"})
+
+    return Rounds(blocks("code"), observation("plan"), observation("code"), blocks("plan"))
+
+
+# --- U3.6: a part at its `rounds=` cap rolls to the next release (flag `umbrella.cap_roll`) ---
+
+ROLL_REASON = "round cap, rolls to next release"
+
+
+def roll_line(part: Part) -> str:
+    return f"umbrella-drop: {part.id} — {ROLL_REASON}"

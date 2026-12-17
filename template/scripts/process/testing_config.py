@@ -528,7 +528,7 @@ def parse(data) -> dict:
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
              "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance",
              "select_shadow", "train_select", "train_worktree", "frontend_lane", "scoped_lane",
-             "docs_conflict_review"}
+             "docs_conflict_review", "train"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -617,7 +617,25 @@ def parse(data) -> dict:
         if type(data["docs_conflict_review"]) is not bool:
             raise ConfigError("docs_conflict_review must be true or false")
         parsed["docs_conflict_review"] = data["docs_conflict_review"]
+    # v2.135 U7.1: the adaptive train (`train.adaptive`, off) and its ceiling; only when
+    # present, so an unchanged config keeps the push stamp's hash
+    if "train" in data:
+        parsed["train"] = _train_block(data["train"])
     return parsed
+
+
+TRAIN_MAX_ABOARD = 4
+
+
+def _train_block(raw) -> dict:
+    if not isinstance(raw, dict) or set(raw) - {"adaptive", "max_aboard"}:
+        raise ConfigError("train must be an object with only `adaptive` and `max_aboard`")
+    if "adaptive" in raw and type(raw["adaptive"]) is not bool:
+        raise ConfigError("train.adaptive must be true or false")
+    ceiling = raw.get("max_aboard", TRAIN_MAX_ABOARD)
+    if type(ceiling) is not int or not 1 <= ceiling <= 20:
+        raise ConfigError(f"train.max_aboard must be an integer from 1 to 20, got {ceiling!r}")
+    return {"adaptive": raw.get("adaptive", False), "max_aboard": ceiling}
 
 
 def config_at(root: Path, ref: str | None) -> dict | None:
