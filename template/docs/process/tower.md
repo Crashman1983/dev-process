@@ -542,6 +542,38 @@ touches tracked working-tree files or the git index). Run it on a schedule or
 hook so the Steward watches only exception/judgment events
 (`blocked,failed,stale,prompt,review-pass`).
 
+**Holds and the board (always on, visibility only).** Every exit of a tick
+advances, idles, completes, or holds once: an unreadable report stream,
+record scan or queue (scope `repo:<source>`), a record the chain cannot move
+(`unmatched`, `unknown`, `no-issue`, an owner row's hold, a refused tail
+step), an existing `launch_refusal`, a failed review handoff, a drain launch
+refusal, an `attempting` queue entry without a live worker, a dropped owner
+resume, and a supervised execute that exited 0 dirty or without the result its
+record requires (scope `invocation:<id>`, with its start and exit heads and
+the dirty paths; nothing is pushed). A hold is `holds.jsonl` in the dispatch
+queue folder, keyed by scope, reason and input stamp: a repeated tick adds
+nothing, a changed stamp or a later judgement of the same scope closes it, a
+dry run writes nothing. The tower's `board` section lists the open holds;
+showing one acknowledges nothing. A hold is delivered to the policy's
+`decision_channel` only where the project supplies a transport
+(`dispatch.HOLD_SENDER`), else it stays on the board, and a failed channel is
+retried next tick. Each tick appends rows run, model calls started and holds
+to `ticks.jsonl` beside it. None of this changes a decision.
+
+**Autopilot flags (`autopilot` in the policy, all off by default).** With
+every flag off, every decision is as before; a wrong value is refused.
+`autopilot.dwell` (`true`): a record or queue entry past its limit gets one
+`dwell` hold, nothing else — the limits are `autopilot.dwell_hours` (defaults
+`started` 4, `no-report` 4, `planned`, `pushed`, `review-pass` 2, `blocked` 2
+when no next step is queued, `queued` 2 for a pending or attempting entry).
+The clock starts at the first report of the state on the current head and
+survives a restart; an owner wait (`blocked --class decision`, which the
+round-cap question and a LIVE-ACCEPT request use, or an open veto window)
+runs no clock and gets one `owner-wait` hold. `autopilot.tier2_review`
+(`true`): an uncleared Tier 2 plan goes to a dispatched plan review as Tier 3
+does, and a warm Tier 2 build is refused ("run the plan phase") unless a
+Tier-2-Light plan already on the branch clears.
+
 ### Project step for systemd user timers
 
 On the dispatch host, use the dispatch account and its controller checkout.

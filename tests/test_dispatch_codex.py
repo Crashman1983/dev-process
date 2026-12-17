@@ -3068,3 +3068,45 @@ def test_fallback_check_long_valid_places_are_kept_and_distinct(mods):
     caught = [{"line": "same title", "finding": {**_finding("blocker", "same title"), "at": at}} for at in places]
     carried = codex._carried({**PASS, "verdict": "block", "findings": []}, caught)
     assert [f["at"] for f in carried] == places
+
+
+@pytest.mark.parametrize("case", ["dirty", "no-result", "clean"])
+def test_exit_without_result_holds_once(mods, monkeypatch, case):
+    """AC-7 (U2.4): a supervised execute that exits 0 with a dirty tree, or without a
+    completion result its record requires, holds once — bound to the invocation, its start
+    and exit heads and the dirty paths — and nothing is pushed or reported [R]; a clean exit
+    that needs no result is unchanged [P]."""
+    mod, out = mods
+    d, codex = mod("dispatch"), mod("_dispatch_codex")
+    init_repo(out)
+    head = _git(out, "rev-parse", "HEAD")
+    script = "open('stray.txt', 'w').write('x')" if case == "dirty" else "pass"
+    meta = {"phase": "execute", "model": "m", "harness": "codex", "branch": "7-x", "issue": 7}
+    if case == "no-result":
+        meta["result"] = str(out.parent / "result.json")
+    rec = codex.launch(out.parent / "ev", [sys.executable, "-c", script], out, os.environ.copy(), meta,
+                       deadline_s=60)
+    codex.activate(rec)
+    _wait(codex, d, rec, "completed")
+    monkeypatch.setattr(d, "records", lambda *_a, **_kw: [{**rec, "state": "gone"}])
+    monkeypatch.setattr(d, "_chain", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(d, "drain", lambda *_a, **_kw: 0)
+    reports = len(d._report.read_reports(out))
+    holds = out / ".git/process-dispatch/queue/holds.jsonl"
+    d.autopilot(out)
+    d.autopilot(out)
+    rows = [json.loads(line) for line in holds.read_text().splitlines()] if holds.is_file() else []
+    opened = [r for r in rows if r.get("kind") == "hold"]
+    if case == "clean":
+        assert opened == []
+    else:
+        assert len(opened) == 1
+        hold = opened[0]
+        assert hold["scope"] == f"invocation:{rec['invocation']}"
+        assert hold["reason"] == ("dirty-exit" if case == "dirty" else "exit-without-result")
+        detail = hold["detail"]
+        assert detail["invocation"] == rec["invocation"]
+        assert detail["start_head"] == head and detail["exit_head"] == head
+        assert detail["dirty"] == (["stray.txt"] if case == "dirty" else [])
+    assert len(d._report.read_reports(out)) == reports  # nothing reported
+    assert _git(out, "rev-parse", "HEAD") == head  # nothing committed or pushed

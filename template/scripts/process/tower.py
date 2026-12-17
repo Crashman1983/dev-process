@@ -26,6 +26,9 @@ What it assembles (all from state the process already keeps):
   reports    — the latest state each worker reported (`report.py`)
   holds      — the branches the train holds (`train_holds`, the train's own
                rule), for live local branches ahead of the integration branch
+  board      — the autopilot's open holds (`dispatch.py` `deliver_hold`,
+               `holds.jsonl` in the queue folder): what waits on a person, with
+               its scope, reason and delivery; showing one acknowledges nothing
   wip        — with the mandate's `steering` block: per track its limit, the
                issues in progress on it (`in_progress`, every host as last
                fetched; dormant ones apart) and dispatch's WIP overrides of 7 days
@@ -2419,6 +2422,7 @@ DEFAULT_SECTIONS = (
     "overlaps", "plans", "questions", "sessions", "reviews",
     "gates", "lanes", "balance", "reports", "historical_done_count",
     "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks", "vetoable", "owner_examples",
+    "board",
 )
 SECTIONS = (*DEFAULT_SECTIONS, "controller")
 _SECTION_DEPS: dict[str, tuple[str, ...]] = {
@@ -2502,6 +2506,12 @@ def slow_sections(root: Path, table: dict) -> dict:
     return {"lanes": lanes(root), "findings": found, "risks": _risk_field(root)}
 
 
+def board(root: Path) -> list[dict]:
+    """The board: every open autopilot hold (`dispatch.open_holds`, its one reader)."""
+    from dispatch import open_holds  # noqa: PLC0415
+    return open_holds(root)
+
+
 def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
           prompt_minutes: int = PROMPT_MINUTES, all_reports: bool = False,
           full_paths: bool = False, sections: list[str] | tuple[str, ...] | None = None,
@@ -2554,6 +2564,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["questions"] = questions(root, wts, elsewhere)
     if "vetoable" in need:
         table["vetoable"] = vetoable(root)
+    if "board" in need:
+        table["board"] = board(root)
     if show_examples:
         table["owner_examples"] = owner_examples(root, ref, inventory, remote=remote)
     if "sessions" in need:
@@ -2655,6 +2667,13 @@ def render(table: dict) -> str:
             lines.append(f"  - {s['branch']}: {s['phase']} #{s['issue']} {s['model']} {s['where']} "
                          f"{s['state'].upper()}"
                          + (f" · {s['minutes_since_output']} min ago: {s['last_output'][-100:]}" if s['last_output'] else ""))
+    if held := table.get("board"):
+        lines.append(f"board — open holds ({len(held)}):")
+        for h in held:
+            detail = h.get("detail")
+            why = (detail.get("why") or detail.get("state") or "") if isinstance(detail, dict) else (detail or "")
+            lines.append(f"  - {h['id']} [{h.get('reason')}] {h.get('scope')}" + (f": {str(why)[:160]}" if why else "")
+                         + ("" if (h.get("delivery") or {}).get("ok") else " (board only)"))
     live = [v for v in table.get("vetoable") or [] if v.get("state") in ("open", "unknown")]
     if live:
         lines.append(f"decided on the recommendation, veto open ({len(live)}):")

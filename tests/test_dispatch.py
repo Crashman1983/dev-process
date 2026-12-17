@@ -6656,3 +6656,42 @@ def test_fix_round_block_report(render_git, tmp_path, monkeypatch, capsys, case)
     else:
         assert rel not in prompt and "Fix round:" not in prompt
         assert "no single report of the blocking review" in stderr
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_warm_tier2_refused_when_armed(render, tmp_path, monkeypatch, capsys, armed):
+    """AC-5 (U1.6): armed (`autopilot.tier2_review`), a warm Tier 2 build is refused with
+    "run the plan phase" [R]; a Tier-2-Light plan already on the branch, Tier 1 and the
+    flag-off case start as before [P]."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}, "harnesses": {"claude": True}})
+    _repo(out)
+    mod = _load_dispatch(out)
+    local = out / "docs/process/model-policy.local.json"
+    local.write_text(json.dumps({"autopilot": {"tier2_review": armed}}))
+    assert mod.start(out, issue=10, phase="build", tier=2, branch="10-w", title=None,
+                     dry_run=True) == (3 if armed else 0)
+    if armed:
+        assert "run the plan phase" in capsys.readouterr().err
+    assert mod.start(out, issue=10, phase="build", tier=1, branch="10-w", title=None, dry_run=True) == 0
+
+    # a Tier-2-Light plan on the branch goes on warm, armed or not
+    _git(out, "checkout", "-q", "-b", "71-light")
+    plan = out / ".process-work/plans/2026-11-29-71-light.md"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text("# Plan 71\n\ntier: 2\nissue: #71\n\n- [ ] task 1\n\n"
+                    "skipped plan-review work=71-plan: tier-2-light, 1 parcel, <=200 LOC, no risk triggers\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: 71")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "main")
+    monkeypatch.setattr(mod, "_remote_head_or_none", lambda *_a, **_kw: tip)
+    monkeypatch.setattr(mod, "reviewed_tip", lambda *_a, **_kw: tip)
+    assert mod.start(out, issue=71, phase="build", tier=2, branch="71-light", title=None, dry_run=True) == 0
+
+    # the block is validated: a wrong value is refused, never read as on
+    local.write_text(json.dumps({"autopilot": {"tier2_review": "yes"}}))
+    with pytest.raises(SystemExit, match="autopilot.tier2_review"):
+        mod.load_policy(out)
+    local.write_text(json.dumps({"autopilot": {"dwell_hours": {"started": 0}}}))
+    with pytest.raises(SystemExit, match="dwell_hours"):
+        mod.load_policy(out)
