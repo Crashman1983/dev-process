@@ -782,6 +782,63 @@ def _fix_round_record_warning(root: Path, resolved: str | None, work: set[str],
             f"(pass `--strict-records` to fail the bundle build on these):\n{bullets}\n")
 
 
+HOLD_MARKS = ("**FIX-CHECK HOLD:**", "**AC-BASE HOLD:**", "**PLAN-FACTS HOLD:**")
+
+
+def _quality_section(name: str, hold: bool, findings: list[str], armed: bool | None = None) -> str:
+    """`hold`: the armed check holds on these; else a note (`armed` False: in shadow)."""
+    head = (f"**{name} HOLD:**" if hold else f"**{name} NOTE (shadow):**" if not (armed or hold)
+            else f"**{name}:**")
+    return head + "\n" + "\n".join(f"- {f}" for f in findings) + "\n"
+
+
+def _plan_quality(root: Path, resolved: str | None, plan_texts: dict[Path, str], work: set[str],
+                  plan_review: bool) -> list[str]:
+    """U8 at review admission, each section only when it has something to say: the fix
+    against its standing block (`fix_check.py`, plan and code rounds alike), the
+    acceptance tests against the base (`ac_base.py`: declarations at plan admission, a
+    measure at code admission), the plan's facts at plan admission, and the consumers a
+    plan declares (`consumers.py`, evidence only). Shadow unless armed (`checks.*`)."""
+    import ac_base  # noqa: PLC0415
+    import check_plan_structure as cps  # noqa: PLC0415
+    import consumers  # noqa: PLC0415
+    import fix_check  # noqa: PLC0415
+    out: list[str] = []
+    block = fix_check.standing_block(root, work, plan=plan_review)
+    if block is not None:
+        match = None if plan_review else _review_gate.blocking_report(root, tip="HEAD", block=block)
+        armed, result, _why = fix_check.gate(root, block, block_report=match[1] if match else None)
+        if result.findings:
+            out.append(_quality_section("FIX-CHECK", armed, result.findings))
+        if result.signals:
+            out.append("**FIX-CHECK SIGNALS:**\n" + "\n".join(f"- {x}" for x in result.signals) + "\n")
+    plans = {_rel(root, p): t for p, t in plan_texts.items()
+             if t and not p.name.startswith(_review_gate.DESIGN_DOC_PREFIX)}
+    if plans:
+        armed = cps.check_armed(root, "ac_base")[0]
+        if plan_review:
+            found = [f for rel, t in plans.items() for f in ac_base.admission_findings(rel, t)]
+            if found:
+                out.append(_quality_section("AC-BASE", armed, found))
+        elif resolved is not None:
+            results = {rel: ac_base.measure(root, t, base=resolved) for rel, t in plans.items()}
+            listed = [f"{rel}: {line}" for rel, rs in results.items() for line in ac_base.lines(rs)]
+            if listed:
+                out.append(_quality_section(
+                    "AC-BASE", armed and any(ac_base.holds(rs) for rs in results.values()), listed, armed))
+    if plan_review and plans:
+        fork = _fork(root, resolved) if resolved else None
+        facts = [f for rel, t in plans.items() for f in cps.plan_facts(root, rel, t, admission=fork).findings]
+        if facts:
+            out.append(_quality_section("PLAN-FACTS", cps.check_armed(root, "plan_facts")[0], facts))
+    for rel, t in plans.items():
+        ev = consumers.evidence(root, t, base=resolved)
+        if consumers.block(t) is not None or any(line.startswith("advisory:") for line in ev):
+            out.append(f"**CONSUMERS** ({rel}, `consumers.py`, evidence only):\n"
+                       + "\n".join(f"- {line}" for line in ev) + "\n")
+    return out
+
+
 def _refute_rows(root: Path, ref: str | None) -> tuple[list[dict], str]:
     """(the required-records table's refute rows, problem) — read at the base attest
     reads (#282), so the warning names the duty attest enforces, not a second copy of
@@ -1310,6 +1367,9 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
         rec_warn = _fix_round_record_warning(root, resolved, round_work, tier)
         if rec_warn:
             add(rec_warn)
+    if not supervised:  # the supervised input is the previous release's, word for word
+        for section in _plan_quality(root, resolved, plan_texts, round_work, plan_review):
+            add(section)
 
     if not plan_review:
         # read where attest reads it: at the fork point the REVIEW_ARTIFACT names, not main's tip
@@ -2077,6 +2137,12 @@ def main(argv: list[str]) -> int:
                                                                "**FIX-PASS WARNING:**", "**ROUND-CAP WARNING:**",
                                                                "**MISSING RECORD WARNING:**", "DELTA_TOUCHES "))):
         print("make_review_bundle: " + warn.replace("**", ""), file=sys.stderr)
+    held = [ln for ln in preamble_lines if ln.startswith(HOLD_MARKS)]
+    if held:
+        print("make_review_bundle: blocked by an armed plan-quality check ("
+              + ", ".join(h.strip("*: ") for h in held) + ") — the findings are in the bundle preamble",
+              file=sys.stderr)
+        return 1
     if strict_records and any(ln.startswith("**MISSING RECORD WARNING:**") for ln in preamble_lines):
         print("make_review_bundle: blocked by --strict-records — commit the missing fix-round "
               "records before building the bundle", file=sys.stderr)
