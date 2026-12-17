@@ -7655,8 +7655,10 @@ def _autopilot_exit_holds(root: Path, *, dry_run: bool = False) -> int:
             continue  # not ended, or no receipt: liveness and the chain judge it
         if row.get("outcome") != "completed" or row.get("exit_code") != 0:
             continue
-        result = rec.get("result")
-        missing = bool(result) and not codex_run._readable_envelope(Path(result))
+        # read from the receipt, as the supervisor saw it at exit: a required result is present
+        # only when the receipt names its digest and a readable envelope (fail closed)
+        missing = bool(rec.get("result")) and not (row.get("result_sha256")
+                                                   and row.get("readable_envelope") is True)
         dirty = list(row.get("dirty_at_exit") or [])
         scope = f"invocation:{inv}"
         if not missing and not dirty:
@@ -7756,6 +7758,9 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
         since = min((int(r.get("epoch") or 0) for r in reports if r.get("worker") == branch
                      and r.get("state") == state and int(r.get("epoch") or 0) >= started),
                     default=started or int(now))
+        if head:  # a new head starts its own clock: never before its commit
+            committed = _out(root, "log", "-1", "--format=%ct", head)
+            since = max(since, int(committed)) if committed.isdigit() else since
         clock(scope, key, since, state, {"record": branch},
               {"branch": branch, "phase": rec.get("phase"), "state": state, "head": head})
     for entry in entries:

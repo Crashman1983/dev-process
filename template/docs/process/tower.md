@@ -554,10 +554,10 @@ the dirty paths; nothing is pushed). A hold is `holds.jsonl` in the dispatch
 queue folder, keyed by scope, reason and input stamp: a repeated tick adds
 nothing, a changed stamp or a later judgement of the same scope closes it, a
 dry run writes nothing. The tower's `board` section lists the open holds;
-showing one acknowledges nothing. A hold is delivered to the policy's
-`decision_channel` only where the project supplies a transport
-(`dispatch.HOLD_SENDER`), else it stays on the board, and a failed channel is
-retried next tick. Each tick appends rows run, model calls started and holds
+showing one acknowledges nothing. The `decision_channel` is a worker
+instruction, not a transport: the template delivers holds to the board only,
+and a configured channel is recorded as not reached (an in-process transport
+hook, `dispatch.HOLD_SENDER`, is retried next tick when it fails). Each tick appends rows run, model calls started and holds
 to `ticks.jsonl` beside it. None of this changes a decision.
 
 **Autopilot flags (`autopilot` in the policy, all off by default).** With
@@ -567,9 +567,9 @@ every flag off, every decision is as before; a wrong value is refused.
 `started` 4, `no-report` 4, `planned`, `pushed`, `review-pass` 2, `blocked` 2
 when no next step is queued, `queued` 2 for a pending or attempting entry).
 The clock starts at the first report of the state on the current head and
-survives a restart; an owner wait (`blocked --class decision`, which the
-round-cap question and a LIVE-ACCEPT request use, or an open veto window)
-runs no clock and gets one `owner-wait` hold. `autopilot.tier2_review`
+survives a restart; a new head starts its own clock. An owner wait
+(`blocked --class decision` or an open veto window) runs no clock and gets one
+`owner-wait` hold. `autopilot.tier2_review`
 (`true`): an uncleared Tier 2 plan goes to a dispatched plan review as Tier 3
 does, and a warm Tier 2 build is refused ("run the plan phase") unless a
 Tier-2-Light plan already on the branch clears.

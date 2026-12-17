@@ -6688,10 +6688,18 @@ def test_warm_tier2_refused_when_armed(render, tmp_path, monkeypatch, capsys, ar
     monkeypatch.setattr(mod, "reviewed_tip", lambda *_a, **_kw: tip)
     assert mod.start(out, issue=71, phase="build", tier=2, branch="71-light", title=None, dry_run=True) == 0
 
-    # the block is validated: a wrong value is refused, never read as on
+
+def test_the_autopilot_policy_block_is_validated(render, tmp_path):
+    """A wrong `autopilot` value is refused, never read as on."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    local = out / "docs/process/model-policy.local.json"
     local.write_text(json.dumps({"autopilot": {"tier2_review": "yes"}}))
     with pytest.raises(SystemExit, match="autopilot.tier2_review"):
         mod.load_policy(out)
     local.write_text(json.dumps({"autopilot": {"dwell_hours": {"started": 0}}}))
     with pytest.raises(SystemExit, match="dwell_hours"):
+        mod.load_policy(out)
+    local.write_text(json.dumps({"autopilot": {"dwel": True}}))
+    with pytest.raises(SystemExit, match="not a known key"):
         mod.load_policy(out)
