@@ -5406,16 +5406,25 @@ def test_shadow_i2_credits_only_a_matched_repair(capture_kpis):
     assert got["matched"] == 1 and got["aggregate_pairs"] == 5 and got["no_credit"] == 4
 
 
-def test_shadow_command_exits_0_and_names_what_it_cannot_read(render, tmp_path):
-    """Without the FINDING reader the finding measures say why; the command still exits 0 and the
-    existing commands keep their exit codes."""
-    out = _render(render, tmp_path)
+def test_shadow_command_exits_0_and_counts_without_the_issue_checker(render, tmp_path):
+    """Without the github-issues FINDING checker the finding measures read the reports directly;
+    the command exits 0 and the existing commands keep their exit codes."""
+    out = _render(render, tmp_path)  # telemetry on, github_issues off
+    assert not (out / "scripts/process/check_issues.py").exists()
+    reviews = out / ".process-work/reviews"
+    reviews.mkdir(parents=True)
+    (reviews / "9-r1.md").write_text(_old_report("#9", 1, (
+        "FINDING sev=blocker action=fix issue=- kind=test-gap origin=draft tests/test_x.py::test_y is red\n"
+        "FINDING sev=minor action=accept issue=- at=a.py:3 Rename the helper\n"
+        "FINDING sev=bogus action=fix issue=- not a finding\n")))
+    (reviews / "9-r2.md").write_text(_old_report("#9", 2, "FINDING sev=blocker action=fix issue=- rename the helper\n"))
     got = _kpis(out, "shadow", "--json")
     assert got.returncode == 0, got.stderr
     table = json.loads(got.stdout)
     assert tuple(table) == _SHADOW
-    for name in ("blocker_red_test", "rejected_repeat", "two_axes"):
-        assert "unavailable" in table[name]
+    assert table["blocker_red_test"] == {"blockers": 2, "with_test": 1, "share": 0.5}
+    assert table["rejected_repeat"] == {"rejected": 1, "repeated": 1, "share": 1.0}
+    assert table["two_axes"]["cells"] == {"-×-": 1, "test-gap×draft": 1}
     assert table["vertical_slices"]["tasks"] == 0
     assert _kpis(out, "shadow").returncode == 0
     assert _kpis(out, "no-such-command").returncode == 2

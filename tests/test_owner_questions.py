@@ -1107,3 +1107,24 @@ def test_digest_renders_open_questions_as_one_message_and_answers_nothing(oq, re
     assert oq.main(["--root", str(repo), *args]) == 0, capsys.readouterr()  # the rendered command answers
     unknown = oq.digest(repo, umbrella="2026-07-04-none")
     assert unknown["items"] == [] and "no readable umbrella" in unknown["problem"]
+
+
+def test_digest_scoped_to_an_umbrella_keeps_a_landed_parts_late_veto(oq, repo, monkeypatch):
+    """A part landed with its question's veto window still open: the merged row names the
+    integration ref, not the part's branch — the scoped digest finds it by the archived
+    part plan and still offers the veto command."""
+    from types import SimpleNamespace
+    assert _ask(oq, repo) == 0
+    archived = PLAN.replace("plans/", "plans/archive/")
+    (repo / archived).parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "mv", PLAN, archived)
+    git(repo, "commit", "-qm", "archive the plan")
+    _merge(repo)
+    git(repo, "branch", "-D", "7-feature")
+    d = oq._dispatch()
+    part = SimpleNamespace(branch="7-feature", plans=(PLAN, archived))
+    monkeypatch.setattr(d, "_umbrella_policies", lambda _root: {"pkg": SimpleNamespace(parts={"a": part})})
+    scoped = oq.digest(repo, umbrella="pkg", now=NOW)
+    veto = [i for i in scoped["items"] if i["kind"] == "veto-window"]
+    assert len(veto) == 1 and veto[0]["branch"] != "7-feature", scoped
+    assert any(c.startswith(f"veto {veto[0]['id']} ") for c in veto[0]["commands"]), veto

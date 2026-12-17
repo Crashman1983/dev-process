@@ -1615,8 +1615,8 @@ def _adaptive_row(state: dict, stamp: str, first: dict | None, rounds: list[dict
     its boundary, with the passengers that rode it) and the cause of a red, and the k the next
     train starts from. Only a clean green first attempt that rode at least k raises k; only a
     red the train attributed to a passenger (an offender rule other than `unattributed`)
-    halves it; everything else — an unattributed drop, an environment stop, a rebuild after a
-    passenger hold, no attempt — keeps it."""
+    halves it; everything else — an aborted or conflicted first attempt, an unattributed
+    drop, an environment stop, a rebuild after a passenger hold, no attempt — keeps it."""
     first = first or {}
     head = rounds[0] if rounds else {}
     path = str(head.get("red_path") or "")
@@ -1626,7 +1626,11 @@ def _adaptive_row(state: dict, stamp: str, first: dict | None, rounds: list[dict
     passengers = int(first.get("passengers") or 0)
     k = state["k"]
     nxt, cause = k, None
-    if verdict == "green":
+    if verdict in ("green", "red") and passengers < int(first.get("boarded", passengers)):
+        cause = "conflicts"  # who rode is not who boarded: no signal on the size
+    elif verdict not in ("green", "red", "none"):
+        cause = verdict  # aborted (or another run state): no signal on the size
+    elif verdict == "green":
         if path == "green" and len(rounds) == 1:
             nxt = min(k + 1, state["max_aboard"]) if passengers >= k else k
         else:
@@ -7335,10 +7339,12 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     _cleanup(root, stamp)
                     return 1
             else:
-                state, merged, branch = run_judged(aboard, kind="first")
+                state, merged, branch = attempt(aboard, kind="first")
                 if outcome is not None and outcome.get("adaptive") and "first_attempt" not in outcome:
-                    # U7.1: the first attempt's verdict and who rode it, at its boundary
-                    outcome["first_attempt"] = {"verdict": state, "passengers": len(aboard)}
+                    # U7.1: the first attempt as it ran, before the abort rule retries it
+                    outcome["first_attempt"] = {"verdict": state, "boarded": len(aboard),
+                                                "passengers": len(merged)}
+                state, merged, branch = abort_rule(aboard, state, merged, branch, kind="first")
             aboard = merged
             with contextlib.suppress(Exception):
                 _shadow_note(shadow_t0)

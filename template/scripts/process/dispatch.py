@@ -7872,20 +7872,30 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
     windows = _veto_windows(root) if any(not r.get("remote") for r in snapshot) else {}
     seen: set[str] = set()
     queued_branches = {_entry_branch(e) for e in entries}
-    waiting = _umbrella_waiting(root)  # U3.5: a part waiting for a predecessor has no clock
+    known = _umbrella_waiting(root)  # U3.5: a part waiting for a predecessor has no clock
+    waiting = known or set()
     held = 0
 
     def waited(*names: object) -> bool:
-        """U3.5: a waiting part has no clock; the last tick that saw it waiting is kept, so its
-        clock starts when the wait ended (its predecessor landed), never earlier."""
-        hit = [n for n in names if n is not None and n in waiting]
-        for n in hit:
+        """U3.5: a waiting part has no clock. Its clock starts at the first tick that reads the
+        policies and sees the wait over (`cleared:`), never earlier; while they cannot be read,
+        a part last seen waiting still waits."""
+        names = tuple(n for n in names if n is not None)
+        hit = [n for n in names if n in waiting]
+        marked = [n for n in names if f"waiting:{n}" in clocks]
+        for n in hit or (marked if known is None else ()):
             clocks[f"waiting:{n}"] = now
             seen.add(f"waiting:{n}")
-        return bool(hit)
+        if hit or (marked and known is None):
+            return True
+        for n in marked:
+            del clocks[f"waiting:{n}"]
+            clocks[f"cleared:{n}"] = now
+            seen.add(f"cleared:{n}")
+        return False
 
     def wait_end(*names: object) -> float:
-        return max((float(clocks.get(f"waiting:{n}", 0)) for n in names if n is not None), default=0.0)
+        return max((float(clocks.get(f"cleared:{n}", 0)) for n in names if n is not None), default=0.0)
 
     def clock(scope: str, key: str, since: float, limit_key: str, subject: dict, detail: dict,
               after: float = 0.0) -> None:
@@ -8006,10 +8016,12 @@ def _umbrella_policies(root: Path) -> dict | None:
     return found[1] if found else None
 
 
-def _umbrella_waiting(root: Path) -> set[object]:
+def _umbrella_waiting(root: Path) -> set[object] | None:
     """The branches and issues of open parts that wait for a predecessor: no dwell clock runs
-    on them."""
-    policies = _umbrella_policies(root) or {}
+    on them. None when the umbrella policies cannot be read (or there are none)."""
+    policies = _umbrella_policies(root)
+    if policies is None:
+        return None
     return {key for p in _umbrella.all_parts(policies) if p.waiting for key in (p.branch, p.issue)}
 
 
@@ -8020,9 +8032,9 @@ def _autopilot_umbrella(root: Path, *, dry_run: bool = False) -> int:
     found = _umbrella_snapshot(root)
     if found is None:
         return 0
-    snapshot, policies = found
+    _snapshot, policies = found
     if umbrella_flag(root, "cap_roll"):
-        _umbrella_cap_rolls(root, snapshot, policies, dry_run=dry_run)
+        _umbrella_cap_rolls(root, policies, dry_run=dry_run)
     current: set[str] = set()
     for stem, policy in policies.items():
         for pred in sorted({name for part in policy.parts.values() for name in part.dropped}):
@@ -8048,52 +8060,58 @@ def _autopilot_umbrella(root: Path, *, dry_run: bool = False) -> int:
     return len(current)
 
 
-def _umbrella_cap_rolls(root: Path, snapshot, policies: dict, *, dry_run: bool) -> None:
-    """At a part's `rounds=` cap the controller writes `umbrella-drop: <part> — round cap,
-    rolls to next release` through the existing policy route — a lead branch with the one
-    edit, checked by the lead rule — and tells the owner with one hold carrying the landing
-    command. No owner `DECISION` is written; a dry run writes nothing. Single-plan work keeps
-    its owner round-cap question."""
+def _umbrella_cap_rolls(root: Path, policies: dict, *, dry_run: bool) -> None:
+    """At a part's `rounds=` cap the tick raises one `cap-roll` hold carrying the line
+    `umbrella-drop: <part> — round cap, rolls to next release` and how to land it through the
+    normal lead route. It writes nothing else: no branch, no owner `DECISION`. Eligible only
+    on origin's evidence: the part's branch on origin carries a standing `block` for that
+    phase (plan or code) and at least `rounds=` blocking rounds of it; the part is not held
+    for the owner (an open or unknown veto window, a `blocked --class decision` report). The
+    hold closes once that no longer holds; an unreadable input keeps it as it is."""
+    windows = _veto_windows(root)
+    try:
+        reports = _report.read_reports(root, strict=True)
+    except (_report.ReportReadError, OSError, ValueError):
+        reports = None
+    keep: set[str] = set()
     for part in _umbrella.all_parts(policies):
         if part.state != "open" or part.rounds is None:
             continue
         scope = f"umbrella:{part.umbrella}/{part.id}"
         try:
-            tip = (_umbrella.commit_at(root, f"refs/heads/{part.branch}")
-                   or _umbrella.commit_at(root, f"refs/remotes/origin/{part.branch}"))
+            tip = _umbrella.commit_at(root, f"refs/remotes/origin/{part.branch}")  # never a local-only block
             rounds = _umbrella.round_state(root, tip, part) if tip else None
         except _review.GitReadError:
-            continue  # the tower names an unreadable journal; no roll on a guess
-        # the cap holds per phase: plan rounds (`<work>-plan`) and code rounds, each on its own
-        at_cap = [(phase, n) for phase, n in (("plan", rounds.plan_blocking if rounds else 0),
-                                             ("code", rounds.blocking if rounds else 0)) if n >= part.rounds]
+            keep.add(scope)  # unknown: a hold already raised stays, none is raised on a guess
+            continue
+        if isinstance(windows, str) or reports is None:
+            keep.add(scope)
+            continue
+        latest = max((r for r in reports if r.get("worker") == part.branch),
+                     key=lambda r: int(r.get("epoch") or 0), default=None)
+        if part.branch in windows or (latest is not None and latest.get("state") == "blocked"
+                                      and _report.blocked_class(latest) == "decision"):
+            continue  # the owner holds the part: no roll
+        at_cap = [(phase, n) for phase, n, seen in (
+            ("plan", rounds.plan_blocking, rounds.plan), ("code", rounds.blocking, rounds.code))
+            if seen and seen["verdict"] == "block" and n >= part.rounds] if rounds else []
         if not at_cap:
             continue
         phase, blocking = at_cap[0]
-        detail = {"umbrella": part.umbrella, "part": part.id, "phase": phase, "blocking_rounds": blocking,
-                  "cap": part.rounds, "line": f"umbrella-drop: {part.id} — {_umbrella.ROLL_REASON}"}
-        branch = _umbrella.roll_branch(part)
-        if not dry_run:
-            try:
-                branch, commit = _umbrella.prepare_cap_roll(root, snapshot, part)
-                detail["commit"] = commit
-            except _umbrella.StaleRoll as exc:
-                deliver_hold(root, scope, "cap-roll-stale", {
-                    **detail, "branch": branch, "why": str(exc),
-                    "command": f"git branch -D {branch}  # the next tick prepares it again on the current target"},
-                    stamp=[blocking, str(exc), _umbrella.commit_at(root, f"refs/heads/{branch}")],
-                    source="umbrella-cap", subject=None)
-                continue
-            except (_umbrella.PolicyError, _review.GitReadError) as exc:
-                deliver_hold(root, scope, "cap-roll-refused", {**detail, "why": str(exc)},
-                             stamp=[blocking, str(exc)], source="umbrella-cap", subject=None)
-                continue
+        keep.add(scope)
+        line = _umbrella.roll_line(part)
         deliver_hold(root, scope, "cap-roll", {
-            **detail, "branch": branch,
-            "why": f"{part.umbrella}/{part.id} reached its cap ({blocking}/{part.rounds} blocking {phase} rounds) "
-                   f"and rolls to the next release — for your information, nothing to decide",
-            "command": f"git switch {branch} && uv run scripts/process/finish.py --apply"},
-            stamp=[blocking, part.rounds], source="umbrella-cap", dry_run=dry_run)
+            "umbrella": part.umbrella, "part": part.id, "phase": phase, "blocking_rounds": blocking,
+            "cap": part.rounds, "line": line, "evidence": f"origin/{part.branch} {tip}",
+            "why": f"{part.umbrella}/{part.id} reached its cap ({blocking}/{part.rounds} blocking {phase} rounds "
+                   f"on origin, the last one standing) and rolls to the next release — nothing to decide",
+            "command": f"on a lead branch from origin's integration branch, append `{line}` to "
+                       f"{_umbrella.DIRECTORY}/{part.umbrella}.md, commit, and land it with "
+                       f"`uv run scripts/process/finish.py --apply` (docs/process/umbrella.md)"},
+            stamp=[phase, blocking, part.rounds, tip], source="umbrella-cap", dry_run=dry_run)
+    for held in open_holds(root):
+        if held.get("source") == "umbrella-cap" and held.get("scope") not in keep:
+            settle(root, "umbrella-cap", held["scope"], "idle", dry_run=dry_run)
 
 
 TICK_STEPS = (

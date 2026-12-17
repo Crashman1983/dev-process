@@ -5874,6 +5874,53 @@ _NAMES_TEST = re.compile(r"(?:\btests?/|::|\btest_\w)")
 _TASK_LINE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+(?P<text>.+)$", re.MULTILINE)
 
 
+_FINDING_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*FINDING\s+(\S+=.*)$", re.MULTILINE)
+_FINDING_KEYS = {"sev", "action", "issue", "gate", "origin", "kind", "by", "class", "rule", "at"}
+
+
+def _core_findings(text: str) -> list[dict]:
+    """The FINDING lines of a report read without the github-issues checker: the keys up to
+    the title, a known `sev=` and `action=`, a title. A malformed line is skipped."""
+    out = []
+    for match in _FINDING_LINE.finditer(text):
+        fields: dict[str, str] = {}
+        tokens = match.group(1).split()
+        i = 0
+        for i, token in enumerate(tokens):
+            name, eq, value = token.partition("=")
+            if not eq or name not in _FINDING_KEYS or not value or name in fields:
+                break
+            fields[name] = value
+        else:
+            i = len(tokens)
+        title = " ".join(tokens[i:])
+        if title and fields.get("sev") in ("blocker", "major", "minor", "nit") \
+                and fields.get("action") in ("fix", "accept", "follow-up"):
+            out.append({**fields, "title": title})
+    return out
+
+
+def _shadow_reports(root: Path) -> list[Report] | str:
+    """`_review_reports`, or — without the github-issues FINDING checker — the same reports
+    read directly (the core header reader, `_core_findings`), so U9 never depends on it."""
+    got = _review_reports(root)
+    if not isinstance(got, str) or got != _NO_FINDING_READER:
+        return got
+    import check_review as _review
+
+    out: list[Report] = []
+    rdir = root / ".process-work/reviews"
+    for p in sorted(rdir.glob("*.md")) if rdir.is_dir() else ():
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        head = _review.report_header(text)
+        works = [w.lstrip("#") for w in head.get("work", [])] or ["(no work: header)"]
+        out.append(Report(works, _report_round(p.name, head), _core_findings(_review._unfenced(text)), None))
+    return out
+
+
 def _norm_title(title: str) -> str:
     return " ".join(re.sub(r"[^\w\s]", " ", title.lower()).split())
 
@@ -6072,7 +6119,7 @@ def shadow_table(root: Path, *, now: datetime | None = None) -> dict:
     """The nine U9 shadow measures; each one that cannot be read says why. Decides nothing."""
     now = now or datetime.now(timezone.utc)
     out: dict[str, object] = {}
-    reports = _review_reports(root)
+    reports = _shadow_reports(root)
     no_reports = reports if isinstance(reports, str) else None
 
     def measure(name: str, fn, *, needs_reports: bool = False) -> None:

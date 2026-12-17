@@ -598,17 +598,16 @@ Tier-2-Light plan — whatever `--tier` says, and even with a review pass — or
 without a plan, when Tier 2 is requested.
 
 **Umbrella flag (`umbrella` in the policy, off by default).**
-`umbrella.cap_roll` (`true`): at a part's `rounds=` cap — blocking plan
-rounds or blocking code rounds, each phase on its own — the tick prepares the
-drop through the existing policy route, a lead branch
-`umbrella-roll/<umbrella>-<part>` with the one line
-`umbrella-drop: <part> — round cap, rolls to next release`. It tells the owner
-with one `cap-roll` hold that carries the landing command. A branch of that
-name that is not exactly this commit on the current target (stale, or other
-content) is never offered for landing: a `cap-roll-stale` hold names the
-command that deletes it, and the next tick prepares it again. Nothing is
-published, and no owner `DECISION` is written. Single-plan work keeps its
-owner round-cap question.
+`umbrella.cap_roll` (`true`): at a part's `rounds=` cap the tick raises one
+`cap-roll` hold. It carries the line
+`umbrella-drop: <part> — round cap, rolls to next release` and the command to
+land it through the normal lead route; the tick writes nothing else — no
+branch, no owner `DECISION`. Only origin's evidence counts: the part's branch
+on origin carries a standing `block` for that phase (plan or code) and at
+least `rounds=` blocking rounds of it, a local-only block counts for nothing.
+A part the owner holds (an open or unknown veto window, a
+`blocked --class decision` report) gets no hold. The hold closes once its
+trigger clears. Single-plan work keeps its owner round-cap question.
 
 ### Project step for systemd user timers
 

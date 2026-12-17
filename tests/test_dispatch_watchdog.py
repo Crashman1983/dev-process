@@ -222,7 +222,8 @@ def _umbrella_commit(root, files: dict, message: str):
 
 def test_dwell_never_fires_on_a_waiting_umbrella_part(dwell_case):
     """U3.5: a part whose predecessor has not landed is `waiting` — no clock runs on it; once
-    the predecessor lands, its clock starts at the end of the wait, not at its old report."""
+    the predecessor lands, its clock starts at the first tick that sees that, not at its old
+    report and not at the last tick that saw it waiting (a gap longer than the limit)."""
     d, root, rec, rep, _records, reports, _events, _flags = dwell_case
     origin = root.parent / f"{root.name}-origin.git"
     _git(root.parent, "init", "-q", "--bare", str(origin))
@@ -244,11 +245,12 @@ def test_dwell_never_fires_on_a_waiting_umbrella_part(dwell_case):
     d.autopilot(root)
     d.autopilot(root)
     assert _holds(d, root, "dwell") == []
+    _age_clocks(d, root, 10)  # the controller is off overnight, longer than the 4 h limit
     _umbrella_commit(root, {".process-work/plans/archive/2026-07-04-alpha.md":
                             "# Alpha\n\ntier: 1\nissue: #41\n\n- [x] Implement\n"}, "a lands")
     assert d._umbrella_waiting(root) == set()
     d.autopilot(root)
-    assert _holds(d, root, "dwell") == []  # the clock started when the wait ended
+    assert _holds(d, root, "dwell") == []  # the clock starts at the first tick that sees the wait over
     _age_clocks(d, root, 5)
     d.autopilot(root)
     assert len(_holds(d, root, "dwell")) == 1

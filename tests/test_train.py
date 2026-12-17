@@ -7188,7 +7188,7 @@ def test_adaptive_mixed_size_history_rises_by_one_and_halves(render, tmp_path):
     green = [{"red_path": "green", "runs": {}}]
 
     def first(verdict, n):
-        return {"verdict": verdict, "passengers": n}
+        return {"verdict": verdict, "boarded": n, "passengers": n}
 
     assert t._adaptive_row(state, "e", first("green", 3), green)["next_k"] == 4
     assert t._adaptive_row(state, "e", first("green", 2), green)["next_k"] == 3  # not full: kept
@@ -7212,6 +7212,10 @@ def test_adaptive_mixed_size_history_rises_by_one_and_halves(render, tmp_path):
     healed = [{"red_path": "flaky", "runs": {}}]
     assert t._adaptive_row(state, "e", first("red", 3), healed)["next_k"] == 3
     assert t._adaptive_row(state, "e", None, [])["first_run"] == "none"
+    conflicted = t._adaptive_row(state, "e", {"verdict": "green", "boarded": 3, "passengers": 2}, green)
+    assert (conflicted["red_cause"], conflicted["next_k"]) == ("conflicts", 3)
+    aborted = t._adaptive_row(state, "e", first("aborted", 3), blamed)
+    assert (aborted["red_cause"], aborted["next_k"]) == ("aborted", 3)
 
 
 def test_adaptive_runs_halve_after_a_batch_red_then_rise_after_green(render, tmp_path):
@@ -7277,6 +7281,32 @@ def test_adaptive_hold_rebuild_after_a_green_first_attempt_keeps_k(render, tmp_p
     got = row["adaptive"]
     assert (got["k"], got["passengers"], got["first_run"], got["red_cause"], got["next_k"]) == (
         2, 2, "green", "rebuilt", 2), got
+
+
+@pytest.mark.parametrize("case", ["conflict", "aborted"])
+def test_adaptive_conflicted_or_aborted_first_attempt_keeps_k(render, tmp_path, case):
+    """The first attempt is recorded as it ran, before the abort rule: one passenger that
+    conflicts at staging, or a run that aborts and is green on its retry, says nothing about
+    the size — k stays."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 2})
+    if case == "conflict":
+        _branch(out, "alpha", {"src/x.py": "a\n"})
+        _branch(out, "beta", {"src/x.py": "b\n"})
+        suite = "true"
+    else:
+        _branch(out, "alpha", {"src/a.py": "a\n"})
+        _branch(out, "beta", {"src/b.py": "b\n"})
+        mark = tmp_path / "aborted-once"
+        script = tmp_path / "suite.sh"
+        script.write_text(f"if [ ! -e {mark} ]; then touch {mark}; exit 75; fi\nexit 0\n")
+        suite = f"sh {script}"
+    r = _train(out, "run", "--force", "--suite", suite)
+    assert r.returncode == 0, r.stdout + r.stderr
+    got = _phase_rows(out)[-1]["adaptive"]
+    want = ("green", "conflicts", 1) if case == "conflict" else ("aborted", "aborted", 2)
+    assert (got["first_run"], got["red_cause"], got["passengers"], got["next_k"]) == (*want, 2), got
 
 
 @pytest.mark.parametrize("block", [{"adaptive": True, "max_aboard": 0}, {"adaptive": True, "max_aboard": 21},

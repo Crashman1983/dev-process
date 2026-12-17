@@ -2163,8 +2163,11 @@ def digest(root: Path, *, umbrella: str | None = None, now: _dt.datetime | None 
         policies = d._umbrella_policies(root) or {}
         if umbrella not in policies:
             return {"umbrella": umbrella, "items": [], "problem": f"no readable umbrella {umbrella!r}"}
-        branches = {part.branch for part in policies[umbrella].parts.values()}
-        items = [i for i in items if i.get("branch") in branches or i.get("umbrella") == umbrella]
+        parts = policies[umbrella].parts.values()
+        branches = {part.branch for part in parts}
+        plans = {path for part in parts for path in part.plans}  # a landed part's question: its archived plan
+        items = [i for i in items if i.get("branch") in branches or i.get("plan") in plans
+                 or i.get("umbrella") == umbrella]
     return {"umbrella": umbrella, "items": items}
 
 
