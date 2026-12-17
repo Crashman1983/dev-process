@@ -7010,7 +7010,7 @@ def _fix_check_refusal(root: Path, branch: str, issue: int, *, plan_review: bool
     """U8.1 at the repair-to-review boundary: a review of a branch whose own block stands
     (the plan's `-plan` block for a plan review) checks the fix against the blocked
     artifact (`fix_check.py`). Shadow: notes and signals only, the start goes on; armed
-    (`checks.fix_check`): a finding refuses the start. A check that cannot run refuses
+    (`plan_quality.fix_check`): a finding refuses the start. A check that cannot run refuses
     only when armed."""
     import fix_check  # noqa: PLC0415
     tip = reviewed_tip(root, branch, remote=remote, fetch=False)
@@ -7031,6 +7031,8 @@ def _fix_check_refusal(root: Path, branch: str, issue: int, *, plan_review: bool
         result = fix_check.Report([f"fix-check could not run ({type(exc).__name__}: {exc})"], [])
     for signal_ in result.signals:
         print(f"dispatch: fix-check signal — {signal_}")
+    if why and not armed:
+        print(f"dispatch: note — plan-quality policy: {why}", file=sys.stderr)
     if not result.findings:
         return None
     shown = "; ".join(result.findings[:3]) + (f" (+{len(result.findings) - 3})" if len(result.findings) > 3 else "")

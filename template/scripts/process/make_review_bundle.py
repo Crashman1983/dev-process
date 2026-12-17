@@ -799,7 +799,7 @@ def _plan_quality(root: Path, resolved: str | None, plan_texts: dict[Path, str],
     against its standing block (`fix_check.py`, plan and code rounds alike), the
     acceptance tests against the base (`ac_base.py`: declarations at plan admission, a
     measure at code admission), the plan's facts at plan admission, and the consumers a
-    plan declares (`consumers.py`, evidence only). Shadow unless armed (`checks.*`)."""
+    plan declares (`consumers.py`, evidence only). Shadow unless armed (`plan_quality.*`)."""
     import ac_base  # noqa: PLC0415
     import check_plan_structure as cps  # noqa: PLC0415
     import consumers  # noqa: PLC0415
@@ -822,9 +822,12 @@ def _plan_quality(root: Path, resolved: str | None, plan_texts: dict[Path, str],
     def acb() -> None:
         # shadow, plan review and code review alike: the declarations only. The measure runs
         # tests and takes time — only an armed check may spend it.
-        armed = cps.check_armed(root, "ac_base")[0]
+        armed, note = cps.check_armed(root, "ac_base")
+        if note:
+            out.append(f"**PLAN-QUALITY POLICY:** {note}\n")
         if plan_review or not armed:
-            found = [f for rel, t in plans.items() for f in ac_base.admission_findings(rel, t)]
+            found = [f for rel, t in plans.items()
+                     for f in ac_base.admission_findings(rel, ac_base.scoped(root, rel, "HEAD", t), require=armed)]
             if found:
                 out.append(_quality_section("AC-BASE", armed, found))
             return

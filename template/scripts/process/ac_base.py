@@ -27,7 +27,7 @@ file in the copy, or a symlink in a folder above a copied file, is refused. Each
 criterion is read again here: an empty `[no-base: ]` is refused and a criterion whose
 proof resolves to no test is `unknown`; a measurement that fails is `unknown`.
 
-Shadow by default: the bundle lists the outcomes. With `checks.ac_base` armed
+Shadow by default: the bundle lists the outcomes. With `plan_quality.ac_base` armed
 (`docs/process/plan-structure.local.json`, read at the integration ref) any outcome but
 `accepted` and `no-base` holds admission; the bundle measures only then — in shadow it
 reads the declarations. Nothing is cached: each admission measures afresh. A parametrized
@@ -121,10 +121,20 @@ def _tests(ref: str) -> list[tuple[str, str]]:
     return [(value, "")] if table_test_reference(value) else []
 
 
-def admission_findings(rel: str, text: str, policy: dict | None = None) -> list[str]:
-    """Plan admission: the declarations only — never a run."""
+def scoped(root: Path, rel: str, ref: str, text: str) -> str:
+    """The criteria scope attest reads: a Spec Kit plan with its `spec.md` at `ref`."""
+    from check_review import record_kind  # noqa: PLC0415
+    if record_kind(rel) != "spec-plan":
+        return text
+    spec = _git(root, "show", f"{ref}:{rel.rsplit('/', 1)[0]}/spec.md")
+    return text + ("\n\n" + spec.stdout if spec.returncode == 0 else "")
+
+
+def admission_findings(rel: str, text: str, policy: dict | None = None, *, require: bool = False) -> list[str]:
+    """Plan admission: the declarations only — never a run. `require` (armed): a work item
+    with no criterion at all is a finding."""
     policy = policy or DEFAULTS
-    out = []
+    out = [] if criteria(text) or not require else [f"{rel}: no acceptance criterion declared (plan and spec)"]
     for c in criteria(text):
         if c.no_base is not None:
             if not c.no_base:
@@ -283,7 +293,7 @@ def measure(root: Path, text: str, *, base: str, candidate: str = "HEAD",
             shown = _git(root, "show", f"{candidate}:{rel}")
             if shown.returncode != 0:
                 return [Result("?", UNKNOWN, f"{rel} is not committed at {candidate} — nothing measured")]
-            text = shown.stdout
+            text = scoped(root, rel, candidate, shown.stdout)
         return _measure(root, text, base=base, candidate=candidate, cfg=cfg, policy=policy or DEFAULTS,
                         keys=keys)
     except Exception as exc:  # noqa: BLE001 — a measure that cannot run is unknown, never a pass
@@ -303,6 +313,8 @@ def _measure(root: Path, text: str, *, base: str, candidate: str, cfg: dict | No
     target = _sha(root, base)
     fork = _git(root, "merge-base", cand, target).stdout.strip() if cand and target else ""
     crits = [c for c in criteria(text) if keys is None or c.key in keys]
+    if not crits:
+        return [Result("?", UNKNOWN, "no criterion found (plan and spec) — nothing measured")]
     if not fork:
         return [Result(c.key, UNKNOWN, f"no merge base of {candidate} and {base}") for c in crits]
     cfg = cfg if cfg is not None else testing_config.config_at(root, cand)
@@ -411,24 +423,27 @@ def main(argv: list[str]) -> int:
     p.add_argument("root", nargs="?", default=".")
     p.add_argument("--base")
     p.add_argument("--candidate", default="HEAD")
-    p.add_argument("--armed", action="store_true", help="block as if `checks.ac_base` were armed")
+    p.add_argument("--armed", action="store_true", help="block as if `plan_quality.ac_base` were armed")
     a = p.parse_args(argv)
     root = Path(a.root).resolve()
     text = (root / a.plan).read_text(encoding="utf-8", errors="replace")
     import check_plan_structure as cps  # noqa: PLC0415
     armed, why = (True, "") if a.armed else cps.check_armed(root, "ac_base")
     if a.mode == "admit":
-        found = admission_findings(a.plan, text)
+        found = admission_findings(a.plan, scoped(root, a.plan, "HEAD", text), require=armed)
     else:
         if not a.base:
             p.error("measure needs --base")
-        found = lines(holds(results := measure(root, text, base=a.base, candidate=a.candidate)))
+        plan = Path(a.plan)
+        rel = (plan.resolve().relative_to(root) if plan.is_absolute() else plan).as_posix()
+        # the declarations of the pinned candidate commit, never the working tree's
+        found = lines(holds(results := measure(root, text, base=a.base, candidate=a.candidate, rel=rel)))
         for line in lines(results):
             print(f"ac-base: {line}")
     for f in found:
         print(f"ac-base: {'FAILED' if armed else 'note (shadow)'}: {f}", file=sys.stderr)
     if why:
-        print(f"ac-base: armed — {why}", file=sys.stderr)
+        print(f"ac-base: plan-quality policy — {why}", file=sys.stderr)
     return 1 if armed and found else 0
 
 

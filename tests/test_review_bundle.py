@@ -3386,7 +3386,7 @@ def _quality_repo(out: Path, *, armed: bool) -> None:
     _seed_repo(out)
     _git(out, "checkout", "-q", "main", check=True)
     (out / "util.py").write_text("def helper():\n    return 1\n")
-    (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"checks": {"ac_base": armed}}))
+    (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"plan_quality": {"ac_base": armed}}))
     _git(out, "add", "-A", check=True)
     _git(out, "commit", "-q", "-m", "util and checks", check=True)
     _git(out, "checkout", "-q", "feat", check=True)
@@ -3419,7 +3419,7 @@ def _measure_repo(out: Path, tmp_path: Path, *, armed: bool) -> dict:
     _seed_repo(out)
     if armed:  # read at the integration ref
         _git(out, "checkout", "-q", "main", check=True)
-        (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"checks": {"ac_base": True}}))
+        (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"plan_quality": {"ac_base": True}}))
         _git(out, "add", "-A", check=True)
         _git(out, "commit", "-qm", "arm ac_base", check=True)
         _git(out, "checkout", "-q", "feat", check=True)
@@ -3441,6 +3441,48 @@ def _measure_repo(out: Path, tmp_path: Path, *, armed: bool) -> dict:
         "import tempfile\n\n\ndef _none(*_a, **_k):\n    raise OSError('no temporary folder')\n\n\n"
         "tempfile.mkdtemp = _none\n")
     return {**os.environ, "PYTHONPATH": str(inject)}
+
+
+def _spec_quality_repo(out: Path, spec_md: str) -> None:
+    """Armed ac_base at main; the work planned the Spec Kit way, its criteria in spec.md
+    only; the named test already passes at the base."""
+    init_repo(out)
+    (out / "tests").mkdir(exist_ok=True)
+    (out / "tests/test_widget.py").write_text("def test_widget():\n    assert True\n")
+    (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"plan_quality": {"ac_base": True}}))
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {"py": {
+        "paths": ["**"], "runner": [sys.executable, "-m", "pytest", "-q", "{paths}"], "full": None,
+        "tests": ["tests/test_*.py"], "unmapped": "skip"}}}))
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-qm", "arm ac_base", check=True)
+    _git(out, "checkout", "-qb", "feat", check=True)
+    spec = out / "specs/001-widget"
+    spec.mkdir(parents=True)
+    (spec / "plan.md").write_text("# Plan\n\ntier: 2\nissue: #9\n\nBuild the widget.\n")
+    (spec / "spec.md").write_text(spec_md)
+    (out / "widget.py").write_text("def widget():\n    return 42\n")
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-qm", "feat: widget", check=True)
+
+
+@pytest.mark.parametrize("plan_review", [False, True])
+def test_r3_an_armed_spec_kit_criterion_in_spec_md_is_measured_and_none_at_all_holds(render, tmp_path, plan_review):
+    """Code review r3, finding 4: the criteria of a Spec Kit plan include its spec.md; a
+    spec criterion whose test passes at the base holds the armed code review, and an
+    armed work item with no criterion in plan or spec holds at either admission."""
+    out = render(tmp_path / "a", {"project_name": "d", "modules": {}})
+    _spec_quality_repo(out, "# Spec\n\n## Acceptance criteria\n\n- AC-1: When x, y shall z.\n"
+                            "- AC-1: `tests/test_widget.py::test_widget`\n")
+    review = ["--plan-review"] if plan_review else []
+    r = _run(out, "--base", "main", "--plan", "001-widget", "--skip-preflight", *review)
+    if plan_review:  # declarations only: the spec's criterion counts, nothing holds
+        assert r.returncode == 0 and "AC-BASE HOLD" not in r.stdout + r.stderr, r.stderr
+    else:
+        assert r.returncode == 1 and "AC-1: base-pass" in r.stderr, r.stderr
+    bare = render(tmp_path / "b", {"project_name": "d", "modules": {}})
+    _spec_quality_repo(bare, "# Spec\n\nNo criteria here.\n")
+    r = _run(bare, "--base", "main", "--plan", "001-widget", "--skip-preflight", *review)
+    assert r.returncode == 1 and "AC-BASE HOLD" in r.stderr and "no " in r.stderr.split("AC-BASE HOLD", 1)[1], r.stderr
 
 
 def test_r1_an_armed_measure_that_fails_is_a_visible_unknown_not_an_abort(render, tmp_path):

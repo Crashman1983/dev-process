@@ -42,10 +42,12 @@ at the merge. A plan reviewer re-found them by reading. This gate reads them:
   - a plan whose headings, sections or tables could read two ways
     (`markdown_read.ambiguity_problem`, #443) — the plan's text names the line.
   NOTE: an `[assumption]` left in a DECISION line.
-  PLAN FACTS (U8.3; NOTE in shadow, HARD with `checks.plan_facts` armed): each
-  `<path>:<line>[–<line>]` anchor in "Current state" lies inside its file at the
-  `Base:` commit, both range ends; each `[assumption]` names a spike task or a
-  DECISION. `report.py planned` reads `open_decisions` the same way.
+  PLAN FACTS (U8.3; NOTE in shadow, HARD with `plan_quality.plan_facts` armed): each
+  `<path>:<line>[–<line>]` anchor in "Current state" (a path with an extension, a
+  folder, or a capitalized bare name like `Makefile`) lies inside its file at the
+  `Base:` commit, both range ends; each `[assumption]` names a spike task the plan
+  declares (its id, on a task line saying "spike") or a `DECISION <date>` the plan
+  records. `report.py planned` reads `open_decisions` the same way.
 
 Bound are only plans the branch ADDS — absent at the integration ref, or below
 Tier 2 there (a stub raised here) — so a plan merged before this gate is
@@ -58,15 +60,20 @@ section only. Project data,
 every evidence rule (a branch cannot lift its own duty):
   {"sections": ["Anchor Delta"], "shall_words": ["shall"],
    "story_id": "[A-Z]+-US-\\\\d+", "registry": "docs/feature-registry/*/*.json",
-   "checks": {"fix_check": false, "ac_base": false, "plan_facts": false}}
-`checks` arms the plan-quality checks one at a time; unset, each runs in shadow
-and only reports (an unreadable file arms them: fail closed). `plan_facts` is
-above; `fix_check` (`fix_check.py`) holds the review start and the bundle when a
+   "plan_quality": {"fix_check": false, "ac_base": false, "plan_facts": false}}
+`plan_quality` arms the plan-quality checks (U8) one at a time; unset, each runs in
+shadow and only reports. It is read apart from the rest: the gate above never reads
+it (a legacy `checks` key stays ignored), and an unreadable or invalid block leaves
+every check in shadow with a visible note. Its policy is read at the authoritative
+integration target (the remote default branch first, `check_review.integration_refs`),
+never at the controller's own HEAD; when none resolves, the local HEAD's block decides,
+with a note. `plan_facts` is above; `fix_check` (`fix_check.py`) holds the review start and the bundle when a
 fix drops an `AC-<id>` or task id unstruck, or a ROOT-CAUSE test is not green;
 `ac_base` (`ac_base.py`) holds the bundle when a criterion's test does not fail
 on the base with an assertion (or its `expect=<Exception>`) and pass on the
 candidate (`[no-base: <reason>]` exempts it); in shadow it reads the declarations only.
-Pytest only: a named fix test of another runner is a signal, verified in review.
+Pytest only: armed, a named fix test of another runner holds ("named test not run:
+runner unsupported").
 `consumers.py` is evidence only.
 
 Fenced text is quotation and is not read; headings, sections and tables are read as
@@ -168,30 +175,55 @@ def load_data(root: Path, ref: str) -> tuple[dict, str]:
             re.compile(data["story_id"])
         except re.error as exc:
             return {}, f"{DATA}: story_id is no regular expression ({exc})"
-    checks = data.get("checks", {})
-    if not isinstance(checks, dict) or set(checks) - set(CHECKS) \
-            or not all(isinstance(v, bool) for v in checks.values()):
-        return {}, f"{DATA}: checks must be an object of {', '.join(CHECKS)} → true|false"
     return data, ""
 
 
-# the plan-quality checks a project arms one at a time (`checks` above); unset or false:
-# shadow — they report, never block
+# the plan-quality checks a project arms one at a time (`plan_quality` above); unset or
+# false: shadow — they report, never block
 CHECKS = ("fix_check", "ac_base", "plan_facts")
+POLICY_KEY = "plan_quality"
+
+
+def plan_quality_at(root: Path, ref: str) -> tuple[dict | None, str]:
+    """(the `plan_quality` block at `ref`, problem); None when it cannot be read or is not
+    an object of the three checks → true|false. No file or no block: {}."""
+    try:
+        text = _at_ref(root, ref, DATA)
+    except _Unreadable as exc:
+        return None, f"{DATA} at {ref} cannot be read ({exc})"
+    if text is None:
+        return {}, ""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        return None, f"{DATA} at {ref} is not valid JSON ({exc})"
+    block = data.get(POLICY_KEY, {}) if isinstance(data, dict) else None
+    if not isinstance(block, dict) or set(block) - set(CHECKS) or not all(isinstance(v, bool) for v in block.values()):
+        return None, f"{DATA}: {POLICY_KEY} must be an object of {', '.join(CHECKS)} → true|false"
+    return block, ""
+
+
+def policy_target(root: Path) -> str | None:
+    """The authoritative integration target the policy is read at: the first of
+    `integration_refs` (remote default branches first) that resolves — never HEAD."""
+    from check_review import integration_refs  # noqa: PLC0415
+    for ref in integration_refs(root):
+        if _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").stdout.strip():
+            return ref
+    return None
 
 
 def check_armed(root: Path, name: str) -> tuple[bool, str]:
-    """(armed, problem) of one plan-quality check, read at the integration ref like every
-    duty here: a branch cannot arm or disarm its own check. An unreadable or malformed
-    configuration arms it (fail closed) and says why."""
-    try:
-        ref = integration_ref(root) or "HEAD"
-    except GitReadError as exc:
-        return True, f"the integration ref cannot be read ({exc})"
-    data, problem = load_data(root, ref)
-    if problem:
-        return True, problem
-    return data.get("checks", {}).get(name) is True, ""
+    """(armed, note) of one plan-quality check, read at `policy_target`: a branch cannot
+    arm or disarm its own check, and a stale local integration branch is not read when
+    the remote one resolves. No target: the local HEAD's block decides, with a note. An
+    unreadable or invalid block: shadow, with a note (the legacy gate is unaffected)."""
+    target = policy_target(root)
+    block, problem = plan_quality_at(root, target or "HEAD")
+    note = "" if target else "no integration target resolves — the U8 policy of this checkout's HEAD decides"
+    if block is None:
+        return False, "; ".join(x for x in (note, problem, f"{name} stays in shadow") if x)
+    return block.get(name) is True, note
 
 
 def _ambiguity(rel: str, raw: str) -> list[str]:
@@ -678,11 +710,13 @@ class _ProjectRegistry:
 # state" section, read against the commit the plan's `Base:` line names in backticks. The
 # checker started as the maintainer tool `tools/map_anchors.py`; here both range ends are
 # read against the committed blob.
-_ANCHOR = re.compile(r"`(?P<path>[\w./-]*\w\.[A-Za-z0-9]+):(?P<a>\d+)(?:[–-](?P<b>\d+))?`")
+_ANCHOR = re.compile(r"`(?P<path>[\w./-]*\w\.[A-Za-z0-9]+|[\w.-]*/[\w./-]*\w|[A-Z][\w.-]*):"
+                     r"(?P<a>\d+)(?:[–-](?P<b>\d+))?`")
 _BASE_LINE = re.compile(r"\bBase:[^\n`]*`(?P<sha>[0-9a-f]{7,40})`")
 _CURRENT = re.compile(r"current state\b", re.IGNORECASE)
 _CODE_SPAN = re.compile(r"`[^`\n]*`")
-_NAMES_SOURCE = re.compile(r"\bDECISION\b|\bspike\b", re.IGNORECASE)
+_DECISION_DATE = re.compile(r"\bDECISION\b[*_]*[ \t]+(?P<date>\d{4}-\d{2}-\d{2})")
+_ID_TOKEN = re.compile(r"(?<![\w-])(?P<id>[A-Z]{1,3}\d+(?:\.\d+)?)(?![\w.])")
 
 
 class Facts(NamedTuple):
@@ -747,13 +781,24 @@ def anchor_facts(root: Path, rel: str, raw: str, *, admission: str | None = None
 
 
 def assumption_findings(rel: str, raw: str) -> list[str]:
-    """Each `[assumption]` names a spike task or a DECISION on its line (fenced and
+    """Each `[assumption]` names, on its line, a spike task the plan declares (the id of
+    a task line that says "spike") or a `DECISION <date>` the plan records (fenced and
     backticked text is quotation)."""
+    plain = _quoted_blank(raw)
+    spikes = {found["id"] for m in TASK_LINE.finditer(plain) if re.search(r"\bspike\b", m["task"], re.I)
+              if (found := _TASK_ID.match(m["task"]))}
+    dates = {m["date"] for row in plain.splitlines() if DECISION_LINE.match(row)
+             for m in [_DECISION_DATE.search(row)] if m}
     out = []
-    for n, row in enumerate(_quoted_blank(raw).splitlines(), 1):
+    for n, row in enumerate(plain.splitlines(), 1):
         bare = _CODE_SPAN.sub("", row)
-        if _ASSUMPTION.search(bare) and not _NAMES_SOURCE.search(bare):
-            out.append(f"{rel}:{n}: an `[assumption]` names no spike task or DECISION that settles it")
+        if not _ASSUMPTION.search(bare):
+            continue
+        named = ({t["id"] for t in _ID_TOKEN.finditer(bare)} & spikes
+                 or {d["date"] for d in _DECISION_DATE.finditer(bare)} & dates)
+        if not named:
+            out.append(f"{rel}:{n}: an `[assumption]` names no declared spike task or recorded DECISION "
+                       f"that settles it")
     return out
 
 
@@ -905,7 +950,7 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
                 soft.append(f"{rel}:{line}: a DECISION still rests on an `[assumption]` — verify it or say so")
         if facts_armed is None:
             facts_armed, why = check_armed(root, "plan_facts")
-            soft += [f"plan-facts armed: {why}"] if why else []
+            soft += [f"plan-quality policy: {why}"] if why else []
         facts = plan_facts(root, rel, raw)
         soft += facts.signals
         if facts_armed:

@@ -272,6 +272,19 @@ def test_r1_the_plan_is_read_at_the_candidate_commit(tmp_path):
     git(root, "checkout", "--", "plan.md")
 
 
+def test_r3_the_measure_cli_reads_the_declarations_of_the_pinned_candidate(tmp_path):
+    """Code review r3, finding 6: an uncommitted `[no-base]` in the plan exempts nothing —
+    the CLI measures the committed criterion (here: no test stack runs it, so it holds)."""
+    root, _base, _cand = _repo(tmp_path)
+    (root / "plan.md").write_text("## Acceptance criteria\n\n"
+                                  "- AC-1: When added, calc shall sum. [no-base: edited later]\n"
+                                  "- AC-1: `tests/test_add.py::test_add`\n")
+    r = subprocess.run([sys.executable, str(TEMPLATE_SCRIPTS / "ac_base.py"), "measure", "plan.md", str(root),
+                        "--base", "main", "--armed"], capture_output=True, text=True)
+    [ac1] = [ln for ln in r.stdout.splitlines() if ln.startswith("ac-base: AC-1:")]
+    assert r.returncode == 1 and "FAILED: AC-1:" in r.stderr and "no-base" not in ac1, r.stdout + r.stderr
+
+
 def _maintainer(*args, root):
     return subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / "tools/plan_quality.py"),
                            *args, "--root", str(root)], capture_output=True, text=True)

@@ -193,7 +193,7 @@ def _plan_block_branch(out: Path, *, drop: bool, report: str | None = None) -> s
 
 
 def _arm(out: Path) -> None:
-    write(out, "docs/process/plan-structure.local.json", json.dumps({"checks": {"fix_check": True}}))
+    write(out, "docs/process/plan-structure.local.json", json.dumps({"plan_quality": {"fix_check": True}}))
     git(out, "add", "-A")
     git(out, "commit", "-q", "-m", "arm fix_check")
     git(out, "push", "-q", "origin", "main")
@@ -319,9 +319,30 @@ def test_r2_an_armed_fix_without_a_bound_report_holds_and_only_its_own_root_caus
     assert any("name none" in f for f in bound.findings), bound
 
 
+SAME_REL = ".process-work/plans/2026-12-01-42-other.md"  # the same work item (#42)
+
+
 def test_r2_an_id_moved_into_an_existing_plan_is_moved_and_one_gain_covers_one_loss(tmp_path):
-    """Finding 8: AC-2 leaves the reviewed plan and the other, already existing plan gains
-    it — moved, not dropped. Two plans losing the same id against one gain: one finding."""
+    """Finding 8: AC-2 leaves the reviewed plan and another, already existing plan of the
+    same work item gains it — moved, not dropped. Two plans losing the same id against one
+    gain: one finding."""
+    root, _ = _repo(tmp_path)
+    other = "# Other\n\n## Acceptance criteria\n\n- AC-9: When x, y shall z.\n"
+    _fix(root, None, **{SAME_REL: other})
+    blocked = git_out(root, "rev-parse", "HEAD")
+    without = (PLAN.replace("- AC-2: When the user quits, the editor shall ask to save.\n", "")
+               .replace("- AC-2: `tests/test_editor.py::test_quit_asks`\n", ""))
+    _fix(root, without, **{SAME_REL: other + "- AC-2: When the user quits, the editor shall ask to save.\n"})
+    assert fix_check.check(root, blocked=blocked).findings == []
+    plans = ".process-work/plans/2026-12-01-7-"
+    before = {f"{plans}a.md": "- AC-3: x\n", f"{plans}b.md": "- AC-3: x\n", f"{plans}c.md": "- AC-1: y\n"}
+    after = {f"{plans}a.md": "", f"{plans}b.md": "", f"{plans}c.md": "- AC-1: y\n- AC-3: x\n"}
+    assert len(fix_check.dropped_ids(before, after, "0" * 40)) == 1
+
+
+def test_r3_an_unrelated_work_items_plan_gaining_the_id_covers_no_loss(tmp_path):
+    """Code review r3, finding 2: a move stays within one work item (or a Git rename);
+    work #43's plan gaining AC-2 does not cover #42's loss."""
     root, _ = _repo(tmp_path)
     other = "# Other\n\n## Acceptance criteria\n\n- AC-9: When x, y shall z.\n"
     _fix(root, None, **{OTHER_REL: other})
@@ -329,19 +350,18 @@ def test_r2_an_id_moved_into_an_existing_plan_is_moved_and_one_gain_covers_one_l
     without = (PLAN.replace("- AC-2: When the user quits, the editor shall ask to save.\n", "")
                .replace("- AC-2: `tests/test_editor.py::test_quit_asks`\n", ""))
     _fix(root, without, **{OTHER_REL: other + "- AC-2: When the user quits, the editor shall ask to save.\n"})
-    assert fix_check.check(root, blocked=blocked).findings == []
-    before = {"a.md": "- AC-3: x\n", "b.md": "- AC-3: x\n", "c.md": "- AC-1: y\n"}
-    after = {"a.md": "", "b.md": "", "c.md": "- AC-1: y\n- AC-3: x\n"}
-    assert len(fix_check.dropped_ids(before, after, "0" * 40)) == 1
+    found = fix_check.check(root, blocked=blocked).findings
+    assert len(found) == 1 and "AC-2" in found[0], found
 
 
-def test_r2_a_named_test_of_another_runner_is_a_signal_to_verify_in_review(tmp_path):
-    """Finding 9: armed, a non-pytest named test is not held — a visible signal."""
+def test_r3_an_armed_named_test_of_another_runner_holds(tmp_path):
+    """Code review r3, finding 3 (replaces the r2 signal): a non-pytest named test is not
+    run, and an armed check holds on it visibly."""
     root, _ = _repo(tmp_path)
     js = {"name": "web", "paths": ["**"], "tests": ["tests/**"], "cwd": ".",
           "runner": ["npx", "vitest", "run", "{paths}"], "full": None, "timeout": 60.0}
     findings, signals = fix_check._run_green(root, "HEAD", [("tests/test_editor.py", "test_cursor_kept")], [js])
-    assert findings == [] and "runner unsupported, verify in review" in signals[0], signals
+    assert signals == [] and len(findings) == 1 and "not run: runner unsupported" in findings[0], findings
 
 
 def test_r2_the_maintainer_fix_reads_the_enforcement_table(tmp_path):

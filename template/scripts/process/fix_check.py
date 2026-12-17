@@ -24,7 +24,7 @@ repair-to-review boundary (`dispatch.py start --phase review`) and in every bund
     ROOT-CAUSE sites' files, a changed `## Transitions` section, a plan that lost half
     its lines or headings (possible truncation).
 
-Shadow by default (notes). `checks.fix_check` in `docs/process/plan-structure.local.json`,
+Shadow by default (notes). `plan_quality.fix_check` in `docs/process/plan-structure.local.json`,
 read at the integration ref, arms (a) and (b): the start is refused and the bundle is not
 built. An artifact that cannot be read is a finding when armed (fail closed). Stdlib only.
 """
@@ -123,19 +123,34 @@ def successors(root: Path, blocked: str, head: str) -> dict[str, str]:
     return renamed
 
 
+_ISSUE_LEAD = re.compile(r"^(?:\d{4}-\d{2}-\d{2}-)?(?P<n>\d+)(?:-|$)")
+
+
+def work_of(rel: str) -> str:
+    """The work item of an artifact: a Spec Kit folder; a plan's issue number after its
+    date; else the plan's name without the date."""
+    parts = rel.split("/")
+    if parts[0] == SPECS_DIR and len(parts) == 3:
+        return f"spec:{parts[1]}"
+    stem = parts[-1].removesuffix(".md")
+    m = _ISSUE_LEAD.match(stem)
+    return f"#{m['n']}" if m else re.sub(r"^\d{4}-\d{2}-\d{2}-", "", stem)
+
+
 def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str,
                 renamed: dict[str, str] | None = None) -> list[str]:
     """Findings for ids of each artifact of `before` that its successor at `after` (the
     same path, else its Git rename) no longer names and no removal in that successor
-    declares. An id another artifact gains in the same fix is moved, once per gain; an
-    artifact that already named the id is no successor."""
+    declares. An id another artifact of the same work item (`work_of`) gains in the fix
+    is moved, once per gain; an artifact that already named the id is no successor."""
     from collections import Counter  # noqa: PLC0415
     renamed = renamed or {}
     source = {new: old for old, new in renamed.items()}
-    # ids each artifact of `after` gained in the fix — each can take in one lost id
-    gained: Counter[str] = Counter()
+    # ids each artifact of `after` gained in the fix, by work item — each takes in one lost
+    # id of the same work item; an unrelated work's plan gaining the same id covers nothing
+    gained: Counter[tuple[str, str]] = Counter()
     for rel, text in after.items():
-        gained.update(set(ids_of(text)) - set(ids_of(before.get(source.get(rel, rel), ""))))
+        gained.update((work_of(rel), i) for i in set(ids_of(text)) - set(ids_of(before.get(source.get(rel, rel), ""))))
     out = []
     for rel, text in sorted(before.items()):
         succ = after.get(rel, after.get(renamed.get(rel, ""), ""))
@@ -143,8 +158,8 @@ def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str,
         for ident, line in sorted(ids_of(text).items(), key=lambda kv: kv[1]):
             if ident in present or ident in excused:
                 continue
-            if gained[ident] > 0:  # moved: another artifact of this fix gained it
-                gained[ident] -= 1
+            if gained[(work_of(rel), ident)] > 0:  # moved within its work item
+                gained[(work_of(rel), ident)] -= 1
                 continue
             out.append(f"{rel}:{line}: {ident} stood at the blocked artifact {blocked[:12]} and is gone "
                        f"at the fix head — restore it, strike it with a reason, or name it in a "
@@ -254,7 +269,7 @@ def check(root: Path, *, blocked: str, head: str = "HEAD", block_report: str | N
 def _run_green(root: Path, head: str, tests: list[tuple[str, str]],
                stacks: list[dict] | None = None) -> tuple[list[str], list[str]]:
     """(findings, signals): each named test runs green at head through the stack runner
-    (`ac_base`'s run, pytest only); a test of another runner is a signal to verify in review."""
+    (`ac_base`'s run, pytest only); a test of another runner is not run — a finding."""
     import shutil  # noqa: PLC0415
     import tempfile  # noqa: PLC0415
 
@@ -278,7 +293,7 @@ def _run_green(root: Path, head: str, tests: list[tuple[str, str]],
                 out.append(f"named test {file}::{name}: no test stack runs it")
                 continue
             if not test_select._uses_pytest(stack):
-                signals.append(f"named test {file}::{name}: runner unsupported, verify in review")
+                out.append(f"named test {file}::{name} not run: runner unsupported")
                 continue
             _code, outcomes, problem = ac_base._run_side(tree, stack, file, tmp / f"{n}.xml")
             occ, why = ac_base._one(outcomes, file, name, stack["cwd"]) if not problem else (None, problem)
@@ -335,7 +350,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("--blocked", required=True, help="the commit the blocking review read")
     p.add_argument("--head", default="HEAD")
     p.add_argument("--report", help="the blocking review's report file")
-    p.add_argument("--armed", action="store_true", help="block as if `checks.fix_check` were armed")
+    p.add_argument("--armed", action="store_true", help="block as if `plan_quality.fix_check` were armed")
     a = p.parse_args(argv)
     root = Path(a.root).resolve()
     report = Path(a.report).read_text(encoding="utf-8", errors="replace") if a.report else None
@@ -346,7 +361,7 @@ def main(argv: list[str]) -> int:
     for f in result.findings:
         print(f"fix-check: {'FAILED' if armed else 'note (shadow)'}: {f}", file=sys.stderr)
     if why:
-        print(f"fix-check: armed — {why}", file=sys.stderr)
+        print(f"fix-check: plan-quality policy — {why}", file=sys.stderr)
     return 1 if armed and result.findings else 0
 
 

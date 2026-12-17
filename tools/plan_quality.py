@@ -2,7 +2,7 @@
 """plan_quality: the plan-quality checks, blocking, on dev-process's own plans (U8).
 
 Maintainer tool, not shipped. Rendered projects run the same checks from the template in
-shadow and arm them per project (`checks.*`); this repository runs them armed on its own
+shadow and arm them per project (`plan_quality.*`); this repository runs them armed on its own
 plans under `docs/analysis/` and their fix rounds (MAINTAINING.md, "Weg einer Änderung"):
 
     uv run tools/plan_quality.py facts   <plan> --base <fork>      # before the plan review
@@ -23,6 +23,8 @@ plans under `docs/analysis/` and their fix rounds (MAINTAINING.md, "Weg einer Ä
   at HEAD, run with `uv run pytest`; the plan is read at HEAD. The plan's AC table under
   `## Acceptance and independent enforcement` is read as the criteria section. No
   criterion found is a failure, never an OK.
+
+An invalid `plan_quality` block in `docs/process/plan-structure.local.json` fails every mode.
 
 Exit 1 on any finding.
 """
@@ -93,8 +95,13 @@ def main(argv: list[str]) -> int:
         p.error(f"{a.mode} needs {'--blocked' if a.mode == 'fix' else '--base'}")
     report = Path(a.report).read_text(encoding="utf-8") if a.report else None
     only = {x.strip() for x in a.only.split(",") if x.strip()}
-    found = (facts(root, rel, text, a.base) if a.mode == "facts" else fix(root, rel, a.blocked, report)
-             if a.mode == "fix" else ac_base(root, rel, a.base, only))
+    import check_plan_structure as cps
+    if (problem := cps.plan_quality_at(root, "HEAD")[1]):
+        # the maintainer route runs armed; a broken policy block is a failure, never a shadow
+        found = [f"plan-quality policy: {problem}"]
+    else:
+        found = (facts(root, rel, text, a.base) if a.mode == "facts" else fix(root, rel, a.blocked, report)
+                 if a.mode == "fix" else ac_base(root, rel, a.base, only))
     for line in found:
         print(line)
     print(f"plan-quality {a.mode}: {'FAILED' if found else 'OK'}", file=sys.stderr)

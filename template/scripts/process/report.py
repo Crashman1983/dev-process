@@ -207,7 +207,7 @@ def _question_class(root: Path, worker: str, checkout: tuple[str, str], cls: str
 def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -> str | None:
     """Plan facts (U8.3 c): `planned` needs no open `DECISION NEEDED` in the branch's own plans,
     owner and non-owner questions alike (`check_review.open_questions`, the classification
-    `blocked --class decision` reads). Shadow unless `checks.plan_facts` is armed: then a note
+    `blocked --class decision` reads). Shadow unless `plan_quality.plan_facts` is armed: then a note
     only. Another checkout's worker (`--worker <branch>`) is read at its branch tip
     (`refs/heads/<worker>`). Plans that cannot be read refuse only when armed (fail closed)."""
     branch, head = checkout
@@ -222,6 +222,8 @@ def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -
         plans = oq.own_plan_texts(root, head, worker) if worker and review.GIT_SHA.fullmatch(head or "") else None
     except (Exception, SystemExit) as exc:
         armed, problem, plans = True, f"plan facts unreadable ({type(exc).__name__})", None
+    if problem and not armed:
+        print(f"report: note — plan-quality policy: {problem}", file=sys.stderr)
     if plans is None:
         return (f"the plans of {worker or 'this worker'} cannot be read for open decisions"
                 f"{f' ({problem})' if problem else ''}" if armed else None)
