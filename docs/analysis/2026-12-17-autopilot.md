@@ -3,7 +3,7 @@
 Release plan · 2026-12-17 · status: **plan only**. No implementation, model run or release is authorized by this document. Base: main at the previous release's tag (`0c8961fc`). Tier 3, because it changes dispatch, attestation, train and gate code.
 
 Route per [MAINTAINING.md, "Weg einer Änderung"](../../MAINTAINING.md#weg-einer-änderung):
-- Codex plan review in a fresh session, at most 2 rounds; the owner allowed a third and a fourth round (Decisions).
+- Codex plan review in a fresh session, at most 2 rounds; the owner allowed a third and a fourth round, then changed the method (Method from round 4).
 - Refute before the first code round.
 - Codex code review in a fresh session.
 - Claude builds and fixes.
@@ -134,6 +134,36 @@ Caveats:
 - 96 of the 109 are rooted in the plan.
 - Existing tools would have caught 17, and a strict plan-time red test 18.
 - Two items hold about half the rows, and part of the fix attribution is inferred.
+
+## Method from round 4 (owner decision 2026-12-17)
+
+Four plan rounds did not converge: 9, 7, 9 and 10 review blockers. Each round attacked the previous round's protocol text. The owner chose a change of method; the scope stays.
+
+1. **Fail closed.** Any automation whose trigger, start, transport or receipt cannot be positively established delivers a visible hold and does nothing else. **With every flag off, decisions equal the base exactly.** Only visibility stays always on: holds, the board, the exit dispositions, the digest, the tick observation, U8 signals, U8.4 evidence and U9. Every decision-changing delta has a flag (Activation order).
+2. **Invariants instead of protocols for irreversible acts.** The plan states what must never happen. Each invariant is proven by a crash-point and interleaving test through the real entry points: kill at every write of the sequence, and stop or veto at every pause point. Lock order, row sequences and file formats in the design sections are sketches. Code review judges them, not plan review.
+   - **I1** No launch after a recorded stop or veto of its source or branch.
+   - **I2** At most one launch per transition. A launch counts only on invocation-bound runner evidence; an ambiguous start holds.
+   - **I3** No controller push unless this invocation's pinned process hook proved green for exactly (old ref, new OID), and no stop or veto was recorded before transport. No `pushed` report without a recorded successful transport for that attempt plus an exact remote read.
+   - **I4** No reusable green (stamp, memo, certificate, publish proof) unless every failure of that run is positively attributed, no touched-file failure healed or was suppressed, and reuse sees the same attribution inputs, including the comparison range.
+   - **I5** Where authoritative integration is enabled, no umbrella closes (report or archive) without a green integration run bound to its policy and target.
+3. **Two groups.**
+   - **Group A, released for implementation now.** Reviewed four times and not on a seam:
+     - U1.1 holds and exit dispositions;
+     - U1.6 Tier 2 plan review;
+     - U1.7 #563 and U1.8 #538;
+     - U2.4 exit hold;
+     - U3.3 digest, U3.5 order and U3.6 cap roll;
+     - U4.1 dwell;
+     - U5 harness parity;
+     - U7.1 adaptive train;
+     - U8 plan quality;
+     - U9 shadow measures.
+   - **Group B, spike first.** These parts sit on the seams I1–I5: U1.2/U1.4 handoff and repair, U2.1–U2.3 controller publication, U3.7 closing integration, U6 receipts, U7.2/U7.3 touched tests and quarantine. The armed-only mechanisms that consume transitions and launch ids ride with them: U3.1/U3.2 lease and cold start, U3.4 next package, U4.2 budget.
+     - Each seam gets a small throwaway spike with its invariant test.
+     - The Group B sections are then rewritten from the spike's findings.
+     - One short plan round follows, on Group B's changed text only.
+4. **Triage.** A plan finding enters the plan only if it meets the owner's BLOCKER definition **and** is reachable with flags off or breaks an invariant. Everything else goes to code review as an implementation contract, or to the residuals list. Every rejection is written down.
+5. **Plan quality active here, opt-in downstream.** From this release on, the maintainer route (MAINTAINING.md, "Weg einer Änderung") runs `fix_check`, `ac_base` and the plan-facts checks as **blocking** on dev-process's own plans and fix rounds. Rendered projects get them in shadow and arm them per project (`checks.*`).
 
 ## Design
 
@@ -379,6 +409,33 @@ Raw rows are core files: holds, transitions, repairs, drops, ticks, publish. `pr
 8. vertical slices;
 9. #553 I2.
 
+
+### Group A amendments from review round 4
+
+- **U8.1 `fix_check`** (review R4-8).
+  - A removal exception covers only the ids it names. `sites: none` keeps its existing no-code-defect meaning and does not excuse missing ids.
+  - Fix validation runs at the normal repair-to-review boundary, not only with `--since`.
+  - A fix report that names no tests is a finding when the blocking review named a test.
+- **U8.2 `ac_base`** (review R4-8, refute R4-7).
+  - The base failure must be an assertion failure in the case's body, or match a declared `expect=<ExceptionType>` on the AC line. Any other body exception is **unknown**.
+  - Armed, an unknown result holds admission unless the criterion carries a reviewed `[no-base: …]`.
+- **U8.3 anchors** (review R4-15).
+  - The base is the admission comparison commit. A plan `Base:` line that differs from it is a finding, not a signal.
+  - Both endpoints of a range are checked against the committed blob. The verdict is `checked`, `unchecked` (with the reason) or `failed`.
+- **U8.4 consumers** (review R4-15). For changed Python and JS/TS files, removed exported symbols are listed as advisory inputs to the search.
+- **U4.1 dwell** (review R4-10).
+  - Clocks also run for a record with no report, a `pending` or `attempting` queue entry, and an `offered` transition.
+  - An owner wait gets no action but one durable visible hold.
+  - When the fallback channel fails, the hold stays on the board and delivery is retried at the next tick.
+- **U5.3 effort** (review R4-14). The template policy files keep `medium`. dev-process's own policy uses `high`, and the migration notes recommend it.
+- **T9 preflight** (review R4-14). The `agents_md`, CI-adapter, brownfield and portable variants named in `MAINTAINING.md:184–199` are added.
+- **Citations** (review R4-16).
+  - The launch-refusal skip is `dispatch.py:8068–8070`.
+  - Dropped owner resumes are at 6139–6155, and offers at 6579–6607.
+  - The lineage predicate ("attestation and bookkeeping after the reviewed OID") is named separately from `_standing_review`'s verdict selection.
+
+Group B findings of review round 4 (R4-1 to R4-7, R4-9, R4-11 to R4-13) and refute round 4 (F1 to F6) are inputs to the spikes. They are answered when the Group B sections are rewritten.
+
 ## Acceptance and independent enforcement
 
 Each AC names its executable cases. Each case is marked **[R]** (regression: fails on the base, passes after) or **[P]** (preserved: passes on both). ACs run through the real entry points: the `autopilot` tick, `drain`, `dispatch stop`, a real `git push` through the hook, `finish`, and train boarding.
@@ -410,55 +467,69 @@ The release preflight runs the default, all-modules and copilot renders with the
 
 ## Tasks, in order (umbrella parts; each runs only the tests its ACs name, plus `tests/test_core_docs.py`)
 
-- [ ] **T1 · U1** (AC-1–AC-5, AC-20 first half). In `dispatch.py`: transitions, holds, exits, rows, intents, bounds, ready-to-land, Tier 2. Also `train.py` (offer match, drop receipt); `attest.py` and the plan prompt (interactive block); `attest_evidence.py`, `check_review.py`, `form.py` (#538, #563); `owner_questions.py`; `workflow.md.jinja:45`.
-- [ ] **T2 · U8 + phase-aware lookup** (AC-16–AC-18). New files `fix_check.py`, `ac_base.py`, `consumers.py`; `_standing_review(phase)`; `check_plan_structure.py`; the rule files; the dispatcher hook; `make_review_bundle.py`. The existing gate path is used. T2 lands early.
-- [ ] **T3 · U2** (AC-6, AC-7). The launch mode and hook eligibility; `_autopilot_execute_handoffs`; the completion schema and terminal reader; `publish_guard.py`; the `pre_push.py` proof writer; `report.py` invocation field; `execute.md.jinja`.
-- [ ] **T4 · U4** (AC-8, AC-9).
-- [ ] **T5 · U3 incl. U3.7** (AC-10–AC-12). T5 introduces the shared certifying path with the touched-test rule (first change); T7 extends it to the train.
-- [ ] **T6 · U6 + U5** (AC-13, AC-14).
-- [ ] **T7 · U7** (AC-15).
-- [ ] **T8 · U9** (AC-20 second half).
-- [ ] **T9 · Shapes and package** (AC-19). Release notes in EN and DE with a "Für <Projekt>" migration section covering every flag with its prerequisites, every always-on delta with its outcome, the effort default and the new core files. Correct the target-picture label.
+**Group A (released now; at most two implementers at once, on disjoint files):**
+- [ ] **A1 · U8 + phase-aware lookup** (AC-16–AC-18 with the round-4 amendments).
+  - New files `fix_check.py`, `ac_base.py`, `consumers.py`.
+  - `_standing_review(phase)`; `check_plan_structure.py`; the rule files; the repair-to-review hook; `make_review_bundle.py`.
+  - The maintainer route in `MAINTAINING.md` and `tools/` runs the checks as blocking on dev-process's own plans.
+- [ ] **A2 · Visibility and dwell** (AC-1 without the transition cases, AC-5, AC-7, AC-8).
+  - `dispatch.py`: `deliver_hold`, the board in `tower.py`, the exit dispositions of the top-level tick, U2.4 exit hold, U4.1 dwell, U1.6 Tier 2 (flag `autopilot.tier2_review`).
+- [ ] **A3 · Harness parity and attest fixes** (AC-13, AC-20 first half).
+  - U5 (flag `autopilot.harness_parity`); U1.7/U1.8 (flag `checks.attest_fixes`).
+  - Needs A1's phase-aware lookup.
+- [ ] **A4 · Umbrella order, digest, adaptive train, shadow** (AC-12 order cases, AC-15 adaptive cases, AC-20 second half).
+  - U3.3, U3.5, U3.6 (flag `umbrella.cap_roll`), U7.1, U9.
 
-At most two implementer agents at once, on disjoint parts.
+**Group B (spike first):**
+- [ ] **B0 · Spikes**, throwaway, each with its invariant test:
+  - S1 handoff, stop and launch (I1, I2);
+  - S2 controller publication (I3);
+  - S3 receipts, touched tests and quarantine (I4);
+  - S4 closing integration (I5).
+- [ ] **B1 · Rewrite the Group B sections** from the spikes' findings and the open round-4 findings. Then one plan round on the changed text only.
+- [ ] **B2 to B5 · Implement Group B** per the rewritten sections: U1.2/U1.4 with U3.1/U3.2/U3.4/U4.2; U2.1–U2.3; U3.7; U6 with U7.2/U7.3.
+
+**Package:**
+- [ ] **T9 · Shapes and package** (AC-19).
+  - Release notes in EN and DE, with a migration section covering every flag with its prerequisites, the visibility-only always-on items, the effort recommendation and the new core files.
+  - The preflight variants named in `MAINTAINING.md:184–199`.
+  - Correct the target-picture label.
 
 ## Activation order
 
-A tag is not an activation. Each flag is armed per project, one at a time, with a 14-day window. Rollback is unsetting the flag.
+A tag is not an activation. **With every flag off, decisions equal the base exactly.** Only visibility is always on:
+- holds;
+- the board;
+- the exit dispositions;
+- the U2.4 exit hold;
+- the U3.3 digest;
+- the U4.3 tick observation;
+- U8 signals and U8.4 evidence;
+- U9;
+- rule-file wording.
 
-**Always-on deltas and their expected upgrade outcome** (AC-19 checks each):
+`after=` acts only where an umbrella declares it.
 
-| Delta | Expected outcome after upgrade |
-|---|---|
-| holds, board, exit dispositions (U1.1) | a silent stop becomes a visible hold; no transition changes |
-| transition log, `cancelled` on stop (U1.2) | same launches as today; a successor of a stopped source no longer launches |
-| ready-to-land (U1.5) | trainless or umbrella review-pass shows the `finish` command |
-| #563 (U1.7) | relation can turn `unknown` where only review rows existed |
-| #538 (U1.8) | new skip kind; accepted at Tier 2 only with a later cross-model pass |
-| exit hold (U2.4) | one hold where a dirty exit was silent |
-| digest (U3.3) | rendering only |
-| `after=` (U3.5) | only where declared |
-| umbrella closing part (U3.7) | closing part may not land quiet or bare; `--tests CMD` keeps working |
-| tick observation (U4.3) | a new core file |
-| receipt keys `env`, `heal_policy` (U6.1) | first push and train run after the upgrade rerun once |
-| touched never heal (U7.2) | a flaky test in a touched file stays red |
-| rule files `phase-repair.md`, `phase-plan.md` (U8.1, U8.3) | reworded questions, no word growth, same duties |
-| phase-aware review lookup (U8.1) | code-fix lookup unchanged; plan fixes now resolve |
-| U8 shadow, U8.4 evidence, U9 | signals only |
+Flags arm one at a time per project with a 14-day window; rollback is unsetting. On dev-process's own maintainer route, the `checks.*` plan-quality flags are on from this release.
 
-U5.3 is a policy default named in the migration notes.
-
-**Armed in this order, each with its prerequisites** (review R9). Checks come before the automation that relies on them:
-1. `autopilot.dwell`, `autopilot.budget`
+**Order** (checks before the automation that consumes them):
+1. `autopilot.dwell`
 2. `checks.plan_facts`, `checks.fix_check`, `checks.ac_base`
-3. `autopilot.repair`
+3. `checks.attest_fixes`, `autopilot.tier2_review`, `umbrella.cap_roll`
 4. `autopilot.harness_parity`
-5. `autopilot.execute_publish` (process hook)
-6. `autopilot.lease`
-7. `autopilot.cold_start` (lease)
-8. `autopilot.next_package` (`gh`, readiness label)
-9. `checks.reuse_gates`
-10. `train.adaptive`, `train.quarantine` (train module; one at a time)
+5. `train.adaptive`
+6. **Group B flags**, ordered after the spikes:
+   - `autopilot.repair`
+   - `autopilot.budget`
+   - `autopilot.execute_publish`
+   - `autopilot.lease`
+   - `autopilot.cold_start`
+   - `autopilot.next_package`
+   - `umbrella.authoritative_integration`
+   - `checks.receipt_binding`
+   - `checks.reuse_gates`
+   - `train.touched_never_heal`
+   - `train.quarantine`
 
 ## Risks
 
@@ -485,6 +556,8 @@ DECISION 2026-12-17 owner: "So übernehmen (Empfohlen)" — fix discipline with 
 DECISION 2026-12-17 owner: "los gehts" — start planning this release.
 DECISION 2026-12-17 owner: "Dritte Planrunde, alles drin" — after round 2 (not-ready), the plan keeps its full scope and gets a third Codex plan round.
 DECISION 2026-12-17 owner: "Vierte Runde, alles drin" — after round 3 (not-ready), the plan keeps its full scope and gets a fourth Codex plan round.
+DECISION 2026-12-17 owner: "Methode wechseln (Empfohlen)" — after round 4 (not-ready, 10 BLOCKER): full scope stays; fail-closed clause, invariants with crash-point tests instead of protocol text, Group A released for implementation, spikes for the Group B seams, then one short plan round on Group B only; findings outside the BLOCKER definition go to residuals.
+DECISION 2026-12-17 owner: "Hier aktiv, downstream Opt-in (Empfohlen)" — plan-quality checks block on dev-process's own maintainer route from this release; rendered projects get them in shadow and arm them per project.
 
 - Lead 2026-12-17: train drops keep not counting toward the round cap (verified: only REVIEW block lines count). The target picture's "zählt zur Runde" is corrected; a change of round counting would be an owner decision and is not proposed.
 - Lead 2026-12-17: activation one mechanism at a time (Activation order); new capabilities opt-in until proven in more than one deployment (MAINTAINING.md, Grenzen).
