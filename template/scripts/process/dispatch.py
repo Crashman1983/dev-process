@@ -3851,6 +3851,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
+    if phase == "review" and not lens:
+        why = _fix_check_refusal(root, branch, issue, plan_review=plan_review, remote=remote, run=not dry_run)
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
     cell_key = "build" if warm else ("fix" if fix_round else (PLAN_REVIEW_CELL if plan_review else phase))
     cell = cell_for(policy, tier, cell_key, cls)  # the task class picks the cell, as `policy --class` (#270)
     # which harness runs it: `--harness`, else the cell's, else (a local review) the route (#477, #478)
@@ -6947,14 +6952,17 @@ def has_review_block(root: Path, branch: str, issue: int, *, tip: str | None = N
     return bool(standing_review_block(root, branch, issue, tip=at))
 
 
-def standing_review_block(root: Path, branch: str, issue: int, *, tip: str | None) -> dict | None:
+def standing_review_block(root: Path, branch: str, issue: int, *, tip: str | None,
+                          phase: str = "execute") -> dict | None:
     """Read the standing block's original fields from the pinned branch tip."""
-    return _standing_review(root, branch, issue, tip=tip)[0]
+    return _standing_review(root, branch, issue, tip=tip, phase=phase)[0]
 
 
-def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None
-                     ) -> tuple[dict | None, bool]:
-    """The routing verdict and whether equally ranked blocks disagree on the report binding."""
+def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None,
+                     phase: str = "execute") -> tuple[dict | None, bool]:
+    """The routing verdict and whether equally ranked blocks disagree on the report binding.
+    `phase="plan"`: the plan fix's block, read on the `-plan` works `attest.py --plan-review`
+    writes (`<id>-plan`); any other phase: the code block, as before."""
     if not tip:
         return None, False
     own_ids: set[str] = {str(issue)}
@@ -6970,7 +6978,12 @@ def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None
         # Base-modified plans (e.g. an epic plan on main) only join own_ids if they name this issue
         if is_branch_own or str(issue) in ids:
             own_ids.update(ids)
-    own_keys = {_review._verdict_key(w) for w in own_ids if w and not str(w).endswith("-plan")}
+    plain = [str(w) for w in own_ids if w and not str(w).endswith("-plan")]
+    if phase == "plan":
+        own_keys = {_review._verdict_key(f"{p}{w}-plan") for w in plain
+                    for p in ("", *(("#",) if w.isdigit() else ()))}
+    else:
+        own_keys = {_review._verdict_key(w) for w in plain}
     names = [n for n in _out(root, "ls-tree", "-r", "--name-only", tip, "--", _review.JOURNAL_DIR).splitlines()
              if n.endswith(".md")]
     all_fields: list[dict] = []
@@ -6990,6 +7003,41 @@ def _standing_review(root: Path, branch: str, issue: int, *, tip: str | None
                 for f in all_fields
                 if _review._verdict_rank(f) == rank and _review._verdict_key(f["work"]) in own_keys}
     return winner, len(bindings) != 1
+
+
+def _fix_check_refusal(root: Path, branch: str, issue: int, *, plan_review: bool, remote: bool,
+                       run: bool) -> str | None:
+    """U8.1 at the repair-to-review boundary: a review of a branch whose own block stands
+    (the plan's `-plan` block for a plan review) checks the fix against the blocked
+    artifact (`fix_check.py`). Shadow: notes and signals only, the start goes on; armed
+    (`checks.fix_check`): a finding refuses the start. A check that cannot run refuses
+    only when armed."""
+    import fix_check  # noqa: PLC0415
+    tip = reviewed_tip(root, branch, remote=remote, fetch=False)
+    if not tip:
+        return None
+    try:
+        block, ambiguous = _standing_review(root, branch, issue, tip=tip,
+                                            phase="plan" if plan_review else "execute")
+        if block is None:
+            return None
+        match = (_review.blocking_report(root, tip=tip, block=block)
+                 if not plan_review and not ambiguous else None)
+        armed, result, why = fix_check.gate(root, block, head=tip, block_report=match[1] if match else None,
+                                            run=run)
+    except Exception as exc:  # noqa: BLE001 — a check that cannot run is unknown, never a pass
+        import check_plan_structure  # noqa: PLC0415
+        armed, why = check_plan_structure.check_armed(root, "fix_check")
+        result = fix_check.Report([f"fix-check could not run ({type(exc).__name__}: {exc})"], [])
+    for signal_ in result.signals:
+        print(f"dispatch: fix-check signal — {signal_}")
+    if not result.findings:
+        return None
+    shown = "; ".join(result.findings[:3]) + (f" (+{len(result.findings) - 3})" if len(result.findings) > 3 else "")
+    if not armed:
+        print(f"dispatch: note — fix-check (shadow): {shown}", file=sys.stderr)
+        return None
+    return f"fix-check (armed{f': {why}' if why else ''}): {shown}"
 
 
 def _has_surrogate(text: str) -> bool:

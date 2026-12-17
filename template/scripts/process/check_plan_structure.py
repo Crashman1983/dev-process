@@ -67,6 +67,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling import
@@ -153,7 +154,30 @@ def load_data(root: Path, ref: str) -> tuple[dict, str]:
             re.compile(data["story_id"])
         except re.error as exc:
             return {}, f"{DATA}: story_id is no regular expression ({exc})"
+    checks = data.get("checks", {})
+    if not isinstance(checks, dict) or set(checks) - set(CHECKS) \
+            or not all(isinstance(v, bool) for v in checks.values()):
+        return {}, f"{DATA}: checks must be an object of {', '.join(CHECKS)} → true|false"
     return data, ""
+
+
+# the plan-quality checks a project arms one at a time (`checks` above); unset or false:
+# shadow — they report, never block
+CHECKS = ("fix_check", "ac_base", "plan_facts")
+
+
+def check_armed(root: Path, name: str) -> tuple[bool, str]:
+    """(armed, problem) of one plan-quality check, read at the integration ref like every
+    duty here: a branch cannot arm or disarm its own check. An unreadable or malformed
+    configuration arms it (fail closed) and says why."""
+    try:
+        ref = integration_ref(root) or "HEAD"
+    except GitReadError as exc:
+        return True, f"the integration ref cannot be read ({exc})"
+    data, problem = load_data(root, ref)
+    if problem:
+        return True, problem
+    return data.get("checks", {}).get(name) is True, ""
 
 
 def _ambiguity(rel: str, raw: str) -> list[str]:
@@ -635,6 +659,125 @@ class _ProjectRegistry:
         return out
 
 
+# --- plan facts (U8.3): anchors, assumptions, open decisions --------------------------
+# An anchor is a backticked `<repo-relative path>:<line>[–<line>]` in the plan's "Current
+# state" section, read against the commit the plan's `Base:` line names in backticks. The
+# checker started as the maintainer tool `tools/map_anchors.py`; here both range ends are
+# read against the committed blob.
+_ANCHOR = re.compile(r"`(?P<path>[\w./-]*\w\.[A-Za-z0-9]+):(?P<a>\d+)(?:[–-](?P<b>\d+))?`")
+_BASE_LINE = re.compile(r"\bBase:[^\n`]*`(?P<sha>[0-9a-f]{7,40})`")
+_CURRENT = re.compile(r"current state\b", re.IGNORECASE)
+_CODE_SPAN = re.compile(r"`[^`\n]*`")
+_NAMES_SOURCE = re.compile(r"\bDECISION\b|\bspike\b", re.IGNORECASE)
+
+
+class Facts(NamedTuple):
+    verdict: str  # checked | unchecked | failed
+    findings: list[str]
+    signals: list[str]
+
+
+def _current_state(raw: str) -> tuple[int, int] | None:
+    """(first, last) line of the "Current state" section as rendered, or None."""
+    marks = headings(raw)
+    for i, h in enumerate(marks):
+        if _CURRENT.match(h.text):
+            end = next((n.lineno - 1 for n in marks[i + 1:] if n.level <= h.level), len(raw.splitlines()))
+            return h.lineno, end
+    return None
+
+
+def _blob_lines(root: Path, commit: str, rel: str) -> int | None:
+    shown = _git(root, "cat-file", "-p", f"{commit}:{rel}")
+    if shown.returncode != 0:
+        return None
+    return len(shown.stdout.splitlines())
+
+
+def anchor_facts(root: Path, rel: str, raw: str, *, admission: str | None = None,
+                 prefixes: tuple[str, ...] = ("",)) -> Facts:
+    """The anchors of one plan against its `Base:` commit. `admission`: the commit plan
+    admission compares against — a `Base:` that names another is a finding. `prefixes`:
+    folders a path is also tried under (the maintainer route's short paths)."""
+    text = _quoted_blank(raw)
+    base_m = _BASE_LINE.search(text)
+    if not base_m:
+        return Facts("unchecked", [], [f"{rel}: no `Base:` line with a commit in backticks — anchors unchecked"])
+    sha = _git(root, "rev-parse", "--verify", "-q", f"{base_m['sha']}^{{commit}}").stdout.strip()
+    line = text.count("\n", 0, base_m.start()) + 1
+    if not sha:
+        return Facts("failed", [f"{rel}:{line}: `Base:` names `{base_m['sha']}`, no commit in this clone"], [])
+    findings: list[str] = []
+    if admission:
+        adm = _git(root, "rev-parse", "--verify", "-q", f"{admission}^{{commit}}").stdout.strip()
+        if adm != sha:
+            findings.append(f"{rel}:{line}: `Base:` names {sha[:12]}, plan admission compares against "
+                            f"{(adm or admission)[:12]} — read the anchors again on that commit")
+    span = _current_state(raw)
+    if span is None:
+        return Facts("failed" if findings else "unchecked", findings,
+                     [f"{rel}: no \"Current state\" section — anchors unchecked"])
+    lines = text.splitlines()
+    for n in range(span[0], span[1] + 1):
+        for m in _ANCHOR.finditer(lines[n - 1] if n - 1 < len(lines) else ""):
+            size = next((k for k in (_blob_lines(root, sha, p + m["path"]) for p in prefixes)
+                         if k is not None), None)
+            a, b = int(m["a"]), int(m["b"] or m["a"])
+            where = f"{rel}:{n}: `{m.group(0).strip('`')}`"
+            if size is None:
+                findings.append(f"{where} — {m['path']} does not exist at {sha[:12]}")
+            elif not 1 <= a <= b <= size:
+                findings.append(f"{where} — the range lies outside the {size} lines of {m['path']} "
+                                f"at {sha[:12]}")
+    return Facts("failed" if findings else "checked", findings, [])
+
+
+def assumption_findings(rel: str, raw: str) -> list[str]:
+    """Each `[assumption]` names a spike task or a DECISION on its line (fenced and
+    backticked text is quotation)."""
+    out = []
+    for n, row in enumerate(_quoted_blank(raw).splitlines(), 1):
+        bare = _CODE_SPAN.sub("", row)
+        if _ASSUMPTION.search(bare) and not _NAMES_SOURCE.search(bare):
+            out.append(f"{rel}:{n}: an `[assumption]` names no spike task or DECISION that settles it")
+    return out
+
+
+def plan_facts(root: Path, rel: str, raw: str, *, admission: str | None = None,
+               prefixes: tuple[str, ...] = ("",)) -> Facts:
+    """Anchors and assumptions of one plan; the verdict is the anchors'."""
+    facts = anchor_facts(root, rel, raw, admission=admission, prefixes=prefixes)
+    found = assumption_findings(rel, raw)
+    verdict = "failed" if found and facts.verdict == "checked" else facts.verdict
+    return Facts(verdict, facts.findings + found, facts.signals)
+
+
+def open_decisions(texts: list[tuple[str, str]]) -> list[str]:
+    """The open `DECISION NEEDED` lines of the plans, owner and non-owner alike — the
+    classification the owner-question route and `report.py blocked` read
+    (`check_review.open_questions`)."""
+    from check_review import open_questions  # noqa: PLC0415
+    return [f"{rel}: {m.group(0).strip()}" for rel, text in texts for m in open_questions(text)]
+
+
+# a task line, open or done (`OPEN_TASK`'s grammar, either box), and the stable id a task
+# may lead with (`**A1 · …**`, `T001 …`, `T3:`); a task without one is not tracked by id
+TASK_LINE = re.compile(r"^[ \t]*[-*+][ \t]+\[[ xX]\](?:[ \t]+|(?=$))(?P<task>.*)$", re.MULTILINE)
+_TASK_ID = re.compile(r"^(?:\*\*|__)?(?P<id>[A-Z]{1,3}\d+(?:\.\d+)?)(?![\w.])")
+
+
+def task_ids(text: str) -> dict[str, tuple[int, bool]]:
+    """id → (line, settled) of every task line that leads with an id (unfenced text);
+    settled: `struck: <reason>` or `moved: #<issue>` on it."""
+    out: dict[str, tuple[int, bool]] = {}
+    plain = _quoted_blank(text)
+    for m in TASK_LINE.finditer(plain):
+        if found := _TASK_ID.match(m.group("task")):
+            out.setdefault(found["id"], (plain.count("\n", 0, m.start()) + 1,
+                                         bool(_SETTLED.search(m.group("task")))))
+    return out
+
+
 def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], list[str]]:
     hard: list[str] = []
     soft: list[str] = []
@@ -697,6 +840,7 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
     from form import example_findings, observe_reality, required_marker
 
     head = (_git(root, "rev-parse", "--verify", "HEAD").stdout.strip() or None) if bound_rels else None
+    facts_armed: bool | None = None
     for rel, raw, text in tiered_plans:
         if rel not in bound_rels:
             continue  # old plans are history
@@ -745,6 +889,15 @@ def check(root: Path, env: dict[str, str] | None = None) -> tuple[list[str], lis
         for line, row in enumerate(text.splitlines(), 1):
             if DECISION_LINE.match(row) and _ASSUMPTION.search(row):
                 soft.append(f"{rel}:{line}: a DECISION still rests on an `[assumption]` — verify it or say so")
+        if facts_armed is None:
+            facts_armed, why = check_armed(root, "plan_facts")
+            soft += [f"plan-facts armed: {why}"] if why else []
+        facts = plan_facts(root, rel, raw)
+        soft += facts.signals
+        if facts_armed:
+            hard += facts.findings
+        else:
+            soft += [f"plan-facts (shadow): {f}" for f in facts.findings]
     return hard, soft
 
 

@@ -204,6 +204,36 @@ def _question_class(root: Path, worker: str, checkout: tuple[str, str], cls: str
         return {"class_check": "unread"}
 
 
+def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -> str | None:
+    """Plan facts (U8.3 c): `planned` needs no open `DECISION NEEDED` in the branch's own plans,
+    owner and non-owner questions alike (`check_review.open_questions`, the classification
+    `blocked --class decision` reads). Shadow unless `checks.plan_facts` is armed: then a note
+    only. Plans that cannot be read refuse only when armed (fail closed)."""
+    branch, head = checkout
+    try:
+        import check_plan_structure as cps
+        import check_review as review
+        import owner_questions as oq
+
+        armed, problem = cps.check_armed(root, "plan_facts")
+        plans = (oq.own_plan_texts(root, head, worker)
+                 if branch and branch == worker and review.GIT_SHA.fullmatch(head) else None)
+    except (Exception, SystemExit) as exc:
+        armed, problem, plans = True, f"plan facts unreadable ({type(exc).__name__})", None
+    if plans is None:
+        return (f"the branch's plans cannot be read for open decisions{f' ({problem})' if problem else ''}"
+                if armed and branch == worker else None)
+    found = cps.open_decisions(plans)
+    if not found:
+        return None
+    if not armed:
+        print(f"report: note (plan facts, shadow) — open decision before `planned`: {found[0]}",
+              file=sys.stderr)
+        return None
+    return (f"an open decision stands: {found[0]} — answer it, or report `blocked --class decision`"
+            + (f" (armed: {problem})" if problem else ""))
+
+
 def write_report(root: Path, state: str, *, issue: int | None, note: str, worker: str | None,
                  model: str | None = None, effort: str | None = None, execution: str | None = None,
                  usage: dict | None = None, track: str | None = None, by: str | None = None,
@@ -575,6 +605,11 @@ def main(argv: list[str]) -> int:
             return 2
         if why:
             note = f"[unverified: {why}] {note}".strip()
+    if a.state == "planned":
+        why = _open_decision_refusal(root, worker, checkout)
+        if why:
+            print(f"report: refusing `planned` — {why}", file=sys.stderr)
+            return 2
     fields = {"blocked_class": a.cls}
     if a.state == "blocked":
         fields.update(_question_class(root, worker, checkout, a.cls))
