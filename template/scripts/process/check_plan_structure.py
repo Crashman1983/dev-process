@@ -185,8 +185,10 @@ POLICY_KEY = "plan_quality"
 
 
 def plan_quality_at(root: Path, ref: str) -> tuple[dict | None, str]:
-    """(the `plan_quality` block at `ref`, problem); None when it cannot be read or is not
-    an object of the three checks → true|false. No file or no block: {}."""
+    """(the `plan_quality` block at `ref`, problem): None when it cannot be read or is no
+    object; else its well-formed flags (each of the three checks → true|false) — a
+    malformed or unknown flag is left out and named in `problem`, its siblings stand.
+    No file or no block: {}."""
     try:
         text = _at_ref(root, ref, DATA)
     except _Unreadable as exc:
@@ -198,9 +200,12 @@ def plan_quality_at(root: Path, ref: str) -> tuple[dict | None, str]:
     except ValueError as exc:
         return None, f"{DATA} at {ref} is not valid JSON ({exc})"
     block = data.get(POLICY_KEY, {}) if isinstance(data, dict) else None
-    if not isinstance(block, dict) or set(block) - set(CHECKS) or not all(isinstance(v, bool) for v in block.values()):
-        return None, f"{DATA}: {POLICY_KEY} must be an object of {', '.join(CHECKS)} → true|false"
-    return block, ""
+    must = f"{DATA}: {POLICY_KEY} must be an object of {', '.join(CHECKS)} → true|false"
+    if not isinstance(block, dict):
+        return None, must
+    bad = sorted(k for k, v in block.items() if k not in CHECKS or not isinstance(v, bool))
+    return ({k: v for k, v in block.items() if k not in bad},
+            f"{must} — {', '.join(bad)} malformed, in shadow" if bad else "")
 
 
 def policy_target(root: Path) -> str | None:
@@ -217,13 +222,14 @@ def check_armed(root: Path, name: str) -> tuple[bool, str]:
     """(armed, note) of one plan-quality check, read at `policy_target`: a branch cannot
     arm or disarm its own check, and a stale local integration branch is not read when
     the remote one resolves. No target: the local HEAD's block decides, with a note. An
-    unreadable or invalid block: shadow, with a note (the legacy gate is unaffected)."""
+    unreadable block, or this check's own malformed flag: shadow, with a note (the legacy
+    gate is unaffected)."""
     target = policy_target(root)
     block, problem = plan_quality_at(root, target or "HEAD")
     note = "" if target else "no integration target resolves — the U8 policy of this checkout's HEAD decides"
-    if block is None:
+    if block is None or name not in block and problem:
         return False, "; ".join(x for x in (note, problem, f"{name} stays in shadow") if x)
-    return block.get(name) is True, note
+    return block.get(name) is True, note  # a malformed sibling flag never disarms this one
 
 
 def _ambiguity(rel: str, raw: str) -> list[str]:

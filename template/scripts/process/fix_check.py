@@ -126,15 +126,21 @@ def successors(root: Path, blocked: str, head: str) -> dict[str, str]:
 _ISSUE_LEAD = re.compile(r"^(?:\d{4}-\d{2}-\d{2}-)?(?P<n>\d+)(?:-|$)")
 
 
-def work_of(rel: str) -> str:
-    """The work item of an artifact: a Spec Kit folder; a plan's issue number after its
-    date; else the plan's name without the date."""
+def work_of(rel: str, text: str = "") -> object:
+    """The work item of an artifact: a Spec Kit folder; the plan's declared `issue:` (a
+    declaration that names no issue: the artifact alone); only when nothing is declared,
+    the issue number after the file's date, else its name without the date."""
+    from check_review import ISSUE_DECL, issue_key, ref_token  # noqa: PLC0415
     parts = rel.split("/")
     if parts[0] == SPECS_DIR and len(parts) == 3:
         return f"spec:{parts[1]}"
+    decl = ISSUE_DECL.search(readable(text))
+    if decl:
+        key = issue_key(ref_token(decl.group(1)))
+        return key if key is not None else ("only", rel)
     stem = parts[-1].removesuffix(".md")
     m = _ISSUE_LEAD.match(stem)
-    return f"#{m['n']}" if m else re.sub(r"^\d{4}-\d{2}-\d{2}-", "", stem)
+    return (None, int(m['n'])) if m else re.sub(r"^\d{4}-\d{2}-\d{2}-", "", stem)
 
 
 def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str,
@@ -150,7 +156,7 @@ def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str,
     # id of the same work item; an unrelated work's plan gaining the same id covers nothing
     gained: Counter[tuple[str, str]] = Counter()
     for rel, text in after.items():
-        gained.update((work_of(rel), i) for i in set(ids_of(text)) - set(ids_of(before.get(source.get(rel, rel), ""))))
+        gained.update((work_of(rel, text), i) for i in set(ids_of(text)) - set(ids_of(before.get(source.get(rel, rel), ""))))
     out = []
     for rel, text in sorted(before.items()):
         succ = after.get(rel, after.get(renamed.get(rel, ""), ""))
@@ -158,8 +164,8 @@ def dropped_ids(before: dict[str, str], after: dict[str, str], blocked: str,
         for ident, line in sorted(ids_of(text).items(), key=lambda kv: kv[1]):
             if ident in present or ident in excused:
                 continue
-            if gained[(work_of(rel), ident)] > 0:  # moved within its work item
-                gained[(work_of(rel), ident)] -= 1
+            if gained[(work_of(rel, text), ident)] > 0:  # moved within its work item
+                gained[(work_of(rel, text), ident)] -= 1
                 continue
             out.append(f"{rel}:{line}: {ident} stood at the blocked artifact {blocked[:12]} and is gone "
                        f"at the fix head — restore it, strike it with a reason, or name it in a "

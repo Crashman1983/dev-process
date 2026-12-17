@@ -376,3 +376,14 @@ def test_r2_the_maintainer_fix_reads_the_enforcement_table(tmp_path):
     _fix(root, None, **{rel: table.rsplit("| AC-2", 1)[0]})
     r = _maintainer("fix", str(root / rel), "--blocked", blocked, root=root)
     assert r.returncode == 1 and "AC-2" in r.stdout, r
+
+
+def test_r3v_a_move_keys_the_work_item_by_the_declared_issue(tmp_path):
+    """Verify r3, finding 2: two plans whose names share #42 but declare different issues
+    never cover each other's loss; declaring the same issue does."""
+    plans = ".process-work/plans/2026-12-01-42-"
+    before = {f"{plans}a.md": "issue: #42\n- AC-2: x\n", f"{plans}b.md": "issue: #43\n- AC-9: y\n"}
+    after = {f"{plans}a.md": "issue: #42\n", f"{plans}b.md": "issue: #43\n- AC-9: y\n- AC-2: x\n"}
+    assert len(fix_check.dropped_ids(before, after, "0" * 40)) == 1
+    same = {k: v.replace("#43", "#42") for k, v in after.items()}
+    assert fix_check.dropped_ids({k: v.replace("#43", "#42") for k, v in before.items()}, same, "0" * 40) == []

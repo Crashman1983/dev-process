@@ -1400,3 +1400,18 @@ def test_plan_facts_r2_the_maintainer_facts_route_compares_the_base_with_its_pin
     stale = subprocess.run([*tool, "--base", "HEAD"], capture_output=True, text=True)
     assert same.returncode == 0, same.stdout + same.stderr
     assert stale.returncode == 1 and "plan admission compares against" in stale.stdout, stale.stdout
+
+
+def test_plan_facts_r3v_a_malformed_sibling_flag_never_disarms_an_armed_check(tmp_path):
+    """Verify r3, new finding a: `ac_base: true` stays armed beside a malformed
+    `plan_facts`; only the malformed flag is shadow, with a note."""
+    cps = _cps()
+    root, _sha = _facts_repo(tmp_path)
+    (root / "docs/process").mkdir(parents=True)
+    (root / "docs/process/plan-structure.local.json").write_text(
+        json.dumps({"plan_quality": {"ac_base": True, "plan_facts": "yes"}}))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "policy")
+    assert cps.check_armed(root, "ac_base")[0] is True
+    armed, note = cps.check_armed(root, "plan_facts")
+    assert armed is False and "plan_facts malformed" in note, note

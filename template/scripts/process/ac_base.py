@@ -81,9 +81,17 @@ def _unfenced(text: str) -> str:
     return "\n".join(kept.get(i, "") for i in range(1, len(text.splitlines()) + 1))
 
 
-def criteria(text: str) -> list[Criterion]:
+def criteria(text: str | tuple[str, ...]) -> list[Criterion]:
     """Every criterion that is not struck, with its proofs and marks. The marks may stand
-    on the requirement or the proof; a proof is read without them."""
+    on the requirement or the proof; a proof is read without them. Several texts (a Spec
+    Kit plan and its spec): each is read on its own — a strike there strikes only that
+    file's row — and merged by id, the first text's live criterion first."""
+    if isinstance(text, tuple):
+        merged: dict[str, Criterion] = {}
+        for one in text:
+            for c in criteria(one):
+                merged.setdefault(c.key, c)
+        return list(merged.values())
     rows = list(criteria_rows(_unfenced(text)))
     struck = {r.key for r in rows if r.struck}
     found: dict[str, dict] = {}
@@ -121,16 +129,17 @@ def _tests(ref: str) -> list[tuple[str, str]]:
     return [(value, "")] if table_test_reference(value) else []
 
 
-def scoped(root: Path, rel: str, ref: str, text: str) -> str:
-    """The criteria scope attest reads: a Spec Kit plan with its `spec.md` at `ref`."""
+def scoped(root: Path, rel: str, ref: str, text: str) -> str | tuple[str, ...]:
+    """The criteria scope attest reads: a Spec Kit plan and its `spec.md` at `ref`, kept
+    apart for `criteria`."""
     from check_review import record_kind  # noqa: PLC0415
     if record_kind(rel) != "spec-plan":
         return text
     spec = _git(root, "show", f"{ref}:{rel.rsplit('/', 1)[0]}/spec.md")
-    return text + ("\n\n" + spec.stdout if spec.returncode == 0 else "")
+    return (text, spec.stdout) if spec.returncode == 0 else text
 
 
-def admission_findings(rel: str, text: str, policy: dict | None = None, *, require: bool = False) -> list[str]:
+def admission_findings(rel: str, text: str | tuple[str, ...], policy: dict | None = None, *, require: bool = False) -> list[str]:
     """Plan admission: the declarations only — never a run. `require` (armed): a work item
     with no criterion at all is a finding."""
     policy = policy or DEFAULTS
@@ -280,7 +289,7 @@ def _overlay(root: Path, base: str, cand: str, policy: dict) -> tuple[dict[str, 
     return files, refused
 
 
-def measure(root: Path, text: str, *, base: str, candidate: str = "HEAD",
+def measure(root: Path, text: str | tuple[str, ...], *, base: str, candidate: str = "HEAD",
             cfg: dict | None = None, policy: dict | None = None, rel: str | None = None,
             keys: set[str] | None = None) -> list[Result]:
     """Code-review admission: each criterion measured at the merge base of `candidate` and
@@ -305,7 +314,7 @@ def measure(root: Path, text: str, *, base: str, candidate: str = "HEAD",
             return [Result("?", UNKNOWN, why)]
 
 
-def _measure(root: Path, text: str, *, base: str, candidate: str, cfg: dict | None,
+def _measure(root: Path, text: str | tuple[str, ...], *, base: str, candidate: str, cfg: dict | None,
              policy: dict, keys: set[str] | None) -> list[Result]:
     import test_select  # noqa: PLC0415
     import testing_config  # noqa: PLC0415

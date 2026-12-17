@@ -332,3 +332,13 @@ def test_r2_nothing_is_cached_and_an_unresolved_comparison_is_unknown(tmp_path):
     assert r.verdict == ac_base.UNKNOWN, r
     bare = "## Acceptance criteria\n\n- AC-1: When x, y shall z.\n- AC-1: the reviewer checks it\n"
     assert any("names no test reference" in f for f in ac_base.admission_findings("p.md", bare))
+
+
+def test_r3v_a_strike_in_spec_md_leaves_the_live_plan_criterion_measured():
+    """Verify r3, new finding b: plan and spec are read apart and merged by id — a struck
+    AC-1 row in spec.md strikes only its own row; the plan's live AC-1 stays."""
+    plan = "## Acceptance criteria\n\n- AC-1: When x, y shall z.\n- AC-1: `tests/test_a.py::test_a`\n"
+    spec = ("## Acceptance criteria\n\n- AC-1: struck — moved to the plan\n"
+            "- AC-2: When q, r shall s.\n- AC-2: `tests/test_b.py::test_b`\n")
+    found = {c.key: c for c in ac_base.criteria((plan, spec))}
+    assert set(found) == {"1", "2"} and found["1"].refs == ("`tests/test_a.py::test_a`",), found
