@@ -1034,3 +1034,43 @@ def test_f_launch_refusal_binds_only_an_eligible_invocation(review_repo, tmp_pat
         assert row["head"] == rec["start_head"] == _git_out(out, "rev-parse", "HEAD")
         assert row["invocation"] == rec["invocation"]
         assert "dispatch.py fallback --work 7" in err
+
+
+def test_open_and_stopped_dialogs_hold_through_the_tick(mods, monkeypatch):
+    """AC-1: the tick's prompt watcher gives each outcome a disposition — an open dialog holds
+    once and settles when the dialog is gone; a worker stopped on its dialog holds after its
+    record is removed, until the branch has work again."""
+    out, d, _codex = mods(AGY_ONLY)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_kw: 0)
+    screen = {"lines": COMMAND_DIALOG}
+    state = {"pane": "live"}
+    monkeypatch.setattr(d, "_screen", lambda w: screen["lines"])
+    monkeypatch.setattr(d, "_pane_state", lambda w: state["pane"])
+    _tmux_record(d, out)
+    d.autopilot(out)
+    d.autopilot(out)
+    [held] = d.open_holds(out)
+    assert (held["scope"], held["reason"]) == ("prompt:7-w", "prompt")
+    assert held["detail"]["target"] == "npm publish --tag next"
+    screen["lines"] = ["> "]
+    d.autopilot(out)
+    assert d.open_holds(out) == []
+
+    # an agy run past its grace is stopped on its dialog: held although the record is gone
+    grant = out / "grant.json"
+    grant.write_text("{}")
+    _tmux_record(d, out, grants="session", grant_file=str(grant),
+                 pending_prompt={"target": "npm publish --tag next", "text": "t", "since": 1})
+    screen["lines"] = COMMAND_DIALOG
+
+    def tmux(*a):
+        state["pane"] = "gone"
+        return subprocess.CompletedProcess(a, 0, "", "")
+
+    monkeypatch.setattr(d, "_tmux", tmux)
+    d.autopilot(out)
+    assert not d._record_path(out, "7-w").exists()
+    d.autopilot(out)
+    [held] = d.open_holds(out)
+    assert (held["scope"], held["reason"]) == ("prompt:7-w", "prompt-stopped")

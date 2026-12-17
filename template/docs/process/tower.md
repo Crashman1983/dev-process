@@ -546,14 +546,24 @@ hook so the Steward watches only exception/judgment events
 advances, idles, completes, or holds once: an unreadable report stream,
 record scan or queue (scope `repo:<source>`), a record the chain cannot move
 (`unmatched`, `unknown`, `no-issue`, an owner row's hold, a refused tail
-step), an existing `launch_refusal`, a failed review handoff, a drain launch
-refusal, an `attempting` queue entry without a live worker, a dropped owner
-resume, and a supervised execute that exited 0 dirty or without the result its
-record requires (scope `invocation:<id>`, with its start and exit heads and
-the dirty paths; nothing is pushed). A hold is `holds.jsonl` in the dispatch
+step), an existing `launch_refusal`, a failed or refused review handoff, a
+successor the chain could not queue after it stopped a worker (`handoff:<branch>`,
+with the `queue add` command; closed once the branch has a queued entry or a
+record again), an open worker dialog and a worker stopped on one
+(`prompt:<branch>`), a drain launch refusal, an `attempting` queue entry
+without a live worker, a dropped owner resume, a review pass that no active
+train takes (`ready-to-land`, scope `ready:<branch>`, keyed to the attested
+tip and naming `finish.py --apply --tests` in the branch worktree; landing
+stays a lead act, and the hold closes once the tip is on an integration ref),
+and a supervised execute that exited 0 dirty or without the result its
+record requires (scope `exit:<branch>`, bound to its invocation, start and
+exit heads and dirty paths; read before the chain can retire the record, and
+closed only by a later exit of the same branch; nothing is pushed). A hold is `holds.jsonl` in the dispatch
 queue folder, keyed by scope, reason and input stamp: a repeated tick adds
 nothing, a changed stamp or a later judgement of the same scope closes it, a
-dry run writes nothing. The tower's `board` section lists the open holds;
+dry run writes nothing (it is a read-only preview: no folder, no lock file).
+A torn journal row is skipped; a journal that cannot be read never reaches a
+decision. The tower's `board` section lists the open holds;
 showing one acknowledges nothing. The `decision_channel` is a worker
 instruction, not a transport: the template delivers holds to the board only,
 and a configured channel is recorded as not reached (an in-process transport
@@ -566,13 +576,17 @@ every flag off, every decision is as before; a wrong value is refused.
 `dwell` hold, nothing else — the limits are `autopilot.dwell_hours` (defaults
 `started` 4, `no-report` 4, `planned`, `pushed`, `review-pass` 2, `blocked` 2
 when no next step is queued, `queued` 2 for a pending or attempting entry).
-The clock starts at the first report of the state on the current head and
-survives a restart; a new head starts its own clock. An owner wait
-(`blocked --class decision` or an open veto window) runs no clock and gets one
-`owner-wait` hold. `autopilot.tier2_review`
-(`true`): an uncleared Tier 2 plan goes to a dispatched plan review as Tier 3
-does, and a warm Tier 2 build is refused ("run the plan phase") unless a
-Tier-2-Light plan already on the branch clears.
+The clock of a head starts at its first report pinned to that head (the
+report's `head`), else at the first tick that sees the head, and survives a
+restart; an older head's report never ages a new one. An owner wait
+(`blocked --class decision`, or a veto window the `vetoable` section reads as
+open or unknown) runs no clock and gets one `owner-wait` hold.
+`autopilot.tier2_review` (`true`): the plan session is told to leave the plan
+review to the controller (commit, report `planned`, stop); an uncleared Tier 2
+plan goes to a dispatched plan review as Tier 3 does; and a warm build is
+refused ("run the plan phase") while the branch's committed plan is an
+uncleared Tier 2 — whatever `--tier` says — or, without a plan, when Tier 2 is
+requested.
 
 ### Project step for systemd user timers
 

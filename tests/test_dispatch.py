@@ -895,6 +895,31 @@ def test_chain_offers_origin_confirmed_review_pass(
     assert ("train candidate" in capsys.readouterr().out) is offered
 
 
+def test_ready_to_land_holds_on_a_trainless_review_pass(offer_session, monkeypatch, capsys):
+    """AC-1 ready-to-land on a minimal render, through the real tick, offer and board: a review
+    pass no active train takes holds once, keyed to the branch and the attested tip and naming
+    the `finish` command [R]; it outlives the retired record and closes once the tip lands."""
+    mod, work, tip, record = offer_session
+    record()
+    monkeypatch.setattr(mod, "watch_prompts", lambda *_a, **_kw: [])
+    assert mod.autopilot(work) == 0
+    assert mod._load_record(work, "w") is None  # the phase ended as before
+    assert "train candidate" in capsys.readouterr().out
+    mod.autopilot(work)  # the record is gone: the hold stays, nothing is added
+    tower = subprocess.run([sys.executable, str(Path(mod.__file__).parent / "tower.py"), "--json",
+                            "--section", "board"], cwd=work, capture_output=True, text=True, check=False)
+    assert tower.returncode == 0, tower.stderr
+    board = json.loads(tower.stdout)["board"]
+    assert [(h["scope"], h["reason"]) for h in board] == [("ready:w", "ready-to-land")]
+    assert board[0]["detail"]["tip"] == tip
+    assert board[0]["detail"]["command"] == f"cd {work} && uv run scripts/process/finish.py --apply --tests"
+    # landed (the tip is on the integration ref): the hold closes
+    _git(work, "push", "-q", "origin", "w:main")
+    _git(work, "fetch", "-q", "origin")
+    mod.autopilot(work)
+    assert mod.open_holds(work) == []
+
+
 def test_chain_missing_offer_keeps_legacy_transition(offer_session, monkeypatch, capsys):
     """AC-5: D can land before Z."""
     mod, work, _, record = offer_session
@@ -2896,7 +2921,7 @@ def _planned_branch(out: Path, tier: int, plan_pass: bool):
 
 
 def _chain_planned(mod, out, monkeypatch, *, phase="plan", plan_review=False, state="planned", branch="b",
-                   cls=None, classes=None):
+                   cls=None, classes=None, tick=False):
     now = time.time()
     rec = {"branch": branch, "issue": 7, "tier": None, "phase": phase, "started": now, "worktree": str(out),
            "plan_review": plan_review, **({"cls": cls} if cls else {})}
@@ -2911,8 +2936,26 @@ def _chain_planned(mod, out, monkeypatch, *, phase="plan", plan_review=False, st
     monkeypatch.setattr(mod, "start", lambda root, *, issue, phase, plan_review=False, **_kw:
                         queued.append((phase, plan_review)) or (classes is not None and classes.append(_kw.get("cls")))
                         or 0)
-    mod.chain(out)
+    if tick:  # the real autopilot tick around the real chain
+        monkeypatch.setattr(mod, "auto_reap_worktrees", lambda *_a: [])
+        mod.autopilot(out)
+    else:
+        mod.chain(out)
     return queued
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_armed_tier2_plan_review_dispatched_through_the_tick(render, tmp_path, monkeypatch, armed):
+    """AC-5 (U1.6) with a real uncleared Tier 2 plan through the autopilot tick: armed, the plan
+    goes to a dispatched plan review [R]; flag off, the chain waits on the plan session as
+    before [P]."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _planned_branch(out, 2, plan_pass=False)
+    with (out / ".git/info/exclude").open("a") as fh:  # a host's local policy is not the worker's work
+        fh.write("docs/process/model-policy.local.json\n")
+    (out / "docs/process/model-policy.local.json").write_text(json.dumps({"autopilot": {"tier2_review": armed}}))
+    queued = _chain_planned(_load_dispatch(out), out, monkeypatch, tick=True)
+    assert queued == ([("review", True)] if armed else [])
 
 
 @pytest.mark.parametrize("tier,plan_pass,queued", [
@@ -6666,6 +6709,8 @@ def test_warm_tier2_refused_when_armed(render, tmp_path, monkeypatch, capsys, ar
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}, "harnesses": {"claude": True}})
     _repo(out)
     mod = _load_dispatch(out)
+    with (out / ".git/info/exclude").open("a") as fh:  # the host's policy stays out of every branch
+        fh.write("docs/process/model-policy.local.json\n")
     local = out / "docs/process/model-policy.local.json"
     local.write_text(json.dumps({"autopilot": {"tier2_review": armed}}))
     assert mod.start(out, issue=10, phase="build", tier=2, branch="10-w", title=None,
@@ -6687,6 +6732,25 @@ def test_warm_tier2_refused_when_armed(render, tmp_path, monkeypatch, capsys, ar
     monkeypatch.setattr(mod, "_remote_head_or_none", lambda *_a, **_kw: tip)
     monkeypatch.setattr(mod, "reviewed_tip", lambda *_a, **_kw: tip)
     assert mod.start(out, issue=71, phase="build", tier=2, branch="71-light", title=None, dry_run=True) == 0
+
+    # the committed plan's tier decides: `--tier 1` on a branch with an uncleared Tier 2 plan
+    _git(out, "checkout", "-q", "-b", "72-full")
+    plan = out / ".process-work/plans/2026-11-29-72-full.md"
+    plan.write_text("# Plan 72\n\ntier: 2\nissue: #72\n\n- [ ] task 1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "plan: 72")
+    tip = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "main")
+    assert mod.start(out, issue=72, phase="build", tier=1, branch="72-full", title=None,
+                     dry_run=True) == (3 if armed else 0)
+    if armed:
+        assert "run the plan phase" in capsys.readouterr().err
+
+    # armed, the planner leaves the plan review to the controller; flag off, its prompt is as before
+    prompts = _started_prompts(mod, monkeypatch)
+    assert mod.start(out, issue=73, phase="plan", tier=None, branch="73-p", title=None, dry_run=True) == 0
+    assert ("the controller dispatches the plan review" in prompts[-1]) is armed
+    assert ("do not review the plan yourself" in prompts[-1]) is armed
 
 
 def test_the_autopilot_policy_block_is_validated(render, tmp_path):

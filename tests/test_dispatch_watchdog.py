@@ -1,21 +1,30 @@
 """U4.1 dwell limits (`autopilot.dwell`): hold only, never on an owner wait, once per stale
 state, and a restart does not reset the clock (AC-8). Synthetic fixtures only."""
 import json
+import shutil
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
 from test_dispatch_chain_table import _chain_setup
 
 
+def _git(root, *args):
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=root, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
 @pytest.fixture
 def dwell_case(render_ro, tmp_path, monkeypatch):
     case = _chain_setup(render_ro, tmp_path, monkeypatch)
-    d = case[0]
+    d, root = case[0], case[1]
+    _git(root, "checkout", "-q", "-b", "main")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "base")
+    _git(root, "checkout", "-q", "-b", "work")
     monkeypatch.setattr(d, "watch_prompts", lambda *_a, **_kw: [])
     monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_kw: None)
-    monkeypatch.setattr(d, "open_owner_veto", lambda *_a: False)
     flags = {"dwell": True}
     monkeypatch.setattr(d, "autopilot_settings", lambda *_a: flags, raising=False)
     return (*case, flags)
@@ -27,16 +36,28 @@ def _holds(d, root, reason=None):
     return [r for r in rows if r.get("kind") == "hold" and (reason is None or r["reason"] == reason)]
 
 
-def _stale_started(rec, rep, reports, hours=5):
+def _stale_started(d, rec, rep, reports, root, hours=5):
+    """A real `started` report, written by report.py from the worker's checkout (so it carries
+    the `head` pin), aged `hours`."""
     then = int(time.time()) - hours * 3600
     rec.update(phase="execute", started=then)
-    rep.update(state="started", epoch=then)
+    written = d._report.write_report(root, "started", issue=42, note="", worker="work", model="m")
+    assert written["head"] == _git(root, "rev-parse", "work")
+    rep.clear()
+    rep.update({**written, "epoch": then})
     reports[:] = [dict(rep)]
+
+
+def _age_clocks(d, root, hours):
+    """Time passes: every first-seen clock moves `hours` into the past."""
+    path = d.common_dir(root) / d.DISPATCH_DIR / "queue" / d.DWELL_FILE
+    clocks = json.loads(path.read_text())
+    path.write_text(json.dumps({k: v - hours * 3600 for k, v in clocks.items()}))
 
 
 def test_dwell_fires_once_on_a_stale_started_and_a_restart_keeps_the_clock(dwell_case):
     d, root, rec, rep, _records, reports, events, _flags = dwell_case
-    _stale_started(rec, rep, reports)
+    _stale_started(d, rec, rep, reports, root)
     d.autopilot(root)
     d.autopilot(root)
     held = _holds(d, root, "dwell")
@@ -53,34 +74,69 @@ def test_dwell_fires_once_on_a_stale_started_and_a_restart_keeps_the_clock(dwell
 
 def test_dwell_under_the_limit_and_flag_off_do_nothing(dwell_case):
     d, root, rec, rep, _records, reports, _events, flags = dwell_case
-    _stale_started(rec, rep, reports, hours=9)
+    _stale_started(d, rec, rep, reports, root, hours=9)
     flags["dwell"] = False
     d.autopilot(root)
     assert _holds(d, root, "dwell") == []
     assert not (d.common_dir(root) / d.DISPATCH_DIR / "queue" / "dwell.json").exists()
     flags["dwell"] = True
-    _stale_started(rec, rep, reports, hours=3)
+    _stale_started(d, rec, rep, reports, root, hours=3)
     d.autopilot(root)
     assert _holds(d, root, "dwell") == []
 
 
-@pytest.mark.parametrize("wait", ["question", "veto"])
-def test_dwell_never_fires_on_an_owner_wait(dwell_case, monkeypatch, wait):
+_Q_BLOCK = """- DECISION NEEDED 2026-12-17 owner: Which list order does the overview use?
+  - frame: the overview lists items; the worker stopped at the sort order
+  - option A: newest first effect: you see fresh items at once
+  - option B: by name effect: you find a known item faster
+  - recommendation: A fresh items matter most in daily use
+  - reversible: yes — the order is one line of code
+"""
+
+
+@pytest.mark.parametrize("wait", ["question", "open veto", "closed veto"])
+def test_dwell_never_fires_on_an_owner_wait(dwell_case, wait):
+    """Real records: a `blocked --class decision` report written by report.py, or a decision
+    `owner_questions.py ask` proceeded on the recommendation whose veto window the tower
+    reads as open (unanswered, not vetoed) — the record waits on the owner: no clock, one
+    `owner-wait` hold. A closed window is no wait: the clock runs."""
+    import datetime as dt
     d, root, rec, rep, _records, reports, _events, _flags = dwell_case
     then = int(time.time()) - 30 * 3600
-    rec.update(phase="plan", started=then, worktree=str(root))
-    rep.update(state="blocked", epoch=then, blocked_class="decision" if wait == "question" else "red")
+    rec.update(phase="plan", started=then)
+    if wait != "question":
+        import owner_questions as oq
+        home = Path(d.__file__).parents[2]
+        (root / "docs/process").mkdir(parents=True)
+        shutil.copy(home / "docs/process/model-policy.json", root / "docs/process/model-policy.json")
+        plan = ".process-work/plans/2026-12-17-42-work.md"
+        (root / plan).parent.mkdir(parents=True)
+        (root / plan).write_text("# Feature\n\ntier: 1\nissue: #42\n\n## Decisions\n\n- DECISION 2026-12-17 x: start.\n")
+        _git(root, "add", "-A")
+        _git(root, "commit", "-q", "-m", "plan")
+        asked = dt.datetime.now(dt.timezone.utc) - (dt.timedelta(days=30) if wait == "closed veto" else dt.timedelta())
+        assert oq.ask(root, plan, _Q_BLOCK.encode(), now=asked) == 0  # proceeded on the recommendation
+    written = d._report.write_report(root, "blocked", issue=42, note="DECISION NEEDED …", worker="work", model="m",
+                                     blocked_class="decision" if wait == "question" else "red")
+    rep.clear()
+    rep.update({**written, "epoch": then})
     reports[:] = [rep]
-    if wait == "veto":
-        monkeypatch.setattr(d, "open_owner_veto", lambda *_a: True)
     d.autopilot(root)
     d.autopilot(root)
-    assert _holds(d, root, "dwell") == []
     waits = _holds(d, root, "owner-wait")
+    if wait == "closed veto":
+        assert waits == []
+        _age_clocks(d, root, 5)  # the clock runs from the first sight of this head
+        d.autopilot(root)
+        assert [h["detail"]["state"] for h in _holds(d, root, "dwell")] == ["blocked"]
+        return
+    assert _holds(d, root, "dwell") == []
     assert len(waits) == 1 and waits[0]["source"] == "dwell"
+    assert waits[0]["detail"]["why"] == ("open question" if wait == "question" else "veto window")
 
 
-def test_dwell_clocks_a_record_without_report_and_a_pending_queue_entry(dwell_case, monkeypatch):
+def test_dwell_clocks_a_record_without_report_and_a_pending_queue_entry(dwell_case):
+    """No report pinned to the head: the clock starts at the first tick that sees the head."""
     d, root, rec, rep, _records, reports, _events, _flags = dwell_case
     rec.update(phase="plan", started=int(time.time()) - 5 * 3600)
     reports.clear()
@@ -91,25 +147,30 @@ def test_dwell_clocks_a_record_without_report_and_a_pending_queue_entry(dwell_ca
         **{k: None for k in ("branch", "title", "harness", "cls", "track", "over_wip", "brief",
                              "umbrella", "part")}}}}])
     d.autopilot(root)
+    assert {h["scope"] for h in _holds(d, root, "dwell")} == {"queue:i1"}
+    _age_clocks(d, root, 5)
+    d.autopilot(root)
     scopes = {h["scope"]: h["detail"] for h in _holds(d, root, "dwell")}
     assert set(scopes) == {"record:work", "queue:i1"}
     assert scopes["record:work"]["state"] == "no-report"
 
 
 def test_dwell_a_new_head_starts_its_own_clock(dwell_case):
-    """A commit after a long `started` does not inherit the old clock: no hold on the new head,
-    and a restart on it keeps that (no) clock."""
+    """A report pinned to an older head never ages a new head: no hold on the new head until
+    its own clock (first sight, or its own pinned report) passes the limit."""
     d, root, rec, rep, _records, reports, _events, _flags = dwell_case
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
-                    "-m", "new head"], cwd=root, check=True)
-    subprocess.run(["git", "branch", "-q", "work"], cwd=root, check=True)
-    _stale_started(rec, rep, reports)
+    _stale_started(d, rec, rep, reports, root)  # pinned to the old head
+    _git(root, "commit", "-q", "--allow-empty", "-m", "new head")
     d.autopilot(root)
     assert _holds(d, root, "dwell") == []
     rec.update(started=int(time.time()))
-    reports.append({**rep, "epoch": int(time.time())})
+    reports.append({**rep, "epoch": int(time.time())})  # still the old head's report
     d.autopilot(root)
     assert _holds(d, root, "dwell") == []
+    _age_clocks(d, root, 5)
+    d.autopilot(root)
+    [held] = _holds(d, root, "dwell")
+    assert held["detail"]["head"] == _git(root, "rev-parse", "work")
 
 
 def test_a_failed_channel_stays_on_the_board_and_is_retried(dwell_case, monkeypatch):

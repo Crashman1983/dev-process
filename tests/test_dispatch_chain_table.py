@@ -266,13 +266,13 @@ def test_remote_review_hold_names_the_rows_actor(chain_case):
 
 def test_tick_steps_order_and_exit_code(chain_case, monkeypatch):
     d, root, *_, events = chain_case
-    names = ("review_handoffs", "watch_prompts", "chain", "exit_holds", "dwell", "tidy")
+    names = ("exit_holds", "review_handoffs", "watch_prompts", "chain", "dwell", "tidy")
     assert tuple(step[0] for step in d.TICK_STEPS) == names
     for name, run, _ in d.TICK_STEPS:
         monkeypatch.setattr(d, run, lambda *_a, name=name, **kw: events.append(name) or 7)
     assert d.autopilot(root, tidy=True) == 7
     assert events == list(names)
-    monkeypatch.setattr(d, "watch_prompts", lambda *_a, **kw: pytest.fail("tick step failed"))
+    monkeypatch.setattr(d, "_autopilot_prompts", lambda *_a, **kw: pytest.fail("tick step failed"))
     with pytest.raises(pytest.fail.Exception, match="tick step failed"):
         d.autopilot(root, tidy=True)
 
@@ -530,3 +530,104 @@ def test_flags_off_chain_decisions_unchanged(chain_case, monkeypatch, capsys):
     assert d.autopilot_settings(chain_case[1]) == {}
     test_chain_characterisation_grid(chain_case, capsys)
     assert d.open_holds(chain_case[1])  # the grid's holds are on the board, not in its decisions
+
+
+def test_a_torn_journal_row_changes_no_decision(chain_case, capsys):
+    """A tick interrupted mid-character leaves invalid UTF-8 in `holds.jsonl`: with every flag
+    off the chain still decides as the base (the grid), the torn row costs only itself, and
+    the next hold is readable after it."""
+    d, root = chain_case[0], chain_case[1]
+    path = d.common_dir(root) / d.DISPATCH_DIR / "queue" / "holds.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torn = json.dumps({"kind": "hold", "id": "torn", "scope": "repo:x", "reason": "ä", "source": "x"},
+                      ensure_ascii=False).encode()
+    path.write_bytes(torn[:torn.index("ä".encode()) + 1])  # cut inside the two-byte character
+    assert d.autopilot_settings(root) == {}
+    test_chain_characterisation_grid(chain_case, capsys)
+    assert d.open_holds(root) and "torn" not in {h["id"] for h in d.open_holds(root)}
+
+
+def test_a_failed_successor_enqueue_holds_until_the_successor_exists(tick_case, monkeypatch):
+    """The chain stopped the worker, then could not queue its successor: the hold is the failed
+    handoff's (not the removed record's), survives the tick that removed the record, names the
+    manual `queue add` command, and closes only once the successor is queued."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    rec.update(phase="plan")
+    rep.update(state="planned")
+
+    def stop(*_a, **_kw):
+        records.clear()  # the worker is gone
+        return 0
+
+    def refuse(*_a, **_kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(d, "stop", stop)
+    monkeypatch.setattr(d, "queue_add", refuse)
+    d.autopilot(root)
+    [held] = [h for h in _open(d, root) if h["source"] == "handoff"]
+    assert held["scope"] == "handoff:work" and held["reason"] == "successor-not-queued"
+    assert held["detail"]["command"].startswith("dispatch.py queue add --issue 42 --phase execute")
+    d.autopilot(root)  # no record, nothing queued: still held
+    assert [h["id"] for h in _open(d, root) if h["source"] == "handoff"] == [held["id"]]
+    monkeypatch.setattr(d, "start", lambda *_a, **_kw: 3)
+    assert d._enqueue_start(root, _intent_payload(issue=42, phase="execute", branch="work")) == 0
+    d.autopilot(root)
+    assert not [h for h in _open(d, root) if h["source"] == "handoff"]
+
+
+@pytest.mark.parametrize("flags", [{}, {"dwell": True, "tier2_review": True}], ids=["off", "on"])
+def test_a_dry_run_on_a_fresh_checkout_creates_nothing(render_ro, tmp_path, monkeypatch, flags):
+    """AC-1: `autopilot --dry-run` before any dispatch state exists is a read-only preview —
+    no dispatch folder, no queue folder, no `chain.lock` — with the flags off and on."""
+    d = _load_dispatch(render_ro({"project_name": "chain-table", "modules": {}}))
+    monkeypatch.setattr(d, "autopilot_settings", lambda *_a: flags)
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+    assert d.autopilot(tmp_path, dry_run=True) == 0
+    assert not (tmp_path / ".git" / d.DISPATCH_DIR).exists()
+    assert sorted(p.name for p in (tmp_path / ".git").iterdir() if "process" in p.name or p.suffix == ".lock") == []
+
+
+def test_a_push_retry_without_its_marker_holds(tick_case, monkeypatch):
+    """AC-1: an attested review whose push failed gets one retry, guarded by a marker; when the
+    marker cannot be written the retry is not run and the review holds (not only a stderr line)."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "attest")
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    evidence = root / "ev"
+    evidence.mkdir()
+    import _dispatch_codex as codex_run
+    (evidence / codex_run.HANDOFF).write_text(json.dumps({"state": "attested", "pushed": False,
+                                                          "attest_commit": head}))
+    records[:] = [{"branch": "9-r", "phase": "review", "issue": 9, "started": 1, "harness": "codex",
+                   "invocation": "inv9", "evidence": str(evidence), "worktree": str(root), "state": "gone"}]
+    reports.clear()
+    monkeypatch.setattr(d, "handoff", lambda *_a, **_kw: pytest.fail("the retry ran without its marker"))
+    evidence.chmod(0o500)
+    try:
+        d.autopilot(root)
+        d.autopilot(root)
+    finally:
+        evidence.chmod(0o700)
+    held = [h for h in _open(d, root) if h["source"] == "handoff"]
+    assert [(h["reason"], h["detail"]["step"]) for h in held] == [("handoff-failed", "push")]
+    assert "cannot write its marker" in held[0]["detail"]["why"]
+
+
+def test_a_malformed_exit_receipt_never_stops_the_chain(tick_case):
+    """The exit scan runs before the chain: a receipt it cannot read holds (`exit-unknown`) and
+    the chain still decides as the base, flags off."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    evidence = root / "ev8"
+    evidence.mkdir()
+    run = {"branch": "8-x", "phase": "execute", "issue": 8, "started": 1, "harness": "codex",
+           "invocation": "inv8", "pid": 1, "pid_start": "1", "evidence": str(evidence), "state": "gone"}
+    (evidence / "terminal.json").write_text(json.dumps({"invocation": "inv8", "pid": 1, "pid_start": "1",
+                                                        "outcome": "completed", "exit_code": 0,
+                                                        "dirty_at_exit": 5}))
+    records.append(run)
+    d.autopilot(root)
+    assert ("stop",) in events and ("queue", 42, "execute", False) in events  # plan.planned, as the base
+    assert [(h["scope"], h["reason"]) for h in _open(d, root) if h["source"] == "exit"] == [
+        ("exit:8-x", "exit-unknown")]
