@@ -114,11 +114,11 @@ The verbatim answers are in Decisions.
 - `flow_items` (3239), with lead, work and wait but no approval anchor;
 - `owner_wait` (6422);
 - `_blocks_since_round1` (1225), the objective "late" measure;
-- `observe_events.append` (`observe_events.py:34`).
+- `observe_events.append` (telemetry module).
 
 **Harness parity.**
 - **#476:** done for supervised Codex and agy (`dispatch.py:602–609, 4883, 7158`). Remaining: a `codex exec` command in a Claude-policy cell without `harness` is unsupervised (3915, 4056, 4083).
-- **#477:** AC-1 to AC-3 are done (167–168, 360–376, 3856–3888). Review effort defaults are `medium` (`docs/process/model-policy.codex.json:8`, `model-policy.antigravity.json:9–10`, `model-policy.json.jinja:10–11`).
+- **#477:** AC-1 to AC-3 are done (167–168, 360–376, 3856–3888). Review effort defaults are `medium` (`template/docs/process/model-policy.codex.json:8`, `template/docs/process/model-policy.antigravity.json:9–10`, `template/docs/process/model-policy.json.jinja:10–11`).
 - **#491:** done (1167–1284, 5213–5290). Remaining: own-settings runs are never stopped (5261).
 - **#565:** `prepare_review` (`_dispatch_codex.py:691–737`) never passes `--since`. Claude, Copilot and interactive agy decide the delta from prose.
 - **#563:** `attest_evidence.author_models` counts review-phase `pushed` rows as authors; `relation()` already says `unknown` for an empty author set (438–469).
