@@ -506,6 +506,29 @@ def _lead_change(root: Path, snapshot: Snapshot, policies: dict[str, Policy], pa
         raise PolicyError("fresh parts must have no active or archived plan on integration")
 
 
+def order_refusals(root: Path, target: str, branches) -> dict[str, str]:
+    """U3.5 on the train route: each branch that is an umbrella part which may not land on the
+    pinned `target` commit (a predecessor has not landed there, or the part is not open), and
+    why. Raises `review.GitReadError` / `PolicyError` when the policy cannot be read."""
+    entries = _direct_markdown(root, target)
+    if not entries:
+        return {}
+    for path, entry in entries.items():
+        _regular(entry, path)
+    parts = {p.branch: p for p in all_parts(authority(root, Snapshot("", "", target, None, entries, {})))}
+    out: dict[str, str] = {}
+    for branch in branches:
+        part = parts.get(branch)
+        if part is None:
+            continue
+        if part.state != "open":
+            out[branch] = f"{branch} belongs to a {part.state} umbrella part ({part.umbrella}/{part.id})"
+        elif part.waiting:
+            out[branch] = (f"{part.umbrella}/{part.id} lands after {', '.join(part.waiting)}, "
+                           f"which has not landed on {target[:12]} (umbrella order)")
+    return out
+
+
 class CheckedRange(NamedTuple):
     paths: set[str]
     claims: set[int]

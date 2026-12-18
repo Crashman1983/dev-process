@@ -1185,31 +1185,33 @@ def test_cap_rolls_part_without_owner_decision(repo, tmp_path, mode):
     assert detail["phase"] == mode and detail["line"] == ROLL_LINE and ROLL_LINE in detail["command"]
     holds = (root / ".git/process-dispatch/queue/holds.jsonl").read_text()
     assert "DECISION" not in holds and "round-cap" not in holds
-    if mode == "code":  # the trigger clears: a newer pass on origin closes the hold
-        git("checkout", "-q", "41-alpha")
-        write(root, A, PLAN + "- [x] Fix the blocks\n")
-        git("commit", "-qam", "fix (#41)")  # tracked files only: the local policy stays local
-        fixed = git("rev-parse", "HEAD").stdout.strip()
-        write(root, J + "/2026-07-04.md", _bound(work, 1, "block", base, head) + _bound(work, 2, "block", base, head)
-              + _bound(work, 3, "pass", base, fixed))
-        git("commit", "-qam", "round 3 passes")
-        git("push", "-q", "--no-verify", "origin", "41-alpha")
-        git("checkout", "-q", "main")
-        _ticks(repo, tmp_path, 1)
-        assert _rolled(repo, tmp_path) == []
+    assert detail["command"].startswith("on a lead branch") and "finish.py --apply" in detail["command"]
+    assert POLICY in detail["command"]  # the lead route is named; the controller lands nothing itself
+    if mode == "plan":
         return
-    local.unlink()  # the owner lands the line through the normal lead route
-    git("checkout", "-q", "-b", "lead", "origin/main")
-    write(root, POLICY, git("show", f"origin/main:{POLICY}").stdout + ROLL_LINE + "\n")
-    commit(git, "umbrella: roll a")
-    landed = cli(repo, tmp_path, "finish", "--apply")
-    assert landed.returncode == 0, landed.stdout + landed.stderr
-    part = tower(repo, tmp_path, "--section", "umbrellas")["umbrellas"][0]["parts"][0]
-    assert part["state"] == "dropped"
-    git("checkout", "-q", "main")
-    local.write_text(json.dumps({"umbrella": {"cap_roll": True}}))
+    # the trigger clears from another clone: the cached origin/41-alpha stays stale, the tick
+    # reads origin itself (and fetches the new tip), so the newer pass closes the hold
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", "-b", "41-alpha", str(origin), str(other)], check=True)
+
+    def og(*args):
+        return subprocess.run(["git", "-C", str(other), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              capture_output=True, text=True, check=True)
+
+    write(other, A, PLAN + "- [x] Fix the blocks\n")
+    og("commit", "-qam", "fix (#41)")
+    fixed = og("rev-parse", "HEAD").stdout.strip()
+    write(other, J + "/2026-07-04.md", _bound(work, 1, "block", base, head) + _bound(work, 2, "block", base, head)
+          + _bound(work, 3, "pass", base, fixed))
+    og("commit", "-qam", "round 3 passes")
+    og("push", "-q", "--no-verify", "origin", "41-alpha")
+    stale = git("rev-parse", "origin/41-alpha").stdout.strip()
+    d = load_script(root / "scripts/process/dispatch.py")
+    d._umbrella_cap_rolls(root, d._umbrella_policies(root), dry_run=False)  # the step alone: no fetch first
+    assert git("rev-parse", "origin/41-alpha").stdout.strip() == stale  # the cached ref is still the old tip
+    assert [h for h in d.open_holds(root) if h.get("source") == "umbrella-cap"] == []
     _ticks(repo, tmp_path, 1)
-    assert _rolled(repo, tmp_path) == []  # dropped: the hold closed
+    assert _rolled(repo, tmp_path) == []
 
 
 def test_cap_roll_waits_for_an_owner_veto(repo, tmp_path, monkeypatch):
@@ -1231,3 +1233,6 @@ def test_cap_roll_waits_for_an_owner_veto(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(d, "_veto_windows", lambda _root: {})
     d._umbrella_cap_rolls(root, policies, dry_run=False)
     assert [h["reason"] for h in d.open_holds(root) if h.get("source") == "umbrella-cap"] == ["cap-roll"]
+    monkeypatch.setattr(d, "_remote_head_or_none", lambda _root, _branch: None)  # origin unreadable
+    d._umbrella_cap_rolls(root, policies, dry_run=False)
+    assert [h["reason"] for h in d.open_holds(root) if h.get("source") == "umbrella-cap"] == ["cap-roll"]  # kept

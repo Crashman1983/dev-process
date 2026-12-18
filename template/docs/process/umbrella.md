@@ -90,7 +90,8 @@ Use finish to judge clearance.
 An optional `after=<part>[,<part>…]` names the parts of the same umbrella that
 must land first; the order must not form a cycle. Until every predecessor has
 landed the part is `waiting`: the tower shows it, no dwell clock runs on it, and
-finish refuses to land it. A dropped predecessor never lands. The controller
+finish refuses to land it. The train does not board it either (the reason is
+on the board) and checks the order again before its push. A dropped predecessor never lands. The controller
 then holds its dependents once with an owner question: roll them too
 (recommended) or drop the dependency, each a lead edit. An umbrella without
 `after=` lands in any order, as before.

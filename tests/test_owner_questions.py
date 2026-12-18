@@ -1109,6 +1109,21 @@ def test_digest_renders_open_questions_as_one_message_and_answers_nothing(oq, re
     assert unknown["items"] == [] and "no readable umbrella" in unknown["problem"]
 
 
+def test_digest_says_unknown_when_the_integration_plans_cannot_be_read(oq, repo, monkeypatch, capsys):
+    """An unreadable integration snapshot may hide a merged question whose veto window is still
+    open: both formats say `unknown — <why>`, never `none open`."""
+    real = oq._review.record_texts
+    monkeypatch.setattr(oq._review, "record_texts",
+                        lambda root, kinds, ref=None, **kw: None if ref else real(root, kinds, ref=ref, **kw))
+    capsys.readouterr()
+    assert oq.main(["--root", str(repo), "digest"]) == 0
+    text = capsys.readouterr().out
+    assert "none open" not in text and "unknown — the plans on" in text, text
+    assert oq.main(["--root", str(repo), "digest", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["items"] == [] and got["unknown"] and got["unknown"][0].startswith("unknown — the plans on"), got
+
+
 def test_digest_scoped_to_an_umbrella_keeps_a_landed_parts_late_veto(oq, repo, monkeypatch):
     """A part landed with its question's veto window still open: the merged row names the
     integration ref, not the part's branch — the scoped digest finds it by the archived

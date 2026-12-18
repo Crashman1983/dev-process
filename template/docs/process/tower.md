@@ -602,12 +602,14 @@ without a plan, when Tier 2 is requested.
 `cap-roll` hold. It carries the line
 `umbrella-drop: <part> — round cap, rolls to next release` and the command to
 land it through the normal lead route; the tick writes nothing else — no
-branch, no owner `DECISION`. Only origin's evidence counts: the part's branch
-on origin carries a standing `block` for that phase (plan or code) and at
+branch, no owner `DECISION`, no policy edit. Only origin's evidence counts,
+read from origin's current tip (`git ls-remote`, never the cached `origin/*`):
+the part's branch on origin carries a standing `block` for that phase (plan or code) and at
 least `rounds=` blocking rounds of it, a local-only block counts for nothing.
 A part the owner holds (an open or unknown veto window, a
 `blocked --class decision` report) gets no hold. The hold closes once its
-trigger clears. Single-plan work keeps its owner round-cap question.
+trigger clears; an unreadable origin keeps it as it is and raises none.
+Single-plan work keeps its owner round-cap question.
 
 ### Project step for systemd user timers
 
