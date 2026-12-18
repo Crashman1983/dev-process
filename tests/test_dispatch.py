@@ -6548,6 +6548,72 @@ def test_owner_answer_queues_and_rechecks_before_launch(answered_session, monkey
         assert d.queue_load(out) == []
 
 
+def test_owner_answer_armed_goes_through_the_handoff_step(answered_session, monkeypatch):
+    """B2 (`autopilot.repair`): the answer's successor is written by the handoff step, bound to
+    its ended source (kept: the resume reads it), once over two ticks, and launches once."""
+    q = answered_session
+    d, out = q.d, q.root
+    monkeypatch.setattr(d, "autopilot_settings", lambda *_a: {"repair": True})  # the worktree stays clean
+    drain = d.drain
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    launched = []
+
+    def start(root, **kwargs):
+        launched.append(kwargs)
+        d._write_record(root, q.rec["branch"], {**q.rec, "start_head": q.answer})
+        return 0
+
+    monkeypatch.setattr(d, "start", start)
+    for _ in range(2):
+        with d._ChainLock(out):
+            assert d._chain(out) == 0
+    [entry] = d.queue_load(out)
+    assert entry["resume"]["answer"] == q.answer and len(entry["launch_id"]) == 32
+    assert entry["source"]["started"] == q.rec["started"] and d._load_record(out, "7-feature")
+    assert drain(out) == 0 and d.queue_load(out) == []
+    [launch] = launched
+    assert launch["_launch_id"] == entry["launch_id"]
+
+
+def test_owner_answer_armed_with_a_damaged_queue_is_a_visible_hold(answered_session, monkeypatch):
+    """B2 R2-12: the armed resume reaches the handoff with a damaged queue. The tick goes on,
+    the owner effect becomes a visible handoff hold, the source and the queue bytes stay."""
+    q = answered_session
+    d, out = q.d, q.root
+    monkeypatch.setattr(d, "autopilot_settings", lambda *_a: {"repair": True})
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    path = d._queue_path(out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"{not json")
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    assert path.read_bytes() == b"{not json"
+    assert d._load_record(out, "7-feature") is not None
+    assert [h for h in d.open_holds(out) if h["reason"] == "handoff-held"]
+
+
+def test_owner_answer_attempt_survives_a_report_fetch_failure(answered_session, monkeypatch):
+    """B2 R1-5: the armed resume was attempted (a runner may run) when the controller died; the
+    next drain cannot fetch the reports. The `attempt` stays and holds — it is never dropped,
+    so a later tick cannot enqueue and spawn the same answer again."""
+    q = answered_session
+    d, out = q.d, q.root
+    monkeypatch.setattr(d, "autopilot_settings", lambda *_a: {"repair": True})
+    drain = d.drain
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    [entry] = d.queue_load(out)
+    entry["attempt"] = int(time.time())  # killed after the attempt mark, before the record
+    d._queue_save(out, [entry])
+    monkeypatch.setattr(d._report, "fetch_reports", lambda *_a, **_k: False)
+    monkeypatch.setattr(d, "start", lambda *_a, **_k: pytest.fail("an attempted resume never starts again"))
+    assert drain(out) == 0
+    assert d.queue_load(out) == [entry]
+    assert [h for h in d.open_holds(out) if h["reason"] == "attempting"]
+    assert not [h for h in d.open_holds(out) if h["reason"] == "owner-resume-dropped"]
+
+
 @pytest.mark.parametrize("change", ["qid", "parent", "red", "class-given", "legacy", "non-plain",
                                    "started-on-answer", "remote", "changed-at-judge"])
 def test_owner_answer_refuses_a_mismatched_pin_or_session(answered_session, monkeypatch, capsys, change):
@@ -6874,8 +6940,21 @@ def test_the_autopilot_policy_block_is_validated(render, tmp_path):
     # every flag of this release is known to the validator before its task lands (a missing one
     # would make `_check_autopilot` raise and every flag go silently off)
     for key in ("dwell", "tier2_review", "harness_parity", "repair", "budget", "execute_publish",
-                "lease", "cold_start", "next_package"):
+                "next_package"):
         local.write_text(json.dumps({"autopilot": {key: False}}))
         mod.load_policy(out)
+    for key in ("lease", "cold_start"):  # rolled to the next release (owner 2026-12-18): unknown keys
+        local.write_text(json.dumps({"autopilot": {key: False}}))
+        with pytest.raises(SystemExit, match="not a known key"):
+            mod.load_policy(out)
     local.write_text(json.dumps({"umbrella": {"cap_roll": False, "authoritative_integration": False}}))
     mod.load_policy(out)
+    # B2's settings join the validator with their flags
+    local.write_text(json.dumps({"autopilot": {"budget_limits": {"per_start": 10, "issue": 30, "umbrella": 90},
+                                               "max_parallel": 2, "ready_label": "ready-for-agent"}}))
+    mod.load_policy(out)
+    for bad in ({"budget_limits": {"issue": 30}}, {"budget_limits": {"per_start": 0, "issue": 1}},
+                {"budget_limits": {"per_start": 1, "cost": 1}}, {"max_parallel": 0}, {"ready_label": " "}):
+        local.write_text(json.dumps({"autopilot": bad}))
+        with pytest.raises(SystemExit, match="autopilot"):
+            mod.load_policy(out)

@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -453,3 +454,103 @@ def test_deferred_plan_review_uses_its_cell_and_inherits_track(local, monkeypatc
     assert _chain_drain(d, root) == 0
     assert seen == [("sonnet", "product")]
     assert d.queue_load(root) == []
+
+
+# --- U3.4 next package (`autopilot.next_package`, AC-11) -------------------------------------
+
+def _arm(root, block):
+    pol = root / "docs/process/model-policy.json"
+    data = json.loads(pol.read_text())
+    data["autopilot"] = block
+    pol.write_text(json.dumps(data))
+
+
+def _intents(d, root):
+    return [e["intent"] for e in d.queue_load(root) if "intent" in e]
+
+
+def _holds_of(d, root, reason):
+    return [h for h in d.open_holds(root) if h["reason"] == reason]
+
+
+def _snapshot(d, root):
+    q = d._queue_path(root)
+    return (q.read_bytes() if q.exists() else None, sorted(r["branch"] for r in d.records(root)))
+
+
+def test_next_package_shadow_claims_queues_and_starts_nothing(local, monkeypatch, capsys):
+    """Armed, it only shows the candidate: queue bytes, records and starts equal flags-off."""
+    d, root = local
+    issues = [{"number": 9, "labels": ["ready-for-agent"]}, {"number": 8, "labels": ["ready-for-agent"]},
+              {"number": 3, "labels": ["ready-for-agent"], "blocked": True}, {"number": 4, "labels": ["other"]}]
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: issues)
+    launched = []
+    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    _arm(root, {"next_package": False})
+    d.autopilot(root)
+    off = _snapshot(d, root)
+    assert "next package" not in capsys.readouterr().out
+    _arm(root, {"next_package": True})
+    d.autopilot(root)
+    assert _snapshot(d, root) == off and launched == []
+    assert not (d._queue_dir(root) / "next-package.json").exists()
+    assert "next package would be: #8 (lowest ready issue" in capsys.readouterr().out
+
+
+def test_next_package_shadow_without_an_issue_reader_says_so(local, monkeypatch, capsys):
+    d, root = local
+    _arm(root, {"next_package": True})
+    monkeypatch.setattr(d, "ISSUE_READER", None)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    d.autopilot(root)
+    assert "next package would be: none (no issue reader" in capsys.readouterr().out
+    assert _intents(d, root) == [] and _holds_of(d, root, "next-package-unknown") == []
+
+
+def test_next_package_default_reader_reads_gh(local, monkeypatch, tmp_path):
+    """The template's reader is `gh issue list`; a `blocked` label is an open blocker."""
+    d, root = local
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    rows = [{"number": 8, "labels": [{"name": "ready-for-agent"}]},
+            {"number": 9, "labels": [{"name": "ready-for-agent"}, {"name": "blocked"}]}]
+    gh = bindir / "gh"
+    gh.write_text(f"#!/bin/sh\necho '{json.dumps(rows)}'\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{__import__('os').environ['PATH']}")
+    assert d.ISSUE_READER is d._gh_issue_reader
+    assert d._gh_issue_reader(root, "ready-for-agent") == [
+        {"number": 8, "labels": ["ready-for-agent"], "blocked": False},
+        {"number": 9, "labels": ["ready-for-agent", "blocked"], "blocked": True}]
+    gh.write_text("#!/bin/sh\nexit 1\n")
+    assert d._gh_issue_reader(root, "ready-for-agent") is None
+
+
+def test_next_package_shadow_follows_the_umbrella_order(local, monkeypatch, capsys):
+    """U3.4 order, shown: inside an umbrella a part waits for its `after=` predecessor; parts go in
+    declaration order ahead of the issue number."""
+    d, root = local
+    pol = root / ".process-work/umbrellas/2026-07-04-package.md"
+    pol.parent.mkdir(parents=True, exist_ok=True)
+    pol.write_text("# Package\n\n"
+                   "umbrella-part: a issue=#41 branch=41-alpha plan=2026-07-04-alpha owns=app/\n"
+                   "umbrella-part: b issue=#42 branch=42-beta plan=2026-07-04-beta owns=frontend/ after=a\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "umbrella")
+    origin = root.parent / "origin.git"  # the umbrella policy is read on origin's integration branch
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "remote", "remove", "origin"], cwd=root, capture_output=True)
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "push", "-q", "--no-verify", "origin", "main")
+    _arm(root, {"next_package": True, "max_parallel": 3})
+    ready = [{"number": n, "labels": ["ready-for-agent"]} for n in (40, 41, 42)]
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: ready)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)
+    d.autopilot(root)
+    assert "next package would be: #41 (next umbrella part" in capsys.readouterr().out
+    assert _intents(d, root) == []
+    ready.pop(1)  # 41 is gone; 42 still waits for a
+    d.autopilot(root)
+    assert "next package would be: #40 (lowest ready issue" in capsys.readouterr().out

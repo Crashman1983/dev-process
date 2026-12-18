@@ -301,3 +301,93 @@ def test_dwell_never_fires_on_a_waiting_umbrella_part(dwell_case):
     _age_clocks(d, root, 5)
     d.autopilot(root)
     assert len(_holds(d, root, "dwell")) == 1
+
+
+# --- U4.2 budget (`autopilot.budget`): display only — armed, it decides nothing (AC-9) ---
+
+BUDGET = {"budget": True, "budget_limits": {"per_start": 10, "issue": 10}}
+
+
+@pytest.fixture
+def budget_case(render, tmp_path):
+    import os
+    import signal
+    from types import SimpleNamespace
+
+    from test_dispatch import _fake_command, _load_dispatch, _repo
+    out = render(tmp_path / "repo", {"project_name": "b", "modules": {}})
+    _repo(out)
+    launches = tmp_path / "launches"
+    _fake_command(out, f'echo "$PROCESS_PHASE $PROCESS_WORKER $$" >> {launches}\nexec sleep 30\n')
+    d = _load_dispatch(out)
+
+    def lines():
+        return launches.read_text().splitlines() if launches.exists() else []
+
+    def kill():
+        for ln in lines():
+            try:
+                os.killpg(int(ln.split()[-1]), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, ValueError):
+                pass
+        time.sleep(0.3)
+
+    def policy(block):
+        pol = out / "docs/process/model-policy.json"
+        data = json.loads(pol.read_text())
+        data["autopilot"] = block
+        pol.write_text(json.dumps(data))
+
+    def start(branch, issue=7):
+        return d.start(out, issue=issue, phase="plan", tier=1, branch=branch, title=None, dry_run=False)
+
+    def launched():
+        time.sleep(1.0)  # a fake worker writes its line asynchronously
+        return len(lines())
+
+    case = SimpleNamespace(d=d, out=out, kill=kill, policy=policy, start=start, launched=launched)
+    yield case
+    kill()
+
+
+def test_budget_shadow_over_its_limit_refuses_and_reserves_nothing(budget_case):
+    """Armed past its limit, issue 7 runs exactly like issue 8 did flags-off: the same starts,
+    queue and records; no refusal, no ledger."""
+    c = budget_case
+
+    def run(issue):
+        before = c.launched()
+        rcs = [c.start(f"b{issue}", issue), c.start(f"b{issue}x", issue)]
+        c.d.queue_add(c.out, issue=issue, phase="plan", tier=1, branch=f"b{issue}y")
+        c.d.drain(c.out)
+        queued = [(e["phase"], e["branch"][2:]) for e in c.d.queue_load(c.out) if e["issue"] == issue]
+        recs = sorted(r["branch"][2:] for r in c.d.records(c.out) if r["issue"] == issue)
+        return rcs, c.launched() - before, queued, recs
+
+    pol = c.out / "docs/process/model-policy.json"
+    pol.write_text(json.dumps({**json.loads(pol.read_text()), "max_workers": 8}))  # both issues fit
+    c.policy({"budget": False})
+    off = run(8)
+    c.policy(BUDGET)
+    assert run(7) == off and off[0] == [0, 0]
+    assert _holds(c.d, c.out, "launch-refused") == []
+    assert not (c.d.common_dir(c.out) / "process-budget.json").exists()
+
+
+def test_budget_shadow_shows_the_estimate_on_the_tick(budget_case, capsys):
+    c = budget_case
+    c.policy(BUDGET)
+    assert c.start("b7") == 0 and c.start("b7x") == 0
+    capsys.readouterr()
+    c.d.autopilot(c.out)
+    out = capsys.readouterr().out
+    assert "budget (estimate, per_start x starts; shadow" in out and "#7: 20 of 10" in out
+
+
+def test_budget_flag_off_shows_nothing(budget_case, capsys):
+    c = budget_case
+    c.policy({"budget": False, "budget_limits": {"per_start": 10, "issue": 10}})
+    assert c.start("b7") == 0
+    capsys.readouterr()
+    c.d.autopilot(c.out)
+    assert "budget" not in capsys.readouterr().out

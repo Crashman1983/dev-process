@@ -273,16 +273,16 @@ U2.1–U2.3 rewritten from spike S2. The controller publishes because the worker
 
 ### U3 · Tower, questions, next package, effort layer
 
-1. **Active controller** (flag `autopilot.lease`; review R11).
+1. **Active controller** (flag `autopilot.lease`; review R11). Amended 2026-12-18 (owner, cut rule): rolled to the next release — no lease, no `lease`/`ack` subcommands; `lease` is not a known flag.
    - The lease `<common>/process-tower/controller.json` holds harness, session, generation and expiry. It is changed by compare-and-replace on the generation under `controller.lock`.
    - Delivery carries the generation. The recipient's `tower.py ack <hold_id> <generation>` accepts only the current generation. A stale delivery is re-offered with the same id to the current holder, and the recipient deduplicates by id.
    - When armed, the channel resolves from the live lease, otherwise from the policy channel, otherwise the board. When disarmed, the lookup is unchanged (4049–4059).
-2. **Cold start** (#567, flag `autopilot.cold_start`).
+2. **Cold start** (#567, flag `autopilot.cold_start`). Amended 2026-12-18 (owner, cut rule): rolled to the next release with U3.1 (and R4-10) — no turn claim or spawn; `cold_start` is not a known flag.
    - **Eligible:** a non-owner question that is unanswered with no live lease, whether or not it was acknowledged. An acknowledged but unanswered question past the `blocked` dwell limit is shown on the board as "acknowledged, unanswered" and becomes eligible.
    - **Turn claim** (simplified after S1; same pattern as the queue's `attempt` mark, independent of the handoff seam, as is U3.1). Before it spawns, the controller appends a `turn {question_id, generation, launch_id}` row under `controller.lock`; after the spawn the turn's session id is its evidence. A second tick sees the claim and does not spawn. A claim without evidence holds the question on the board; it is never retried blind. Each question gets one turn.
    - **Owner questions.** Owner-only questions never enter this lifecycle and keep the existing late-veto route (`owner_questions.py:797–837`).
 3. **Owner questions collected** (always on, rendering only). `owner_questions.py digest` renders the open owner questions of one umbrella, or of one tick, as one message.
-4. **Next package** (flag `autopilot.next_package`; review R12).
+4. **Next package** (flag `autopilot.next_package`; review R12). Amended 2026-12-18 (owner, cut rule): display only — armed, the tick prints "next package would be: #N (reason)" in the order below and claims, queues and starts nothing.
    - **Candidates:** open issues with the readiness label (`autopilot.ready_label`, default `ready-for-agent`; setting it is the owner's approval act) that have no queue entry, record, open branch, merged work or open blocker.
    - **Capacity:** `autopilot.max_parallel` (new key, default 2).
    - **Claim:** through `_enqueue_start` (5810).
@@ -313,7 +313,7 @@ U2.1–U2.3 rewritten from spike S2. The controller publishes because the worker
    - **Clock start:** the clock starts at the *first* report of the current head.
    - **Exempt:** no clock runs on owner waits or on umbrella `waiting`.
    - **Veto deadline:** the veto deadline keeps its own classification (`veto_hours`, `owner_questions.py:443–445`; proceeded records 658–663, 817–837).
-2. **Budget per issue and per umbrella** (review R10, refute F8).
+2. **Budget per issue and per umbrella** (review R10, refute F8). Amended 2026-12-18 (owner, cut rule): display only — armed, the tick prints spend against limit per issue and umbrella as an estimate (`per_start` × recorded phase starts); no ledger, admission, reservation or settlement.
    - **Ledger and scope.** One controller clone (Git common dir), one ledger `<common>/process-budget.json`, one ledger lock for reservation and settlement. Limits come from project config; there is no template default.
    - **Admission.** Under the ledger lock, admission requires `spent + open reservations + per_start ≤ limit` for the issue and its umbrella. The reservation is keyed by the queue entry's `launch_id`, allocated at enqueue (U1.2), before admission.
    - **Measurement per invocation.** Usage is filtered to the invocation's session (`_usage_events`, 2631ff), not the issue aggregate.
@@ -462,9 +462,9 @@ Each AC names its executable cases. Each case is marked **[R]** (regression: fai
 | AC-6 | *(Rewritten after S2.)* Through a real `git push` and the real tick: one report per invocation with intent, outcome rc 0, green proof and an exact remote read, and a second tick adds nothing; a kill after each write (intent, proof, transport, outcome, report) gives a retry, a recovered report or a `transport-unrecorded` hold, never two reports; a stop or veto in the hook before its final check refuses the push, after it the push lands with no report and one hold; a stop or veto between transport and report withholds the report; a foreign push (before, after our intent, after our green proof) holds; an unread remote holds and recovers once; a hookless render and a branch that rewrites its own `pre_push.py` are judged by the controller home's frame; an exit without a completion result publishes nothing; a red frame holds and is never re-run; flag off decides as the base [P]. Every report satisfies I3. | `tests/test_execute_publish.py` (S2's cases [R]) |
 | AC-7 | Exit 0 without a required result, or with a dirty tree, gives one hold [R]; routes that need no result are unchanged [P]. | `tests/test_dispatch_codex.py::test_exit_without_result_holds_once` |
 | AC-8 | Dwell never fires on an owner wait or on `waiting`, and fires once on a stale `started`; a restart does not reset it [R]. | `tests/test_dispatch_watchdog.py::test_dwell_*` (new) |
-| AC-9 | Two concurrent starts cannot both pass the last slot. A second phase waits while one is unsettled. Settlement happens through a real unsupervised tmux exit, after which the successor is admitted. A refusal before any runner releases the reservation; an ambiguous attempt (held `attempting`) keeps it. Two phases are charged their own usage, not the issue aggregate twice. With no budget set, nothing changes [P]. | `tests/test_dispatch_watchdog.py::test_budget_*` [R] |
-| AC-10 | Lease: CAS refuses a stale generation. A stale delivery is re-offered with the same id and deduplicated. A handover moves un-acked items. Disarmed, `tests/test_dispatch.py::test_the_policy_decision_channel_reaches_the_prompt` is unchanged [P]. Cold start: a turn claim stops a double spawn between two ticks; an acknowledged but unanswered question becomes eligible after dwell; owner-only questions never qualify. | `tests/test_dispatch_tower.py` (new) [R] |
-| AC-11 | Next package: only eligible issues are taken. A label withdrawn while the issue is queued is held at launch. Capacity is rechecked at launch. Ties follow declaration order. | `tests/test_dispatch_enqueue.py::test_next_package_*` [R] |
+| AC-9 | Budget, display only (amended 2026-12-18): armed past its limit, starts, queue and records equal flags-off and nothing is refused or reserved; the tick shows the estimate per issue (and umbrella) against its limit; disarmed it shows nothing [P]. | `tests/test_dispatch_watchdog.py::test_budget_*` [R] |
+| AC-10 | Rolled to the next release with U3.1/U3.2 (amended 2026-12-18): `lease` and `cold_start` are rejected as unknown `autopilot` keys; the decision channel is unchanged (`tests/test_dispatch.py::test_the_policy_decision_channel_reaches_the_prompt`) [P]. | `tests/test_dispatch.py::test_the_autopilot_policy_block_is_validated` [R] |
+| AC-11 | Next package, display only (amended 2026-12-18): armed, the queue bytes, records and starts equal flags-off; the tick shows the one eligible candidate (labelled, unblocked, no work yet) in umbrella `after=` and declaration order, then issue number; no reader shows "none" with its reason. | `tests/test_dispatch_enqueue.py::test_next_package_*` [R] |
 | AC-12 | Umbrella: a cyclic `after=` is refused, a landing before a predecessor is refused, and a dropped predecessor gives one hold. *(Closing integration rewritten after S4.)* Armed: the closing landing (archive or last-part drop) is refused bare, as a claim or with another command, and lands only through `finish --apply --tests` or an exact certificate for the same code tree; the tower shows `umbrella-integration-due` until then; a red run, a kill after the suite or at the leased push, and a target moved with code leave origin unchanged; flag off equals the base [P]. A closing push that bypasses `finish`, an unreadable policy, and a train passenger that would close are refused. | `tests/test_umbrella.py::test_after_order_*` [R], `tests/test_umbrella_integration.py` (S4's cases [R], plus new: hook bypass, unreadable flag, train passenger) |
 | AC-13 | Armed parity: the delta is recorded alike for Codex and Claude, and the bundle and obligations stay full [R]. A `codex` cell review is supervised, and the attest note is asserted [R]. | `tests/test_dispatch_codex.py::test_review_delta_navigation`, `tests/test_dispatch_harness.py::test_codex_cell_supervised` |
 | AC-14 | Each reusable receipt misses on an unknown or old `env`, a changed lane executable, or an old `heal_policy` [R]. *(Binding added after S3.)* Armed binding: a touched red→green and an unattributed red→green leave no reusable green; a healed certificate is reused only under its own range; a push stamp is not reused under another comparison base; a kill after a heal or after a whole-re-run green leaves nothing reusable; a branch-push heal writes no push stamp; a gate red→green in one invocation writes no reusable gate stamp; a reader that passes no range is bound. Gate reuse: a branch push followed by a same-head review preflight runs the gates once [P] (the base already reuses sequential clean-head runs; overlapping concurrent callers may still both run — residual, not a false green). It reruns on a red, malformed or old stamp, a changed base or route, a changed gitignored local gate script, or a `.process-work/`-only edit that turns a gate red [P/R]. | `tests/test_certificate.py::test_env_and_heal_policy_in_key`, `tests/test_receipt_i4.py` (S3's cases [R], plus new: healed signal, gate taint, reader without range), `tests/test_local_gates.py::test_reuse_*`, `tests/test_pre_push_reuse.py::test_gate_lookup_on_exact_sha` |
@@ -505,7 +505,9 @@ The release preflight runs the default, all-modules and copilot renders with the
   - S3 receipts and touched tests (I4): one predicate plus attribution written with the green; binding alone gives I4 in the train; quarantine recommended to roll (owner: rolled).
   - S4 closing integration (I5): 8 of 9 cases fail on the base; gating the closing landing, not the closing part, is ~100 product lines.
 - [x] **B1 · Rewrite the Group B sections** from the spikes' findings and the open round-4 findings. Then one plan round on the changed text only (done: not-ready, 7 blockers; triaged under "Plan review B1 — answers"; no further plan round, the invariant tests below carry the findings).
-- [ ] **B2 · Handoff seam** (U1.1 queue recovery, U1.2, U1.3 launch gate, U3.1/U3.2/U3.4, U4.2; AC-1 queue cases, AC-2, AC-9 to AC-11).
+- [x] **B2 · Handoff seam** (U1.1 queue recovery, U1.2, U1.3 launch gate, U3.4 and U4.2 display only; AC-1 queue cases, AC-2, AC-9, AC-11; U3.1/U3.2 and AC-10 rolled, owner 2026-12-18).
+  - As built: the launch evidence is a record's `launch_id`, not `invocation` (an agy record with an `invocation` reads as supervised); `dispatch.handoff_step` is the one step for chain successors, owner effects and automatic veto returns (marked too), reconciles every row its source staged, and turns a queue it cannot use into a visible `handoff-held`; an owner-proceed successor binds the block it resolved (report epoch and conversion commit), so the launch gate accepts that block and still holds on a newer one.
+  - As built: `dispatch stop` is the base stop unless the queue holds a marked row (then it cancels under the queue lock whatever the flag says) or queued work in an armed project; a row whose branch cannot be told is never deleted — the stop refuses and the source stands; budget and next package only print on the tick (`per_start` estimate; "next package would be").
   - `dispatch.py`, `owner_questions.py`: the handoff step, the launch gate with the pre-spawn veto recheck, `veto()` under the branch lock, `dispatch stop` under the queue lock, an `invocation` on every record, spawn marks on all four runners, the flag-off mark guard.
   - Every new Group B flag (`autopilot.*`, `checks.*`, `train.*`, `umbrella.*`) joins its validator with a test before any task forks, or `_check_autopilot` raises and all flags go silently off.
   - **Rollback (B1 finding 2):** every successor the armed handoff creates carries a marker; while `autopilot.repair` is off, a marked entry holds until it is cancelled or resumed explicitly. Legacy entries keep the base handling.
@@ -556,10 +558,9 @@ Flags arm one at a time per project with a 14-day window; rollback is unsetting 
    3. `checks.reuse_gates` (testing.local.json)
    4. `umbrella.authoritative_integration` (policy `umbrella` block; needs a configured `merge_suite`; after 1, so the close reuses only bound certificates)
    5. `autopilot.repair` (handoff seam, launch gate, repair rows)
-   6. `autopilot.budget` (needs 5's `launch_id`)
+   6. `autopilot.budget` (display only; any time)
    7. `autopilot.execute_publish` (needs a local supervised execute and the standalone guard or no hook; after 1, since the frame's green reuses receipts)
-   8. `autopilot.lease`, then `autopilot.cold_start`
-   9. `autopilot.next_package` (needs 5's launch gate)
+   8. `autopilot.next_package` (display only; any time) — `autopilot.lease` and `autopilot.cold_start` rolled to the next release
 
 ## Risks
 
@@ -577,7 +578,7 @@ Every part is owner scope. A part that leaks in code review twice is brought to 
 1. U3.3 digest grouping across ticks.
 2. U8.4 language extensions beyond Python and JS/TS.
 
-Group B, after the spikes: U7.3 quarantine is rolled (owner 2026-12-18, roadmap deviation). If U2 leaks twice, the recommendation is to ship only an exact remote = `terminal.head_at_exit` check with U2.4 and roll U2.1–U2.3. U3.7 already rolls "the hook records its green as a certificate".
+Group B, after the spikes: U7.3 quarantine is rolled (owner 2026-12-18, roadmap deviation). At B2's second code review (owner 2026-12-18): the handoff core is fixed; U4.2 budget and U3.4 next package ship as display-only shadow; U3.2 cold start and U3.1 lease (with R4-10) roll to the next release (roadmap deviation). If U2 leaks twice, the recommendation is to ship only an exact remote = `terminal.head_at_exit` check with U2.4 and roll U2.1–U2.3. U3.7 already rolls "the hook records its green as a certificate".
 
 ## Decisions
 
@@ -598,6 +599,7 @@ DECISION 2026-12-18 owner: "B bauen, Quarantäne nach v2.136 (Empfohlen)" — Gr
 DECISION 2026-12-18 owner (A1 and A2 at the code cap): "Fixen + Nachprüfung (Empfohlen)".
 DECISION 2026-12-18 owner (A3 at the code cap): "Ausnahme nach v2.136, Rest fixen (Empfohlen)" — U1.8 #538 rolled to the next release; `skipped cross-model` stays the path. **Roadmap deviation.**
 DECISION 2026-12-18 owner (A4 at the code cap): "Fixen + Nachprüfung, Halt reicht (Empfohlen)" — the umbrella cap roll is hold-only; the controller raises a cap-roll hold with the drop line and the lead-route command and does not land the policy edit.
+DECISION 2026-12-18 B2 cut rule — owner: "Kern fixen, Zusätze nur anzeigen (Empfohlen)". Budget (U4.2) and next package (U3.4) ship as display-only shadow; cold start (U3.2) and lease (U3.1) roll to the next release (roadmap deviation).
 
 - Lead 2026-12-17: train drops keep not counting toward the round cap (verified: only REVIEW block lines count). The target picture's "zählt zur Runde" is corrected; a change of round counting would be an owner decision and is not proposed.
 - Lead 2026-12-17: activation one mechanism at a time (Activation order); new capabilities opt-in until proven in more than one deployment (MAINTAINING.md, Grenzen).
