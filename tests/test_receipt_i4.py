@@ -11,6 +11,7 @@ the base does. Trees and suites are real. Plan: docs/analysis/2026-12-17-autopil
 (Method from round 4, U6, U7.2; AC-14, AC-15). Spike S3 wrote the first cases.
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -163,3 +164,361 @@ def test_the_healed_signal_names_a_heal_and_keeps_the_exit_code(tmp_path, monkey
     (Path(env["HEAL_STATE"]) / "RED").write_text("x")
     rc = s.run(root, cfg, changed, "branch", certify=False)
     assert rc == 1 and rc.healed is False
+
+
+# === the train (real trees, real pytest with the heal plugin) ==============================
+
+from test_train import _branch, _load_train, _repo  # noqa: E402
+from test_train_attribution import APP, BASE_TEST, FLAKY, UNIT, _stage  # noqa: E402
+
+FLAKY_PATH = "tests_app/test_flaky.py"
+
+
+def _world(render, tmp_path, monkeypatch, passengers, *, main_files=None, red_ids=(UNIT,), file_flags=None,
+           stub_gates=True):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    (out / ".gitignore").open("a").write("\n.pytest_cache/\n__pycache__/\n")
+    (out / "app.py").write_text(APP)
+    (out / "tests_app").mkdir()
+    (out / "tests_app/test_base.py").write_text(BASE_TEST)
+    (out / "tests_app/conftest.py").write_text(
+        "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).parents[1]))\n")
+    for rel, text in (main_files or {}).items():
+        (out / rel).write_text(text)
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"red_ids": list(red_ids), **(file_flags or {})}))
+    _repo(out)
+    for name, files, start in passengers:
+        _branch(out, name, files, start=start, tier=1, reviewed=False)
+    for k in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTHONPATH", "PYTEST_PLUGINS"):
+        monkeypatch.delenv(k, raising=False)
+    state = tmp_path / "heal-state"
+    state.mkdir(exist_ok=True)
+    monkeypatch.setenv("HEAL_STATE", str(state))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    train = _load_train(out)
+    if stub_gates:
+        monkeypatch.setattr(train, "_run_gates", lambda *a, **k: True)
+    return out, train, state
+
+
+def _ride(out, train, tmp_path, monkeypatch, flags, red_ids=(UNIT,), *, from_file=False):
+    import testing_config
+    written: list = []
+    monkeypatch.setattr(train, "_write", lambda root, state, note, worker: written.append((state, worker)))
+    cfg = None
+    if from_file:  # the launch path of `train run`: the written testing.local.json, parsed
+        _raw, cfg = train._load_train_config(out)
+    elif flags:  # the parsed form of the two blocks, nothing else (a truthy cfg turns no other path on)
+        cfg = {**flags, **({"train": testing_config._train_block(flags["train"])} if "train" in flags else {})}
+    rc = train.run(out, suite=_stage(tmp_path), deploy=None, push=False, min_candidates=1, max_wait_hours=0,
+                   force=True, keep_branches=False, dry_run=False, red_ids=[dict(e) for e in red_ids], cfg=cfg)
+    rows = (out / ".git/process-train/phases.jsonl")
+    row = json.loads(rows.read_text().splitlines()[-1]) if rows.exists() else {}
+    logs = sorted((out / ".git/process-train").glob("*.log"))
+    return rc, row, written, logs[-1].read_text() if logs else ""
+
+
+def _has(out, obj: str, path: str) -> bool:
+    return subprocess.run(["git", "-C", str(out), "cat-file", "-e", f"{obj}:{path}"],
+                          capture_output=True).returncode == 0
+
+
+def _certificates(out) -> list[dict]:
+    store = out / ".git/process-certificates/merge"
+    return [json.loads(p.read_text()) for p in sorted(store.glob("*")) if not p.name.startswith(".")] \
+        if store.is_dir() else []
+
+
+def _memo(out) -> list[str]:
+    f = out / ".git/process-train/green-suites"
+    return f.read_text().splitlines() if f.exists() else []
+
+
+def _reusable(out, flags) -> list[dict]:
+    """The certificates some later reader would reuse: flags off, every one (the base reads
+    no field); bound, those the one predicate passes for a reader of the record's own range
+    (the most permissive reader there is)."""
+    import receipts
+    return [r for r in _certificates(out)
+            if not flags or receipts.reusable(r, {"touched": (r.get("attribution") or {}).get("touched")})[0]]
+
+
+def _evidence_trees_with(out, path: str) -> set[str]:
+    """Every evidence tree (HEAD's tree without the bookkeeping paths, as `certificate`
+    names it) of a commit in the repository that holds `path`."""
+    import tempfile
+    from check_review import BOOKKEEPING
+    commits = subprocess.run(["git", "-C", str(out), "rev-list", "--all"], capture_output=True,
+                             text=True).stdout.split()
+    trees = set()
+    for c in commits:
+        if not _has(out, c, path):
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+            git = lambda *a: subprocess.run(["git", "-C", str(out), *a], env=env, capture_output=True,  # noqa: E731
+                                            text=True)
+            git("read-tree", c)
+            git("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", BOOKKEEPING)
+            trees.add(git("write-tree").stdout.strip())
+    return trees
+
+
+def _memo_with(out, path: str) -> list[str]:
+    holding = _evidence_trees_with(out, path)
+    return [line for line in _memo(out) if line.split()[0] in holding]
+
+
+# --- (a) a touched test that fails once and then passes on rerun -------------------------
+
+@pytest.mark.parametrize("flags", [*_off_breaks("a touched test heals and certifies"),
+                                   pytest.param(BINDING_ONLY, id="binding-only"),
+                                   pytest.param("file", id="armed-from-file")])
+def test_a_touched_test_red_then_green_leaves_no_reusable_green(render, tmp_path, monkeypatch, flags):
+    from_file = flags == "file"
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {FLAKY_PATH: FLAKY}, "main")],
+                               file_flags=ARMED if from_file else None)
+    flags = ARMED if from_file else flags
+    (state / "FLAKE").write_text("x")
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, flags, from_file=from_file)
+    # every tree holding the touched test was red on its first run: none may be reused
+    certs = [r for r in _reusable(out, flags) if _has(out, r["head"], FLAKY_PATH)]
+    memo = _memo_with(out, FLAKY_PATH)
+    assert not certs and not memo, (certs, memo, log[-3000:])
+    if flags is ARMED:  # U7.2: the merge decision too — red before any retry, the search runs
+        assert "a touched test never heals; the narrowed re-run only localizes" in log, log[-3000:]
+        assert "green, but a touched test never heals" in log and row["rounds"][0]["red_path"] != "flaky"
+        assert "retry_full" not in log and train.flakes.ledger(out) == []
+        # the outcome, not the label: alpha is blamed, main does not take the touched flake
+        assert rc == 1 and ("blocked", "alpha") in written and not _has(out, "main", FLAKY_PATH), (rc, written)
+    if flags is BINDING_ONLY:  # I4 alone: the heal still merges, but leaves no reusable green
+        assert row["rounds"][0]["red_path"] == "flaky" and "no merge certificate (I4)" in log, log[-3000:]
+
+
+# --- (b) an unattributed failure: unknown ids follow the base decision ---------------------
+
+@pytest.mark.parametrize("flags", [
+    pytest.param(None, marks=pytest.mark.xfail(strict=True, reason="base: a whole re-run's green is memo + "
+                                                                   "plain certificate"), id="off"),
+    pytest.param(ARMED, id="armed"),
+    pytest.param(BINDING_ONLY, id="binding-only"),
+])
+def test_an_unattributed_red_then_green_leaves_no_reusable_green(render, tmp_path, monkeypatch, flags):
+    """No `narrow`: the failed ids are never named, the retry is the whole suite."""
+    plain = ()
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {"src/b.py": "b = 1\n"}, "main")],
+                               main_files={FLAKY_PATH: FLAKY}, red_ids=plain)
+    (state / "FLAKE").write_text("x")
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, flags, red_ids=plain)
+    red_tree_certs = [r for r in _reusable(out, flags) if _has(out, r["head"], "src/b.py")]
+    assert not red_tree_certs and not _memo_with(out, "src/b.py"), (red_tree_certs, _memo(out), log[-3000:])
+    # U7.2: unknown ids follow the base merge decision — the untouched flake on main does
+    # not blame the innocent passenger; the merge leaves no receipt, the push runs the suite
+    assert row["rounds"][0]["red_path"] == "flaky" and rc == 0, (row.get("rounds"), log[-2000:])
+    assert ("blocked", "alpha") not in written and _has(out, "main", "src/b.py")
+
+
+# --- (c) reuse with a different comparison range ------------------------------------------
+
+def test_a_healed_untouched_certificate_is_reused_only_under_its_own_range(render, tmp_path, monkeypatch):
+    """Armed: the untouched flaky test on main heals (named, ledgered); its certificate binds
+    the touched set of base...tree. The reader's predicate hits only with that set."""
+    import receipts
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {"src/b.py": "b = 1\n"}, "main")],
+                               main_files={FLAKY_PATH: FLAKY})
+    (state / "FLAKE").write_text("x")
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, ARMED)
+    assert rc == 0 and row["rounds"][0]["red_path"] == "flaky", (row.get("rounds"), log[-3000:])
+    (cert,) = [r for r in _certificates(out) if r.get("retried")]
+    att = cert["attribution"]
+    assert att["heal_policy"] == receipts.HEAL_POLICY and att["healed"] == [f"{FLAKY_PATH}::test_flaky"]
+    same = receipts.touched(out, att["base"], cert["head"])  # base...tree, as the train reads it
+    assert "src/b.py" in same and att["touched"] == receipts.digest(same), (att, log[-2000:])
+    assert receipts.reusable(cert, receipts.reader_of(same))[0]
+    for other in (frozenset(), same | {FLAKY_PATH}, None):  # a base check; a range touching the test; unread
+        assert not receipts.reusable(cert, receipts.reader_of(other))[0], other
+    assert not receipts.reusable(cert, None)[0]  # a reader that supplies no range is bound
+
+
+@pytest.mark.parametrize("flags", _off_breaks("a tree stamp is reused under another comparison base"))
+def test_a_push_stamp_is_not_reused_under_another_comparison_range(render, tmp_path, flags):
+    """The real hook: the same tree pushed from two forks. `feature` forks from main@M1 (which
+    added lib.txt) and changes app/code.py; `twin` forks from M0 and carries both in one commit
+    — the same tree, a wider range. Bound, the twin's push runs its tests again."""
+    from test_pre_push import _make_project, _probe, _push, _write
+    out, bare, git = _make_project(render, tmp_path)
+    cfg = json.loads((out / "docs/process/testing.local.json").read_text())
+    if flags:
+        cfg.update(flags)
+        _write(out, "docs/process/testing.local.json", json.dumps(cfg))
+    git("checkout", "-q", "main")
+    git("commit", "-qam", "cfg", check=False)
+    m0 = git("rev-parse", "HEAD").stdout.strip()
+    _write(out, "app/lib.txt", "lib\n")
+    git("add", "-A")
+    git("commit", "-qm", "lib")
+    git("push", "-q", "--no-verify", "origin", "main")
+    git("branch", "-q", "-D", "feature")
+    git("checkout", "-q", "-b", "feature")
+    _write(out, "app/code.py", "x = 2\n")
+    git("commit", "-qam", "feat")
+    r1 = _push(git, "origin", "feature")
+    assert r1.returncode == 0, r1.stderr
+    assert any(line.startswith("t") for line in _probe(tmp_path)), r1.stderr  # tests ran
+    git("checkout", "-q", "-b", "twin", m0)
+    _write(out, "app/lib.txt", "lib\n")
+    _write(out, "app/code.py", "x = 2\n")
+    git("add", "-A")
+    git("commit", "-qm", "twin")
+    assert git("rev-parse", "twin^{tree}").stdout == git("rev-parse", "feature^{tree}").stdout
+    r2 = _push(git, "origin", "twin")
+    assert r2.returncode == 0, r2.stderr
+    assert any(line.startswith("t") for line in _probe(tmp_path)), r2.stderr  # I4: ran again
+
+
+# --- (d) a kill between the run result and the receipt write -------------------------------
+
+class Killed(BaseException):
+    """A kill at a write point: no `except Exception` catches it."""
+
+
+@pytest.mark.parametrize("flags", [pytest.param(None, id="off"), pytest.param(ARMED, id="armed")])
+@pytest.mark.parametrize("point", ["before-certificate", "at-replace"])
+def test_a_kill_after_a_heal_before_the_certificate_leaves_no_reusable_green(render, tmp_path, monkeypatch,
+                                                                             flags, point):
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {"src/b.py": "b = 1\n"}, "main")],
+                               main_files={FLAKY_PATH: FLAKY})
+    certificate = train.certificate  # the module the train under test calls
+    (state / "FLAKE").write_text("x")
+    if point == "before-certificate":
+        real = certificate.write
+
+        def write(*a, **k):
+            if k.get("retried"):
+                raise Killed()
+            return real(*a, **k)
+        monkeypatch.setattr(certificate, "write", write)
+    else:
+        real_replace = os.replace
+
+        def replace(src, dst, *a, **k):
+            if "process-certificates" in str(dst):
+                raise Killed()
+            return real_replace(src, dst, *a, **k)
+        monkeypatch.setattr(certificate.os, "replace", replace)
+    with pytest.raises(Killed):
+        _ride(out, train, tmp_path, monkeypatch, flags)
+    assert [e["id"] for e in train.flakes.ledger(out)] == [f"{FLAKY_PATH}::test_flaky"]  # ledger first
+    healed = [r for r in _reusable(out, flags) if _has(out, r["head"], "src/b.py")]
+    assert not healed and not _memo_with(out, "src/b.py")
+
+
+@pytest.mark.parametrize("flags", _off_breaks("the memo of a red-then-green tree is written before the "
+                                               "certificate; a kill between them leaves it", BINDING_ONLY))
+def test_a_kill_after_a_whole_rerun_green_leaves_no_memo(render, tmp_path, monkeypatch, flags):
+    plain = ()  # no `red_ids`: the failed ids are never named, the retry is the whole suite
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {"src/b.py": "b = 1\n"}, "main")],
+                               main_files={FLAKY_PATH: FLAKY}, red_ids=plain)
+    (state / "FLAKE").write_text("x")
+    real = train._certify_merge
+
+    def certify(*a, **k):
+        if _memo(out):
+            raise Killed()
+        return real(*a, **k)
+    monkeypatch.setattr(train, "_certify_merge", certify)
+    try:
+        _ride(out, train, tmp_path, monkeypatch, flags, red_ids=plain)
+    except Killed:
+        pass
+    assert not _memo_with(out, "src/b.py"), _memo(out)
+
+
+# --- the gate red→green taint (U6.1, decided fail-closed) ----------------------------------
+
+@pytest.mark.parametrize("flags", _off_breaks("a gate flake's second run writes a clean gate stamp",
+                                              BINDING_ONLY))
+def test_a_gate_red_then_green_writes_no_reusable_gate_stamp(render, tmp_path, monkeypatch, flags):
+    """The train's gate flake: red, then green on the same head. The second run must not
+    cache (`--no-cache`: the gate runner neither reads nor writes its stamp)."""
+    out, train, _state = _world(render, tmp_path, monkeypatch, [("alpha", {"src/b.py": "b = 1\n"}, "main")],
+                                stub_gates=False)
+    runs: list = []
+    real_sh = train._sh
+
+    def sh(wt, command, log, *a, **k):
+        if "fake_gate_runner" in command:
+            head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True,
+                                  text=True).stdout.strip()
+            runs.append((head, "--no-cache" in command))
+            return "red" if len(runs) == 1 else "green"
+        return real_sh(wt, command, log, *a, **k)
+    monkeypatch.setattr(train, "_sh", sh)
+    monkeypatch.setattr(train, "gate_runner_argv", lambda wt: [sys.executable, "fake_gate_runner.py"])
+    rc, _row, _written, log = _ride(out, train, tmp_path, monkeypatch, flags)
+    assert rc == 0 and len(runs) >= 2 and runs[0][0] == runs[1][0], (runs, log[-2000:])
+    assert "gate flake" in log, log[-2000:]
+    # the retry, and every later gate run of that head in this invocation, is uncached
+    assert all(no_cache for head, no_cache in runs[1:] if head == runs[0][0]), runs
+
+
+# --- the branch-push heal: the healed signal reaches the hook (H6) --------------------------
+
+@pytest.mark.parametrize("flags", _off_breaks("a branch push green only through a heal writes the push stamps",
+                                              BINDING_ONLY))
+def test_a_branch_push_heal_writes_no_push_stamp(render, tmp_path, flags):
+    from test_pre_push import _make_project, _push, _write
+    from test_test_select import _FLAKY_RUNNER, _FLAKY_TESTS
+    out, _bare, git = _make_project(render, tmp_path)
+    ut = tmp_path / "ut"
+    ut.mkdir()
+    (ut / "test_unit.py").write_text(_FLAKY_TESTS)
+    state = tmp_path / "heal-state"
+    state.mkdir()
+    _write(out, "app/run.py", _FLAKY_RUNNER)
+    stack = {"paths": ["app/"], "runner": [sys.executable, "app/run.py", "{paths}"],
+             "tests": ["app_tests/test_*.py"], "map": [{"from": "app/*.py", "to": ["app_tests"]}],
+             "unmapped": "skip"}
+    cfg = {"stacks": {"app": stack}, "red_ids": [{"stack": "app", "narrow": True}], **(flags or {})}
+    _write(out, "docs/process/testing.local.json", json.dumps(cfg))
+    _write(out, "app/code.py", "x = 3\n")
+    git("add", "-A")
+    git("commit", "-qm", "flaky stack")
+    (state / "FLAKE").write_text("x")
+    env = {"UT": str(ut / "test_unit.py"), "HEAL_STATE": str(state), "PYTEST_ADDOPTS": "", "PYTHONPATH": "",
+           "PYTEST_PLUGINS": ""}
+    r = _push(git, "origin", "feature", env=env)
+    assert r.returncode == 0 and "flaky" in (r.stdout + r.stderr), r.stdout + r.stderr
+    head = git("rev-parse", "HEAD").stdout.strip()
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+    stamps = (common / "process-push-ok").read_text().splitlines() if (common / "process-push-ok").exists() else []
+    tree = git("rev-parse", "HEAD^{tree}").stdout.strip()
+    assert not [s for s in stamps if head in s or tree in s], stamps
+
+
+# --- the shared certifying path (finish, test_select): real pytest, the heal plugin --------
+
+from test_flakes import FLAKY as FLAKY_ID, heal, repo  # noqa: E402,F401  (fixtures)
+
+
+@pytest.mark.parametrize("touched, healed", [
+    pytest.param("off", True, id="off"),                        # the base: heals
+    pytest.param(frozenset({"elsewhere.py"}), True, id="untouched"),
+    pytest.param(frozenset({"tu/test_u.py"}), False, id="touched"),
+    pytest.param(None, True, id="range-unread"),                # unknown: the base decision
+])
+def test_the_certifying_path_never_heals_a_touched_id(heal, monkeypatch, touched, healed):  # noqa: F811
+    import functools
+    if touched != "off":
+        monkeypatch.setattr(heal.f, "certifying_run", functools.partial(heal.f.certifying_run, touched=touched))
+    r = heal.go(flake=["FLAKE"])
+    assert (r.state == "green" and r.retried == (FLAKY_ID,)) is healed, (r, heal.said[-4:])
+    if not healed:
+        assert r.state == "red" and "never heals" in " ".join(heal.said), heal.said[-4:]
+        assert heal.f.ledger(heal.repo) == []  # nothing counted as a heal, before any re-run
+        assert not any("the run once more" in s for s in heal.said), heal.said
+    else:
+        import receipts
+        # bound, an unknown id leaves no receipt: the writer's constructor refuses it
+        assert (receipts.attribution(touched if touched != "off" else frozenset(), r.retried,
+                                     root=heal.repo, rootkeys=r.rootkeys) is None) is (touched is None)

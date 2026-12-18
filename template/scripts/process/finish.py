@@ -812,11 +812,17 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             print(f"finish: {exc} — not merging")
             return 1
         cert_hit = None
+        # v2.135 I4/U7.2: the range since the fork, read once for the reader, the touched-test
+        # rule and the writer's attribution (only when a flag needs it: flags off, the base)
+        import receipts  # noqa: PLC0415
+        armed = receipts.flags(cfg)
+        fork_range = receipts.touched(root, None) if armed["receipt_binding"] or armed["touched_never_heal"] else None
         if is_configured_suite and cfg and not local_only:
             import test_select as _select  # noqa: PLC0415
             ev = _select.merge_certificate_evidence(root, cfg)
             if ev is not None:
-                cert_hit = certificate.find(root, ("merge",), {"merge": ev})
+                cert_hit = certificate.find(root, ("merge",), {"merge": ev},
+                                            reader=receipts.reader_of(fork_range) if armed["receipt_binding"] else None)
         if cert_hit is not None:
             print(f"finish: {certificate.describe(cert_hit)} — skipping redundant full suite")
             green = True
@@ -849,7 +855,8 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                             workers=cfg.get("test_workers") if cfg else None,
                             heal=bool(is_configured_suite and cfg), certify=before is not None,
                             host_lanes=frozenset(certificate._remote_lanes(root) or ()),
-                            timeout=cfg.get("merge_suite_timeout") if cfg and is_configured_suite else None)
+                            timeout=cfg.get("merge_suite_timeout") if cfg and is_configured_suite else None,
+                            touched=fork_range if armed["touched_never_heal"] else flakes.NOT_ARMED)
                     except RuntimeError as exc:  # no such command, not executable
                         print(f"finish: --tests cannot run ({exc}) — not merging")
                         return 1
@@ -874,8 +881,14 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         if before:
             # a configured scope with no `stages` file is an unknown scope — never recomputed here
             evidence = certificate.run_evidence(root, before[1], before[3])
+            bound = {}
+            if armed["receipt_binding"]:
+                att = receipts.attribution(fork_range, result.retried, root=root, rootkeys=result.rootkeys)
+                bound = {"attribution": att} if att is not None else {}
             if evidence is None:
                 ok, why = False, "the scope of the run is unknown"
+            elif armed["receipt_binding"] and not bound:
+                ok, why = False, "a healed failure is touched or cannot be attributed (I4)"
             else:
                 if landing and not _umbrella_current(landing):
                     return _umbrella_moved()
@@ -883,7 +896,7 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                                             writer="finish --tests", env_names=before[2],
                                             retried=list(result.retried) or None, first_log=result.first_log,
                                             first_log_error=result.first_log_error,
-                                            before_suffix=result.before_suffix)
+                                            before_suffix=result.before_suffix, **bound)
             print(f"finish: merge certificate {'written — the push runs no suite again' if ok else 'not written — ' + why}")
     elif not tests_passed and not quiet_range:
         suite, _broken = _configured_merge_suite(root)

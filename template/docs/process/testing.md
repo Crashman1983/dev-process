@@ -687,6 +687,21 @@ certifies that tree — also for the merge.
   are timeouts on a loaded host waits and re-runs once, quietly; a narrowed
   re-run after that wait is recorded with `"load": true` and never counts
   towards `flaky` (train.md, "Load").
+- **Receipt binding and touched tests (opt-in).** With
+  `"checks": {"receipt_binding": true}` in `testing.local.json`, every
+  reusable green (certificate, train memo, push stamp) carries its
+  attribution in the same write: the binding version, the touched files of
+  its comparison range and the healed ids. A healed receipt is reused only
+  by a reader with the same range. A tree that went red keeps a receipt only
+  through the narrowed heal of named tests the change does not touch; a
+  `--retry`, whole or load re-run may still merge, but writes no memo or
+  certificate. A push green only through a heal writes no stamp, and a gate
+  run that went red then green in one train writes no gate stamp. Arming it
+  changes the stamp key, so older stamps miss once. With
+  `"train": {"touched_never_heal": true}`, a failed test whose file the
+  change touches stays red on the train, in `finish` and in `test_select`,
+  before any retry; a test that cannot be named follows the old decision.
+  `checks.reuse_gates` is accepted but has no effect yet.
 
 **Trial test selection.** With `select_shadow` in
 `docs/process/testing.local.json`, the train runs its full suite and the

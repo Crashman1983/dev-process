@@ -502,8 +502,12 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     import lane  # noqa: PLC0415 — fcntl only where tests run
     import receipts  # noqa: PLC0415
 
-    # the reader's range for the one predicate; the flag itself is read by `certificate.find`
-    reader = receipts.reader_of(touched_range) if receipts.flags(cfg)["receipt_binding"] else None
+    # v2.135 I4: the reader's range for the one predicate (the flag itself is read by
+    # `certificate.find`); a bound writer's range; the touched-test rule (U7.2)
+    armed = receipts.flags(cfg)
+    reader = receipts.reader_of(touched_range) if armed["receipt_binding"] else None
+    bind = {"range": touched_range} if armed["receipt_binding"] else None
+    touched = touched_range if armed["touched_never_heal"] else flakes.NOT_ARMED
 
     # P4.1 (v2.105 M3): check local certificate before running stack preflights — a merge
     # certificate is only written locally by `train.py`/`finish.py` after every stack's
@@ -611,7 +615,7 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     if not work:
         print("test_select: nothing to test for this change" if not deferred
               else "test_select: nothing else to test here")
-        return _certify(root, cfg, certify and not deferred, before)
+        return _certify(root, cfg, certify and not deferred, before, bind=bind)
     # a run under `make -n` proves nothing: make exits 0 having run no recipe, and the
     # push was accepted on it (#265). Other altering flags and variables (a `make X=1`
     # wrapper) still run the tests — they only deny the certificate, as before
@@ -638,7 +642,7 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 return EX_CANNOT_JUDGE
             attempt_start = time.time()
             healed = _run_work(root, cfg, work, klass=klass, certify=certify, before=start_tree,
-                               nightly=full_head is not None)
+                               nightly=full_head is not None, touched=touched)
             if isinstance(healed, int):
                 return healed
             seen["healed"] = bool(healed.retried)
@@ -646,7 +650,7 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 # The current markers belong to this attempt while it still holds the lane.
                 return _certify(root, cfg, certify, before, klass=klass, healed=healed,
                                 before_suffix=before_suffix, certified=certified,
-                                full_head=full_head, since=attempt_start)
+                                full_head=full_head, since=attempt_start, bind=bind)
     except lane.LaneBusy as busy:
         lane.give_up(name, str(busy), settings=settings)  # this run stops: it gave up the lane
         print(lane.tempfail_message(busy, settings["lanes"][name]["wait"]), file=sys.stderr)
@@ -654,11 +658,11 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     print(f"test_select: green in {int(time.monotonic() - started)} s"
           + (f" — owed on the gate host: {', '.join(deferred)}" if deferred else ""))
     return _certify(root, cfg, certify and not deferred, before, klass=klass, healed=healed,
-                    before_suffix=before_suffix)
+                    before_suffix=before_suffix, bind=bind)
 
 
 def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
-              before: str | None, nightly: bool = False):
+              before: str | None, nightly: bool = False, touched=flakes.NOT_ARMED):
     """The steps under one retry rule (#490, `flakes.py`): every step — the
     `merge_suite`, or each stack step in order — through `flakes.certifying_run`: its
     own abort marker, `test_workers`, a memory kill repeated once (then 75), and for a
@@ -669,6 +673,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
     red_ids = cfg.get("red_ids") or []
     host_lanes = frozenset(certificate._remote_lanes(root) or ())
     retried: list[str] = []
+    rootkeys: dict = {}
     pending: list[dict] = []
     texts: list[str] = []
     complete = True
@@ -690,7 +695,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
                                            host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
                                            unit=("stack", stack) if stack else None,
                                            budget=flakes.RETRY_MAX_IDS - len(retried), record_heal=False,
-                                           out=output if nightly else print)
+                                           touched=touched, out=output if nightly else print)
         except RuntimeError as exc:  # the command cannot start
             print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
             return EX_CANNOT_JUDGE if nightly else 1
@@ -703,6 +708,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
             print(f"test_select: red — {label}", file=sys.stderr)
             return 1
         retried.extend(result.retried)
+        rootkeys.update(result.rootkeys)
         pending.extend(result.pending)
         complete = complete and result.complete
         if result.retried:
@@ -718,7 +724,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
         if certify:
             first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
     return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
-                            complete=complete)
+                            complete=complete, rootkeys=rootkeys)
 
 
 class _no_hold:
@@ -734,8 +740,20 @@ class _no_hold:
 
 def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass: str = "branch",
              healed=None, before_suffix=certificate._UNSET, certified: list | None = None,
-             full_head: str | None = None, since: float | None = None) -> int:
+             full_head: str | None = None, since: float | None = None, bind: dict | None = None) -> int:
+    """`bind` (v2.135 I4, `checks.receipt_binding`): `{"range": the touched set}` — every
+    certificate carries its attribution, and a heal of a touched or unattributed id
+    writes none."""
     extra: dict = {} if before_suffix is certificate._UNSET else {"before_suffix": before_suffix}
+    unbound = None
+    if bind is not None:
+        import receipts  # noqa: PLC0415
+        att = receipts.attribution(bind["range"], healed.retried if healed is not None else (), root=root,
+                                   rootkeys=healed.rootkeys if healed is not None else None)
+        if att is None:
+            unbound = "a healed failure is touched or cannot be attributed (I4)"
+        else:
+            extra["attribution"] = att
     if healed is not None and healed.retried:
         extra.update({"retried": list(healed.retried), "first_log": healed.first_log,
                       "first_log_error": healed.first_log_error})
@@ -755,6 +773,9 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
             if ev is None:
                 print("test_select: no merge certificate — the scope of the run is unknown")
                 return 0
+            if unbound:
+                print(f"test_select: no merge certificate — {unbound}")
+                return 0
             ok, why = certificate.write(root, "merge", ev, before_tree=before,
                                         writer=NIGHTLY_CERT_WRITER,
                                         env_names=cfg["certificate_env"], **extra)
@@ -765,6 +786,9 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
         pushed = push_evidence(cfg, root)
         if pushed is None:
             print("test_select: no certificate — the lane host is unknown")
+            return 0
+        if unbound:
+            print(f"test_select: no certificate — {unbound}")
             return 0
         ok, why = certificate.write(root, "push", pushed, before_tree=before,
                                     writer="test_select --certify", env_names=cfg["certificate_env"], **extra)
