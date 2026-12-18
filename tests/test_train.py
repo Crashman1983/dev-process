@@ -7474,3 +7474,16 @@ def test_without_after_a_reused_closed_part_branch_still_boards(render, tmp_path
     cands = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
     assert cands["41-alpha"]["eligible"] is True, cands["41-alpha"]["reasons"]
     assert not any("umbrella" in r for r in cands["41-alpha"]["reasons"])
+
+
+def test_a_non_utf8_umbrella_never_hides_another_umbrellas_order(render, tmp_path):
+    """Verify A4b: one umbrella file that is not UTF-8 must not turn the order check into a
+    no-op while another umbrella on the target declares `after=` — the dependent stays off."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    (out / ".process-work/umbrellas").mkdir(parents=True, exist_ok=True)
+    (out / ".process-work/umbrellas/2026-09-21-broken.md").write_bytes(b"# Broken \xff\xfe\n")
+    _main_commit(out, dict([_UMBRELLA]), "umbrella, plus an unreadable one")
+    _branch(out, "42-beta", {"frontend/b.py": "b\n"})
+    cands = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
+    assert cands["42-beta"]["eligible"] is False, cands["42-beta"]
