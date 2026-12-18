@@ -7414,6 +7414,23 @@ def test_ac12_train_rechecks_the_umbrella_order_before_the_push(render, tmp_path
     log = _git(out, "log", "--oneline", "main").stdout
     assert "train: merge other" in log and "merge 42-beta" not in log
     assert "42-beta left before the push" in capsys.readouterr().err
+    # the armed route: its last push authorization refuses the dependent against the pinned target
+    import hashlib
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    tip = _git(out, "rev-parse", "42-beta").stdout.strip()
+    generation = {"generation": "g", "endpoint_digest": hashlib.sha256(b"endpoint").hexdigest()}
+    monkeypatch.setattr(train, "_umbrella_order", real)
+    monkeypatch.setattr(train, "_armed_env_problem", lambda: None)
+    monkeypatch.setattr(train, "_armed_origin", lambda _root: "endpoint")
+    monkeypatch.setattr(train, "_armed_review_current", lambda *_args: True)
+    monkeypatch.setattr(train, "_armed_reports", lambda *_args: ("reports", None))
+    monkeypatch.setattr(train, "_armed_staged_problem", lambda *_args: None)
+    monkeypatch.setattr(train, "_check_critical_hold", lambda *_args: ([], []))
+    monkeypatch.setattr(train, "arm_state", lambda _root: {"state": "armed", **generation})
+    context = {"home": str(out), "worktree": str(out), "branch": "42-beta", "tip": tip, "endpoint": "endpoint",
+               "review": {}, "old": base, "new": tip, "report_digest": "reports", **generation}
+    assert "lands after a" in (train._armed_authorize(context) or "")
+    assert train._armed_authorize({**context, "branch": "other"}) is None
 
 
 def test_adaptive_run_refuses_a_plan_whose_history_moved_before_the_lock(render, tmp_path, monkeypatch, capsys):
@@ -7442,3 +7459,18 @@ def test_adaptive_run_refuses_a_plan_whose_history_moved_before_the_lock(render,
     assert train.main(["run", "--force", "--suite", "true"]) == 2
     assert "adaptive history changed" in capsys.readouterr().err
     assert _git(out, "rev-parse", "main").stdout == head
+
+
+def test_without_after_a_reused_closed_part_branch_still_boards(render, tmp_path):
+    """Flags off: an umbrella that declares no `after=` changes nothing on the train — work on
+    a landed part's branch boards as on the base, with no extra reason."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    plain = (_UMBRELLA[0], _UMBRELLA[1].replace(" after=a", "").replace("plan=2026-09-20-41-alpha",
+                                                                          "plan=2026-09-01-alpha-old"))
+    landed = (_LANDED_A[0].replace("2026-09-20-41-alpha", "2026-09-01-alpha-old"), _LANDED_A[1])
+    _main_commit(out, dict([plain, landed]), "umbrella, a landed")
+    _branch(out, "41-alpha", {"src/again.py": "x\n"})
+    cands = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
+    assert cands["41-alpha"]["eligible"] is True, cands["41-alpha"]["reasons"]
+    assert not any("umbrella" in r for r in cands["41-alpha"]["reasons"])

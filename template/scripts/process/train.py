@@ -5657,6 +5657,8 @@ def _armed_authorize(context: dict) -> str | None:
         _, critical_blocked = _check_critical_hold(home, staged, context["old"], "armed.authorize")
         if critical_blocked:
             return "; ".join(critical_blocked)
+        if refused := _umbrella_order(home, context["old"], [branch]):  # U3.5 against the pinned target
+            return refused[branch]
         state = arm_state(home)
         if (state["state"] != "armed" or state.get("generation") != context["generation"]
                 or state.get("endpoint_digest") != context["endpoint_digest"]):
