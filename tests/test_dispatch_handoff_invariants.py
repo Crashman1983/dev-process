@@ -1,17 +1,21 @@
-"""Spike S1 (v2.135): I1/I2 at the chain handoff, proven through chain/drain/`dispatch stop`.
+"""v2.135 B2 (from spike S1): I1/I2 at the handoff seam, proven through chain/drain/`dispatch stop`.
 
 Real records, real queue, real `start` with a fake worker command (each launch appends one line
 to a file). A kill is a BaseException no handler on the path catches. Every case runs twice:
 armed (`autopilot.repair`) it must hold the invariant; disarmed it must reproduce the base."""
+import datetime as dt
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from test_dispatch import _fake_command, _load_dispatch, _repo
+from test_dispatch import Q_BLOCK, Q_PLAN_TEXT, _fake_command, _load_dispatch, _repo
 
 
 class Kill(BaseException):
@@ -45,6 +49,12 @@ def world(request, render, tmp_path, monkeypatch):
 class World:
     def __init__(self, d, out, launches, armed, monkeypatch):
         self.d, self.out, self.launches, self.armed, self.mp = d, out, launches, armed, monkeypatch
+
+    def set_autopilot(self, block: dict) -> None:
+        pol = self.out / "docs/process/model-policy.json"
+        data = json.loads(pol.read_text())
+        data["autopilot"] = block
+        pol.write_text(json.dumps(data))
 
     def lines(self):
         return self.launches.read_text().splitlines() if self.launches.exists() else []
@@ -309,3 +319,184 @@ def test_base_crash_between_stop_and_enqueue_is_a_silent_end(world):
     w.tick()
     assert w.reviews() == 0 and _queued(w) == [] and not w.d.records(w.out)
     assert not [h for h in w.holds() if "b5" in json.dumps(h)]
+
+
+# --- B2: owner effects, the pre-spawn veto window, the veto lock, rollback, unlisted states ----
+
+ASKED = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+VETOED = ASKED + dt.timedelta(hours=2)
+B5_PLAN = ".process-work/plans/2026-12-09-b5.md"
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _ask_in_b5(w):
+    """A real proceeded owner question in b5's own plan, asked by its execute session."""
+    wt = Path(w.d._load_record(w.out, "b5")[1]["worktree"])
+    (wt / B5_PLAN).parent.mkdir(parents=True, exist_ok=True)
+    (wt / B5_PLAN).write_text(Q_PLAN_TEXT.replace("#7", "#5"))
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-qm", "plan")
+    oq = w.d._owner_questions()
+    assert oq.ask(wt, B5_PLAN, Q_BLOCK.encode(), now=ASKED) == 0
+    return oq, wt, _git(wt, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+
+
+def _executes(w) -> int:
+    return sum(1 for ln in w.lines() if ln.startswith("execute b5 "))
+
+
+def test_i1_owner_effect_stop_between_retire_and_enqueue(world):
+    """Owner effects (`_requeue`: veto return, proceed) go through the same handoff step: the
+    owner's stop between the session's retirement and its successor's enqueue wins."""
+    w = world
+    rec = w.d._load_record(w.out, "b5")[1]
+    ctx = SimpleNamespace(root=w.out, record=rec, issue=5, worktree=Path(rec["worktree"]))
+    rcs = []
+
+    def owner_stop_now(rv, *_a, **_k):
+        t = threading.Thread(target=lambda: rcs.append(w.owner_stop()))
+        t.start()
+        t.join(1.5)  # armed: blocks on the queue lock the handoff step holds
+        w.thread = t
+        return True
+    w.wrap("_stop", after=owner_stop_now)
+    w.d._owner_questions()._requeue(ctx, w.d, "execute", "Owner veto q=0123456789: redo the execute phase.")
+    w.thread.join(30)
+    w.mp.undo()
+    w.tick()
+    if w.armed:
+        assert rcs == [0] and _executes(w) == 1 and _queued(w) == []
+    else:  # base: the stop finds no record (exit 2) and the successor queued after it launches
+        assert rcs == [2] and _executes(w) == 2
+
+
+def test_i1_veto_between_launch_gate_and_spawn(world):
+    """A real owner veto that lands after the drain's gate (here: after the worktree sync)
+    stops the launch under the branch lock; the entry is replaced by the veto's phase, and
+    that rework then launches."""
+    w = world
+    oq, _wt, qid = _ask_in_b5(w)
+    res = []
+
+    def veto_now(rv, *_a, **_k):
+        t = threading.Thread(target=lambda: res.append(oq.veto(w.out, qid, b"no, by name", now=VETOED)))
+        t.start()
+        t.join(60)  # a lock-order mistake fails here instead of hanging
+        assert not t.is_alive()
+        return True
+    w.wrap("sync_worktree", after=veto_now)
+    w.tick()
+    assert res == [0]
+    if not w.armed:  # base: nothing rechecks the veto at launch
+        assert w.reviews() == 1
+        return
+    assert w.reviews() == 0 and w.holds("owner-veto")
+    [entry] = _queued(w)
+    assert entry["phase"] == "execute" and f"q={qid}" in entry["brief"]
+    w.mp.undo()
+    w.tick()
+    assert w.reviews() == 0 and _executes(w) == 2 and _queued(w) == []
+
+
+@pytest.mark.parametrize("flag", ["repair", "execute_publish"])
+def test_veto_commits_under_the_branch_lock(world, flag):
+    w = world
+    w.set_autopilot({flag: True} if w.armed else {})
+    oq, _wt, qid = _ask_in_b5(w)
+    done = []
+    with w.d._review_slot_lock(w.out, "b5"):
+        t = threading.Thread(target=lambda: done.append(oq.veto(w.out, qid, b"no", now=VETOED)))
+        t.start()
+        t.join(1.5)
+        blocked = t.is_alive()
+    t.join(60)
+    assert done == [0] and blocked == w.armed
+
+
+def test_rollback_before_drain_holds_the_marked_successor(world):
+    """B1 finding 2: the flag goes off after the armed handoff committed, before the drain."""
+    w = world
+    if not w.armed:
+        pytest.skip("the rollback disarms an armed handoff")
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()
+    assert len(_queued(w)) == 1
+    w.mp.undo()
+    w.set_autopilot({})
+    w.tick()
+    w.tick()
+    assert w.reviews() == 0 and w.holds("handoff-unarmed") and len(_queued(w)) == 1
+
+
+@pytest.mark.parametrize("point, hold", [("entry-saved", "handoff-unarmed"), ("source-retired", "handoff-unarmed"),
+                                         ("attempt-saved", "attempting")])
+def test_rollback_at_each_handoff_write(world, point, hold):
+    """Killed at a write of the armed sequence, then the flag goes off: the marked entry holds,
+    never launches as a legacy entry."""
+    w = world
+    if not w.armed:
+        pytest.skip("follows the armed write sequence")
+    name, after, _launches, _hold = ARMED_POINTS[point]
+    w.wrap(name, after=after)
+    with pytest.raises(Kill):
+        w.tick()
+    w.mp.undo()
+    w.kill_workers()
+    w.set_autopilot({})
+    w.tick()
+    w.tick()
+    assert w.reviews() == 0 and w.holds(hold)
+
+
+def test_unlisted_state_another_session_on_the_branch_holds(world):
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the launch gate")
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()
+    w.mp.undo()
+    assert w.d.start(w.out, issue=5, phase="execute", tier=2, branch="b5", title=None, dry_run=False) == 0
+    w.kill_workers()  # the hand-started session ended: still not the handoff's source
+    w.tick()
+    assert w.reviews() == 0 and w.holds("handoff-unknown")
+
+
+def test_a_source_without_its_worktree_holds_the_veto_probe(world):
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the launch gate")
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()
+    w.mp.undo()
+    path = w.d._queue_path(w.out)
+    rows = json.loads(path.read_text())
+    rows[0]["source"]["worktree"] = str(w.out.parent / "gone")
+    path.write_text(json.dumps(rows))
+    w.tick()
+    assert w.reviews() == 0 and w.holds("owner-veto")
+
+
+def test_a_tagged_intent_recovers_by_its_launch_id(world):
+    """`start --enqueue`: a kill after the record write, before the entry's removal. Armed, the
+    record carrying the intent's id proves the launch; the base holds `attempting`."""
+    w = world
+    payload = {"issue": 6, "phase": "plan", "tier": 1, "refs": [], "branch": "b6",
+               **{k: False for k in ("owner_approved", "plan_review", "stale_plan_ok", "warm", "fix")},
+               **{k: None for k in ("title", "harness", "cls", "track", "over_wip", "brief", "umbrella", "part")}}
+    assert w.d._enqueue_start(w.out, payload) == 0
+    w.wrap("settle", before=lambda _root, source, scope, kind="idle", **_k: (
+        source == "drain" and kind == "advance" and scope.startswith("queue:") and "/" not in scope))
+    with pytest.raises(Kill):
+        w.d.drain(w.out, True)
+    w.mp.undo()
+    w.d.drain(w.out, True)
+    plans = sum(1 for ln in w.lines() if ln.startswith("plan b6 "))
+    left = [e for e in w.d.queue_load(w.out) if "intent" in e]
+    assert plans == 1
+    if w.armed:
+        assert left == [] and not w.holds("attempting")
+    else:
+        assert left and w.holds("attempting")

@@ -30,6 +30,7 @@ another record, 7 the follow-up branch could not be made. Sibling imports; stdli
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import hashlib
 import json
@@ -1093,13 +1094,28 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
              "nothing written")
         print("\n".join(new))
         return EXIT_REFUSED
-    if not _commit_plan(wt, rel, before, after, f"decision: {action} q={qid}", _commit_body(raw, via)):
+    with _veto_lock(root, hit.branch, action):
+        committed = _commit_plan(wt, rel, before, after, f"decision: {action} q={qid}", _commit_body(raw, via))
+    if not committed:
         print("\n".join(new))
         return EXIT_COMMIT
     print(f"q={qid}: {action} recorded in {hit.branch}:{rel}")
     if action == "veto":
         _enqueue_return(root, hit.branch, wt, qid, proceeded, words, rel, date)
     return 0
+
+
+def _veto_lock(root: Path, branch: str, action: str):
+    """U1.3: a veto commits under the branch lock whenever `autopilot.repair` or
+    `autopilot.execute_publish` is armed — the lock a launch's last veto recheck and a
+    publication's final authorization take. Only around the commit: the return it queues
+    afterwards takes the queue lock, which is never taken inside the branch lock."""
+    if action != "veto":
+        return contextlib.nullcontext()
+    d = _dispatch()
+    if not (d.autopilot_flag(root, "repair") or d.autopilot_flag(root, "execute_publish")):
+        return contextlib.nullcontext()
+    return d._review_slot_lock(root, branch)
 
 
 def veto(root: Path, qid: str, data: bytes, *, via: str | None = None, now: _dt.datetime | None = None) -> int:
@@ -1556,6 +1572,8 @@ def _requeue(ctx, d, phase: str, brief: str) -> dict | None:
     """Stop the session and queue `phase`. A queue failure after the stop returns
     {phase, why, command}: the controller holds the handoff until the successor exists."""
     rec, branch = ctx.record, ctx.record["branch"]
+    if d.autopilot_flag(ctx.root, "repair"):
+        return _requeue_handoff(ctx, d, phase, brief)
     with d._strict_record_reads():
         rc = d.stop(ctx.root, branch, force=False, keep_report=True)
     if rc != 0:
@@ -1575,6 +1593,24 @@ def _requeue(ctx, d, phase: str, brief: str) -> dict | None:
         print(f"dispatch: {branch} stopped, but {phase} could not be queued ({exc}) — queue it by hand: "
               f"{command}", file=sys.stderr)
         return {"phase": phase, "why": str(exc), "command": command}
+    print(f"dispatch: {branch} — {phase} queued again ({brief[:120]})")
+    return None
+
+
+def _requeue_handoff(ctx, d, phase: str, brief: str) -> None:
+    """U1.2 (`autopilot.repair`): the same successor through dispatch's one handoff step —
+    queued and the session retired in one critical section, or nothing changes."""
+    rec, branch = ctx.record, ctx.record["branch"]
+    tier = rec.get("tier")
+    if tier is None and ctx.worktree is not None:
+        tier = highest_tier(own_plan_texts(ctx.worktree, "HEAD", branch, d) or [])
+    try:
+        d.handoff_step(ctx.root, rec, {"issue": ctx.issue, "phase": phase, "tier": tier, "branch": branch,
+                                  "plan_review": False, "brief": brief, "cls": rec.get("cls"),
+                                  "harness": d.carried_harness(rec, phase)})
+    except d.HandoffRefused as exc:
+        print(f"dispatch: {branch} — {exc}; retried next tick", file=sys.stderr)
+        return None
     print(f"dispatch: {branch} — {phase} queued again ({brief[:120]})")
     return None
 
@@ -1735,6 +1771,19 @@ def answer_resume(ctx, d) -> None:
             return "owner answer or blocked report changed"
         return None
 
+    if d.autopilot_flag(ctx.root, "repair"):
+        # U1.2: through the handoff step, which keeps the ended source (the resume reads it)
+        try:
+            d.handoff_step(ctx.root, rec, {"issue": ctx.issue, "phase": phase, "tier": rec.get("tier"),
+                                      "branch": branch, "brief": answer_brief(state, phase),
+                                      "cls": rec.get("cls"), "track": rec.get("track"),
+                                      "harness": d.carried_harness(rec, phase), "resume": resume,
+                                      "resume_check": recheck}, retire=False)
+        except d.HandoffRefused as exc:
+            print(f"dispatch: {branch} — owner answer not queued: {exc} (the steward decides)", file=sys.stderr)
+            return
+        print(f"dispatch: {branch} — owner answer q={state.id}; {phase} queued again")
+        return
     try:
         added = d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=rec.get("tier"), branch=branch,
                             brief=answer_brief(state, phase), cls=rec.get("cls"), track=rec.get("track"),
