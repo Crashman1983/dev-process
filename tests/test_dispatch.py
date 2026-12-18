@@ -6548,6 +6548,33 @@ def test_owner_answer_queues_and_rechecks_before_launch(answered_session, monkey
         assert d.queue_load(out) == []
 
 
+def test_owner_answer_armed_goes_through_the_handoff_step(answered_session, monkeypatch):
+    """B2 (`autopilot.repair`): the answer's successor is written by the handoff step, bound to
+    its ended source (kept: the resume reads it), once over two ticks, and launches once."""
+    q = answered_session
+    d, out = q.d, q.root
+    monkeypatch.setattr(d, "autopilot_settings", lambda *_a: {"repair": True})  # the worktree stays clean
+    drain = d.drain
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    launched = []
+
+    def start(root, **kwargs):
+        launched.append(kwargs)
+        d._write_record(root, q.rec["branch"], {**q.rec, "start_head": q.answer})
+        return 0
+
+    monkeypatch.setattr(d, "start", start)
+    for _ in range(2):
+        with d._ChainLock(out):
+            assert d._chain(out) == 0
+    [entry] = d.queue_load(out)
+    assert entry["resume"]["answer"] == q.answer and len(entry["launch_id"]) == 32
+    assert entry["source"]["started"] == q.rec["started"] and d._load_record(out, "7-feature")
+    assert drain(out) == 0 and d.queue_load(out) == []
+    [launch] = launched
+    assert launch["_launch_id"] == entry["launch_id"]
+
+
 @pytest.mark.parametrize("change", ["qid", "parent", "red", "class-given", "legacy", "non-plain",
                                    "started-on-answer", "remote", "changed-at-judge"])
 def test_owner_answer_refuses_a_mismatched_pin_or_session(answered_session, monkeypatch, capsys, change):

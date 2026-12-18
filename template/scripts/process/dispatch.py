@@ -6727,11 +6727,12 @@ def _launch_gate(root: Path, entries: list[dict], e: dict) -> bool:
                  **({"cls": e["cls"]} if e.get("cls") else {}),
                  **({"track": e["track"]} if e.get("track") else {}),
                  "brief": oq.return_brief(state.vetoes), "launch_id": uuid.uuid4().hex, "source": dict(src)}
-        entries[entries.index(e)] = fresh
-        _queue_save(root, entries)
-        print(f"dispatch: queued #{e['issue']} {e['phase']} of {branch} replaced by {state.target} — {why}",
-              file=sys.stderr)
-        scope = _queue_scope(fresh)
+        if _valid_entry(fresh, root=root) is not None:  # an invalid row would make the queue unreadable
+            entries[entries.index(e)] = fresh
+            _queue_save(root, entries)
+            print(f"dispatch: queued #{e['issue']} {e['phase']} of {branch} replaced by {state.target} — {why}",
+                  file=sys.stderr)
+            scope = _queue_scope(fresh)
     return hold("owner-veto", why, why)
 
 
@@ -6756,8 +6757,17 @@ def stop_branch(root: Path, branch: str, *, force: bool) -> int:
                       file=sys.stderr)
                 return 75
             time.sleep(0.2)
+        except (_QueueReadError, OSError) as exc:
+            # a damaged queue launches nothing (the drain holds it): the record is still stopped
+            print(f"dispatch: queue unknown ({exc}) — queued work of {branch} not cancelled", file=sys.stderr)
+            return stop(root, branch, force=force)
+    mine: list[dict] = []
     try:
-        entries = queue_load(root)
+        try:
+            entries = queue_load(root)
+        except (_QueueReadError, OSError) as exc:
+            print(f"dispatch: queue unknown ({exc}) — queued work of {branch} not cancelled", file=sys.stderr)
+            entries = []
         mine = [e for e in entries if _queue_entry(e).get("branch") == branch]
         if mine:
             _queue_save(root, [e for e in entries if e not in mine])
@@ -8819,9 +8829,11 @@ NEXT_PACKAGE_FILE = "next-package.json"  # in the queue folder: {intent id: issu
 
 
 def _next_package_claims(root: Path) -> dict[str, int]:
+    """{issue: claimed at} — written before the claim's intent, so a kill between the two never
+    leaves an unchecked claim."""
     path = _queue_dir(root) / NEXT_PACKAGE_FILE
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if not isinstance(data, dict) or not all(_is_strict_int(v) for v in data.values()):
+    if not isinstance(data, dict) or not all(k.isdigit() and _is_strict_int(v) for k, v in data.items()):
         raise ValueError(f"{path}: not a next-package claim list")
     return data
 
@@ -8851,8 +8863,10 @@ def _ready_issues(root: Path, label: str) -> list[dict] | None:
 
 
 def _active_count(root: Path, entries: list[dict]) -> int:
-    live = sum(1 for r in records(root) if r.get("state") in ("live", "remote", "unknown"))
-    return live + sum(1 for e in entries if "intent" in e and e["intent"]["state"] in ("pending", "attempting"))
+    """Work items in flight: a live (or unknown) session's issue, and every queued issue — a
+    successor between two phases keeps its slot."""
+    issues = {r.get("issue") for r in records(root) if r.get("state") in ("live", "remote", "unknown")}
+    return len(issues | {_queue_entry(e)["issue"] for e in entries})
 
 
 def _autopilot_next_package(root: Path, *, dry_run: bool = False) -> int:
@@ -8884,13 +8898,12 @@ def _autopilot_next_package(root: Path, *, dry_run: bool = False) -> int:
                 continue
             payload = {"issue": n, "phase": "brainstorm", "tier": None, "refs": [],
                        **{k: False for k in _INTENT_BOOLS}, **{k: None for k in _INTENT_TEXT}}
-            if _enqueue_start(root, payload) != 0:
-                return 0
-            claimed = next(e["intent"]["id"] for e in queue_load(root)
-                           if "intent" in e and e["intent"]["start"]["issue"] == n)
             claims = _next_package_claims(root)
-            claims[claimed] = n
-            _next_package_save(root, claims)
+            claims[str(n)] = int(time.time())
+            _next_package_save(root, claims)  # first: a kill after it leaves a checked claim
+            if _enqueue_start(root, payload) != 0:
+                claims.pop(str(n), None)
+                _next_package_save(root, claims)
             return 0
     except (OSError, ValueError, _QueueReadError) as exc:
         deliver_hold(root, scope, "next-package-unknown", {"why": str(exc)}, stamp=str(exc),
@@ -8902,16 +8915,17 @@ def _next_package_gate(root: Path, entries: list[dict], entry: dict) -> bool:
     """U3.4, under the queue lock before a claimed intent launches: the label, an open blocker
     and capacity are read again. A withdrawn, unreadable or over-capacity candidate is held and
     its entry dropped. True: not launched now."""
+    iid, issue = entry["intent"]["id"], entry["intent"]["start"]["issue"]
     try:
         claims = _next_package_claims(root)
-    except (OSError, ValueError):
-        claims = None
-    iid = entry["intent"]["id"]
-    if claims is not None and iid not in claims:
+    except (OSError, ValueError) as exc:  # cannot tell whose it is: held, kept
+        deliver_hold(root, _queue_scope(entry), "next-package-unknown", {"issue": issue, "why": str(exc)},
+                     stamp=[iid, str(exc)], source="next-package", subject={"queue": _queue_scope(entry)})
+        return True
+    if str(issue) not in claims:
         return False  # not a next-package claim: the base drain
     label, cap = _next_package_settings(root)
-    ready = _ready_issues(root, label) if claims is not None else None
-    issue = entry["intent"]["start"]["issue"]
+    ready = _ready_issues(root, label)
     why = None
     if ready is None:
         why = "the issues cannot be read"
@@ -8923,9 +8937,8 @@ def _next_package_gate(root: Path, entries: list[dict], entry: dict) -> bool:
         return False
     entries.remove(entry)
     _queue_save(root, entries)
-    if claims is not None:
-        claims.pop(iid, None)
-        _next_package_save(root, claims)
+    claims.pop(str(issue), None)
+    _next_package_save(root, claims)
     deliver_hold(root, f"repo:next-package:{issue}", "next-package-dropped", {"issue": issue, "why": why},
                  stamp=[iid, why], source="next-package")
     return True

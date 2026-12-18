@@ -473,6 +473,7 @@ def test_a_source_without_its_worktree_holds_the_veto_probe(world):
     w.mp.undo()
     path = w.d._queue_path(w.out)
     rows = json.loads(path.read_text())
+    assert len(rows) == 1 and "source" in rows[0]  # the handoff's bound successor
     rows[0]["source"]["worktree"] = str(w.out.parent / "gone")
     path.write_text(json.dumps(rows))
     w.tick()
@@ -500,3 +501,29 @@ def test_a_tagged_intent_recovers_by_its_launch_id(world):
         assert left == [] and not w.holds("attempting")
     else:
         assert left and w.holds("attempting")
+
+
+def test_a_tmux_failure_after_the_spawn_mark_holds(world):
+    """Spawn marks on the tmux runner: a window reported as not made may still run — held."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the spawn mark")
+    pol = w.out / "docs/process/model-policy.json"
+    data = json.loads(pol.read_text())
+    data["runner"] = "tmux"
+    pol.write_text(json.dumps(data))
+    w.mp.setattr(w.d, "_tmux_start", lambda *_a, **_k: (None, "tmux said no (fixture)"))
+    w.tick()
+    w.tick()
+    assert w.holds("attempting") and "attempt" in _queued(w)[0]
+
+
+def test_dispatch_stop_with_a_damaged_queue_still_stops_the_record(world):
+    w = world
+    if not w.armed:
+        pytest.skip("armed: stop takes the queue lock")
+    path = w.d._queue_path(w.out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json")
+    assert w.owner_stop() == 0
+    assert not [r for r in w.d.records(w.out) if r["branch"] == "b5"]

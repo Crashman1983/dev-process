@@ -393,6 +393,7 @@ def test_budget_a_refusal_before_any_runner_releases_the_reservation(budget_case
 def test_budget_an_ambiguous_attempt_keeps_its_reservation(budget_case, monkeypatch):
     c = budget_case
     c.policy({**BUDGET, "repair": True})
+    assert c.d.autopilot_settings(c.out).get("budget") is True  # the limits are a known setting
     lid = "ab" * 16
     path = c.d._queue_path(c.out)
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -75,8 +75,8 @@ def test_cold_start_names_waiting_holds_without_a_live_lease(tower, monkeypatch)
     waiting = d.deliver_hold(out, "repo:x", "fixture", "why", stamp=1, source="test")
     d.deliver_hold(out, "record:b", "owner-veto", "owner's", stamp=1, source="owner")
     d.autopilot(out)
-    [cold] = [h for h in d.open_holds(out) if h["reason"] == "cold-start-eligible"]
-    assert cold["detail"]["holds"] == [waiting]  # owner questions keep their own route
+    cold = [h["detail"]["holds"] for h in d.open_holds(out) if h["reason"] == "cold-start-eligible"]
+    assert cold == [[waiting]]  # owner questions keep their own route
     assert _lease(d, out, 0) == 0
     d.autopilot(out)
     assert not [h for h in d.open_holds(out) if h["reason"] == "cold-start-eligible"]
