@@ -990,51 +990,9 @@ def _checked_test(root: Path, rel: str, raw: str, value: str) -> str:
 
 
 def _write_skip(args, root: Path) -> str:
-    if args.kind == ev.UNAVAILABLE:
-        rel = write_unavailable(root, args.plan, args.work, args.reason, args.head)
-    elif args.head is not None:
-        raise Findings(Finding("form.plan.skip", args.plan, "--head binds only a reviewer-unavailable skip",
-                               "drop --head"))
-    else:
-        rel = write_skip(root, args.plan, args.work, args.kind, args.reason)
+    rel = write_skip(root, args.plan, args.work, args.kind, args.reason)
     print(f"attest with --with {shlex.quote(rel)}")
     return rel
-
-
-def write_unavailable(root: Path, plan: str, work: str, reason: str, head: str | None) -> str:
-    """v2.135 U1.8 (#538), armed `plan_quality.attest_fixes` only: append `skipped
-    reviewer-unavailable work=<id>: head=<oid> — <reason>` to today's journal shard
-    (`attest._journal_target`), bound to a work id of `plan` (`<id>-plan` for a plan review)
-    and to the reviewed commit `head`. The plan is read, never written: unarmed, nothing
-    changes and the shared skip grammar stays the base's."""
-    rule = "form.plan.skip"
-    rel = _path(root, plan, plan=True)
-    if not ev.attest_fixes_armed(root):
-        raise Findings(Finding(rule, rel, f"a {ev.UNAVAILABLE} skip needs plan_quality.attest_fixes armed",
-                               "arm it at the integration branch, or record `skipped cross-model`"))
-    raw = _decode(_source(root, rel).data)
-    work, reason, oid = _line(work, "work"), _line(reason, "reason"), head or ""
-    if not review.GIT_SHA.fullmatch(oid) or ev._git(root, "cat-file", "-e", f"{oid}^{{commit}}").returncode:
-        raise Findings(Finding(rule, rel, f"a {ev.UNAVAILABLE} skip binds the reviewed head",
-                               "pass --head <the reviewed commit's full id>"))
-    ids = review._plan_work_ids(review.plan_stem(rel), review._unfenced(raw), include_dedated=True)
-    line = f"skipped {ev.UNAVAILABLE} work={work}: head={oid} — {reason}"
-    if not ev.UNAVAILABLE_LINE.fullmatch(line) \
-            or not ev._binds(work, ev.skip_ids(ids, False) | ev.skip_ids(ids, True)):
-        raise Findings(Finding(rule, rel, "skip does not bind to this plan",
-                               "use one of the plan's work ids, suffixed -plan for a plan review"))
-    target = attest._journal_target(root, root / review.JOURNAL_DIR)
-    shard = target.relative_to(root).as_posix()
-    old = target.read_text(encoding="utf-8") if target.is_file() else ""
-    if any(m.group("work") == work and m.group("head") == oid
-           for _rel, _i, raw_line in ev._journal_lines([(shard, old)])
-           if (m := ev.UNAVAILABLE_LINE.match(raw_line))):
-        raise Findings(Finding(rule, shard, "this work and head already have the skip",
-                               "carry the existing skip with --with"))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8") as fh:
-        fh.write(("\n" if old and not old.endswith("\n") else "") + ("\n" if old else "") + line + "\n")
-    return shard
 
 
 def write_skip(root: Path, plan: str, work: str, kind: str, reason: str) -> str:
@@ -1116,11 +1074,9 @@ def _parser() -> argparse.ArgumentParser:
         proof.add_argument("--unproven", action="store_true")
     skip = commands.add_parser("skip")
     skip.add_argument("--plan", required=True)
-    skip.add_argument("--kind", choices=(*review.SKIP_KINDS, ev.UNAVAILABLE), required=True)
+    skip.add_argument("--kind", choices=review.SKIP_KINDS, required=True)
     skip.add_argument("--work", required=True)
     skip.add_argument("--reason", required=True)
-    skip.add_argument("--head", help=f"{ev.UNAVAILABLE} only (armed attest_fixes): the reviewed commit; "
-                                     "the skip goes to today's journal shard")
     plans = commands.add_parser("plan").add_subparsers(dest="action", required=True)
     new_plan = plans.add_parser("new")
     for field in ("path", "title", "issue"):

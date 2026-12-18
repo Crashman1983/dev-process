@@ -4112,9 +4112,12 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
         codex = promoted = True
-    delta_head = reviewed_tip(root, branch, remote=remote, fetch=False) if armed and not lens else None
+    # U5.1: local only — a remote runner checks out the branch tip it finds, not a commit
+    # pinned to the tip the delta was chosen on, so a remote hand-over gets no `since`
+    delta_head = reviewed_tip(root, branch, remote=False, fetch=False) if armed and not lens and not remote \
+        else None
     delta = review_delta(root, branch, issue, plan_review=plan_review, head=delta_head) \
-        if armed and not lens else None
+        if armed and not lens and not remote else None
     other_harness = bool(word) and word != "claude"
     if channel and other_harness:
         print(f"dispatch: decision_channel omitted: `{word}` cell has no live channel; reports via report.py")
@@ -4350,7 +4353,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"harness": harness} if harness else {}),
                **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
                **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
-               **({"track": track} if track else {}), **({"delta": delta} if delta else {})}
+               **({"track": track} if track else {})}
         if runner == "tmux":
             # some hand-over CLIs refuse to start without a terminal (observed
             # downstream: a cloud-session start exited at once when detached) —

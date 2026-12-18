@@ -75,13 +75,8 @@ on the base with an assertion (or its `expect=<Exception>`) and pass on the
 candidate (`[no-base: <reason>]` exempts it); in shadow it reads the declarations only.
 Pytest only: armed, a named fix test of another runner holds ("named test not run:
 runner unsupported").
-`consumers.py` is evidence only. `attest_fixes` (v2.135 U1.7/U1.8, read the same way)
-arms two attest fixes: `author_models` ignores review-phase report rows (#563), and a
-journal line `skipped reviewer-unavailable work=<id>: head=<oid> — <reason>` lifts a
-single-family pass's cross-model duty only beside a later cross-model pass of that work and
-phase at the attested tier or higher on the same artifact (base and head) (#538); unarmed,
-attest reads neither, and the line is no skip of the shared grammar (a plan carrying it
-changes the plan, as on the base).
+`consumers.py` is evidence only. `attest_fixes` (v2.135 U1.7, read the same way) arms
+one attest fix: `author_models` ignores review-phase report rows (#563).
 
 Fenced text is quotation and is not read; headings, sections and tables are read as
 rendered (`markdown_read`: no code block, no HTML comment). Stdlib only.
