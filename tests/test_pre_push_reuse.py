@@ -677,3 +677,38 @@ raise SystemExit(pre_push.run(Path.cwd(), line, {**os.environ, "PROCESS_MERGE_RO
     assert result.returncode == 0, result.stderr
     assert "a selection certificate is no full pass" in result.stderr
     assert not _stamps(out, git)
+
+
+# --- v2.135 U6.2 (`checks.reuse_gates`): the exact-SHA push asks the gate runner ------------
+
+@pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
+def test_gate_lookup_on_exact_sha(project, tmp_path, armed):
+    """AC-14: armed, the exact-SHA hit no longer returns early — it reuses the tests and
+    launches the gate runner, whose affirmative receipt from the first push answers (no gate
+    runs); without that receipt the gates run and the tests stay reused. Flags off: the base
+    early return."""
+    import shutil
+    out, bare, git = project
+    # a cacheable probe gate (`exec` local gates never stamp)
+    _write(out, "scripts/probe_gate.py", "import os; open(os.environ['PROBE'], 'a').write('g\\n')\n")
+    _write(out, "docs/process/gates.local.json",
+           json.dumps({"probe": {"module": None, "command": ["scripts/probe_gate.py"]}}))
+    if armed:
+        _write(out, CFG, json.dumps(_cfg(out, checks={"reuse_gates": True})))
+    git("add", "-A")
+    git("commit", "-qm", "a cacheable probe gate")
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0, r.stderr
+    assert _probe(tmp_path) == ["g", "t app_tests"]
+    r = _push(git, "origin", "feature:refs/heads/copy")
+    assert r.returncode == 0 and "passed this push before" in r.stderr, r.stderr
+    assert _probe(tmp_path) == []
+    if not armed:
+        assert "nothing to run" in r.stderr, r.stderr
+        return
+    assert "tests not run again" in r.stderr and "nothing to run" not in r.stderr, r.stderr
+    assert "— cached" in r.stdout + r.stderr, r.stdout + r.stderr  # the runner's receipt answered
+    shutil.rmtree(out / ".git/process-gates-ok")  # no receipt: the runner runs the gates
+    r = _push(git, "origin", "feature:refs/heads/copy2")
+    assert r.returncode == 0 and "tests not run again" in r.stderr, r.stderr
+    assert _probe(tmp_path) == ["g"]

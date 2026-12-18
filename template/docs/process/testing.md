@@ -696,12 +696,23 @@ certifies that tree — also for the merge.
   through the narrowed heal of named tests the change does not touch; a
   `--retry`, whole or load re-run may still merge, but writes no memo or
   certificate. A push green only through a heal writes no stamp, and a gate
-  run that went red then green in one train writes no gate stamp. Arming it
-  changes the stamp key, so older stamps miss once. With
+  run that went red then green in one train writes no gate stamp. Every
+  bound receipt also names its environment (`env`: interpreter, test runner
+  version, tracked lockfiles, remote lane identity); another or an unknown
+  environment is a miss. Arming it changes the stamp key, so older stamps
+  miss once. With
   `"train": {"touched_never_heal": true}`, a failed test whose file the
   change touches stays red on the train, in `finish` and in `test_select`,
   before any retry; a test that cannot be named follows the old decision.
-  `checks.reuse_gates` is accepted but has no effect yet.
+  With `"checks": {"reuse_gates": true}`, the gate runner writes an
+  affirmative gate receipt (versioned, `result: green`, its route and
+  environment; the calling station only as provenance), and a branch push,
+  the review-bundle preflight and `finish` on the same clean head read it
+  instead of running the gates again. A red, malformed or older receipt, a
+  moved comparison base, another route or an edited local gate script runs
+  them. A push whose exact commit passed before still reuses its tests, but
+  asks the gate runner instead of stopping early. Two overlapping callers
+  may both run the gates.
 
 **Trial test selection.** With `select_shadow` in
 `docs/process/testing.local.json`, the train runs its full suite and the

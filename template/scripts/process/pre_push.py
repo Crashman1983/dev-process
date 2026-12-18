@@ -162,6 +162,7 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
     the push goes — the merge-only checks are hard only on a merge push."""
     from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: PLC0415
+    from receipts import STATION_ENV  # noqa: PLC0415
 
     argv = gate_runner_argv(root)
     if argv is None:
@@ -175,7 +176,8 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
         r = run_isolated(argv, cwd=root, timeout=GATES_TIMEOUT_S,
-                         env={**env, "PYTHONDONTWRITEBYTECODE": "1", PUSH_TARGETS_ENV: told})
+                         env={**env, "PYTHONDONTWRITEBYTECODE": "1", PUSH_TARGETS_ENV: told,
+                              STATION_ENV: "push"})
     except subprocess.TimeoutExpired:
         _say(f"the process gates did not finish in {GATES_TIMEOUT_S} s — refused")
         return 1
@@ -602,12 +604,15 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     cacheable_base = bool(expected_base) or expected_mode == "shadow"
     mode_digest = certificate.evidence_hash(expected_mode)
     form_key = f"modes={mode_digest} base={expected_base or NO_BASE}"
-    # v2.135 I4 (`checks.receipt_binding`): every key names the binding (`hp=`), and a
-    # tree hit needs the exact key, its comparison base included. Arming it changes
-    # `proved` too, so every older stamp misses once
+    # v2.135 I4 (`checks.receipt_binding`): every key names the binding and the
+    # environment (`hp=… env=…`), and a tree hit needs the exact key, its comparison base
+    # included. Arming it changes `proved` too, so every older stamp misses once; an
+    # unknown `env` reads and writes no stamp
     import receipts  # noqa: PLC0415
-    binding = receipts.flags(cfg)["receipt_binding"]
-    hp = receipts.HP_SUFFIX if binding else ""
+    armed = receipts.flags(cfg)
+    binding = armed["receipt_binding"]
+    line_suffix = receipts.line_suffix(root, binding)
+    hp = line_suffix or ""
     sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}"
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
     tree_key = f"{tree_proof} {form_key}{hp}" if tree_proof else ""
@@ -617,14 +622,18 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     if klass == "branch" and changed is not None and head:
         code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
         reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths) + hp)
-    stamps = _stamps(root) if not skips and suffix is not None and cacheable_base else set()
-    if head and sha_key in stamps:
+    stamps = (_stamps(root) if not skips and suffix is not None and cacheable_base and line_suffix is not None
+              else set())
+    sha_hit = bool(head) and sha_key in stamps
+    if sha_hit and not armed["reuse_gates"]:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
         return 0
+    # v2.135 U6.2 (`checks.reuse_gates`): the exact-SHA hit reuses the tests only; the
+    # gates go through the gate runner, whose own receipt decides whether they run
     # A tree hit only reuses tests. Every gate still runs with current inputs.
     # Require the new key format so stamps from before this check rerun once.
-    tree_hit = bool(tree_proof) and (tree_key in stamps if binding else any(
+    tree_hit = sha_hit or bool(tree_proof) and (tree_key in stamps if binding else any(
         re.fullmatch(r"modes=[0-9a-f]{16} base=(?:[0-9a-f]{40}|[0-9a-f]{64}|none)", key[len(tree_proof) + 1:])
         for key in stamps if key.startswith(tree_proof + " ")
     ))
@@ -648,7 +657,9 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     wants_tests = testable and scope == "code" and "tests" not in skips
     delta = (_delta_hit(root, head, stamps, scope, reach)
              if wants_tests and not tree_hit and stamps and reach and klass == "branch" else None)
-    if tree_hit:
+    if sha_hit:
+        _say(f"{head[:10]} passed this push before ({klass}, {scope}) — tests not run again")
+    elif tree_hit:
         _say(f"tree {tree[:12]} passed this push before ({klass}, {scope}) — gates only")
     elif delta:
         base, delta_classes = delta
@@ -694,6 +705,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                        or expected_base != comparison_base(root, head) else None)
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
+        problem = problem or ("the environment (env) cannot be named" if line_suffix is None else None)
         if problem:
             _say(f"no stamp — {problem}")
         else:

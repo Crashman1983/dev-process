@@ -174,7 +174,7 @@ def _preflight(root: Path) -> tuple[bool, int, str]:
         result = subprocess.run(
             argv, cwd=root, capture_output=True, text=True,
             timeout=PREFLIGHT_TIMEOUT_S, encoding="utf-8", errors="replace",
-            env=git_environment(),
+            env=git_environment({**os.environ, "PROCESS_GATE_STATION": "review"}),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, 2, (

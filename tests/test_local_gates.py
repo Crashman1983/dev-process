@@ -519,3 +519,155 @@ def test_registry_failure_uses_runner_mode_and_is_outside_form_check(render_git,
     git(out, "checkout", "-q", "7-widget")
     r = _run(out)
     assert r.returncode == 0 and "feature-registry failed in shadow mode" in r.stderr, r.stdout + r.stderr
+
+
+# --- v2.135 U6.2 (`checks.reuse_gates`): one gate run per head across stations ------------
+
+def _reuse_project(render, tmp_path, *, armed: bool):
+    """A rendered project on a feature branch with a probe gate that counts its runs and
+    goes red while `.process-work/probe-state` says so; `checks.reuse_gates` armed in the
+    gitignored testing.local.json (an untracked config changes no tree)."""
+    import os
+    marker = tmp_path / "probe.log"
+    out = _project(render, tmp_path / "repo", {
+        "probe": {"module": None, "command": ["scripts/probe.py"]},
+    })
+    (out / "scripts").mkdir(exist_ok=True)
+    (out / "scripts/probe.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        f"m = Path({str(marker)!r})\n"
+        "m.write_text((m.read_text() if m.exists() else '') + 'hit\\n')\n"
+        "s = Path('.process-work/probe-state')\n"
+        "red = s.exists() and s.read_text().strip() == 'red'\n"
+        "print('probe: FAIL' if red else 'probe: OK')\nsys.exit(1 if red else 0)\n",
+        encoding="utf-8")
+    cfg = {"stacks": {}, **({"checks": {"reuse_gates": True}} if armed else {})}
+    (out / "docs/process/testing.local.json").write_text(json.dumps(cfg), encoding="utf-8")
+    for cmd in (["config", "user.email", "t@t"], ["config", "user.name", "t"], ["add", "-A"],
+                ["commit", "-qm", "base"], ["checkout", "-q", "-b", "feature"]):
+        subprocess.run(["git", *cmd], cwd=out, check=True, capture_output=True)
+    (out / ".git/info/exclude").write_text("docs/process/testing.local.json\n", encoding="utf-8")
+    subprocess.run(["git", "rm", "-q", "--cached", "docs/process/testing.local.json"], cwd=out, check=True)
+    subprocess.run(["git", "commit", "-qm", "untrack the local config"], cwd=out, check=True)
+    clean = {k: v for k, v in os.environ.items()
+             if not k.startswith(("CI", "GITHUB_", "PROCESS_", "PRE_COMMIT_")) and k != "SKIP_SBOM"}
+
+    def push(extra=None):
+        """The gate runner as a branch push launches it (`pre_push._gates`)."""
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=out, capture_output=True, text=True).stdout.strip()
+        env = {**clean, "PROCESS_PUSH_TARGETS": "refs/heads/feature", "PRE_COMMIT_TO_REF": head,
+               "PROCESS_FORM_GATE_RECEIPT": str(tmp_path / "form-receipt"), "PROCESS_GATE_STATION": "push",
+               **(extra or {})}
+        return subprocess.run([sys.executable, str(out / "scripts/process/gate_runner.py")],
+                              cwd=out, capture_output=True, text=True, env=env)
+
+    def preflight():
+        """The review-bundle preflight, through the real caller (`make_review_bundle._preflight`)."""
+        code = ("import sys; sys.path.insert(0, 'scripts/process'); from pathlib import Path; "
+                "import make_review_bundle as m; ok, rc, msg = m._preflight(Path('.')); "
+                "print(msg); sys.exit(rc)")
+        return subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True, env=clean)
+
+    def runs() -> int:
+        return marker.read_text().count("hit") if marker.exists() else 0
+
+    return out, push, preflight, runs
+
+
+def _gate_stamps(out):
+    store = out / ".git/process-gates-ok"
+    return sorted((p for p in store.iterdir() if not p.name.startswith(".")), key=lambda p: p.stat().st_mtime) \
+        if store.is_dir() else []
+
+
+@pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
+def test_reuse_branch_push_then_review_preflight_runs_gates_once(render, tmp_path, armed):
+    """AC-14 [P]: armed, the same-head review preflight reads the branch push's affirmative
+    gate receipt (`result: green`, versioned, the station as provenance) and runs no gate.
+    Flags off: the base's stamp (no version, no result) and the base's count."""
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=armed)
+    r1 = push()
+    assert r1.returncode == 0 and runs() == 1, r1.stdout + r1.stderr
+    (stamp,) = _gate_stamps(out)
+    body = json.loads(stamp.read_text())
+    if armed:
+        assert body["v"] == 3 and body["result"] == "green" and body["station"] == "push", body
+        assert body["attribution"]["heal_policy"] == 1 and body["attribution"]["env"], body
+    else:
+        assert set(body) == {"head", "branch", "mode", "shadow_failed"}, body  # the base format
+    r2 = preflight()
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert runs() == 1, (r2.stdout, r2.stderr)  # the base already reuses a sequential clean head
+
+
+def test_reuse_reruns_on_a_red_malformed_or_old_stamp(render, tmp_path):
+    """AC-14 [P/R]: armed, only an affirmative receipt of this version under this env is
+    reused — a red, malformed, base-format, older-version or other-env body at the key reruns;
+    a red run writes nothing, and a stamp written with the flag off is not read once armed."""
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=False)
+    assert push().returncode == 0 and runs() == 1
+    (out / "docs/process/testing.local.json").write_text(
+        json.dumps({"stacks": {}, "checks": {"reuse_gates": True}}), encoding="utf-8")
+    assert push().returncode == 0 and runs() == 2  # the flag-off (v2) stamp is another key
+    stamp = _gate_stamps(out)[-1]
+    good = json.loads(stamp.read_text())
+    assert push().returncode == 0 and runs() == 2  # the warm hit
+    att = good["attribution"]
+    for body in ({**good, "result": "red"}, "not json", {k: good[k] for k in ("head", "branch", "mode", "shadow_failed")},
+                 {**good, "v": 2}, {**good, "attribution": {**att, "env": "0" * 16}},
+                 {**good, "attribution": {**att, "heal_policy": 0}}):
+        before = runs()
+        stamp.write_text(body if isinstance(body, str) else json.dumps(body))
+        r = push()
+        assert r.returncode == 0 and "— cached" not in r.stdout and runs() == before + 1, (body, r.stdout)
+    # a red gate writes no receipt: the head stays red, and the fix runs fresh
+    for p in _gate_stamps(out):
+        p.unlink()
+    (out / ".process-work").mkdir(exist_ok=True)
+    (out / ".git/info/exclude").write_text("docs/process/testing.local.json\n.process-work/probe-state\n")
+    (out / ".process-work/probe-state").write_text("red")
+    before = runs()
+    assert push().returncode == 1 and not _gate_stamps(out) and runs() == before + 1
+
+
+def test_reuse_reruns_on_a_changed_base_or_route(render, tmp_path):
+    """AC-14 [P]: armed, a moved comparison base (`main`), another route (a merge target,
+    the train's merge route) is another key — the gates run again."""
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=True)
+    assert push().returncode == 0 and runs() == 1
+    assert preflight().returncode == 0 and runs() == 1
+    subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "base moves"], cwd=out, check=True)
+    subprocess.run(["git", "update-ref", "refs/heads/main", "HEAD"], cwd=out, check=True)
+    subprocess.run(["git", "reset", "-q", "--hard", "HEAD~1"], cwd=out, check=True)
+    assert push().returncode == 0 and runs() == 2  # the base moved
+    assert push(extra={"PROCESS_MERGE_ROUTE": "train"}).returncode == 0 and runs() == 3  # another route
+    r = push(extra={"PROCESS_PUSH_TARGETS": "refs/heads/main"})
+    assert "— cached" not in r.stdout and runs() == 4, r.stdout + r.stderr  # a merge push: another mode
+
+
+def test_reuse_reruns_on_a_changed_gitignored_local_gate_script(render, tmp_path):
+    """AC-14 [P]: armed, an edit to a gitignored local gate script misses (it is in the key)."""
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=True)
+    (out / ".git/info/exclude").write_text("docs/process/testing.local.json\nscripts/probe.py\n")
+    subprocess.run(["git", "rm", "-q", "--cached", "scripts/probe.py"], cwd=out, check=True)
+    subprocess.run(["git", "commit", "-qm", "the probe is local"], cwd=out, check=True)
+    assert push().returncode == 0 and runs() == 1
+    assert preflight().returncode == 0 and runs() == 1
+    probe = out / "scripts/probe.py"
+    probe.write_text(probe.read_text().replace("sys.exit(1 if red else 0)", "sys.exit(1)"))
+    r = preflight()
+    assert r.returncode == 1 and runs() == 2, r.stdout + r.stderr
+
+
+def test_reuse_reruns_on_a_process_work_only_edit_that_turns_a_gate_red(render, tmp_path):
+    """AC-14 [R]: armed, the gate key is the head, not the evidence tree — a commit that
+    touches `.process-work/` alone (bookkeeping to the test certificates) and turns a gate
+    red is a new key: the gates run and the preflight is red."""
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=True)
+    assert push().returncode == 0 and runs() == 1
+    (out / ".process-work").mkdir(exist_ok=True)
+    (out / ".process-work/probe-state").write_text("red")
+    subprocess.run(["git", "add", ".process-work/probe-state"], cwd=out, check=True)
+    subprocess.run(["git", "commit", "-qm", "bookkeeping only"], cwd=out, check=True)
+    r = preflight()
+    assert r.returncode == 1 and runs() == 2 and "probe" in r.stdout, r.stdout + r.stderr

@@ -72,20 +72,25 @@ def test_the_receipt_flags_parse_only_when_set():
 def test_the_predicate_binds_heal_policy_and_the_range_of_a_healed_run():
     import receipts
     rng = frozenset({"src/b.py"})
-    clean = {"attribution": receipts.attribution(rng)}
-    healed = {"retried": ["t/test_f.py::test_x"], "attribution": receipts.attribution(rng, ["t/test_f.py::test_x"])}
+    env = {"env": "e1"}  # the readers add their own `env` (certificate.find, the gate runner)
+
+    def reader(paths):
+        return {**receipts.reader_of(paths), **env}
+    clean = {"attribution": {**receipts.attribution(rng), **env}}
+    healed = {"retried": ["t/test_f.py::test_x"],
+              "attribution": {**receipts.attribution(rng, ["t/test_f.py::test_x"]), **env}}
     assert healed["attribution"]["healed"] == ["t/test_f.py::test_x"]
-    assert not receipts.reusable({}, receipts.reader_of(rng))[0]  # no attribution: written before
-    assert not receipts.reusable({"attribution": {**clean["attribution"], "heal_policy": 0}}, None)[0]
+    assert not receipts.reusable({}, reader(rng))[0]  # no attribution: written before
+    assert not receipts.reusable({"attribution": {**clean["attribution"], "heal_policy": 0}}, env)[0]
     # a first-run-clean receipt had nothing to attribute: its range is not compared
     for other in (rng, frozenset(), None):
-        assert receipts.reusable(clean, receipts.reader_of(other))[0]
-    assert receipts.reusable(clean, None)[0]
+        assert receipts.reusable(clean, reader(other))[0]
+    assert receipts.reusable(clean, env)[0]
     # a healed one hits only under the same touched set
-    assert receipts.reusable(healed, receipts.reader_of(rng))[0]
+    assert receipts.reusable(healed, reader(rng))[0]
     for other in (frozenset(), rng | {"t/test_f.py"}, None):
-        assert not receipts.reusable(healed, receipts.reader_of(other))[0], other
-    assert not receipts.reusable(healed, None)[0]  # a reader without a range is bound
+        assert not receipts.reusable(healed, reader(other))[0], other
+    assert not receipts.reusable(healed, env)[0]  # a reader without a range is bound
     # the writer refuses a reusable receipt for a touched or unknown healed id
     assert receipts.attribution(rng | {"t/test_f.py"}, ["t/test_f.py::test_x"]) is None
     assert receipts.attribution(rng, ["noid"]) is None
@@ -240,7 +245,8 @@ def _reusable(out, flags) -> list[dict]:
     (the most permissive reader there is)."""
     import receipts
     return [r for r in _certificates(out)
-            if not flags or receipts.reusable(r, {"touched": (r.get("attribution") or {}).get("touched")})[0]]
+            if not flags or receipts.reusable(r, {"touched": (r.get("attribution") or {}).get("touched"),
+                                                  "env": (r.get("attribution") or {}).get("env")})[0]]
 
 
 def _evidence_trees_with(out, path: str) -> set[str]:
@@ -349,10 +355,12 @@ def test_a_healed_untouched_certificate_is_reused_only_under_its_own_range(rende
     assert att["heal_policy"] == receipts.HEAL_POLICY and att["healed"] == [f"{FLAKY_PATH}::test_flaky"]
     same = receipts.touched(out, att["base"], cert["head"])  # base...tree, as the train reads it
     assert "src/b.py" in same and att["touched"] == receipts.digest(same), (att, log[-2000:])
-    assert receipts.reusable(cert, receipts.reader_of(same))[0]
+    env = {"env": receipts.env_digest(out)}
+    assert env["env"] and att["env"] == env["env"], att  # written at the train's worktree, same env
+    assert receipts.reusable(cert, {**receipts.reader_of(same), **env})[0]
     for other in (frozenset(), same | {FLAKY_PATH}, None):  # a base check; a range touching the test; unread
-        assert not receipts.reusable(cert, receipts.reader_of(other))[0], other
-    assert not receipts.reusable(cert, None)[0]  # a reader that supplies no range is bound
+        assert not receipts.reusable(cert, {**receipts.reader_of(other), **env})[0], other
+    assert not receipts.reusable(cert, env)[0]  # a reader that supplies no range is bound
 
 
 @pytest.mark.parametrize("flags", _off_breaks("a tree stamp is reused under another comparison base"))

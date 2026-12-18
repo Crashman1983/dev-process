@@ -485,3 +485,78 @@ def test_full_coverage_requires_unique_declared_stages(repo, names):
     for name in set(names.split()):
         (folder / f"{name}.time").write_text(f"{now} {now} 0\n")
     assert c.healed_complete(repo, now, expected={"unit", "lint"}) == (names == "unit lint")
+
+
+def test_env_and_heal_policy_in_key(repo, monkeypatch):
+    """v2.135 AC-14 (U6.1 `env`): armed binding, a certificate carries the shared evidence
+    constructor's `env` with its `heal_policy`, and misses on an unknown or another `env`
+    (interpreter, runner, lane executable), an old `env` version or an old `heal_policy`.
+    Unbound (flags off) the record carries nothing and is read as before."""
+    import importlib.metadata
+    import json
+
+    monkeypatch.syspath_prepend(str(PROC))
+    import certificate
+    import receipts
+    (repo / "docs/process").mkdir(parents=True)
+    (repo / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {}}))
+    (repo / "uv.lock").write_text("version = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "config and lockfile")
+
+    def find():
+        return certificate.find(repo, ("push",), {"push": "pytest -q"})
+
+    # flags off: the base — no attribution written, none required
+    assert receipts.line_suffix(repo, False) == ""
+    ok, why = certificate.write(repo, "push", "pytest -q", before_tree=certificate.evidence_tree(repo), writer="t")
+    assert ok, why
+    assert find() is not None and "attribution" not in find()
+    # armed (the local config is the tracked one here; arming changes nothing else)
+    (repo / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {}, "checks": {"receipt_binding": True}}))
+    _git(repo, "commit", "-qam", "arm")
+    assert find() is None  # the unbound record of the old tree is not this tree's; and an unbound one misses
+    ok, why = certificate.write(repo, "push", "pytest -q", before_tree=certificate.evidence_tree(repo), writer="t",
+                                attribution=receipts.attribution(frozenset()))
+    assert ok, why
+    rec = find()
+    env = receipts.env_digest(repo)
+    assert rec is not None and env and rec["attribution"]["env"] == env
+    assert rec["attribution"]["heal_policy"] == receipts.HEAL_POLICY
+    assert receipts.line_suffix(repo, True) == f"{receipts.HP_SUFFIX} env={env}"
+    evidence = receipts.env_evidence(repo)
+    assert "uv.lock@" in evidence and "runner=pytest " in evidence and "python=" in evidence
+
+    # another interpreter, another runner, another or an unknown lane executable: a miss
+    with monkeypatch.context() as m:
+        m.setattr(sys, "executable", "/elsewhere/python3")
+        assert find() is None
+    with monkeypatch.context() as m:
+        m.setattr(importlib.metadata, "version", lambda name: "0.0.0")
+        assert find() is None
+    with monkeypatch.context() as m:
+        m.setattr(certificate, "lane_suffix", lambda root: "\nlanes=remote@host:fp-other")
+        assert find() is None
+    with monkeypatch.context() as m:
+        m.setattr(certificate, "lane_suffix", lambda root: None)  # the lane host is unknown
+        assert find() is None
+        assert receipts.line_suffix(repo, True) is None  # line receipts: no read, no write
+        ok, why = certificate.write(repo, "push", "pytest -q", before_tree=certificate.evidence_tree(repo),
+                                    writer="t", attribution=receipts.attribution(frozenset()))
+        assert not ok and "env" in why
+    # a changed lockfile is another environment (and here another tree)
+    (repo / "uv.lock").write_text("version = 2\n")
+    _git(repo, "commit", "-qam", "lock")
+    assert receipts.env_digest(repo) != env
+    _git(repo, "reset", "-q", "--hard", "HEAD~1")
+    assert find() is not None and receipts.env_digest(repo) == env
+
+    # an old env version, a record without env, an old heal_policy: a miss
+    path = certificate._store(repo, "push") / f"{certificate.evidence_tree(repo)}-{certificate.evidence_hash('pytest -q')}"
+    good = json.loads(path.read_text())
+    for att in ({**good["attribution"], "env": "0" * 16}, {k: v for k, v in good["attribution"].items() if k != "env"},
+                {**good["attribution"], "heal_policy": receipts.HEAL_POLICY - 1}):
+        path.write_text(json.dumps({**good, "attribution": att}))
+        assert find() is None, att
+    path.write_text(json.dumps(good))
+    assert find() is not None

@@ -501,12 +501,14 @@ def find(root: Path, kinds: tuple[str, ...], evidence: dict[str, str], tree: str
     `evidence` maps each kind to what it must have run. Under `checks.receipt_binding`
     (v2.135 I4) every hit passes the one predicate (`receipts.reusable`); the flag is read
     here, and `reader` only supplies the reader's comparison range (`receipts.reader_of`),
-    so a caller that passes none is bound, not fail-open."""
+    so a caller that passes none is bound, not fail-open. The reader's `env` is this root's
+    (`receipts.env_digest`)."""
     tree = tree or evidence_tree(root)
     if not tree:
         return None
     import receipts  # noqa: PLC0415
     bound = receipts.bound(root, reader)
+    env: list[str | None] = []  # the reader's `env`, computed once on the first hit
     for kind in kinds:
         store = _store(root, kind)
         if store is None or kind not in evidence:
@@ -518,7 +520,9 @@ def find(root: Path, kinds: tuple[str, ...], evidence: dict[str, str], tree: str
             continue
         if isinstance(record, dict) and record.get("tree") == tree:
             if bound:
-                ok, why = receipts.reusable(record, reader)
+                if not env:
+                    env.append(receipts.env_digest(root))
+                ok, why = receipts.reusable(record, {**(reader or {}), "env": env[0]})
                 if not ok:
                     print(f"certificate: {kind} certificate of tree {tree[:12]} — {why}", file=sys.stderr)
                     continue
@@ -600,7 +604,11 @@ def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writ
     if hosts:
         record["hosts"] = list(hosts)
     if attribution is not None:  # v2.135 I4: in the same atomic write as the green it binds
-        record["attribution"] = dict(attribution)
+        import receipts  # noqa: PLC0415
+        env = receipts.env_digest(root)
+        if env is None:
+            return False, "the environment (env) cannot be named — no bound certificate"
+        record["attribution"] = {**attribution, "env": env}
     try:
         with _locked(root):
             store.mkdir(parents=True, exist_ok=True)

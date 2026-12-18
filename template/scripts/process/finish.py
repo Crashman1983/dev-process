@@ -513,7 +513,8 @@ def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,
         target = f"refs/heads/{default}"
         head = _git("rev-parse", "HEAD")
         gr = subprocess.run(argv, cwd=str(root), capture_output=True, text=True,
-                            env=git_environment({**os.environ, PUSH_TARGETS_ENV: target}))
+                            env=git_environment({**os.environ, PUSH_TARGETS_ENV: target,
+                                                 "PROCESS_GATE_STATION": "finish"}))
         if gr.returncode != 0:
             # the findings, not only the summary: a red gate's own lines say what to do
             # (v2.98: the issue arm names the claiming commit and the way out)

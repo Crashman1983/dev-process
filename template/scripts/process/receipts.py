@@ -20,6 +20,8 @@ flag itself — a caller that supplies no range is bound, never fail-open), and
 `reusable(record, reader)` is the predicate: no or an old `heal_policy` is a miss; a
 receipt whose run healed hits only a reader whose touched-set digest is equal; a
 first-run-clean receipt had nothing to attribute, so its range is not compared.
+Every bound receipt also carries `env` (`env_digest`, the shared evidence constructor:
+interpreter, runner, lockfiles, lane identity); an unknown or another `env` is a miss.
 
 Flags (`docs/process/testing.local.json`, all off by default; off = the base's decisions):
 `checks.receipt_binding`, `checks.reuse_gates`, `train.touched_never_heal`.
@@ -29,10 +31,20 @@ from __future__ import annotations
 import hashlib
 import os
 import posixpath
+import subprocess
+import sys
 from pathlib import Path
 
 HEAL_POLICY = 1  # the version of the binding; a receipt of another version is a miss
 HP_SUFFIX = f" hp={HEAL_POLICY}"  # line-keyed receipts (train memo, push stamps) when armed
+STATION_ENV = "PROCESS_GATE_STATION"  # who ran the gates (push, review, finish): provenance only
+GATE_STAMP_VERSION = 3  # the affirmative gate stamp (`checks.reuse_gates`, U6.2)
+ENV_VERSION = 1  # the version of `env_evidence`; another version's digest differs, so it misses
+# the lockfiles whose tracked blobs name the dependency set (basename match, any depth)
+LOCKFILES = frozenset({"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock", "package-lock.json",
+                       "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+                       "Cargo.lock", "Gemfile.lock", "go.sum", "composer.lock", "mix.lock",
+                       "Package.resolved", "Podfile.lock", "pubspec.lock"})
 
 
 def flags(cfg: dict | None) -> dict[str, bool]:
@@ -127,6 +139,53 @@ def attribution(paths, retried=(), *, base: str | None = None, root=None,
     return {"heal_policy": HEAL_POLICY, "touched": digest(paths), "base": base, "healed": sorted(retried)}
 
 
+def env_evidence(root: Path) -> str | None:
+    """The shared evidence constructor (U6.1 `env`): the interpreter (real path, version,
+    cache tag), the test runner's version, the tracked lockfiles' blobs (the project's
+    dependency set) and the lane identity (`certificate.lane_suffix`: a remote lane's host
+    and fingerprint). None when any part cannot be named — unknown `env` is a miss."""
+    import certificate  # noqa: PLC0415
+    root = Path(root)
+    lanes = certificate.lane_suffix(root)
+    if lanes is None:
+        return None
+    here = f"{os.path.realpath(sys.executable)} {sys.version.split()[0]} {sys.implementation.cache_tag}"
+    try:
+        from importlib import metadata  # noqa: PLC0415
+        runner = metadata.version("pytest")
+    except Exception:  # noqa: BLE001 — not installed here: a known "absent"
+        runner = "absent"
+    try:
+        done = subprocess.run(["git", "-C", str(root), "--no-optional-locks", "ls-files", "-s", "-z"],
+                              capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    locks = []
+    for rec in done.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        meta, sep, name = rec.partition("\t")
+        if sep and posixpath.basename(name) in LOCKFILES:
+            locks.append(f"{name}@{meta.split()[1] if len(meta.split()) > 1 else '?'}")
+    return "\n".join([f"env v{ENV_VERSION}", f"python={here}", f"runner=pytest {runner}",
+                      "locks=" + " ".join(sorted(locks)), "lanes=" + lanes.strip()])
+
+
+def env_digest(root: Path) -> str | None:
+    """16 hex digits of `env_evidence`; None: unknown."""
+    ev = env_evidence(root)
+    return None if ev is None else hashlib.sha256(ev.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def line_suffix(root: Path, binding: bool) -> str | None:
+    """What a line-keyed receipt (train memo, push stamps) appends: "" unbound (the base);
+    bound, `hp=… env=…`; None when bound and `env` is unknown — no read, no write."""
+    if not binding:
+        return ""
+    env = env_digest(root)
+    return None if env is None else f"{HP_SUFFIX} env={env}"
+
+
 def reader_of(paths) -> dict:
     """A reader's attribution inputs: the touched set of its comparison range (None: unknown)."""
     return {"touched": digest(paths)}
@@ -138,11 +197,15 @@ def healed(record: dict) -> bool:
 
 
 def reusable(record: dict, reader: dict | None) -> tuple[bool, str]:
-    """The predicate, for a bound reader (`bound`). `reader` None: no range supplied —
-    still bound, so a healed receipt misses."""
+    """The predicate, for a bound reader (`bound`). `reader` supplies the reader's range
+    (`touched`) and `env`; the readers here (`certificate.find`, the gate runner) add their
+    own `env`. No range: still bound, so a healed receipt misses; no `env`: a miss."""
     att = record.get("attribution") if isinstance(record, dict) else None
     if not isinstance(att, dict) or att.get("heal_policy") != HEAL_POLICY:
         return False, "written without the current receipt binding (heal_policy) — not reused"
+    env = att.get("env")
+    if not env or env != (reader or {}).get("env"):
+        return False, "written under another or an unknown environment (env) — not reused"
     if healed(record):
         mine = (reader or {}).get("touched")
         if not att.get("touched") or not mine or mine != att.get("touched"):

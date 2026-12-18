@@ -6319,7 +6319,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     import receipts  # noqa: PLC0415
     armed = receipts.flags(cfg)
     binding, never_heal = armed["receipt_binding"], armed["touched_never_heal"]
-    hp = receipts.HP_SUFFIX if binding else ""
+
+    def _line(wt: Path) -> str | None:
+        """The memo key's binding suffix at this tree (`hp=… env=…`); "" unbound; None —
+        bound with an unknown `env`: no read, no write."""
+        return receipts.line_suffix(wt, binding)
     tainted: set[str] = set()  # evidence trees a suite run of this invocation saw red
     gate_red: set[str] = set()  # heads whose gates this invocation saw red
 
@@ -6566,7 +6570,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared and not fresh_full else None
         if state == "green" and key and ran is not None and sel is None and receipt is not False \
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
-            _remember_green_suite(root, key + hp)
+            line = _line(wt)
+            if line is not None:
+                _remember_green_suite(root, key + line)
             green_here.add(key)
             if load_ctx is not None:
                 load_greens[key] = load_ctx
@@ -6982,7 +6988,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     green_how = "certificate"
                     selected_verdict = True
                     return "green"
-        if bare_base and memo and not fresh and _suite_seen_green(root, key + hp if key else key):
+        line = _line(wt) if bare_base and memo and not fresh and key else ""
+        if bare_base and memo and not fresh and line is not None and _suite_seen_green(root, key + line if key else key):
             log(f"base tree {key.split()[0][:12]}: suite green on an earlier train — not run again")
             base_from_memo = True
             green_how = "memo"
