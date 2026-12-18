@@ -4916,13 +4916,13 @@ def _arm_attest_fixes(repo):
     _git(repo, "checkout", "-q", "7-widget")
 
 
-def _review_row(repo, model):
+def _review_row(repo, model, phase="review", **fields):
     """A review session's own `pushed` row after its attest push (#563)."""
     _row(repo, model)
     path = Path(_git(repo, "rev-parse", "--git-common-dir"))
     path = (path if path.is_absolute() else repo / path) / "process-tower/reports.jsonl"
     lines = path.read_text().splitlines()
-    rec = {**json.loads(lines[-1]), "phase": "review"}
+    rec = {**json.loads(lines[-1]), "phase": phase, **fields}
     path.write_text("\n".join([*lines[:-1], json.dumps(rec)]) + "\n")
 
 
@@ -4937,124 +4937,20 @@ def test_author_models_ignores_review_rows_when_armed(repo):
     assert r.returncode == 0 and "is not measured" in r.stderr, r.stderr
 
 
+def test_author_models_reads_a_non_string_phase_as_none_when_armed(repo):
+    """Code review r2-6: armed, a row whose `phase` is no string (`[]`, `{}`) counts as no
+    phase, as on the base — an unrelated one never crashes attribution, a related one is an
+    author."""
+    _arm_attest_fixes(repo)
+    _review_row(repo, "claude-opus-5", phase={}, issue=99)  # unrelated
+    _review_row(repo, "claude-opus-5", phase=[])  # this work's: an author
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr
+
+
 def test_author_models_keeps_implementing_rows_when_armed(repo):
     _arm_attest_fixes(repo)
     _row(repo, "claude-opus-5")  # an execute row (no review phase) still counts
     r = _attest(repo, "--with", _report(repo))
     assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
-
-
-def _unavailable_records(ev, shard_lines, rel=".process-work/journal/issue-7/2026-12-17.md"):
-    return [(rel, "\n".join(shard_lines) + "\n")]
-
-
-def _pass_line(head, base, *, tier="2", work="7", independence="bundle,non-implementing,cross-model"):
-    return (f"REVIEW work={work} round=1 tier={tier} verdict=pass reviewer=lens model=gpt-6.1-sol "
-            f"independence={independence} base={base} head={head}")
-
-
-def test_unavailable_skip_binds_work_phase_artifact_and_order(ev_mod):
-    """AC-20 [R], code review r1-2: the skip binds work, phase and head; only a later
-    cross-model pass at the attested tier or higher on the same base and head clears it."""
-    ev = ev_mod[0]
-    head, other, base = "a" * 40, "b" * 40, "d" * 40
-    skip = f"skipped reviewer-unavailable work=7: head={head} — codex out of credits"
-    ok = _pass_line(head, base)
-    cleared = ev.unavailable_cleared
-    K7 = {ev.work_key("7")}
-    assert cleared(_unavailable_records(ev, [skip, ok]), {"7"}, K7, 2, base, head) == (True, True)
-    assert cleared(_unavailable_records(ev, [ok, skip]), {"7"}, K7, 2, base, head) == (True, False)
-    assert cleared(_unavailable_records(ev, [skip, _pass_line(head, base, tier="1")]),
-                   {"7"}, K7, 2, base, head) == (True, False)  # a Tier 1 self-check
-    assert cleared(_unavailable_records(ev, [skip, _pass_line(head, base, tier="3")]),
-                   {"7"}, K7, 2, base, head) == (True, True)
-    assert cleared(_unavailable_records(ev, [skip, _pass_line(other, base)]),
-                   {"7"}, K7, 2, base, head) == (True, False)  # another artifact
-    assert cleared(_unavailable_records(ev, [skip, ok]), {"8"}, {ev.work_key("8")}, 2, base, head) == (False, False)
-    assert cleared(_unavailable_records(ev, [skip, ok]), ev.skip_ids({"7"}, True), {"7-plan"},
-                   2, base, head) == (False, False)  # the plan phase
-    assert cleared(_unavailable_records(ev, [skip.replace(f"head={head} — ", ""), ok]),
-                   {"7"}, K7, 2, base, head) == (False, False)  # no head: binds nothing
-    plan_skip = f"skipped reviewer-unavailable work=7-plan: head={head} — out"
-    assert cleared(_unavailable_records(ev, [plan_skip, _pass_line(head, base, work="7-plan")]),
-                   ev.skip_ids({"7"}, True), {"7-plan"}, 2, base, head) == (True, True)
-    assert cleared(_unavailable_records(ev, [plan_skip, ok]), ev.skip_ids({"7"}, True), {"7-plan"},
-                   2, base, head) == (True, False)  # a code pass never clears the plan phase
-    # a plan quoting both records nothing; a later day's shard is later, a same-day other file is not
-    assert cleared([(".process-work/plans/2026-12-17-x.md", f"{skip}\n{ok}\n")], {"7"}, K7, 2, base,
-                   head) == (False, False)
-    split = [(".process-work/journal/issue-7/2026-12-16.md", skip + "\n"),
-             (".process-work/journal/issue-7/2026-12-17.md", ok + "\n")]
-    assert cleared(split, {"7"}, K7, 2, base, head) == (True, True)
-    same_day = [(".process-work/journal/issue-7/2026-12-17.md", skip + "\n"),
-                (".process-work/journal/7-widget/2026-12-17.md", ok + "\n")]
-    assert cleared(same_day, {"7"}, K7, 2, base, head) == (True, False)
-
-
-def _single_family(repo, *extra):
-    return _attest(repo, *extra, independence="bundle,non-implementing,single-family")
-
-
-def _today_shard(repo):
-    code = ("import sys, pathlib; sys.path.insert(0, 'scripts/process'); import attest; "
-            "print(attest._journal_target(pathlib.Path('.'), pathlib.Path('.process-work/journal')))")
-    return subprocess.run([sys.executable, "-c", code], cwd=repo, capture_output=True, text=True,
-                          check=True).stdout.strip()
-
-
-def _journal_skip(repo, head, work="widget"):
-    """The `reviewer-unavailable` line in today's journal shard (code review r1-5)."""
-    shard = _today_shard(repo)
-    path = repo / shard
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as fh:
-        fh.write(f"\nskipped reviewer-unavailable work={work}: head={head} — codex out of credits\n")
-    return shard
-
-
-def test_reviewer_unavailable_passes_tier2_only_after_a_later_cross_model_pass(repo):
-    """AC-20 [R]: armed, a journal `reviewer-unavailable` skip clears a Tier 2 single-family
-    pass only beside a later cross-model pass of the work on the same base and head."""
-    _arm_attest_fixes(repo)
-    shard = _journal_skip(repo, _git(repo, "rev-parse", "HEAD"))
-    r = _single_family(repo, "--with", _report(repo), "--with", shard)
-    assert r.returncode == 1 and "only beside a later cross-model pass" in r.stderr, r.stderr
-    cross = _attest(repo, "--with", _report(repo), model="gpt-6.1-sol")
-    assert cross.returncode == 0, cross.stderr
-    r = _single_family(repo, "--with", _report(repo), "--with", shard)
-    assert r.returncode == 0, r.stderr
-
-
-def test_reviewer_unavailable_needs_the_pass_after_the_skip(repo):
-    """Code review r1-2: a cross-model pass recorded before the skip lifts nothing."""
-    _arm_attest_fixes(repo)
-    assert _attest(repo, "--with", _report(repo), model="gpt-6.1-sol").returncode == 0
-    shard = _journal_skip(repo, _git(repo, "rev-parse", "HEAD"))
-    r = _single_family(repo, "--with", _report(repo), "--with", shard)
-    assert r.returncode == 1 and "only beside a later cross-model pass" in r.stderr, r.stderr
-
-
-def test_reviewer_unavailable_needs_the_attested_tier(repo):
-    """Code review r1-2: a Tier 1 cross-model self-check after the skip lifts nothing at Tier 2."""
-    _arm_attest_fixes(repo)
-    shard = _journal_skip(repo, _git(repo, "rev-parse", "HEAD"))
-    low = _attest(repo, "--with", _report(repo), "--with", shard, model="gpt-6.1-sol", tier="1")
-    assert low.returncode == 0, low.stderr
-    r = _single_family(repo, "--with", _report(repo), "--with", shard)
-    assert r.returncode == 1 and "only beside a later cross-model pass" in r.stderr, r.stderr
-
-
-def test_reviewer_unavailable_unarmed_lifts_nothing(repo):
-    shard = _journal_skip(repo, _git(repo, "rev-parse", "HEAD"))
-    assert _attest(repo, "--with", _report(repo), model="gpt-6.1-sol").returncode == 0
-    r = _single_family(repo, "--with", _report(repo), "--with", shard)
-    assert r.returncode == 1 and "single-family without a reason" in r.stderr, r.stderr
-
-
-def test_reviewer_unavailable_for_another_head_lifts_nothing(repo):
-    _arm_attest_fixes(repo)
-    shard = _journal_skip(repo, _git(repo, "rev-parse", "main"))  # armed, bound to another artifact
-    assert _attest(repo, "--with", _report(repo), model="gpt-6.1-sol").returncode == 0
-    r = _single_family(repo, "--with", _report(repo), "--with", shard)
-    assert r.returncode == 1 and "single-family without a reason" in r.stderr, r.stderr
-

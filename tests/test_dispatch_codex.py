@@ -3367,3 +3367,55 @@ def test_a_git_timeout_at_start_never_stops_the_supervised_worker(mods, tmp_path
     assert marker.is_file()
     row = json.loads((evidence / "terminal.json").read_text())
     assert row["outcome"] == "completed" and row["head_at_start"] is None
+
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_handoff_ignores_a_review_phase_push_when_armed(review_repo, monkeypatch, capsys, armed):
+    """Code review r3-2 [R]: a Claude implementation push, then a Codex review session's own
+    push (`phase: review`), then `dispatch handoff`: armed `plan_quality.attest_fixes`, the review
+    row names no author and the handoff declares `cross-model`; flag off, the base's
+    `single-family`."""
+    out, d, codex = review_repo(PASS)
+    if armed:
+        _git(out, "checkout", "-q", "main")
+        (out / "docs/process/plan-structure.local.json").write_text(
+            json.dumps({"plan_quality": {"attest_fixes": True}}))
+        _git(out, "add", "-A")
+        _git(out, "commit", "-q", "-m", "arm attest_fixes")
+        _git(out, "push", "-q", "origin", "main")
+        _git(out, "checkout", "-q", "7-widget")
+        _git(out, "merge", "-q", "--no-edit", "main")
+        _git(out, "push", "-q", "origin", "7-widget")
+    rec_model = d.cell_for(d.load_policy(out, harness="codex"), 2, "review").model
+    monkeypatch.setenv("PROCESS_PHASE", "review")  # the Codex review session's own attest push
+    d._report.write_report(out, "pushed", issue=7, note="", worker="7-widget", model=rec_model)
+    monkeypatch.setenv("PROCESS_PHASE", "execute")
+    rec = _run_review(out, d, codex)
+    assert rec["model"] == rec_model
+    rc = d.handoff(out, "7-widget")
+    err = "".join(capsys.readouterr())
+    journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
+    lines = [ln for ln in journal.splitlines() if ln.startswith("REVIEW work=7")]
+    if armed:
+        assert rc == 0 and lines and "cross-model" in lines[-1], err
+    else:  # the base: the review push counts as an author, so single-family without a skip
+        assert rc != 0 and not lines and "declares single-family without a reason" in err, err
+
+
+
+def test_a_remote_review_gets_no_delta(review_repo, monkeypatch):
+    """Code review r3-5: a remote runner checks out the tip it finds, not a pinned commit — armed,
+    a remote review hand-over chooses no `since` and its prompt names none (fail closed)."""
+    out, d, _codex = review_repo(PASS)
+    _blocked_then_fixed(out)
+    _arm_parity(out)
+    real_pp = d.phase_policy
+    monkeypatch.setattr(d, "phase_policy", lambda policy, phase: {**real_pp(policy, phase), "remote": True})
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    monkeypatch.setattr(d, "review_delta", lambda *a, **k: pytest.fail("a remote start chose a delta"))
+    prompts = []
+    real_prompt = d.prompt_for
+    monkeypatch.setattr(d, "prompt_for", lambda *a, **k: prompts.append(k) or real_prompt(*a, **k))
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=True) == 0
+    assert prompts and all("delta" not in k for k in prompts)

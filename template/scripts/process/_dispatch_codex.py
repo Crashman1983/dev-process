@@ -987,11 +987,16 @@ def _carried(result: dict, blockers: list[dict]) -> list[dict]:
 def implementer_models(root: Path, issue: int, branch: str, plan_review: bool) -> tuple[list[str], int]:
     """(the measured models, the count of reports that measured none) of what is
     reviewed: each `pushed` report of the issue on this branch (the plan session's
-    `planned` ones for a plan review), other hosts' reports included."""
+    `planned` ones for a plan review), other hosts' reports included. Armed
+    `plan_quality.attest_fixes`, a review session's own row is none (`attest_evidence.review_row`,
+    the filter attest applies)."""
+    from attest_evidence import attest_fixes_armed, review_row  # noqa: PLC0415
     from report import UNMEASURED, read_reports  # noqa: PLC0415
     state = "planned" if plan_review else "pushed"
     rows = [r for r in read_reports(root, remote=True)
             if r.get("issue") == issue and r.get("state") == state and r.get("branch") in (branch, None, "")]
+    armed = bool(rows) and attest_fixes_armed(root)
+    rows = [r for r in rows if not review_row(armed, r)]
     models = [str(r.get("model") or "") for r in rows]
     unmeasured = sum(m in ("", UNMEASURED) for m in models)
     return sorted({m for m in models if m not in ("", UNMEASURED)}), unmeasured

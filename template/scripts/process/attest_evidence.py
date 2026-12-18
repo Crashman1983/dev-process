@@ -76,7 +76,6 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     ROOT_CAUSE_LINE,
     SKIP_LINE,
     SPEC_PLAN,
-    _RECORD_LEAD,
     SPECS_DIR,
     BOOKKEEPING,
     GitReadError,
@@ -239,11 +238,6 @@ class Evidence:
     relation: str = "unknown"  # cross | same | unknown
     panel: bool = False
     tree: str | None = None  # the evidence tree of head, computed once (Neon 8)
-    # v2.135 U1.8 (#538), armed only: a bound journal `reviewer-unavailable` skip names this
-    # head, and a later cross-model pass at this tier stands on the same artifact
-    # (`unavailable_cleared`)
-    reviewer_unavailable: bool = False
-    cross_on_artifact: bool = False
     # v2.119 U (#498): why the usability verdict for the plan's judged screenshots does not
     # stand (`ui_evidence.decisive`); () when no pair is judged or it stands
     usability: tuple = ()
@@ -442,7 +436,7 @@ def _commit_time(root: Path, rev: str | None) -> int | None:
 
 
 def attest_fixes_armed(root: Path) -> bool:
-    """v2.135 U1.7/U1.8: `plan_quality.attest_fixes`, read where the plan-quality checks are
+    """v2.135 U1.7: `plan_quality.attest_fixes`, read where the plan-quality checks are
     (`check_plan_structure.check_armed`: at the integration target, so a branch cannot arm
     its own relief). Off unless it reads `true`; a read that fails is off."""
     try:
@@ -455,6 +449,14 @@ def attest_fixes_armed(root: Path) -> bool:
 # a review session's own rows (#563): it reports `pushed` after its attest push; armed
 # (`attest_fixes`), such a row names no author of the reviewed work
 REVIEW_PHASES = frozenset({"review", "plan_review", "plan-review"})
+
+
+def review_row(armed: bool, row: dict) -> bool:
+    """U1.7 (#563), the one filter of attest, dispatch routing and the supervised handoff:
+    armed, a row whose `phase` is a recognized review phase is a review session's own and
+    names no author; a missing or non-string phase is no phase, as on the base."""
+    phase = row.get("phase")
+    return armed and isinstance(phase, str) and phase in REVIEW_PHASES
 
 
 def author_models(root: Path, issues: set[int], branch: str, plan_review: bool,
@@ -474,10 +476,10 @@ def author_models(root: Path, issues: set[int], branch: str, plan_review: bool,
     out: list[str | None] = []
     for r in read_reports(root, remote=True):
         epoch = r.get("epoch")
-        if reviewers_out and r.get("phase") in REVIEW_PHASES:
-            continue
         if (r.get("issue") in issues and r.get("state") == state and r.get("branch") == branch
                 and isinstance(epoch, (int, float)) and not isinstance(epoch, bool) and epoch >= since):
+            if review_row(reviewers_out, r):
+                continue
             model = str(r.get("model") or "")
             out.append(None if model in ("", UNMEASURED) else model)
     return out
@@ -712,60 +714,6 @@ def _fix_streak(root: Path, base: str | None, head: str | None) -> int | None:
 # ROOT-CAUSE lines the journal holds too; `ac-trace`, `cross-model`, `refute` and every other
 # kind count from the plan alone, as before v2.77
 JOURNAL_SKIPS = frozenset({"replan", "class-test"})
-# v2.135 U1.8 (#538), armed `attest_fixes` only: a journal line `skipped reviewer-unavailable
-# work=<id>: head=<oid> — <reason>`, bound to the work and phase by its id (`<id>-plan` for a
-# plan review) and to the reviewed artifact by `head=`. Its own grammar, read only from the
-# journal records and only when armed: the shared skip grammar (`SKIP_KINDS`, `records_only`)
-# stays the base's, so a plan line of this shape stays plan content; it never rides `skips` —
-# `decide` reads it apart (`_cross_model`)
-UNAVAILABLE = "reviewer-unavailable"
-UNAVAILABLE_LINE = re.compile(
-    _RECORD_LEAD + r"skipped[ \t]+reviewer-unavailable[ \t]+work=(?P<work>(?!<)[^\s:]+):[ \t]*"
-    r"head=(?P<head>[0-9a-f]{40}(?:[0-9a-f]{24})?)[ \t]+—[ \t]+(?P<reason>\S.*?)[ \t]*$")
-_SHARD_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})[^/]*$")
-
-
-def _journal_lines(records: list[tuple[str, str]] | None):
-    """(rel, line number, rendered line) of every journal record line — fences and comments
-    removed; a plan quoting one records nothing."""
-    for rel, text in records or ():
-        if record_kind(rel) in ("journal", None):
-            for i, raw in fenced_lines(readable(text))[0]:
-                yield rel, i, raw
-
-
-def _later(a: tuple[str, int], b: tuple[str, int]) -> bool:
-    """Is journal position `a` (rel, line) recorded after `b`: a later line of the same shard
-    file, or a shard of a later day. Two files of one day, or an undated file: unknown, never
-    later (fail closed)."""
-    if a[0] == b[0]:
-        return a[1] > b[1]
-    da, db = _SHARD_DATE.search(a[0]), _SHARD_DATE.search(b[0])
-    return bool(da and db and da.group(1) > db.group(1))
-
-
-def unavailable_cleared(records: list[tuple[str, str]] | None, ids: set, keys: set[str], tier: int,
-                        base: str | None, head: str | None) -> tuple[bool, bool]:
-    """(a bound `reviewer-unavailable` skip names this head, a cross-model REVIEW pass of the
-    same work and phase stands after it on the same artifact — base and head — at this tier or
-    higher). A lower tier (a Tier 1 self-check) or a pass recorded before the skip lifts
-    nothing (#538)."""
-    if not records or not base or not head:
-        return False, False
-    skips = [(rel, i) for rel, i, raw in _journal_lines(records)
-             if (m := UNAVAILABLE_LINE.match(raw)) and m.group("head") == head and _binds(m.group("work"), ids)]
-    if not skips:
-        return False, False
-    for rel, text in records:
-        if record_kind(rel) not in ("journal", None):
-            continue
-        for ln, f in parse_review_lines(readable(text))[0]:
-            if f.get("verdict") == "pass" and work_key(f["work"]) in keys and f.get("base") == base \
-                    and f.get("head") == head and f.get("tier", "").isdigit() and int(f["tier"]) >= tier \
-                    and "cross-model" in f.get("independence", "").split(",") \
-                    and any(_later((rel, ln), s) for s in skips):
-                return True, True
-    return True, False
 _LIST_LEAD = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)?")
 # a reason after `sites: none —`, not the brief's placeholder
 _REASON = re.compile(r"^" + PLACEHOLDER + r"\S")
@@ -3201,12 +3149,6 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         root, issues, _current_branch(root), plan_review, _commit_time(root, review_base))] \
         if verdict == "pass" and tier >= 2 else []
     lens_keys = {work_key(work)} | {work_key(f"{i}-plan" if plan_review else i) for i in ids}
-    # the companion pass of this phase only: a code pass never clears a plan review's skip
-    phase_keys = {k for k in lens_keys if (isinstance(k, str) and k.endswith("-plan")) == plan_review}
-    unavailable, cross_on_artifact = unavailable_cleared(
-        snapshot.records_T0, phase_ids, phase_keys, tier, base, head) \
-        if verdict == "pass" and tier >= 2 and snapshot is not None and attest_fixes_armed(root) \
-        else (False, False)
     mentions = tuple(gate_code_mentions(plan_text))  # read once (Neon 11)
     tree = evidence_tree_at(root, head) if verdict == "pass" and tier >= 2 else None
     panel = verdict == "pass" and tier >= 2 and snapshot is not None and panel_lens(
@@ -3248,7 +3190,6 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         report_sources=tuple((f.rel, f.data.decode("utf-8", errors="replace")) for f in report_files),
         journal_keys=journal_keys, reviewer_family=reviewer, author_families=tuple(authors),
         relation=relation(reviewer, authors), panel=panel, tree=tree, carry_problems=tuple(carry_problems),
-        reviewer_unavailable=unavailable, cross_on_artifact=cross_on_artifact,
         usability=tuple(usability), ac_ambiguous=ac_ambiguous, example_notes=examples)
 
 
@@ -3374,13 +3315,6 @@ def _cross_model(ev: Evidence, what: str) -> list[str]:
     # beside a recorded cross-model lens of this tree, a same-family lens owes no skip (T7)
     if ev.cross_model or ev.panel or (ev.single_family and "cross-model" in ev.skips):
         return []
-    if ev.single_family and ev.reviewer_unavailable:  # armed `attest_fixes` only (#538)
-        if ev.cross_on_artifact:
-            return []
-        return [f"{what} declares single-family under a `{UNAVAILABLE}` skip for this head — it clears "
-                f"the cross-model duty only beside a later cross-model pass of work {ev.work} at Tier "
-                f"{ev.tier} or higher on the same artifact (base and head); run the second family on this head, or commit "
-                f"{_skip('cross-model', ev)}"]
     if ev.single_family:
         msg = f"{what} declares single-family without a reason — commit {_skip('cross-model', ev)}"
         if record_kind(ev.plan_rel) == "plan" and _binds(ev.work, ev.skip_ids):
