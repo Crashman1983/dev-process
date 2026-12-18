@@ -6575,6 +6575,28 @@ def test_owner_answer_armed_goes_through_the_handoff_step(answered_session, monk
     assert launch["_launch_id"] == entry["launch_id"]
 
 
+def test_owner_answer_attempt_survives_a_report_fetch_failure(answered_session, monkeypatch):
+    """B2 R1-5: the armed resume was attempted (a runner may run) when the controller died; the
+    next drain cannot fetch the reports. The `attempt` stays and holds — it is never dropped,
+    so a later tick cannot enqueue and spawn the same answer again."""
+    q = answered_session
+    d, out = q.d, q.root
+    monkeypatch.setattr(d, "autopilot_settings", lambda *_a: {"repair": True})
+    drain = d.drain
+    monkeypatch.setattr(d, "drain", lambda *_a: 0)
+    with d._ChainLock(out):
+        assert d._chain(out) == 0
+    [entry] = d.queue_load(out)
+    entry["attempt"] = int(time.time())  # killed after the attempt mark, before the record
+    d._queue_save(out, [entry])
+    monkeypatch.setattr(d._report, "fetch_reports", lambda *_a, **_k: False)
+    monkeypatch.setattr(d, "start", lambda *_a, **_k: pytest.fail("an attempted resume never starts again"))
+    assert drain(out) == 0
+    assert d.queue_load(out) == [entry]
+    assert [h for h in d.open_holds(out) if h["reason"] == "attempting"]
+    assert not [h for h in d.open_holds(out) if h["reason"] == "owner-resume-dropped"]
+
+
 @pytest.mark.parametrize("change", ["qid", "parent", "red", "class-given", "legacy", "non-plain",
                                    "started-on-answer", "remote", "changed-at-judge"])
 def test_owner_answer_refuses_a_mismatched_pin_or_session(answered_session, monkeypatch, capsys, change):

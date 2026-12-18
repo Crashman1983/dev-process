@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -475,6 +476,7 @@ def _holds_of(d, root, reason):
 def test_next_package_without_an_issue_reader_holds(local, monkeypatch):
     d, root = local
     _arm(root, {"next_package": True})
+    monkeypatch.setattr(d, "ISSUE_READER", None)
     monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
     d.autopilot(root)
     assert _intents(d, root) == [] and _holds_of(d, root, "next-package-unknown")
@@ -522,3 +524,80 @@ def test_next_package_capacity_is_rechecked_at_launch(local, monkeypatch):
     monkeypatch.setattr(d, "records", lambda *_a, **_k: [{"branch": "x", "issue": 1, "state": "live"}])
     _chain_drain(d, root)
     assert launched == [] and _holds_of(d, root, "next-package-dropped")
+
+
+def test_next_package_a_claim_starts_through_a_successful_tick(local, monkeypatch, tmp_path):
+    """B2 R1-9: the claim is a first-phase request real `start` accepts — one tick claims and the
+    same tick's drain creates the runner."""
+    from test_dispatch import _fake_command
+    d, root = local
+    launches = tmp_path / "launches"
+    _fake_command(root, f'echo "$PROCESS_PHASE $PROCESS_WORKER" >> {launches}\nexit 0\n')
+    _arm(root, {"next_package": True})
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: [{"number": 8, "labels": ["ready-for-agent"]}])
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    d.autopilot(root)
+    time.sleep(1.0)
+    assert _intents(d, root) == []
+    assert [r["issue"] for r in d.records(root)] == [8]
+    assert launches.read_text().split()[0] == "plan"
+
+
+def test_next_package_default_reader_reads_gh(local, monkeypatch, tmp_path):
+    """B2 R1-9: the template's reader is `gh issue list`; a `blocked` label is an open blocker."""
+    d, root = local
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    rows = [{"number": 8, "labels": [{"name": "ready-for-agent"}]},
+            {"number": 9, "labels": [{"name": "ready-for-agent"}, {"name": "blocked"}]}]
+    gh = bindir / "gh"
+    gh.write_text(f"#!/bin/sh\necho '{json.dumps(rows)}'\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{__import__('os').environ['PATH']}")
+    assert d.ISSUE_READER is d._gh_issue_reader
+    assert d._gh_issue_reader(root, "ready-for-agent") == [
+        {"number": 8, "labels": ["ready-for-agent"], "blocked": False},
+        {"number": 9, "labels": ["ready-for-agent", "blocked"], "blocked": True}]
+    gh.write_text("#!/bin/sh\nexit 1\n")
+    assert d._gh_issue_reader(root, "ready-for-agent") is None
+
+
+def test_next_package_a_claim_binds_its_own_intent_only(local, monkeypatch):
+    """B2 R1-9: an interrupted claim never governs a later manual start of the same issue."""
+    d, root = local
+    _arm(root, {"next_package": True})
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: [])  # the label is gone
+    d._queue_dir(root).mkdir(parents=True, exist_ok=True)
+    d._next_package_save(root, {"f" * 32: 8})  # a claim whose intent never got queued
+    assert _start_cli(d, root, "--enqueue", issue=8) == 0
+    launched = []
+    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
+    _chain_drain(d, root)
+    assert launched == [8] and not _holds_of(d, root, "next-package-dropped")
+
+
+def test_next_package_follows_the_umbrella_order(local, monkeypatch):
+    """B2 R1-9 (U3.4 order): inside an umbrella, a part waits for its `after=` predecessor; parts
+    go in declaration order ahead of the issue number."""
+    d, root = local
+    pol = root / ".process-work/umbrellas/2026-07-04-package.md"
+    pol.parent.mkdir(parents=True, exist_ok=True)
+    pol.write_text("# Package\n\n"
+                   "umbrella-part: a issue=#41 branch=41-alpha plan=2026-07-04-alpha owns=app/\n"
+                   "umbrella-part: b issue=#42 branch=42-beta plan=2026-07-04-beta owns=frontend/ after=a\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "umbrella")
+    origin = root.parent / "origin.git"  # the umbrella policy is read on origin's integration branch
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "remote", "remove", "origin"], cwd=root, capture_output=True)
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "push", "-q", "--no-verify", "origin", "main")
+    _arm(root, {"next_package": True, "max_parallel": 3})
+    ready = [{"number": n, "labels": ["ready-for-agent"]} for n in (40, 41, 42)]
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: ready)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)
+    d.autopilot(root)
+    d.autopilot(root)
+    d.autopilot(root)
+    assert [i["start"]["issue"] for i in _intents(d, root)] == [41, 40]  # 42 waits for a

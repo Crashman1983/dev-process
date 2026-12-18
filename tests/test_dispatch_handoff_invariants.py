@@ -378,17 +378,22 @@ def test_i1_veto_between_launch_gate_and_spawn(world):
     stops the launch under the branch lock; the entry is replaced by the veto's phase, and
     that rework then launches."""
     w = world
-    oq, _wt, qid = _ask_in_b5(w)
+    oq, wt, qid = _ask_in_b5(w)
     res = []
 
     def veto_now(rv, *_a, **_k):
         t = threading.Thread(target=lambda: res.append(oq.veto(w.out, qid, b"no, by name", now=VETOED)))
         t.start()
-        t.join(60)  # a lock-order mistake fails here instead of hanging
-        assert not t.is_alive()
+        w.thread = t
+        deadline = time.monotonic() + 60  # a lock-order mistake fails here instead of hanging
+        while not _git(wt, "log", "-1", "--format=%s").startswith("decision: veto"):
+            assert t.is_alive() and time.monotonic() < deadline
+            time.sleep(0.1)
+        # committed; its own return (armed) waits for the queue lock this drain holds
         return True
     w.wrap("sync_worktree", after=veto_now)
     w.tick()
+    w.thread.join(60)
     assert res == [0]
     if not w.armed:  # base: nothing rechecks the veto at launch
         assert w.reviews() == 1
@@ -518,12 +523,180 @@ def test_a_tmux_failure_after_the_spawn_mark_holds(world):
     assert w.holds("attempting") and "attempt" in _queued(w)[0]
 
 
-def test_dispatch_stop_with_a_damaged_queue_still_stops_the_record(world):
+# --- B2 code review round 1 ------------------------------------------------------------------
+
+def test_stop_with_a_damaged_queue_keeps_the_source_until_it_can_cancel(world):
+    """R1-1: a successor is staged, its source not retired (killed between the two writes), and
+    the queue gets damaged. `dispatch stop` cannot cancel the successor, so it keeps the source
+    and fails; once the queue is repaired, a second stop cancels both — nothing launches."""
     w = world
     if not w.armed:
         pytest.skip("armed: stop takes the queue lock")
+    name, after, _n, _h = ARMED_POINTS["entry-saved"]
+    w.wrap(name, after=after)
+    with pytest.raises(Kill):
+        w.tick()
+    w.mp.undo()
+    w.kill_workers()
     path = w.d._queue_path(w.out)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    good = path.read_text()
     path.write_text("{not json")
+    assert w.owner_stop() != 0
+    assert w.d._load_record(w.out, "b5") is not None  # the source stands: the stop said so
+    path.write_text(good)  # the queue is repaired
+    w.mp.setattr(w.d, "chain", w.d.drain)  # the drain alone: the source still stands, the gate waits
+    w.tick()
+    w.mp.undo()
+    assert w.reviews() == 0
     assert w.owner_stop() == 0
-    assert not [r for r in w.d.records(w.out) if r["branch"] == "b5"]
+    w.tick()
+    assert w.reviews() == 0 and _queued(w) == [] and w.d._load_record(w.out, "b5") is None
+
+
+def test_stop_cancels_a_tagged_start_without_a_branch(world):
+    """R1-2: `start --enqueue` without `--branch` runs on the issue's branch; a stop of that
+    branch cancels it."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the stop cancels queued work")
+    payload = {"issue": 5, "phase": "execute", "tier": 2, "refs": [],
+               **{k: False for k in ("owner_approved", "plan_review", "stale_plan_ok", "warm", "fix")},
+               **{k: None for k in ("branch", "title", "harness", "cls", "track", "over_wip", "brief", "umbrella",
+                                    "part")}}
+    assert w.d._enqueue_start(w.out, payload) == 0
+    assert w.owner_stop() == 0
+    assert [e for e in w.d.queue_load(w.out) if "intent" in e] == []
+    w.d.drain(w.out, True)
+    assert _executes(w) == 1  # the fixture's own start only
+
+
+def test_a_veto_return_after_a_cancelling_stop_queues_nothing(world):
+    """R1-2: the veto commits, then — before its return is queued — the owner's stop cancels the
+    branch's staged successor. The return is not queued over that stop."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the return is authorized under the queue lock")
+    oq, _wt, qid = _ask_in_b5(w)
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()  # the successor is staged, the source retired: no record
+    assert len(_queued(w)) == 1 and w.d._load_record(w.out, "b5") is None
+    real = oq._enqueue_return
+
+    def stop_first(*a, **kw):
+        assert w.owner_stop() == 0  # cancels the staged successor
+        return real(*a, **kw)
+    w.mp.setattr(oq, "_enqueue_return", stop_first)
+    assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+    w.mp.undo()
+    assert _queued(w) == []
+    w.tick()
+    assert _executes(w) == 1 and w.reviews() == 0
+
+
+def _stage_review(w):
+    """Successor staged and its source retired; the drain has not run yet."""
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()
+    w.mp.undo()
+    [entry] = _queued(w)
+    return entry
+
+
+def test_the_launch_gate_holds_on_a_steward_hold_after_the_handoff(world):
+    """R1-3: the steward holds the branch after the handoff retired its source."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the launch gate")
+    _stage_review(w)
+    w.d._report.write_report(w.out, "blocked", issue=5, note="hold: owner asked to wait", worker="b5",
+                             by="steward")
+    w.tick()
+    assert w.reviews() == 0 and w.holds("launch-held") and len(_queued(w)) == 1
+
+
+def test_the_launch_gate_holds_on_a_switched_source_worktree(world):
+    """R1-3: the source worktree now sits on another branch — its plans and vetoes are not b5's."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the launch gate")
+    entry = _stage_review(w)
+    _git(entry["source"]["worktree"], "checkout", "-q", "-b", "elsewhere")
+    w.mp.setattr(w.d, "sync_worktree", lambda *_a, **_k: None)  # the launch itself is not judged here
+    w.tick()
+    assert w.reviews() == 0 and w.holds("launch-held")
+
+
+def test_a_veto_after_a_staged_review_leaves_one_successor(world):
+    """R1-4: killed after staging the review (source kept), then a real veto: the veto's return
+    replaces the staged review — one successor for the source, launched once."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the handoff step")
+    oq, _wt, qid = _ask_in_b5(w)
+    name, after, _n, _h = ARMED_POINTS["entry-saved"]
+    w.wrap(name, after=after)
+    with pytest.raises(Kill):
+        w.tick()
+    w.mp.undo()
+    w.kill_workers()
+    assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+    for _ in range(3):
+        w.tick()
+    assert w.reviews() == 0 and _executes(w) == 2
+    assert [e["phase"] for e in _queued(w)] == []
+
+
+def test_arming_repair_mid_tick_keeps_the_successor(world):
+    """R1-6: the chain retires the source the legacy way (repair off), then the flag is armed
+    before its queue step: the successor is still queued."""
+    w = world
+    if w.armed:
+        pytest.skip("starts disarmed")
+    real = w.d.stop
+
+    def stop_then_arm(*a, **kw):
+        rc = real(*a, **kw)
+        w.set_autopilot({"repair": True})
+        return rc
+    w.mp.setattr(w.d, "stop", stop_then_arm)
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()
+    w.mp.undo()
+    assert [e["phase"] for e in _queued(w)] == ["review"]
+
+
+@pytest.mark.parametrize("effect", ["veto", "proceed"])
+def test_owner_effect_through_the_chain_with_a_stop_at_the_retirement(world, effect):
+    """R1-12: an owner effect run by the chain tick (not called directly) goes through the
+    handoff step; the owner's stop at the source's retirement wins over its successor."""
+    w = world
+    w.kill_workers()  # the effect rows judge an ended session
+    oq = w.d._owner_questions()
+    brief = "Owner veto q=0123456789: redo the execute phase."
+    if effect == "veto":
+        w.mp.setattr(w.d, "open_owner_veto", lambda *_a, **_k: True)
+        w.mp.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("execute", (), False, True))
+        w.mp.setattr(oq, "return_brief", lambda _v: brief)
+    else:
+        w.d._report.write_report(w.out, "blocked", issue=5, note="which name?", worker="b5",
+                                 blocked_class="decision")
+        w.mp.setattr(w.d, "reversible_owner_questions_only", lambda *_a, **_k: True)
+        w.mp.setattr(oq, "proceed_state", lambda *_a, **_k: oq.ProceedState("resume", "0123456789"))
+        w.mp.setattr(oq, "_proceeded_option", lambda *_a, **_k: "A")
+    rcs = []
+
+    def owner_stop_now(rv, *_a, **_k):
+        t = threading.Thread(target=lambda: rcs.append(w.owner_stop()))
+        t.start()
+        t.join(1.5)  # armed: blocks on the queue lock the handoff step holds
+        w.thread = t
+        return True
+    w.wrap("_stop", after=owner_stop_now)
+    w.tick()
+    w.thread.join(30)
+    time.sleep(0.3)
+    live = [r for r in w.d.records(w.out) if r["branch"] == "b5" and r["alive"]]
+    if w.armed:  # cancelled before its launch, or launched first and stopped by the owner
+        assert rcs == [0] and _queued(w) == [] and live == []
+    else:  # base: the stop finds no record (exit 2) and the effect's successor runs on
+        assert rcs == [2] and [r["phase"] for r in live] == ["execute"]

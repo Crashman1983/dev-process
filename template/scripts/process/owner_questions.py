@@ -924,9 +924,43 @@ def veto_brief(qid: str, question: str, words: str, phase: str, option: str, pla
     return brief
 
 
+def _return_snapshot(root: Path, branch: str) -> str | None:
+    """U1.2 (`autopilot.repair`): what the veto's own return is authorized against — the
+    branch's record and its queued work, read before the veto commits. None: disarmed."""
+    d = _dispatch()
+    if not d.autopilot_flag(root, "repair"):
+        return None
+    try:
+        rec = _record(root, branch)
+        mine = [e for e in d.queue_load(root, read_only=True) if d._effective_branch(root, e) in (branch, None)]
+    except (OSError, ValueError, SystemExit, d._QueueReadError) as exc:
+        return f"unknown: {exc}"
+    return json.dumps([None if rec is None else [rec.get("started"), rec.get("phase")], mine], sort_keys=True)
+
+
 def _enqueue_return(root: Path, branch: str, wt: Path, qid: str, proceeded: QLine, words: str, plan: str,
-                    date: str) -> None:
-    """A veto of work without a dispatch record queues the return itself (once)."""
+                    date: str, snapshot: str | None = None) -> None:
+    """A veto of work without a dispatch record queues the return itself (once). Armed
+    (`snapshot`), under the queue lock and only while the branch's record and queued work are
+    as they were before the veto committed: a stop that cancelled them since wins."""
+    d = _dispatch()
+    if snapshot is None:
+        return _enqueue_return_locked(root, branch, wt, qid, proceeded, words, plan, date, locked=False)
+    try:
+        with d._QueueLock(root):
+            if _return_snapshot(root, branch) != snapshot or snapshot.startswith("unknown"):
+                print(f"q={qid}: the veto is committed; {branch}'s session or queued work changed since (a stop "
+                      "or a successor) — nothing queued here, the controller or the steward returns it")
+                return None
+            return _enqueue_return_locked(root, branch, wt, qid, proceeded, words, plan, date, locked=True)
+    except (OSError, d._QueueReadError) as exc:
+        print(f"q={qid}: the veto is committed, but the rework could not be queued ({exc}) — "
+              "the steward queues it (the tower shows owner-veto-held)")
+        return None
+
+
+def _enqueue_return_locked(root: Path, branch: str, wt: Path, qid: str, proceeded: QLine, words: str, plan: str,
+                           date: str, *, locked: bool) -> None:
     d = _dispatch()
     try:
         if _record(root, branch) is not None:
@@ -942,7 +976,8 @@ def _enqueue_return(root: Path, branch: str, wt: Path, qid: str, proceeded: QLin
             return  # a queued phase returns when it ends
         tier = highest_tier(own_plan_texts(wt, "HEAD", branch) or [])
         d.queue_add(root, issue=next(iter(issues)), phase=proceeded.phase, tier=tier, branch=branch,
-                    brief=veto_brief(qid, proceeded.question, words, proceeded.phase, proceeded.option, plan, date))
+                    brief=veto_brief(qid, proceeded.question, words, proceeded.phase, proceeded.option, plan, date),
+                    **({"_locked": True} if locked else {}))
         print(f"q={qid}: {proceeded.phase} of {branch} queued again")
     except (OSError, ValueError, SystemExit) as exc:
         print(f"q={qid}: the veto is committed, but the rework could not be queued ({exc}) — "
@@ -1094,6 +1129,7 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
              "nothing written")
         print("\n".join(new))
         return EXIT_REFUSED
+    snapshot = _return_snapshot(root, hit.branch) if action == "veto" else None
     with _veto_lock(root, hit.branch, action):
         committed = _commit_plan(wt, rel, before, after, f"decision: {action} q={qid}", _commit_body(raw, via))
     if not committed:
@@ -1101,7 +1137,7 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
         return EXIT_COMMIT
     print(f"q={qid}: {action} recorded in {hit.branch}:{rel}")
     if action == "veto":
-        _enqueue_return(root, hit.branch, wt, qid, proceeded, words, rel, date)
+        _enqueue_return(root, hit.branch, wt, qid, proceeded, words, rel, date, snapshot)
     return 0
 
 
