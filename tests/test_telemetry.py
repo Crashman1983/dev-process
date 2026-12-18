@@ -5426,5 +5426,8 @@ def test_shadow_command_exits_0_and_counts_without_the_issue_checker(render, tmp
     assert table["rejected_repeat"] == {"rejected": 1, "repeated": 1, "share": 1.0}
     assert table["two_axes"]["cells"] == {"-×-": 1, "test-gap×draft": 1}
     assert table["vertical_slices"]["tasks"] == 0
+    # the changed-only measure reads the same core reader: computed, not "unavailable"
+    assert table["changed_only_would_drop"] == {
+        "code_unchanged": 0, "code_changed": 0, "code_unmeasured": 1, "plan_late": 0}, table["changed_only_would_drop"]
     assert _kpis(out, "shadow").returncode == 0
     assert _kpis(out, "no-such-command").returncode == 2

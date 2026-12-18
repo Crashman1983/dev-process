@@ -8236,8 +8236,9 @@ def _autopilot_umbrella(root: Path, *, dry_run: bool = False) -> int:
 def _umbrella_cap_rolls(root: Path, policies: dict, *, dry_run: bool) -> None:
     """At a part's `rounds=` cap the tick raises one `cap-roll` hold carrying the line
     `umbrella-drop: <part> — round cap, rolls to next release` and how to land it through the
-    normal lead route. It writes nothing else: no branch, no owner `DECISION`. Eligible only
-    on origin's evidence: the part's branch on origin carries a standing `block` for that
+    normal lead route. It writes nothing else: no branch, no owner `DECISION`, no policy edit
+    (owner 2026-12-18: the lead route lands it). Eligible only on origin's current tip
+    (`ls-remote`, never the cached `origin/*`): the part's branch on origin carries a standing `block` for that
     phase (plan or code) and at least `rounds=` blocking rounds of it; the part is not held
     for the owner (an open or unknown veto window, a `blocked --class decision` report). The
     hold closes once that no longer holds; an unreadable input keeps it as it is."""
@@ -8251,8 +8252,14 @@ def _umbrella_cap_rolls(root: Path, policies: dict, *, dry_run: bool) -> None:
         if part.state != "open" or part.rounds is None:
             continue
         scope = f"umbrella:{part.umbrella}/{part.id}"
+        tip = _remote_head_or_none(root, part.branch)  # origin now, never a cached or local-only ref
+        if tip is None:
+            keep.add(scope)  # origin unreadable: a hold already raised stays, none is raised on a guess
+            continue
         try:
-            tip = _umbrella.commit_at(root, f"refs/remotes/origin/{part.branch}")  # never a local-only block
+            if tip and _git(root, "cat-file", "-e", f"{tip}^{{commit}}").returncode != 0:
+                _git(root, "fetch", "--quiet", "--no-write-fetch-head", "--refmap=", "origin",
+                     f"refs/heads/{part.branch}")  # objects only: no ref moves
             rounds = _umbrella.round_state(root, tip, part) if tip else None
         except _review.GitReadError:
             keep.add(scope)  # unknown: a hold already raised stays, none is raised on a guess

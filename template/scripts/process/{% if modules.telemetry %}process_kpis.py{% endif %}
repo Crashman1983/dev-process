@@ -897,17 +897,18 @@ def _review_reports(root: Path, phase: str | None = None, *, with_source: bool =
     return out
 
 
-def _report_findings(root: Path, phase: str | None = None) -> list[tuple[str, dict, int | None]] | str:
+def _report_findings(root: Path, phase: str | None = None, *,
+                     reader=None) -> list[tuple[str, dict, int | None]] | str:
     """(work id, fields, round) of every well-formed FINDING line in the review
-    reports (`_review_reports`: the phase filter, the round, the reasons not read)."""
-    reports = _review_reports(root, phase)
+    reports (`_review_reports`, or `reader`: the phase filter, the round, the reasons not read)."""
+    reports = (reader or _review_reports)(root, phase)
     if isinstance(reports, str):
         return reports
     return [(work, fields, r.round) for r in reports for fields in r.findings for work in r.works]
 
 
 def _blockers_by_work(root: Path, key: str = "origin",
-                      phase: str | None = None) -> dict[str, dict[str, int]] | str:
+                      phase: str | None = None, *, reader=None) -> dict[str, dict[str, int]] | str:
     """work id → {`key` value (default `origin`; `kind` too) or "-": blocker
     count} over the review reports — only plan reviews (`phase="plan"`: the
     report header says `phase: plan`) or only the others (`phase="code"`), all
@@ -916,7 +917,7 @@ def _blockers_by_work(root: Path, key: str = "origin",
     never read as "module not there").
     A report names its work in its `work:` header (check_review reads
     that header); a report without one counts under "(no work: header)"."""
-    found = _report_findings(root, phase)
+    found = _report_findings(root, phase, reader=reader)
     if isinstance(found, str):
         return found
     out: dict[str, dict[str, int]] = {}
@@ -1223,7 +1224,7 @@ def _unchanged_against(d: _Diffs, h1: str, hr: str, path: str, first: int, last:
     return True
 
 
-def _blocks_since_round1(root: Path, works: set[str] | None = None) -> dict:
+def _blocks_since_round1(root: Path, works: set[str] | None = None, *, reader=None) -> dict:
     """Over the code reviews: every `sev=blocker` finding of a report whose round is 2 or
     more, as `unchanged` (its `at=` lines stood as they are since a head of round 1),
     `changed`, or unmeasured by reason (`OLD_REASONS`) — in total, `per_round` and
@@ -1237,7 +1238,7 @@ def _blocks_since_round1(root: Path, works: set[str] | None = None) -> dict:
     past 30 s. A report that cannot be read counts once as `unreadable-report` (its
     blockers are unknown) when no `works` filter is given."""
     import check_review as _review
-    reports = _review_reports(root, "code")
+    reports = (reader or _review_reports)(root, "code")
     if isinstance(reports, str):
         return {"not_read": reports}
     rounds, plans, d = _review_rounds(root), _plans(root), _Diffs(root)
@@ -5900,10 +5901,11 @@ def _core_findings(text: str) -> list[dict]:
     return out
 
 
-def _shadow_reports(root: Path) -> list[Report] | str:
+def _shadow_reports(root: Path, phase: str | None = None, *, with_source: bool = False) -> list[Report] | str:
     """`_review_reports`, or — without the github-issues FINDING checker — the same reports
-    read directly (the core header reader, `_core_findings`), so U9 never depends on it."""
-    got = _review_reports(root)
+    read directly (the core header reader, `_core_findings`) with the same phase filter and
+    reviewed head, so U9 never depends on it."""
+    got = _review_reports(root, phase, with_source=with_source)
     if not isinstance(got, str) or got != _NO_FINDING_READER:
         return got
     import check_review as _review
@@ -5914,10 +5916,18 @@ def _shadow_reports(root: Path) -> list[Report] | str:
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            out.append(Report(["(unreadable)"], None, [], None, unreadable=True))
             continue
         head = _review.report_header(text)
+        is_plan = "plan" in [v.lower() for v in head.get("phase", [])]
+        if phase is not None and is_plan != (phase == "plan"):
+            continue
         works = [w.lstrip("#") for w in head.get("work", [])] or ["(no work: header)"]
-        out.append(Report(works, _report_round(p.name, head), _core_findings(_review._unfenced(text)), None))
+        sha = _review.report_artifact(text).get("head")
+        out.append(Report(works, _report_round(p.name, head), _core_findings(_review._unfenced(text)),
+                          None if sha is None else (sha if _review.GIT_SHA.match(sha) else ""),
+                          path=p.relative_to(root).as_posix() if with_source else "",
+                          text=text if with_source else ""))
     return out
 
 
@@ -6016,10 +6026,10 @@ def _shadow_approval_lead(root: Path, items: list[dict], plans: list[tuple[str, 
 def _shadow_changed_only(root: Path) -> dict:
     """5 · Blockers a changed-only judge would drop: code blockers on lines unchanged since
     round 1, and plan blockers found late (#380)."""
-    since = _blocks_since_round1(root)
+    since = _blocks_since_round1(root, reader=_shadow_reports)  # the core reader: no github-issues needed
     if "not_read" in since:
         return {"unavailable": since["not_read"]}
-    late = _blockers_by_work(root, "origin", "plan")
+    late = _blockers_by_work(root, "origin", "plan", reader=_shadow_reports)
     return {"code_unchanged": since["unchanged"], "code_changed": since["changed"],
             "code_unmeasured": sum(since["unmeasured"].values()),
             "plan_late": None if isinstance(late, str) else sum(c.get("late", 0) for c in late.values())}

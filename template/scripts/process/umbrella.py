@@ -506,6 +506,47 @@ def _lead_change(root: Path, snapshot: Snapshot, policies: dict[str, Policy], pa
         raise PolicyError("fresh parts must have no active or archived plan on integration")
 
 
+_DECLARES_AFTER = re.compile(r"^[^\n]*umbrella-part:[^\n]*\safter=", re.MULTILINE)
+
+
+def _declares_after_bytes(root: Path, oid: str) -> bool:
+    try:
+        raw = subprocess.run(["git", "cat-file", "blob", oid], cwd=root, capture_output=True,
+                             check=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True  # unknown is a declaration: fail closed
+    return re.search(rb"(?m)^[^\n]*umbrella-part:[^\n]*\safter=", raw) is not None
+
+
+def order_refusals(root: Path, target: str, branches) -> dict[str, str]:
+    """U3.5 on the train route: each branch that is an umbrella part waiting on the pinned
+    `target` commit for an `after=` predecessor, and why. A strict no-op (the base's train)
+    unless a policy there declares `after=`: no refusal, no read failure. With one, an
+    unreadable policy raises `review.GitReadError` / `PolicyError`."""
+    entries = None
+    try:
+        entries = _direct_markdown(root, target)
+        texts = review._blob_texts(root, [e.oid for e in entries.values()], strict=True) if entries else {}
+    except review.GitReadError:
+        # the base's train never read the policies here — unless one of them, read as bytes,
+        # declares `after=`: then an unreadable policy refuses (verify A4b)
+        if any(_declares_after_bytes(root, e.oid) for e in (entries or {}).values()):
+            raise PolicyError("an umbrella policy declares after= but cannot be read as UTF-8") from None
+        return {}
+    if not any(_DECLARES_AFTER.search(text) for text in texts.values()):
+        return {}
+    for path, entry in entries.items():
+        _regular(entry, path)
+    parts = {p.branch: p for p in all_parts(authority(root, Snapshot("", "", target, None, entries, {})))}
+    out: dict[str, str] = {}
+    for branch in branches:
+        part = parts.get(branch)
+        if part is not None and part.state == "open" and part.waiting:
+            out[branch] = (f"{part.umbrella}/{part.id} lands after {', '.join(part.waiting)}, "
+                           f"which has not landed on {target[:12]} (umbrella order)")
+    return out
+
+
 class CheckedRange(NamedTuple):
     paths: set[str]
     claims: set[int]

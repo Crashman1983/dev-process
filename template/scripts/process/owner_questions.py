@@ -2128,7 +2128,11 @@ def digest(root: Path, *, umbrella: str | None = None, now: _dt.datetime | None 
     nothing is answered, nothing is written."""
     d = _dispatch()
     items: list[dict] = []
+    unknown: list[str] = []  # a source that cannot be read: the digest never says "none open" then
     for row in vetoable(root, now):
+        if not row["id"] and row["state"] == "unknown":
+            why = next((f["what"] for f in row["flags"] if f.get("what")), "a source cannot be read")
+            unknown.append(f"unknown — {why}")
         if row["id"] and row["state"] in ("open", "unknown"):
             items.append({"kind": "veto-window", "id": row["id"], "branch": row["branch"], "plan": row["plan"],
                           "question": row["question"], "options": row["options"],
@@ -2162,23 +2166,26 @@ def digest(root: Path, *, umbrella: str | None = None, now: _dt.datetime | None 
     if umbrella is not None:
         policies = d._umbrella_policies(root) or {}
         if umbrella not in policies:
-            return {"umbrella": umbrella, "items": [], "problem": f"no readable umbrella {umbrella!r}"}
+            return {"umbrella": umbrella, "items": [], "problem": f"no readable umbrella {umbrella!r}",
+                    **({"unknown": unknown} if unknown else {})}
         parts = policies[umbrella].parts.values()
         branches = {part.branch for part in parts}
         plans = {path for part in parts for path in part.plans}  # a landed part's question: its archived plan
         items = [i for i in items if i.get("branch") in branches or i.get("plan") in plans
                  or i.get("umbrella") == umbrella]
-    return {"umbrella": umbrella, "items": items}
+    return {"umbrella": umbrella, "items": items, **({"unknown": unknown} if unknown else {})}
 
 
 def render_digest(result: dict) -> str:
     items = result["items"]
     scope = f"umbrella {result['umbrella']}" if result.get("umbrella") else "all open"
+    unknown = result.get("unknown") or []
     if result.get("problem"):
-        return f"owner questions — {scope}: {result['problem']}"
+        return "\n".join([f"owner questions — {scope}: {result['problem']}", *unknown])
     if not items:
-        return f"owner questions — {scope}: none open"
-    lines = [f"owner questions — {scope} ({len(items)}), one message; nothing here answers them:"]
+        return "\n".join([f"owner questions — {scope}: {unknown[0]}", *unknown[1:]]) if unknown \
+            else f"owner questions — {scope}: none open"
+    lines = [f"owner questions — {scope} ({len(items)}), one message; nothing here answers them:", *unknown]
     for n, item in enumerate(items, 1):
         where = item.get("branch") or item.get("scope") or ""
         window = (f"proceeded on {item['proceeded_on']}, veto until {item['veto_until']}" if item["kind"] == "veto-window"

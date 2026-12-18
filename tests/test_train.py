@@ -630,6 +630,7 @@ def test_after_a_drop_the_rest_gets_its_own_flake_rerun(render, tmp_path, monkey
     monkeypatch.setattr(train, "_out", lambda root, *args: staged if root == wt and args == (
         "rev-parse", "--verify", "HEAD") else "")
     monkeypatch.setattr(train, "_check_critical_hold", lambda *_args: ([], []))
+    monkeypatch.setattr(train, "_umbrella_order", lambda *_args: {})  # git is faked: no umbrella policy
     monkeypatch.setattr(train, "_cleanup", lambda *a: None)
     monkeypatch.setattr(train, "_write", lambda *a, **k: None)
     p = {"base": "origin/main", "candidates": [{"branch": "b1", "hours_waiting": 2}, {"branch": "b2", "hours_waiting": 1}]}
@@ -1089,6 +1090,7 @@ def test_a_suite_the_base_has_but_the_combined_tree_lost_is_red(render, tmp_path
     monkeypatch.setattr(train, "_out", lambda root, *args: staged if root == wt and args == (
         "rev-parse", "--verify", "HEAD") else "")
     monkeypatch.setattr(train, "_check_critical_hold", lambda *_args: ([], []))
+    monkeypatch.setattr(train, "_umbrella_order", lambda *_args: {})  # git is faked: no umbrella policy
     monkeypatch.setattr(train, "_cleanup", lambda *a: None)
     monkeypatch.setattr(train, "_write", lambda root, state, note, worker: written.append((state, worker)))
     p = {"base": "origin/main", "candidates": [{"branch": "b1", "hours_waiting": 2}, {"branch": "b2", "hours_waiting": 1}]}
@@ -7268,6 +7270,28 @@ def test_adaptive_overflow_boards_first_by_first_offer_time(render, tmp_path):
     assert [b for b, c in by.items() if c["eligible"]] == ["yank"]
 
 
+def test_adaptive_overflow_order_carries_into_staging_and_the_conflict_preview(render, tmp_path):
+    """Two overflow passengers that conflict: the earlier offer merges, the later one is the
+    one dropped — in the plan's conflict preview and in a real run (not name or commit order)."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 5})
+    _branch(out, "yank", {"src/x.py": "y\n"})
+    _branch(out, "zulu", {"src/x.py": "z\n"})
+    d = out / ".git/process-train"
+    d.mkdir(parents=True, exist_ok=True)
+    left = [{"branch": "yank", "first_offered": 200}, {"branch": "zulu", "first_offered": 100}]
+    (d / "phases.jsonl").write_text(json.dumps({"stamp": "s", "result": "green", "aboard": 2, "adaptive": {
+        "k": 2, "next_k": 2, "overflow": left}}) + "\n")
+    plan = json.loads(_train(out, "plan", "--json").stdout)
+    assert [h["branches"] for h in plan["conflicts"]] == [["zulu", "yank"]]  # the later (yank) is dropped
+    r = _train(out, "run", "--force", "--suite", "true")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = _git(out, "log", "--oneline", "main").stdout
+    assert "train: merge zulu" in log and "merge yank" not in log
+    assert (out / "src/x.py").read_text() == "z\n"
+
+
 def test_adaptive_hold_rebuild_after_a_green_first_attempt_keeps_k(render, tmp_path):
     """A green first attempt rebuilt because a passenger was held during the run is no red:
     the first attempt's verdict and riders are recorded at its boundary; k stays."""
@@ -7338,3 +7362,128 @@ def test_adaptive_flag_off_unchanged(render, tmp_path, block):
     r = _train(out, "run", "--force", "--suite", "true")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "adaptive" not in _phase_rows(out)[-1]
+
+
+_UMBRELLA = (".process-work/umbrellas/2026-09-20-package.md",
+             "# Package\n\n- umbrella-part: a issue=#41 branch=41-alpha plan=2026-09-20-41-alpha owns=app/\n"
+             "umbrella-part: b issue=#42 branch=42-beta plan=2026-09-20-42-beta owns=frontend/ after=a\n")
+_LANDED_A = (".process-work/plans/archive/2026-09-20-41-alpha.md", "# 41-alpha\n\ntier: 1\nissue: #41\n\n## Decisions\n")
+
+
+@pytest.mark.parametrize("landed", [False, True])
+def test_ac12_train_keeps_an_umbrella_part_behind_its_unlanded_predecessor(render, tmp_path, landed):
+    """U3.5 on the train route: a dependent part whose `after=` predecessor has not landed on
+    the pinned target does not board, with the reason; once it has, the part rides."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _main_commit(out, dict([_UMBRELLA, *([_LANDED_A] if landed else [])]), "umbrella")
+    _branch(out, "42-beta", {"frontend/b.py": "b\n"})
+    _branch(out, "other", {"src/o.py": "o\n"})
+    cands = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
+    assert cands["other"]["eligible"] is True
+    if landed:
+        assert cands["42-beta"]["eligible"] is True, cands["42-beta"]
+    else:
+        assert cands["42-beta"]["eligible"] is False
+        assert any("lands after a" in r and "umbrella order" in r for r in cands["42-beta"]["reasons"])
+    r = _train(out, "run", "--force", "--suite", "true")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = _git(out, "log", "--oneline", "main").stdout
+    assert "train: merge other" in log and ("train: merge 42-beta" in log) is landed
+
+
+def test_ac12_train_rechecks_the_umbrella_order_before_the_push(render, tmp_path, monkeypatch, capsys):
+    """A dependent that boarded (its plan saw no refusal) leaves before the push when the
+    order check refuses it then; the rest departs without it."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _main_commit(out, dict([_UMBRELLA]), "umbrella")
+    _branch(out, "42-beta", {"frontend/b.py": "b\n"})
+    _branch(out, "other", {"src/o.py": "o\n"})
+    train = _load_train(out)
+    real, calls = train._umbrella_order, []
+
+    def order(root, target, branches):
+        calls.append(list(branches))
+        return {} if len(calls) == 1 else real(root, target, branches)  # boarding saw no refusal
+
+    monkeypatch.setattr(train, "_umbrella_order", order)
+    monkeypatch.chdir(out)
+    assert train.main(["run", "--force", "--suite", "true"]) == 0
+    assert len(calls) >= 2 and "42-beta" in calls[0]
+    log = _git(out, "log", "--oneline", "main").stdout
+    assert "train: merge other" in log and "merge 42-beta" not in log
+    assert "42-beta left before the push" in capsys.readouterr().err
+    # the armed route: its last push authorization refuses the dependent against the pinned target
+    import hashlib
+    base = _git(out, "rev-parse", "main").stdout.strip()
+    tip = _git(out, "rev-parse", "42-beta").stdout.strip()
+    generation = {"generation": "g", "endpoint_digest": hashlib.sha256(b"endpoint").hexdigest()}
+    monkeypatch.setattr(train, "_umbrella_order", real)
+    monkeypatch.setattr(train, "_armed_env_problem", lambda: None)
+    monkeypatch.setattr(train, "_armed_origin", lambda _root: "endpoint")
+    monkeypatch.setattr(train, "_armed_review_current", lambda *_args: True)
+    monkeypatch.setattr(train, "_armed_reports", lambda *_args: ("reports", None))
+    monkeypatch.setattr(train, "_armed_staged_problem", lambda *_args: None)
+    monkeypatch.setattr(train, "_check_critical_hold", lambda *_args: ([], []))
+    monkeypatch.setattr(train, "arm_state", lambda _root: {"state": "armed", **generation})
+    context = {"home": str(out), "worktree": str(out), "branch": "42-beta", "tip": tip, "endpoint": "endpoint",
+               "review": {}, "old": base, "new": tip, "report_digest": "reports", **generation}
+    assert "lands after a" in (train._armed_authorize(context) or "")
+    assert train._armed_authorize({**context, "branch": "other"}) is None
+
+
+def test_adaptive_run_refuses_a_plan_whose_history_moved_before_the_lock(render, tmp_path, monkeypatch, capsys):
+    """Another run records an attributed red after this run's plan read k: under the run lock
+    the history is read again, and the stale boarding departs nowhere."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 4})
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _branch(out, "beta", {"src/b.py": "b\n"})
+    train = _load_train(out)
+    real_plan = train.plan
+    phases = out / ".git/process-train/phases.jsonl"
+
+    def racing(*args, **kwargs):
+        p = real_plan(*args, **kwargs)
+        phases.parent.mkdir(parents=True, exist_ok=True)
+        with phases.open("a") as f:  # the other run, between this plan and this lock
+            f.write(json.dumps({"stamp": "other", "result": "red", "adaptive": {
+                "k": 4, "next_k": 2, "overflow": []}}) + "\n")
+        return p
+
+    monkeypatch.setattr(train, "plan", racing)
+    monkeypatch.chdir(out)
+    head = _git(out, "rev-parse", "main").stdout
+    assert train.main(["run", "--force", "--suite", "true"]) == 2
+    assert "adaptive history changed" in capsys.readouterr().err
+    assert _git(out, "rev-parse", "main").stdout == head
+
+
+def test_without_after_a_reused_closed_part_branch_still_boards(render, tmp_path):
+    """Flags off: an umbrella that declares no `after=` changes nothing on the train — work on
+    a landed part's branch boards as on the base, with no extra reason."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    plain = (_UMBRELLA[0], _UMBRELLA[1].replace(" after=a", "").replace("plan=2026-09-20-41-alpha",
+                                                                          "plan=2026-09-01-alpha-old"))
+    landed = (_LANDED_A[0].replace("2026-09-20-41-alpha", "2026-09-01-alpha-old"), _LANDED_A[1])
+    _main_commit(out, dict([plain, landed]), "umbrella, a landed")
+    _branch(out, "41-alpha", {"src/again.py": "x\n"})
+    cands = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
+    assert cands["41-alpha"]["eligible"] is True, cands["41-alpha"]["reasons"]
+    assert not any("umbrella" in r for r in cands["41-alpha"]["reasons"])
+
+
+def test_a_non_utf8_umbrella_never_hides_another_umbrellas_order(render, tmp_path):
+    """Verify A4b: one umbrella file that is not UTF-8 must not turn the order check into a
+    no-op while another umbrella on the target declares `after=` — the dependent stays off."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    (out / ".process-work/umbrellas").mkdir(parents=True, exist_ok=True)
+    (out / ".process-work/umbrellas/2026-09-21-broken.md").write_bytes(b"# Broken \xff\xfe\n")
+    _main_commit(out, dict([_UMBRELLA]), "umbrella, plus an unreadable one")
+    _branch(out, "42-beta", {"frontend/b.py": "b\n"})
+    cands = {c["branch"]: c for c in json.loads(_train(out, "plan", "--json").stdout)["candidates"]}
+    assert cands["42-beta"]["eligible"] is False, cands["42-beta"]

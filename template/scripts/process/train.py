@@ -140,6 +140,7 @@ import check_review as _review  # noqa: E402
 from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: E402
 import report as _report  # noqa: E402
 import tower as _tower  # noqa: E402
+import umbrella as _umbrella  # noqa: E402
 
 import process_git  # noqa: E402
 from process_git import REGRESSION_LINE, git_environment  # noqa: E402
@@ -1362,6 +1363,11 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
                 c["by"] = ORIGIN_PASS + tip[:12]
         out.append(c)
     lap("main_loop")
+    refused = _umbrella_order(root, base_sha, [c["branch"] for c in out if c["eligible"]])
+    for c in out:
+        if c["branch"] in refused:
+            c["eligible"] = False
+            c["reasons"].append(refused[c["branch"]])
     if os.environ.get(PROFILE_ENV):
         print(json.dumps({"train_plan_profile": {**profile, "branches": len(branches), "read": read_in_full,
                                                  "skipped": sum(1 for c in out if c.get("skipped"))}}),
@@ -1371,6 +1377,17 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         if origin_reports is not None and any((c["by"] or "").startswith(ORIGIN_PASS) for c in out):
             snapshot["origin_reports_seen"] = origin_reports
     return out
+
+
+def _umbrella_order(root: Path, target: str, branches: list[str]) -> dict[str, str]:
+    """U3.5 (AC-12): the passengers that are umbrella parts and may not land on the pinned
+    `target` yet, with the reason. An unreadable policy refuses every one of them."""
+    if not branches:
+        return {}
+    try:
+        return _umbrella.order_refusals(root, target, branches)
+    except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError) as exc:
+        return {b: f"umbrella order unknown — {exc}" for b in branches}
 
 
 def _journal_passes_tree(root: Path, ref: str) -> list[dict]:
@@ -1595,6 +1612,19 @@ def adaptive_state(root: Path, settings: dict) -> dict:
     return {"k": k, "max_aboard": ceiling, "overflow": overflow}
 
 
+def _adaptive_history(root: Path) -> dict | None:
+    """What a plan's boarding read ({k, overflow}), read again; None when adaptive is off now or
+    its config cannot be read (never equal to a plan's)."""
+    try:
+        settings = adaptive_settings(root)
+    except Exception:  # noqa: BLE001 — unreadable: the plan's boarding is not confirmed
+        return None
+    if settings is None:
+        return None
+    state = adaptive_state(root, settings)
+    return {"k": state["k"], "overflow": state["overflow"]}
+
+
 def _adaptive_board(cands: list[dict], state: dict, now: float | None = None) -> None:
     """Seat at most k: last train's overflow first (by first offer time), then the oldest.
     Who does not fit stays behind with a reason and its first offer time."""
@@ -1604,6 +1634,8 @@ def _adaptive_board(cands: list[dict], state: dict, now: float | None = None) ->
                       key=lambda c: (c["branch"] not in offered, offered.get(c["branch"], 0),
                                      -(c.get("hours_waiting") or 0), c["branch"]))
     state["overflow"] = []
+    for rank, c in enumerate(eligible[:state["k"]]):
+        c["board_rank"] = rank  # staging and the conflict preview merge in this order
     for c in eligible[state["k"]:]:
         c["eligible"] = False
         c["reasons"].append(f"the adaptive train takes {state['k']} this time — boards first on the next one")
@@ -1683,6 +1715,7 @@ def plan(root: Path, *, min_candidates: int, max_wait_hours: float, frontend_lan
     adaptive = None
     if not frontend_lane and (settings := adaptive_settings(root)) is not None:
         adaptive = adaptive_state(root, settings)
+        adaptive["history"] = {"k": adaptive["k"], "overflow": list(adaptive["overflow"])}  # rechecked under the lock
         _adaptive_board(cands, adaptive)
         min_candidates = min(min_candidates, adaptive["k"])
     ready, why = departure(cands, root, min_candidates=min_candidates, max_wait_hours=max_wait_hours)
@@ -5624,6 +5657,8 @@ def _armed_authorize(context: dict) -> str | None:
         _, critical_blocked = _check_critical_hold(home, staged, context["old"], "armed.authorize")
         if critical_blocked:
             return "; ".join(critical_blocked)
+        if refused := _umbrella_order(home, context["old"], [branch]):  # U3.5 against the pinned target
+            return refused[branch]
         state = arm_state(home)
         if (state["state"] != "armed" or state.get("generation") != context["generation"]
                 or state.get("endpoint_digest") != context["endpoint_digest"]):
@@ -6055,6 +6090,11 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
         if config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha:
             # Refute r2-1: compare with the commit whose config the train loaded.
             print("train: the checkout moved while the train planned (another train or a fast-forward) — "
+                  "run it again; nothing boarded", file=sys.stderr)
+            return 2
+        if adaptive and _adaptive_history(root) != adaptive.get("history"):
+            # U7.1: another run recorded k or overflow after this plan read them
+            print("train: the adaptive history changed while the train planned (another train ran) — "
                   "run it again; nothing boarded", file=sys.stderr)
             return 2
         paths = [_train_worktree(root)]
@@ -6603,7 +6643,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     # oldest first: boarding order is waiting order, and the bisection below
     # blames by position, so the order must mean something
     waiting = {c["branch"]: c.get("hours_waiting") or 0 for c in p["candidates"]}
-    aboard.sort(key=lambda b: -waiting[b])
+    # U7.1: the adaptive train's seat order (overflow first) comes first; without it, as before
+    rank = {c["branch"]: c["board_rank"] for c in p["candidates"] if type(c.get("board_rank")) is int}
+    aboard.sort(key=lambda b: (rank.get(b, len(rank)), -waiting[b]))
     if preboard:
         # before the first round, in boarding order; the preflight stays where it is, in
         # the first combined tree's judge — pre_board runs it on the base only before it
@@ -7155,6 +7197,15 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         smaller board is a new combination and runs as a new round. Known rest: a
         hold that arrives while the push's own pre-push gates run."""
         nonlocal aboard, retried
+        order = _umbrella_order(root, p.get("base_sha") or base, aboard)  # U3.5, again before the push
+        if order:
+            for b in (b for b in aboard if b in order):
+                held.append(b)
+                log(f"{b} left before the push — {order[b]}; the rest is rebuilt without it")
+                print(f"train: {b} left before the push — {order[b]}", file=sys.stderr)
+            aboard = [b for b in aboard if b not in order]
+            retried = False
+            return True
         try:
             if origin_passengers.intersection(aboard):
                 if origin_sources is None:
@@ -8102,8 +8153,10 @@ def conflict_hints(root: Path, cands: list[dict]) -> list[dict]:
     come in boarding order — oldest first, the order `_run_batch` sorts by — so
     "the later" is the one the run drops (refute v2.87: listing order named the
     wrong branch)."""
-    aboard = [c["branch"] for c in sorted((c for c in cands if c["eligible"]),
-                                          key=lambda c: -(c.get("hours_waiting") or 0))]
+    seated = [c for c in cands if c["eligible"]]
+    rank = {c["branch"]: c["board_rank"] for c in seated if type(c.get("board_rank")) is int}
+    aboard = [c["branch"] for c in sorted(seated, key=lambda c: (rank.get(c["branch"], len(rank)),
+                                                                 -(c.get("hours_waiting") or 0)))]
     tip = {c["branch"]: c.get("sha") or c["branch"] for c in cands}  # as boarding judged them (#391)
     pairs = [(first, second) for i, first in enumerate(aboard) for second in aboard[i + 1:]]
     _review._auto_merges(root, [(tip[first], tip[second]) for first, second in pairs])  # one git for all (#398)
