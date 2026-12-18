@@ -4543,6 +4543,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                         extra["PROCESS_PHASE_BASE"] = published
                         if published == head0:
                             rec["phase_base"] = published
+            if phase == "execute":  # v2.135 U2: one publisher per invocation, chosen at launch
+                import execute_publish  # noqa: PLC0415
+                if execute_publish.choose(root, _this(), wt, harness=rec["harness"], phase=phase, quick=quick,
+                                          warm=warm, remote=bool(remote)):
+                    completion = _records_dir(root) / "codex" / f"completion-{uuid.uuid4().hex}.json"
+                    rec.update(publisher="controller", result=str(completion))
+                    extra[execute_publish.COMPLETION_ENV] = str(completion)
+                    argv = [*argv[:-1], argv[-1] + execute_publish.PROMPT]
             with _fallback_launch(root, rec, _fallback):
                 minutes = policy.get("review_timeout_minutes", 15) if phase == "review" else policy.get("timeout_minutes", 120)
                 rec.update(codex_run.launch(_records_dir(root) / "codex", argv, wt,
@@ -6792,7 +6800,11 @@ def session_report(rec: dict, reports: list[dict]) -> dict | None:
     `planned` is not what its execute session said)."""
     started = int(rec.get("started") or 0)
     best = None
+    # U2: a controller-published run's `pushed` is the controller's line for this invocation
+    own = rec.get("invocation") if rec.get("publisher") == "controller" else None
     for r in reports:  # file order: of two reports in one second, the later line wins
+        if own and r.get("state") == "pushed" and r.get("invocation") != own:
+            continue
         if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started \
                 and (best is None or int(r.get("epoch") or 0) >= int(best.get("epoch") or 0)):
             best = r
@@ -8296,8 +8308,16 @@ def _umbrella_cap_rolls(root: Path, policies: dict, *, dry_run: bool) -> None:
             settle(root, "umbrella-cap", held["scope"], "idle", dry_run=dry_run)
 
 
+def _autopilot_execute_publish(root: Path, *, dry_run: bool = False) -> int:
+    """U2 (`execute_publish.py`): publish finished `publisher=controller` execute runs. Only a
+    launch with the flag armed sets the publisher: flags off, no record and no journal — a no-op."""
+    import execute_publish  # noqa: PLC0415
+    return sum(1 for v in execute_publish.tick(root, _this(), dry_run=dry_run).values() if v.startswith("hold:"))
+
+
 TICK_STEPS = (
     ("exit_holds", "_autopilot_exit_holds", "controller"),  # before anything retires a record
+    ("execute_publish", "_autopilot_execute_publish", "controller"),  # U2: before the chain reads `pushed`
     ("review_handoffs", "_autopilot_review_handoffs", "controller"),
     ("watch_prompts", "_autopilot_prompts", "controller"),
     ("chain", "_run_chain_unlocked", "controller"),

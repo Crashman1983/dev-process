@@ -243,10 +243,11 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
                  usage: dict | None = None, track: str | None = None, by: str | None = None,
                  blocked_class: str | None = None, class_given: str | None = None,
                  class_check: str | None = None, question: str | None = None,
-                 _checkout: tuple[str, str] | None = None) -> dict:
+                 _checkout: tuple[str, str] | None = None, extra: dict | None = None) -> dict:
     """One report line into this host's file. `track` (or PROCESS_TRACK, which dispatch sets from the
     issue's phase history) names the issue's track of the mandate's `steering` block; absent when
-    neither says one (v2.97)."""
+    neither says one (v2.97). `extra` (v2.135 U2): the controller's `pushed` carries its
+    invocation, nonce, phase and publisher; these keys win over the defaults."""
     checkout = _capture_checkout(root) if _checkout is None else _checkout
     branch, head = checkout
     worker = worker or os.environ.get("PROCESS_WORKER") or branch or default_worker(root)
@@ -290,6 +291,7 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
         **({"blocked_class": blocked_class} if blocked_class is not None else {}),
         **({"class_given": class_given} if class_given is not None else {}),
         **({"class_check": class_check} if class_check is not None else {}),
+        **(extra or {}),
     }
     p = reports_path(root)
     if p is None:

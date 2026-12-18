@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""execute_publish — the controller publishes a finished supervised execute run (v2.135 U2,
+#556; flag `autopilot.execute_publish`, invariants I3 and I4).
+
+At launch (`choose`) one publisher is fixed per invocation: `controller` only with the flag
+armed, a local supervised Codex execute (not quick, warm or remote) and a clone whose
+effective pre-push hook is the standalone guard or none. The worker then commits, writes a
+completion result to the launch-unique path in `rec.result` and exits; it does not push.
+
+One tick step per record (`tick`), rows in `<queue_dir>/publish.jsonl`:
+
+  1. preconditions: the terminal receipt is completed/0 and names this invocation; the
+     completion result's digest, the exit head and a clean exit match; the head is ahead of
+     the start head; the remote tip is read exactly (`remote_read`: absent | oid | unread);
+  2. under the branch lock (`_review_slot_lock`, the lock `stop` and an armed veto take):
+     `publish_guard.revoked` and the steward-hold check, then `intent {nonce}` — a nonce
+     chosen after the worker's process group ended, so the worker cannot forge a proof;
+  3. the push of exactly the OID with `-c core.hooksPath=<tmp>` whose `pre-push` runs the
+     controller home's `pre_push.py` — never the branch's own frame. After its run the frame
+     calls `hook_verdict`: the final authorization under the branch lock (same invocation,
+     newest intent, no revocation, no steward hold) writes the proof
+     `<queue_dir>/publish-proof/<invocation>-<nonce>.json`. `green` only for a frame exit 0
+     without a skip, one exact ref line and a reusable green (I4: `receipts`, the `healed`
+     signal, no owed lane); else `red | unknown | busy | revoked`, and the push is refused;
+  4. `outcome {rc}` after git exits — the only record of a successful transport;
+  5. outcome rc 0, a green proof and an exact remote read equal to the OID, rechecked under
+     the branch lock → `report` claim row, then `pushed` carrying the invocation.
+
+Recovery reads the journal, the proof and the remote tip again; a state it cannot
+positively establish holds (`deliver_hold`, source `publish`). The report is claimed once
+per invocation in the journal, never judged from the trimmed report stream.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+CONTEXT_ENV = "PROCESS_PUBLISH_CONTEXT"
+COMPLETION_ENV = "PROCESS_COMPLETION"
+JOURNAL = "publish.jsonl"
+PROOF_DIR = "publish-proof"
+ZERO = "0" * 40
+MAX_ATTEMPTS = 2  # the first transport and one fresh guarded attempt
+BUSY = 75  # the frame's "lane busy" exit: retried without counting
+PROMPT = (" Publication (this overrides every push and `pushed` duty above): the controller "
+          "publishes this run. Do not push and do not run `report.py pushed`. When the last task is "
+          "committed and the tree is clean, write `{\"head\": \"<git rev-parse HEAD>\"}` to the file "
+          "named by $" + COMPLETION_ENV + " and stop.")
+# the frame's green routes `pre_push._run` names (`ran["green"]`); anything else is unknown
+REUSE_ROUTES = ("sha-stamp", "tree-stamp", "delta-stamp", "certificate")
+FRESH_ROUTES = ("run", "no-tests")
+
+
+# --- reads -------------------------------------------------------------------------------------
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    from process_git import git_environment  # noqa: PLC0415
+    try:
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=120,
+                              env=git_environment())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(args, 127, "", str(exc))
+
+
+def remote_read(root: Path, branch: str) -> tuple[str, str | None]:
+    """("ok", sha) | ("ok", None) absent — `ls-remote` exit 0 without the exact line |
+    ("unread", None). `publish_guard.remote_tip` says None for both; this one tells them apart."""
+    ref = f"refs/heads/{branch}"
+    r = _git(root, "ls-remote", "origin", ref)
+    if r.returncode != 0:
+        return "unread", None
+    for line in r.stdout.splitlines():
+        sha, _, name = line.partition("\t")
+        if name.strip() == ref:
+            return "ok", sha.strip()
+    return "ok", None
+
+
+def hook_state(wt: Path) -> str:
+    """The clone's effective pre-push hook: `guard` (the standalone installer's exact bytes,
+    `test_select.standalone_guard`), `none` (no hook file), or `other` — a chain the pinned hook
+    would replace (pre-commit's pre-push stage, a wrapper), or one git cannot name."""
+    r = _git(wt, "rev-parse", "--git-path", "hooks/pre-push")
+    if r.returncode != 0 or not r.stdout.strip():
+        return "other"
+    path = (wt / r.stdout.strip()) if not os.path.isabs(r.stdout.strip()) else Path(r.stdout.strip())
+    if not path.exists() and not path.is_symlink():
+        return "none"
+    import test_select  # noqa: PLC0415
+    return "guard" if test_select.standalone_guard(wt) is not None else "other"
+
+
+def _journal_path(d, root: Path) -> Path:
+    return d._queue_dir(root) / JOURNAL
+
+
+def journal_rows(d, root: Path) -> list[dict]:
+    """Every row; an unreadable row raises (the caller holds, never guesses)."""
+    p = _journal_path(d, root)
+    rows = []
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                raise ValueError(f"{p} has an unreadable row") from None
+            if not isinstance(row, dict):
+                raise ValueError(f"{p} has a row that is not an object")
+            rows.append(row)
+    return rows
+
+
+def journal(d, root: Path, invocation: str) -> list[dict]:
+    return [r for r in journal_rows(d, root) if r.get("invocation") == invocation]
+
+
+def _append(d, root: Path, row: dict) -> None:
+    p = _journal_path(d, root)
+    with d._FileLock(p.with_suffix(".lock")), p.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def proof_path(d, root: Path, invocation: str, nonce: str) -> Path:
+    return d._queue_dir(root) / PROOF_DIR / f"{invocation}-{nonce}.json"
+
+
+def read_proof(d, root: Path, intent: dict) -> dict | None:
+    try:
+        proof = json.loads(proof_path(d, root, intent["invocation"], intent["nonce"]).read_text())
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    keys = ("invocation", "nonce", "ref", "old", "new")
+    return proof if isinstance(proof, dict) and all(proof.get(k) == intent.get(k) for k in keys) else None
+
+
+def steward_held(root: Path, rec: dict) -> bool:
+    """A steward's hold on the branch since this run started (`report.py blocked --by steward`)
+    that no later report of the branch has superseded."""
+    import report  # noqa: PLC0415
+    started = int(rec.get("started") or 0)
+    rows = [r for r in report.read_reports(root)
+            if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started]
+    last = rows[-1] if rows else None
+    return bool(last) and last.get("state") == "blocked" and last.get("by") == "steward"
+
+
+def _stopped(root: Path, rec: dict, oid: str, d) -> str | None:
+    """The full revocation check; the caller holds the branch lock."""
+    import publish_guard  # noqa: PLC0415
+    reason = publish_guard.revoked(root, rec, oid, d)
+    if reason:
+        return reason
+    return "a steward hold is open" if steward_held(root, rec) else None
+
+
+# --- the hook side (runs inside `pre_push.run` of the controller's home) -----------------------
+
+def proof_verdict(root: Path, ctx: dict, lines: list, rc: int, skips: set, ran: dict,
+                  proven: bool = False) -> tuple[str, str | None]:
+    """The frame's verdict before the final authorization. Green is one of I4's reusable
+    greens: a frame exit 0 on a route the frame named, no skip, exactly the context's one ref
+    line, no owed lane, no heal (`test_select.Outcome.healed`), and — where the receipt
+    binding applies (`receipts.bound`) — a record that passes `receipts.reusable`. `proven`:
+    an earlier attempt of this invocation proved the same commit green on a fresh route, so
+    the one fresh attempt may reuse that run's own stamp."""
+    exact = [(ln.remote_ref, ln.remote_sha, ln.local_sha) for ln in lines] == [(ctx["ref"], ctx["old"], ctx["new"])]
+    if rc == BUSY:
+        return "busy", "the test lane is busy"
+    if rc != 0:
+        return ("red" if rc == 1 else "unknown"), f"the frame exited {rc}"
+    if skips:
+        return "red", f"PROCESS_SKIP {', '.join(sorted(skips))}"
+    if not exact:
+        return "red", "the ref lines are not the attempt's one exact update"
+    route = ran.get("green")
+    if route not in REUSE_ROUTES + FRESH_ROUTES:
+        return "unknown", f"the frame named no green route ({route or 'none'})"
+    if ran.get("owed"):
+        return "unknown", f"owed on the gate host: {', '.join(ran['owed'])}"
+    if ran.get("healed"):
+        return "red", "the tests were green only through a heal"
+    if "merge-select" in (ran.get("hits") or ()):
+        return "unknown", "a selection certificate is no full pass"
+    import receipts  # noqa: PLC0415
+    old = None if ctx["old"] == ZERO else ctx["old"]
+    paths = receipts.touched(root, old, ctx["new"])
+    # the frame's own configuration decided the binding (`ran["binding"]`); `bound` adds the
+    # root's flag, so an unreadable configuration binds
+    reader = receipts.reader_of(paths) if ran.get("binding") else None
+    if not receipts.bound(root, reader):
+        # without the binding a reused green may stem from a heal nobody attributed
+        if route in REUSE_ROUTES and not proven:
+            return "unknown", f"a reused green ({route}) needs checks.receipt_binding"
+        return "green", None
+    if route in REUSE_ROUTES:
+        return "green", None  # bound: the stamp keys carry `hp=`, a certificate passed `reusable` in `find`
+    record = {"attribution": receipts.attribution(paths, (), base=old)}
+    ok, why = receipts.reusable(record, reader)
+    return ("green", None) if ok else ("unknown", why)
+
+
+def hook_verdict(raw: str, root: Path, lines: list, rc: int, skips: set, ran: dict) -> int:
+    """The pinned frame's proof for this invocation and nonce, written after the final
+    authorization under the branch lock — the last cancellation boundary before git sends."""
+    try:
+        ctx = json.loads(raw)
+        home, inv, nonce = Path(ctx["home"]), ctx["invocation"], ctx["nonce"]
+        branch = ctx["branch"]
+        for k in ("ref", "old", "new"):
+            if not isinstance(ctx[k], str):
+                raise TypeError(k)
+    except (ValueError, KeyError, TypeError) as exc:
+        print(f"publish: unreadable context ({exc}) — refused", file=sys.stderr)
+        return 1
+    if home.resolve() / "scripts" / "process" != Path(__file__).resolve().parent:
+        print("publish: the context names another home than this frame's — refused", file=sys.stderr)
+        return 1
+    import dispatch as d  # noqa: PLC0415  (the controller home's: this frame runs from there)
+    if not d.autopilot_flag(home, "execute_publish"):
+        print("publish: autopilot.execute_publish is not armed — refused", file=sys.stderr)
+        return 1
+    try:
+        earlier = [read_proof(d, home, r) or {} for r in journal(d, home, inv)
+                   if r.get("kind") == "intent" and r.get("nonce") != nonce]
+        proven = any(x.get("verdict") == "green" and x.get("route") in FRESH_ROUTES
+                     and x.get("new") == ctx["new"] for x in earlier)
+        verdict, reason = proof_verdict(root, ctx, lines, rc, skips, ran, proven)
+    except Exception as exc:  # noqa: BLE001 — an unjudgeable green is no green
+        verdict, reason = "unknown", f"{type(exc).__name__}: {exc}"
+    with d._review_slot_lock(home, branch):
+        if verdict == "green":
+            found = d._load_record(home, branch)
+            last = [r for r in journal(d, home, inv) if r.get("kind") == "intent"]
+            if found is None or found[1].get("invocation") != inv:
+                reason = "the session was stopped or replaced"
+            elif not last or last[-1].get("nonce") != nonce:
+                reason = "this attempt is not the invocation's newest intent"
+            else:
+                reason = _stopped(home, found[1], ctx["new"], d)
+            if reason:
+                verdict = "revoked"
+        p = proof_path(d, home, inv, nonce)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"invocation": inv, "nonce": nonce, "ref": ctx["ref"], "old": ctx["old"],
+                                   "new": ctx["new"], "verdict": verdict, "frame_rc": int(rc),
+                                   "route": ran.get("green"), "reason": reason}), encoding="utf-8")
+        os.replace(tmp, p)
+    if verdict != "green":
+        print(f"publish: {verdict}{' — ' + reason if reason else ''} — refused", file=sys.stderr)
+        return int(rc) or 1
+    return 0
+
+
+# --- the controller side ------------------------------------------------------------------------
+
+HOOK = """#!/bin/sh
+# the pinned process hook of one controller publication (execute_publish.py)
+exec {python} {frame} "$@"
+"""
+
+
+def hook_script(home: Path) -> str:
+    return HOOK.format(python=shlex.quote(sys.executable),
+                       frame=shlex.quote(str(home / "scripts/process/pre_push.py")))
+
+
+def _transport(root: Path, wt: Path, ctx: dict) -> int:
+    import publish_guard  # noqa: PLC0415
+    env = publish_guard.push_environment()
+    env[CONTEXT_ENV] = json.dumps(ctx)
+    with tempfile.TemporaryDirectory(prefix="publish-hooks-") as hooks:
+        hook = Path(hooks) / "pre-push"
+        hook.write_text(hook_script(root), encoding="utf-8")
+        hook.chmod(0o700)
+        argv = ["git", "-C", str(wt), "-c", f"core.hooksPath={hooks}", "push", "--porcelain",
+                "--no-follow-tags", "--recurse-submodules=no", "origin", f"{ctx['new']}:{ctx['ref']}"]
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=publish_guard.PUSH_TIMEOUT_S,
+                               stdin=subprocess.DEVNULL, env=env)
+        except subprocess.TimeoutExpired:
+            return 124
+    if r.returncode:
+        print(f"publish: push exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}", file=sys.stderr)
+    return r.returncode
+
+
+def _completion(rec: dict, row: dict) -> str | None:
+    """The worker's completion result (a path unique to this launch): its digest is the one the
+    supervisor recorded at exit, and it names the exit head of a clean exit."""
+    import hashlib  # noqa: PLC0415
+    try:
+        raw = Path(rec["result"]).read_bytes()
+        data = json.loads(raw)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    head = row.get("head_at_exit")
+    ok = (isinstance(data, dict) and isinstance(head, str) and data.get("head") == head
+          and row.get("result_sha256") == hashlib.sha256(raw).hexdigest())
+    return head if ok and row.get("dirty_at_exit") == [] else None
+
+
+def _claimed(rows: list[dict]) -> bool:
+    return any(r.get("kind") == "report" for r in rows)
+
+
+def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -> str:
+    """One tick's disposition for one controller-published execute record."""
+    branch, inv = rec["branch"], rec.get("invocation")
+    scope = f"publish:{branch}"
+
+    def hold(reason: str, detail: object = None) -> str:
+        d.deliver_hold(root, scope, reason, {"invocation": inv, "why": reason, "detail": detail},
+                       stamp=[inv, reason, detail], source="publish", dry_run=dry_run)
+        return f"hold:{reason}"
+
+    try:
+        row = codex_run.terminal(rec)
+    except (OSError, ValueError, KeyError, TypeError):
+        return "running"  # not ended: liveness and the chain judge it
+    if not isinstance(row, dict) or row.get("outcome") != "completed" or row.get("exit_code") != 0:
+        return "not-completed"  # the chain's failed/interrupted routes stand
+    if row.get("invocation") not in (None, inv):
+        return hold("receipt-names-another-run", row.get("invocation"))
+    oid = _completion(rec, row)
+    if oid is None:
+        return hold("no-completion-result", row.get("head_at_exit"))  # U2.4 holds it too
+    rows = journal(d, root, inv)
+    if _claimed(rows):
+        return _confirm_report(root, rec, rows, d, hold, dry_run=dry_run)
+    ref = f"refs/heads/{branch}"
+    intents = [r for r in rows if r.get("kind") == "intent"]
+    state, tip = remote_read(root, branch)
+    if state != "ok":
+        return hold("remote-unread")
+    if intents:
+        last = intents[-1]
+        outcome = next((r for r in rows if r.get("kind") == "outcome" and r.get("nonce") == last["nonce"]), None)
+        proof = read_proof(d, root, last)
+        green = bool(proof) and proof.get("verdict") == "green"
+        if tip == oid:
+            if not green:
+                return hold("remote-equals-oid-without-green-proof", last["nonce"])  # a foreign publisher
+            if outcome is None:
+                # our hook went green, no transport was recorded: our push or a foreign one
+                return hold("transport-unrecorded", last["nonce"])
+            if outcome.get("rc") != 0:
+                return hold("remote-equals-oid-after-failed-transport", last["nonce"])
+            return _report(root, rec, oid, last, d, hold, dry_run=dry_run)
+        if (tip or ZERO) != last["old"]:
+            return hold("remote-moved", tip)
+        if proof and proof.get("verdict") not in ("green", "busy"):
+            # red, unknown (owed, unattributed) or revoked: never re-run
+            return hold(f"frame-{proof['verdict']}", {"nonce": last["nonce"], "reason": proof.get("reason")})
+        # the old ref is unchanged: a missing proof (the hook died) or a green proof whose
+        # transport failed (a rejecting remote, a killed git) counts toward the one fresh
+        # attempt; a busy lane waits without counting
+        counted = [r for r in intents if (read_proof(d, root, r) or {}).get("verdict") != "busy"]
+        if len(counted) >= MAX_ATTEMPTS:
+            return hold("transport-failed", [r.get("nonce") for r in counted])
+    elif tip == oid:
+        return hold("already-current")
+    if tip is not None and _git(root, "merge-base", "--is-ancestor", tip, oid).returncode != 0:
+        return hold("remote-diverged", tip)
+    start = rec.get("start_head")
+    if not start or start == oid or _git(root, "merge-base", "--is-ancestor", start, oid).returncode != 0:
+        return hold("not-ahead-of-start", start)
+    if dry_run:
+        return "would-publish"
+    wt = Path(rec["worktree"])
+    nonce = uuid.uuid4().hex
+    intent = {"kind": "intent", "invocation": inv, "nonce": nonce, "branch": branch, "ref": ref,
+              "old": tip or ZERO, "new": oid, "at": int(time.time())}
+    with d._review_slot_lock(root, branch):
+        found = d._load_record(root, branch)
+        if found is None or found[1].get("invocation") != inv:
+            return "stopped"
+        reason = _stopped(root, found[1], oid, d)
+        if reason:
+            return hold("revoked-before-transport", reason)
+        _append(d, root, intent)
+    ctx = {"v": 1, "home": str(root), **{k: intent[k] for k in ("invocation", "nonce", "branch", "ref", "old", "new")}}
+    rc = _transport(root, wt, ctx)
+    _append(d, root, {"kind": "outcome", "invocation": inv, "nonce": nonce, "rc": rc})
+    proof = read_proof(d, root, intent)
+    if rc != 0:
+        if proof and proof.get("verdict") not in ("green", "busy"):
+            return hold(f"frame-{proof['verdict']}", {"nonce": nonce, "reason": proof.get("reason")})
+        return "transport-refused"  # the next tick: one fresh guarded attempt, then a hold
+    state, tip = remote_read(root, branch)
+    if state != "ok":
+        return hold("remote-unread")
+    if tip != oid or not proof or proof.get("verdict") != "green":
+        return hold("transport-not-proven", {"rc": rc, "tip": tip, "proof": (proof or {}).get("verdict")})
+    return _report(root, rec, oid, intent, d, hold, dry_run=dry_run)
+
+
+def _report(root: Path, rec: dict, oid: str, intent: dict, d, hold, *, dry_run: bool) -> str:
+    import report  # noqa: PLC0415
+    branch, inv = rec["branch"], rec["invocation"]
+    if dry_run:
+        return "would-report"
+    with d._review_slot_lock(root, branch):
+        found = d._load_record(root, branch)
+        if found is None or found[1].get("invocation") != inv:
+            return hold("stopped-after-transport", intent["nonce"])
+        reason = _stopped(root, found[1], oid, d)
+        if reason:
+            return hold("revoked-after-transport", reason)
+        state, tip = remote_read(root, branch)
+        if state != "ok" or tip != oid:
+            return hold("remote-changed-before-report", tip)
+        if _claimed(journal(d, root, inv)):
+            return "reported"
+        # the once-only key: claimed in the journal before the report line exists, so a crash
+        # after the line and a trimmed report stream never give a second `pushed`
+        _append(d, root, {"kind": "report", "invocation": inv, "nonce": intent["nonce"], "head": oid})
+        report.write_report(Path(rec["worktree"]), "pushed", issue=rec.get("issue"), worker=branch,
+                            note=f"published by the controller ({intent['nonce'][:12]})",
+                            model=rec.get("model"), effort=rec.get("effort"),
+                            extra={"invocation": inv, "nonce": intent["nonce"], "phase": "execute",
+                                   "publisher": "controller"})
+    d.settle(root, "publish", f"publish:{branch}", "completed")
+    return "reported"
+
+
+def _confirm_report(root: Path, rec: dict, rows: list[dict], d, hold, *, dry_run: bool) -> str:
+    """A claimed report: the line is in the report stream (done), or it is not — a crash
+    between the claim and the line, or the stream was trimmed. Never a second line."""
+    import report  # noqa: PLC0415
+    inv = rec.get("invocation")
+    if any(r.get("state") == "pushed" and r.get("invocation") == inv for r in report.read_reports(root)):
+        d.settle(root, "publish", f"publish:{rec['branch']}", "completed", dry_run=dry_run)
+        return "reported"
+    claim = next(r for r in rows if r.get("kind") == "report")
+    return hold("report-claimed-not-visible", claim.get("nonce"))
+
+
+def open_publications(root: Path, d) -> list[dict]:
+    """The newest invocation per branch in the journal that has an intent but no report claim:
+    an open publication, whatever its record became. No journal: none (flags off)."""
+    p = _journal_path(d, root)
+    if not p.exists():
+        return []
+    newest: dict[str, str] = {}
+    by_inv: dict[str, list[dict]] = {}
+    for row in journal_rows(d, root):
+        inv = row.get("invocation")
+        by_inv.setdefault(inv, []).append(row)
+        if row.get("kind") == "intent":
+            newest[row.get("branch")] = inv
+    out = []
+    for branch, inv in newest.items():
+        rows = by_inv[inv]
+        if _claimed(rows):
+            continue
+        last = rows[-1]
+        out.append({"branch": branch, "invocation": inv, "last": last.get("kind"),
+                    "rc": last.get("rc"), "new": next(r["new"] for r in rows if r.get("kind") == "intent")})
+    return out
+
+
+def tick(root: Path, d, *, dry_run: bool = False) -> dict[str, str]:
+    """The `execute_publish` tick step. Only records the flag chose at launch carry
+    `publisher=controller`: flags off, no record does, and no journal exists."""
+    import _dispatch_codex as codex_run  # noqa: PLC0415
+    out: dict[str, str] = {}
+    try:
+        snapshot = list(d.records(root))
+    except Exception:  # noqa: BLE001 — as `_autopilot_exit_holds`: the chain holds a damaged scan
+        return out
+    ours = [r for r in snapshot if r.get("publisher") == "controller"]
+    live = {(r.get("branch"), r.get("invocation")) for r in ours}
+    try:
+        orphans = [o for o in open_publications(root, d) if (o["branch"], o["invocation"]) not in live]
+    except (OSError, ValueError) as exc:
+        d.deliver_hold(root, "publish:journal", "journal-unreadable", str(exc), stamp=[str(exc)],
+                       source="publish", dry_run=dry_run)
+        return {"journal": "hold:journal-unreadable"}
+    for o in orphans:  # stopped or retired with a publication open: visible, never published
+        d.deliver_hold(root, f"publish:{o['branch']}", "publication-without-session",
+                       {"invocation": o["invocation"], "why": f"last row {o['last']}", "new": o["new"]},
+                       stamp=[o["invocation"], o["last"]], source="publish", dry_run=dry_run)
+        out[o["branch"]] = "hold:publication-without-session"
+    if not ours:
+        return out
+    armed = d.autopilot_flag(root, "execute_publish")
+    for rec in ours:
+        if not armed:
+            d.deliver_hold(root, f"publish:{rec.get('branch')}", "flag-disarmed",
+                           {"invocation": rec.get("invocation"), "why": "autopilot.execute_publish is off"},
+                           stamp=[rec.get("invocation")], source="publish", dry_run=dry_run)
+            out[rec["branch"]] = "hold:flag-disarmed"
+            continue
+        try:
+            out[rec["branch"]] = publish_one(root, rec, d, codex_run, dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 — fail closed: a hold, never a push
+            d.deliver_hold(root, f"publish:{rec.get('branch')}", "publish-unknown",
+                           {"invocation": rec.get("invocation"), "why": f"{type(exc).__name__}: {exc}"},
+                           stamp=[rec.get("invocation"), str(exc)], source="publish", dry_run=dry_run)
+            out[rec["branch"]] = "hold:publish-unknown"
+    return out
+
+
+def choose(root: Path, d, wt: Path, *, harness: str | None, phase: str, quick: bool, warm: bool,
+           remote: bool) -> bool:
+    """`publisher=controller` at launch: the flag armed, a local supervised Codex execute, not
+    quick or warm, the controller home carries the frame its pinned hook runs, and the clone's
+    effective pre-push hook is the standalone guard or none (any other chain keeps the legacy
+    route: the pinned hook would replace it)."""
+    return (harness == "codex" and phase == "execute" and not (quick or warm or remote)
+            and d.autopilot_flag(root, "execute_publish")
+            and (root / "scripts/process/pre_push.py").is_file()
+            and hook_state(wt) in ("guard", "none"))

@@ -621,6 +621,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     if head and sha_key in stamps:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
+        ran.update(green="sha-stamp", binding=binding)  # what a publish proof reads (U2, I4)
         return 0
     # A tree hit only reuses tests. Every gate still runs with current inputs.
     # Require the new key format so stamps from before this check rerun once.
@@ -706,10 +707,15 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             _write_stamps(root, keys)
             if notes:
                 _say(f"stamp written — uncommitted notes left aside ({notes} file(s))")
+    # v2.135 U2: how this push went green, for a controller publication's proof (I4)
+    ran.update(green=("tree-stamp" if tree_hit else "delta-stamp" if delta else
+                      ("certificate" if hits else "run") if wants_tests else "no-tests"),
+               binding=binding, owed=list(owed), healed=healed, hits=list(hits))
     return 0
 
 
 ARMED_CONTEXT_ENV = merge_route.ARMED_CONTEXT_ENV
+PUBLISH_CONTEXT_ENV = "PROCESS_PUBLISH_CONTEXT"  # = execute_publish.CONTEXT_ENV
 _ARMED_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 # what git hands a hook itself, besides the push's private config
 _ARMED_HOOK_ENV = ("GIT_DIR", "GIT_INDEX_FILE", *_ARMED_CONFIG_ENV)
@@ -817,6 +823,8 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
     rc = 1
     armed = env.pop(ARMED_CONTEXT_ENV, None)
     os.environ.pop(ARMED_CONTEXT_ENV, None)  # never inherited by a gate, a suite or a test
+    publish = env.pop(PUBLISH_CONTEXT_ENV, None)  # v2.135 U2: a controller publication's pinned hook
+    os.environ.pop(PUBLISH_CONTEXT_ENV, None)
     try:
         # git hands the hook GIT_DIR, GIT_INDEX_FILE, …: a gate or test that
         # builds its own repo would write into this one. Ordinary suites inherit
@@ -825,10 +833,18 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
         # hook and the push's private config (`_armed_child_env`), refuse before the drop.
         overrides = [] if armed is None else repository_overrides(env, os.environ, allow=_ARMED_HOOK_ENV)
         drop_local_env(env, os.environ)
+        if publish is not None:  # the pinned hooksPath is the push's alone, as the armed train's
+            env = _armed_child_env(env, route=True)
+            for name in [*_ARMED_CONFIG_ENV, *(k for k in os.environ if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")))]:
+                os.environ.pop(name, None)
         if overrides:
             _say(f"armed push: inherited Git repository environment {', '.join(overrides)} — refused")
             return rc
         rc = _run(root, lines, env, ran) if armed is None else _run_armed(root, lines, env, ran, armed, url)
+        if publish is not None:  # the proof writer: final authorization, then the proof (I3)
+            import execute_publish  # noqa: PLC0415
+            rc = 1 if armed is not None else execute_publish.hook_verdict(
+                publish, root, lines, rc, merge_route.process_skips(env), ran)
         return rc
     except Exception as exc:  # noqa: BLE001 — a crash is a refusal, never a pass
         _say(f"the frame failed ({type(exc).__name__}: {exc}) — the push is refused")
