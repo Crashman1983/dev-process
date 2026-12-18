@@ -3720,6 +3720,8 @@ def _umbrella_refusal(exc: Exception) -> int:
 # U1.2: the drain's in-process launch evidence — set once `_start` has invoked a runner (process,
 # tmux, supervised, remote), so a failure after that point is ambiguous (held), never a refusal.
 _SPAWNED: ContextVar[list | None] = ContextVar("dispatch_spawned", default=None)
+# U4.2: the launch ids `_start` reserved budget for in this start
+_ADMITTED: ContextVar[list | None] = ContextVar("dispatch_admitted", default=None)
 
 
 def _spawn_mark() -> None:
@@ -3852,9 +3854,6 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
         kw["_queued_intent"] = True
     if _resume is not None:
         kw["_resume"] = _resume
-    limits = None if dry_run else budget_limits(root)
-    if _launch_id is None and not dry_run and (limits or autopilot_flag(root, "repair")):
-        _launch_id = uuid.uuid4().hex  # armed, every record carries a launch id (U1.2 evidence)
     if _launch_id is not None:
         kw["_launch_id"] = _launch_id
     lock = (_FileLock(_records_dir(root) / START_LOCK)
@@ -3862,23 +3861,24 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
     observations: list[Callable[[], None]] = []
     try:
         with lock, _remote_heads_scope(root, fresh=_queued_intent):
-            if not limits:
+            if dry_run:
                 return _start(root, **kw, net=net, observations=observations)
-            # U4.2: admission for direct and queued starts alike, under the start lock
-            if why := _budget_admit(root, limits, _launch_id, issue, umbrella):
-                print(f"dispatch: not starting — budget: {why}", file=sys.stderr)
-                return 3
-            spawned = _SPAWNED.get()
-            token = _SPAWNED.set([]) if spawned is None else None
-            spawned = _SPAWNED.get()
+            # U4.2: `_start` admits after its history check (direct and queued alike, under
+            # the start lock); a start that certainly did not launch releases its reservation
+            spawned, admitted = _SPAWNED.get(), _ADMITTED.get()
+            tokens = [(_SPAWNED, _SPAWNED.set([])) if spawned is None else None,
+                      (_ADMITTED, _ADMITTED.set([])) if admitted is None else None]
+            spawned, admitted = _SPAWNED.get(), _ADMITTED.get()
             rc = 1
             try:
                 rc = _start(root, **kw, net=net, observations=observations)
             finally:
-                if rc != 0 and not spawned:  # certainly not launched: the reservation goes
-                    _budget_release(root, _launch_id)
-                if token is not None:
-                    _SPAWNED.reset(token)
+                if rc != 0 and not spawned:
+                    for lid in admitted:
+                        _budget_release(root, lid)
+                for t in tokens:
+                    if t is not None:
+                        t[0].reset(t[1])
             return rc
     finally:
         # Keep the optional evidence work outside the start lock and after
@@ -3922,6 +3922,16 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     except (OSError, ValueError):
         print("dispatch: unreadable phase history — repair it before starting", file=sys.stderr)
         return 3
+    if not dry_run and not route_exclude:  # the first pass only: a re-route keeps its id
+        limits = budget_limits(root)
+        if _launch_id is None and (limits or autopilot_flag(root, "repair")):
+            _launch_id = uuid.uuid4().hex  # armed, every record carries a launch id (U1.2 evidence)
+        if limits:
+            if why := _budget_admit(root, limits, _launch_id, issue, umbrella):
+                print(f"dispatch: not starting — budget: {why}", file=sys.stderr)
+                return 3
+            if (admitted := _ADMITTED.get()) is not None:
+                admitted.append(_launch_id)
     if phase == "brainstorm" and (tier is None or tier < 2):
         print("dispatch: brainstorm requires tier >= 2", file=sys.stderr)
         return 3
@@ -4439,7 +4449,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             if reroute:
                 # the routed provider refused at launch: one more pass of the route without it
                 print(f"dispatch: {harness} refused ({exc}) — routing on")
-                return _start(root, **again, route_exclude=(*route_exclude, str(harness)),
+                return _start(root, **{**again, "_launch_id": _launch_id},
+                              route_exclude=(*route_exclude, str(harness)),
                               route_skips=(*route_skips, f"unavailable:{harness}#{row}"))
             work = review_work(root, head or "", branch, issue, plan_paths) if phase == "review" else None
             print(f"dispatch: not starting — {exc}\n"
