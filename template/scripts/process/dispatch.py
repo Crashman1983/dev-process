@@ -3717,6 +3717,16 @@ def _umbrella_refusal(exc: Exception) -> int:
     return 3
 
 
+# S1: the drain's in-process launch evidence — set once `_start` has invoked a runner, so a
+# failure after that point is ambiguous (held), never a refusal (retried).
+_SPAWNED: ContextVar[list | None] = ContextVar("dispatch_spawned", default=None)
+
+
+def _spawn_mark() -> None:
+    if (seen := _SPAWNED.get()) is not None:
+        seen.append(True)
+
+
 def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str | None, title: str | None,
           dry_run: bool, owner_approved: bool = False, plan_review: bool = False,
           stale_plan_ok: bool = False, harness: str | None = None, cls: str | None = None,
@@ -3725,7 +3735,7 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           refs: list[str] | tuple[str, ...] = (),
           net: ReportNetwork | None = None, lens: dict | None = None,
           umbrella: str | None = None, part: str | None = None,
-          _queued_intent: bool = False, _resume: dict | None = None) -> int:
+          _queued_intent: bool = False, _resume: dict | None = None, _launch_id: str | None = None) -> int:
     """Serialize real starts through worker record publication.
 
     The first-start WIP network prefetch remains outside the lock.
@@ -3743,6 +3753,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
         kw["_queued_intent"] = True
     if _resume is not None:
         kw["_resume"] = _resume
+    if _launch_id is not None:
+        kw["_launch_id"] = _launch_id
     lock = (_FileLock(_records_dir(root) / START_LOCK)
             if not dry_run or needs_wip else contextlib.nullcontext())
     observations: list[Callable[[], None]] = []
@@ -3765,7 +3777,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            route_exclude: tuple[str, ...] = (), route_skips: tuple[str, ...] = (),
            umbrella: str | None = None, part: str | None = None,
            _queued_intent: bool = False, _resume: dict | None = None,
-           observations: list[Callable[[], None]], _fallback: dict | None = None) -> int:
+           observations: list[Callable[[], None]], _fallback: dict | None = None,
+           _launch_id: str | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -4381,7 +4394,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"harness": harness} if harness else {}),
                **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
                **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
-               **({"track": track} if track else {})}
+               **({"track": track} if track else {}),
+               **({"launch_id": _launch_id} if _launch_id is not None else {})}
         if runner == "tmux":
             # some hand-over CLIs refuse to start without a terminal (observed
             # downstream: a cloud-session start exited at once when detached) —
@@ -4390,6 +4404,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             window = ("remote-" + branch.replace("/", "-").replace(".", "-"))[:40]
             log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
             exit_file = log.with_suffix(".exit")
+            _spawn_mark()  # S1: from here a failure cannot prove that nothing started
             window_id, why = _tmux_start(session, window, root, argv, extra, log, exit_file=exit_file)
             if window_id is None:
                 print(f"dispatch: remote start failed: {why}", file=sys.stderr)
@@ -4405,6 +4420,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                   f"tmux {session}:{window} ({window_id}) — watch it with `dispatch.py log {branch}`; "
                   f"reports via origin (`tower.py --remote`)")
             return 0
+        _spawn_mark()  # S1: a hand-over that timed out or failed may still have started the session
         try:
             r = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=300, env=git_environment(_worker_env(extra)))
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -4493,6 +4509,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            **({"grants": grants_mode} if grants_mode == "own-settings" else {}),
            **({"delta": delta} if delta else {})}
     rec["started"] = started_at
+    if _launch_id is not None:  # S1: the drain's launch id — the invocation-bound launch evidence
+        rec["launch_id"] = _launch_id
     if _fallback:
         rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
     # Q: the commit the session starts on — the rework session of an owner veto is the one
@@ -4544,6 +4562,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                         if published == head0:
                             rec["phase_base"] = published
             with _fallback_launch(root, rec, _fallback):
+                _spawn_mark()
                 minutes = policy.get("review_timeout_minutes", 15) if phase == "review" else policy.get("timeout_minutes", 120)
                 rec.update(codex_run.launch(_records_dir(root) / "codex", argv, wt,
                                             git_environment(_codex_env(extra)), rec, deadline_s=60 * int(minutes),
@@ -4569,6 +4588,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if runner == "tmux":
             session = str(policy.get("tmux_session") or "workers")
             window = branch.replace("/", "-").replace(".", "-")[:40]
+            _spawn_mark()
             try:
                 window_id, why = _tmux_start(session, window, wt, argv, extra, log)
             except BaseException:  # a session that cannot be made exits here: no grant file stays
@@ -4589,6 +4609,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                     drop_grant_file(rec)
                     print(f"dispatch: cannot start {argv[0]!r}: {exc} — fix `command` in {POLICY}", file=sys.stderr)
                     return 1
+            _spawn_mark()  # Popen returned: a worker runs
             rec.update({"pid": proc.pid, "pid_start": _proc_start(proc.pid)})
             where = f"pid {proc.pid}"
         remember_review_start(wt, rec)
@@ -5874,6 +5895,8 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
             return None
         entry["lens"] = {"harness": lens["harness"], "plan_blobs": dict(lens["plan_blobs"]),
                          **{k: lens[k] for k in ("work", "tip") if isinstance(lens.get(k), str) and lens[k]}}
+    if not _handoff_fields(e, entry):
+        return None
     if "resume" in e:
         if not _valid_resume(e["resume"], entry):
             return None
@@ -5883,6 +5906,26 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
                 return None
             entry["resume_wait"] = e["resume_wait"]
     return entry
+
+
+def _handoff_fields(e: dict, entry: dict) -> bool:
+    """S1 (`autopilot.repair`): a chain successor carries its launch id, its source's identity
+    and, while a start is under way, `attempt`. Absent with the flag off: the base entry."""
+    if "launch_id" in e:
+        if not isinstance(e["launch_id"], str) or not re.fullmatch(r"[0-9a-f]{32}", e["launch_id"]):
+            return False
+        entry["launch_id"] = e["launch_id"]
+    if "source" in e:
+        src = e["source"]
+        if not (isinstance(src, dict) and set(src) <= {"started", "invocation", "worktree", "phase"}
+                and _is_strict_int(src.get("started"))):
+            return False
+        entry["source"] = dict(src)
+    if "attempt" in e:
+        if not _is_strict_int(e["attempt"]) or "launch_id" not in entry:
+            return False
+        entry["attempt"] = e["attempt"]
+    return True
 
 
 def _decode_queue(root: Path, path: Path, raw: object, *, read_only: bool) -> list[dict]:
@@ -6091,7 +6134,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               track: str | None = None, over_wip: str | None = None,
               warm: bool = False, fix: bool = False, brief: str | None = None,
               refs: list[str] | tuple[str, ...] = (), lens: dict | None = None,
-              resume: dict | None = None, resume_check=None) -> bool:
+              resume: dict | None = None, resume_check=None,
+              launch_id: str | None = None, source: dict | None = None, _locked: bool = False) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -6115,9 +6159,11 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
     if track is None and _needs_track(root, issue, settings):
         raise SystemExit(f"dispatch: not queued — #{issue} would start here first and the mandate's "
                          f"steering.tracks is set: pass --track")
-    with _QueueLock(root):
+    with contextlib.nullcontext() if _locked else _QueueLock(root):
         entries = queue_load(root)
         entry: dict = {"issue": int(issue), "phase": phase, "tier": tier, "branch": branch}
+        if launch_id is not None:  # S1: a chain successor bound to its source
+            entry.update(launch_id=launch_id, source=source)
         if harness is not None:
             entry["harness"] = harness
         if plan_review:
@@ -6310,6 +6356,7 @@ def _drain(root: Path, queued_starts: bool) -> int:
         pending_issues = {e["intent"]["start"]["issue"] for e in entries
                           if "intent" in e and e["intent"]["state"] == "pending"}
         has_legacy = any("intent" not in entry for entry in entries)
+        repair = has_legacy and autopilot_flag(root, "repair")
         net = report_network(root, dry_run=False) if has_legacy and _holds_wip(steering_settings(root)) else None
         for e in list(entries):
             if intent := e.get("intent"):
@@ -6334,6 +6381,14 @@ def _drain(root: Path, queued_starts: bool) -> int:
                 print(f"dispatch: queued #{e['issue']} plan-review lens ({e['lens']['harness']}) is stale — "
                       "the plan changed; replaced by a new plan review", file=sys.stderr)
                 continue
+            bound = repair and bool(e.get("launch_id"))
+            if bound:
+                if _launch_gate(root, entries, e):
+                    continue
+                e["attempt"] = int(time.time())  # S1: from here on, no record of this id = ambiguous
+                _queue_save(root, entries)
+            spawned = []
+            token = _SPAWNED.set(spawned)
             said = io.StringIO()
             try:
                 with contextlib.redirect_stderr(said):
@@ -6343,7 +6398,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
                                cls=e.get("cls"), track=e.get("track"), over_wip=e.get("over_wip"),
                                warm=bool(e.get("warm")), fix=bool(e.get("fix")),
                                brief=e.get("brief"), refs=e.get("refs") or (), net=net,
-                               lens=e.get("lens"), **({"_resume": e["resume"]} if "resume" in e else {}))
+                               lens=e.get("lens"), **({"_resume": e["resume"]} if "resume" in e else {}),
+                               **({"_launch_id": e["launch_id"]} if bound else {}))
             except _AnswerResumeChanged as exc:
                 _drop_answer_resume(root, entries, e, str(exc))
                 sys.stderr.write(said.getvalue())
@@ -6351,6 +6407,20 @@ def _drain(root: Path, queued_starts: bool) -> int:
             except SystemExit as exc:
                 print(f"dispatch: queued #{e['issue']} {e['phase']} could not start: {exc}", file=said)
                 rc = 1
+            except Exception:
+                if bound and not spawned:  # raised before any runner: certainly not launched
+                    e.pop("attempt")
+                    _queue_save(root, entries)
+                raise
+            finally:
+                _SPAWNED.reset(token)
+            if rc != 0 and bound:
+                if spawned:  # a runner was invoked: the outcome is unknown, never retried
+                    sys.stderr.write(said.getvalue())
+                    _attempt_hold(root, e, "start failed after invoking its runner")
+                    continue
+                e.pop("attempt")
+                _queue_save(root, entries)
             if rc != 0:
                 reason = _refusal_of(said.getvalue()) or "refused (no reason printed)"
                 if not e.get("resume") or e.get("resume_wait") != reason:
@@ -6373,6 +6443,70 @@ def _drain(root: Path, queued_starts: bool) -> int:
         _queue_save(root, entries)
     print(f"dispatch: queue drained — {started} started, {len(entries)} waiting")
     return 0
+
+
+def _attempt_hold(root: Path, e: dict, why: str) -> None:
+    scope = _queue_scope(e)
+    deliver_hold(root, scope, "attempting", {"issue": e["issue"], "phase": e["phase"], "branch": e.get("branch"),
+                                             "launch_id": e.get("launch_id"), "why": why},
+                 stamp=["attempting", e.get("launch_id"), e.get("attempt")], source="drain", subject={"queue": scope})
+
+
+def _launch_gate(root: Path, entries: list[dict], e: dict) -> bool:
+    """S1 (`autopilot.repair`), under the queue lock before a bound successor starts. True:
+    not started now — recovered (a record carries its launch id), held (an attempt without
+    that evidence, an open or unreadable owner veto) or waiting (its source not retired)."""
+    branch, src, scope = e["branch"], e.get("source") or {}, _queue_scope(e)
+    try:
+        with _strict_record_reads():
+            found = _load_record(root, branch)
+    except (OSError, ValueError) as exc:
+        deliver_hold(root, scope, "launch-refused", {"issue": e["issue"], "phase": e["phase"],
+                                                     "why": f"record unknown: {exc}"},
+                     stamp=["record", str(exc)], source="drain", subject={"queue": scope})
+        return True
+    current = found[1] if found else None
+    if "attempt" in e:
+        if current is not None and current.get("launch_id") == e["launch_id"]:
+            entries.remove(e)  # I2: the launch happened; the crash only missed the removal
+            _queue_save(root, entries)
+            settle(root, "drain", scope, "advance")
+            return True
+        _attempt_hold(root, e, "launch outcome unknown — no record carries its launch id")
+        return True
+    if current is not None and current.get("started") == src.get("started") and current.get("phase") == src.get("phase"):
+        settle(root, "drain", scope, "idle")  # the handoff did not commit: the source still stands
+        return True
+    if src.get("worktree"):
+        oq = _owner_questions()
+        probe = {"branch": branch, "worktree": src["worktree"], "phase": e["phase"], "issue": e["issue"],
+                 "plan_review": bool(e.get("plan_review"))}
+        try:
+            veto = oq.veto_state(root, probe, None, _this())
+        except Exception as exc:  # noqa: BLE001 — unreadable is a veto (fail closed)
+            veto = f"{type(exc).__name__}: {exc}"
+        if veto is not False:
+            why = veto if isinstance(veto, str) else "an owner veto is open"
+            deliver_hold(root, scope, "owner-veto", {"issue": e["issue"], "phase": e["phase"], "why": why},
+                         stamp=["veto", why], source="drain", subject={"queue": scope})
+            return True
+    return False
+
+
+def stop_branch(root: Path, branch: str, *, force: bool) -> int:
+    """`dispatch stop <branch>`. S1 (`autopilot.repair`): the stop also cancels the branch's
+    queued work, under the queue lock that the drain holds around every start — a successor
+    either launched before this stop (and is stopped here) or never launches."""
+    if not autopilot_flag(root, "repair"):
+        return stop(root, branch, force=force)
+    with _QueueLock(root):
+        entries = queue_load(root)
+        mine = [e for e in entries if _queue_entry(e).get("branch") == branch]
+        if mine:
+            _queue_save(root, [e for e in entries if e not in mine])
+            print(f"dispatch: cancelled {len(mine)} queued start(s) of {branch}")
+        rc = stop(root, branch, force=force)
+    return 0 if mine and rc == 2 else rc
 
 
 def _commit_touches(root: Path, commit: str) -> list[str] | None:
@@ -9083,15 +9217,67 @@ def _chain_stop(state: ChainProgress) -> ChainProgress | None:
             return state._replace(failed=_said(said) or "successor not queued", handed=True)
         # an owner effect says its failure on stderr (not queued, changed, dropped): held
         return state._replace(failed=_said(said)) if _said(said) else state
+    if autopilot_flag(ctx.root, "repair"):
+        return _chain_handoff(state)
     with _strict_record_reads():
         rc = stop(ctx.root, ctx.record["branch"], force=False, keep_report=True)
     return state if rc == 0 else None
+
+
+def _same_source(rec: dict, current: dict) -> bool:
+    return all(current.get(k) == rec.get(k) for k in ("started", "phase", "branch", "invocation", "launch_id"))
+
+
+def _chain_handoff(state: ChainProgress) -> ChainProgress | None:
+    """S1 (`autopilot.repair`): enqueue the successor and retire the source in one critical
+    section, queue lock then branch lock (drain holds the queue lock around `start`, which may
+    take the branch lock). Removing the source record is the commit point: an entry whose
+    source record still exists never launches, and the next tick redoes the handoff."""
+    ctx, adv = state.ctx, state.advance
+    root, rec = ctx.root, ctx.record
+    branch = rec["branch"]
+    nxt, plan_review, lens = adv[:3]
+    tier = (rec.get("tier") if rec.get("tier") is not None else plan_tier_on_origin(root, branch)) if nxt else None
+    with _strict_record_reads(), _QueueLock(root), _review_slot_lock(root, branch):
+        try:
+            found = _load_record(root, branch)
+        except (OSError, ValueError) as exc:
+            print(f"dispatch: {branch} — record unknown at the handoff: {exc}", file=sys.stderr)
+            return None
+        if found is None or not _same_source(rec, found[1]):
+            # stopped or replaced since it was judged: that stop wins, nothing is queued
+            print(f"dispatch: {branch} was stopped or replaced since it was judged — no successor", file=sys.stderr)
+            return None
+        added = None
+        if nxt:
+            src = {"started": rec["started"], "phase": rec.get("phase"),
+                   **{k: rec[k] for k in ("invocation", "worktree") if isinstance(rec.get(k), str)}}
+            try:
+                carried = carried_harness(rec, nxt)
+                if queue_add(root, issue=ctx.issue, phase=nxt, tier=tier, branch=branch, plan_review=plan_review,
+                             harness=carried if lens is None else
+                             (None if lens["harness"] == runtime_harness(load_policy(root), "review")
+                              else lens["harness"]), cls=rec.get("cls"), lens=lens,
+                             launch_id=uuid.uuid4().hex, source=src, _locked=True):
+                    added = queue_load(root)[-1]
+            except (OSError, SystemExit) as exc:
+                # nothing retired: the source record stays, the tail holds, the next tick retries
+                print(f"dispatch: {branch} — {nxt} could not be queued ({exc}); source kept", file=sys.stderr)
+                return None
+        rc = _stop(root, branch, force=False, keep_report=True)
+        if rc != 0:
+            if added is not None:  # roll back: no successor without its retired source
+                _queue_save(root, [e for e in queue_load(root) if e != added])
+            return None
+    return state
 
 
 def _chain_queue(state: ChainProgress) -> ChainProgress:
     nxt, plan_review, lens = state.advance[:3]
     if not nxt or state.advance.effect is not None:
         return state  # a named effect queued (or failed to queue) its own work
+    if autopilot_flag(state.ctx.root, "repair"):
+        return state  # S1: `_chain_handoff` queued it with the source's retirement
     ctx = state.ctx
     root, rec, issue = ctx.root, ctx.record, ctx.issue
     branch = rec["branch"]
@@ -9504,7 +9690,7 @@ def main(argv: list[str]) -> int:
     if a.command == "say":
         return say(root, a.branch, a.text)
     if a.command == "stop":
-        return stop(root, a.branch, force=a.force)
+        return stop_branch(root, a.branch, force=a.force)
     if a.command == "chain":
         return chain(root, dry_run=a.dry_run)
     if a.command == "watch-prompts":
