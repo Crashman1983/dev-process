@@ -5596,8 +5596,13 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
             raise _ArmedRefusal(f"the merge suite is {suite_state}; no retry", 1)
         if problem := certificate.noop_problem():
             raise _ArmedRefusal(f"the suite ran no recipe ({problem})", 1)
+        import receipts  # noqa: PLC0415
+        # v2.135 I4: one first run, no retry — bound, its certificate carries the attribution
+        # the hook's bound reader (old...new) asks for
+        bound = ({"attribution": receipts.attribution(receipts.touched(wt, sha), base=sha)}
+                 if receipts.flags(cfg)["receipt_binding"] else {})
         ok, evidence = _certify_merge(wt, suite, before, env_names, log, cfg.get("merge_scope"),
-                                      before_suffix=before_suffix)
+                                      before_suffix=before_suffix, **bound)
         if not ok or evidence is None:
             raise _ArmedRefusal("no full merge certificate for the staged tree — use the manual train", 1)
     checked("after the suite")
@@ -7531,10 +7536,18 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 # whole ladder — refusing only the narrowed heal would fall through to `--retry`
                 # or a whole re-run that heals blind. Only known ids: unknown ones follow the base
                 touched_stop: list[str] = []
-                if never_heal and red_in == "suite" and heal is not None and heal.no is None \
-                        and last_wt is not None:
-                    touched_stop, _unknown = receipts.classify(heal.retried, receipts.touched(last_wt, base),
-                                                               last_wt, heal.rootkeys)
+                if never_heal and red_in == "suite" and last_wt is not None:
+                    known = None
+                    if heal is not None and heal.no is None:
+                        known = (list(heal.retried), heal.rootkeys)
+                    elif not (quiet and not first_v.known) and last_wt in suite_started \
+                            and (suite_heal.get(last_wt) or {}).get("folder") is not None:
+                        # the narrowed re-run was refused, yet the first run may name its ids
+                        h = suite_heal[last_wt]
+                        known = flakes.failed_ids(h["folder"], h["attempt"], suite_started[last_wt][0])
+                    if known:
+                        touched_stop, _unknown = receipts.classify(known[0], receipts.touched(last_wt, base),
+                                                                   last_wt, known[1])
                 # under a Selection no `--retry`: it re-runs what failed of the whole suite (T5)
                 how, why = retry_plan(red_in, None if round_sel is not None or needs_full else retry,
                                       healable=heal is not None and heal.no is None)
@@ -7584,7 +7597,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                             how, why = "full", "the re-run changed the worktree — rebuild and run the whole suite"
                         log(f"narrowed re-run proved nothing — retry: {how} — {why}")
                         ran = "full"
-                    elif state == "red":
+                    elif state == "red" and (again or not touched_stop):
                         log("a retried test failed again on the identical tree — a deterministic red")
                 if how == "load":
                     ran = "full"

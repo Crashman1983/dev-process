@@ -295,6 +295,21 @@ def test_a_touched_test_red_then_green_leaves_no_reusable_green(render, tmp_path
         assert row["rounds"][0]["red_path"] == "flaky" and "no merge certificate (I4)" in log, log[-3000:]
 
 
+@pytest.mark.parametrize("flags", _off_breaks("a touched test whose narrowed re-run is refused heals by a "
+                                               "whole re-run"))
+def test_a_known_touched_id_stays_red_when_the_narrowed_rerun_is_refused(render, tmp_path, monkeypatch, flags):
+    """The ids are known (the first run's sidecars name them), but the narrowed re-run is
+    refused — here, the test healed within the last days. The base ladder would heal it
+    blind by a whole re-run; armed, the red stands before any retry."""
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {FLAKY_PATH: FLAKY}, "main")])
+    assert train.flakes.record(out, [{"event": "healed", "id": f"{FLAKY_PATH}::test_flaky", "run": "train"}])
+    (state / "FLAKE").write_text("x")
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, flags)
+    assert "no narrowed re-run" in log, log[-3000:]
+    assert "a touched test never heals; no retry" in log and "retry_full" not in log, log[-3000:]
+    assert rc == 1 and ("blocked", "alpha") in written and not _has(out, "main", FLAKY_PATH), (rc, written)
+
+
 # --- (b) an unattributed failure: unknown ids follow the base decision ---------------------
 
 @pytest.mark.parametrize("flags", [
@@ -374,6 +389,22 @@ def test_a_push_stamp_is_not_reused_under_another_comparison_range(render, tmp_p
     r2 = _push(git, "origin", "twin")
     assert r2.returncode == 0, r2.stderr
     assert any(line.startswith("t") for line in _probe(tmp_path)), r2.stderr  # I4: ran again
+
+
+def test_a_bound_push_stamp_is_still_reused_on_the_same_tree_and_base(render, tmp_path):
+    """Positive control: binding narrows reuse, it does not end it — the same tree on the
+    same base (a reworded commit) is tested once."""
+    from test_pre_push import _make_project, _probe, _push, _write
+    out, _bare, git = _make_project(render, tmp_path)
+    cfg = json.loads((out / "docs/process/testing.local.json").read_text()) | ARMED
+    _write(out, "docs/process/testing.local.json", json.dumps(cfg))
+    git("commit", "-qam", "arm")
+    r1 = _push(git, "origin", "feature")
+    assert r1.returncode == 0 and any(line.startswith("t") for line in _probe(tmp_path)), r1.stderr
+    git("commit", "-q", "--amend", "-m", "arm, reworded")
+    r2 = _push(git, "-f", "origin", "feature")
+    assert r2.returncode == 0 and "passed this push before (branch, code) — gates only" in r2.stderr, r2.stderr
+    assert not any(line.startswith("t") for line in _probe(tmp_path)), r2.stderr
 
 
 # --- (d) a kill between the run result and the receipt write -------------------------------
@@ -522,3 +553,46 @@ def test_the_certifying_path_never_heals_a_touched_id(heal, monkeypatch, touched
         # bound, an unknown id leaves no receipt: the writer's constructor refuses it
         assert (receipts.attribution(touched if touched != "off" else frozenset(), r.retried,
                                      root=heal.repo, rootkeys=r.rootkeys) is None) is (touched is None)
+
+
+# --- positive controls on the certifying path: a bound clean receipt is still reused ------
+
+def test_a_bound_test_select_certificate_is_written_attributed_and_reused(tmp_path, monkeypatch):
+    import subprocess as sp
+    from test_test_select import BACKEND, SEL, _change
+    files = {rel: "x = 1\n" for rel in ("backend/src/app/api/util.py", "backend/tests/api/test_api.py")}
+    files["docs/process/testing.local.json"] = json.dumps({"stacks": {"backend": BACKEND}, **ARMED})
+    files[".gitignore"] = "ran-backend*\n"  # what the probe runner leaves
+    root = _commit_repo(tmp_path / "r", files)
+    _git(root, "checkout", "-q", "-b", "feature")
+    _change(root, "backend/src/app/api/util.py")
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    run = lambda: sp.run([sys.executable, str(SEL), "run", "--certify"], cwd=root, capture_output=True,  # noqa: E731
+                         text=True, env=env)
+    r1 = run()
+    assert r1.returncode == 0 and "push certificate written" in r1.stdout, r1.stdout + r1.stderr
+    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    (rec,) = [json.loads(p.read_text()) for p in (common / "process-certificates/push").iterdir()]
+    assert rec["attribution"]["heal_policy"] == 1 and rec["attribution"]["healed"] == [], rec
+    r2 = run()
+    assert r2.returncode == 0 and "no tests run" in r2.stdout, r2.stdout + r2.stderr
+    assert "certificate" in r2.stdout
+
+
+def test_a_bound_heal_of_an_unknown_id_writes_no_certificate(tmp_path, monkeypatch):
+    """The `_flaky_stack` test lives outside the repository: its id cannot be named, so
+    the heal follows the base decision (green) and, bound, leaves no certificate."""
+    import subprocess as sp
+    from test_test_select import BACKEND, SEL, _flaky_stack
+    files = {rel: "x = 1\n" for rel in ("backend/src/app/api/util.py", "backend/tests/api/test_api.py")}
+    files["docs/process/testing.local.json"] = json.dumps({"stacks": {"backend": BACKEND}})
+    root = _commit_repo(tmp_path / "r", files)
+    _git(root, "checkout", "-q", "-b", "feature")
+    env = _flaky_stack(root, tmp_path)
+    cfg = json.loads((root / "docs/process/testing.local.json").read_text()) | ARMED
+    (root / "docs/process/testing.local.json").write_text(json.dumps(cfg))
+    _git(root, "commit", "-qam", "arm")
+    r = sp.run([sys.executable, str(SEL), "run", "--certify"], cwd=root, capture_output=True, text=True,
+               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env})
+    assert r.returncode == 0 and "flaky" in r.stdout, r.stdout + r.stderr
+    assert "no certificate — a healed failure is touched or cannot be attributed (I4)" in r.stdout, r.stdout

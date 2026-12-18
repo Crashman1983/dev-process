@@ -824,6 +824,24 @@ class NarrowPlan(NamedTuple):
     rootkeys: dict = {}  # v2.135 I4: each retried id's session rootdir (the sidecar's `key[0]`)
 
 
+def failed_ids(folder: Path, attempt: str, since: float) -> tuple[list[str], dict] | None:
+    """v2.135 U7.2: the failed ids the first run's sidecars name, with each id's session
+    rootdir (the sidecar's `key[0]`) — read where the narrowed re-run was refused, so a
+    known touched id still ends the ladder. None: unknown (unread, an unfinished session,
+    no pytest failure named)."""
+    first, why = read_sidecars(folder / "first", attempt, since)
+    if why or not first or any(rec is None for rec in first):
+        return None
+    ids: list[str] = []
+    rootkeys: dict = {}
+    for rec in first:
+        failed = [str(i) for i in rec.get("failed") or []]
+        key = rec.get("key")
+        ids.extend(failed)
+        rootkeys.update({i: key[0] if isinstance(key, list) and key else None for i in failed})
+    return (ids, rootkeys) if ids else None
+
+
 def recent_heals(root: Path, now: float | None = None) -> set[str]:
     now = time.time() if now is None else now
     since = now - FLAKY_DAYS * 86400
