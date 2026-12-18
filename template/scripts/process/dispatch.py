@@ -6498,6 +6498,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
         for e in list(entries):
             if intent := e.get("intent"):
                 if queued_starts and intent["state"] == "pending":
+                    if autopilot_flag(root, "next_package") and _next_package_gate(root, entries, e):
+                        continue
                     started += _attempt_intent(root, entries, e)
                 if e in entries:
                     _queue_disposition(root, e)
@@ -7953,6 +7955,12 @@ def _check_autopilot(block: object, name: str) -> None:
         if key in AUTOPILOT_FLAGS:
             if not isinstance(value, bool):
                 raise SystemExit(f"dispatch: {name} `autopilot.{key}` must be true or false, got {value!r}")
+        elif key == "max_parallel":
+            if not (_is_strict_int(value) and value > 0):
+                raise SystemExit(f"dispatch: {name} `autopilot.max_parallel` must be a positive integer, got {value!r}")
+        elif key == "ready_label":
+            if not (isinstance(value, str) and value.strip()):
+                raise SystemExit(f"dispatch: {name} `autopilot.ready_label` must be a label name, got {value!r}")
         elif key == "budget_limits":
             if not (isinstance(value, dict) and value and set(value) <= set(BUDGET_KEYS) and "per_start" in value
                     and all(_is_strict_int(v) and v > 0 for v in value.values())):
@@ -8055,7 +8063,10 @@ def _fold_holds(rows: list[dict]) -> dict[str, dict]:
         elif kind == "close":
             held.pop(row["id"], None)
         elif kind == "delivery" and row["id"] in held:
-            held[row["id"]]["delivery"] = {k: row.get(k) for k in ("via", "channel", "ok", "at")}
+            held[row["id"]]["delivery"] = {k: row.get(k) for k in ("via", "channel", "ok", "at")} | (
+                {"generation": row["generation"]} if "generation" in row else {})
+        elif kind == "ack" and row.get("id") in held:
+            held[row["id"]]["ack"] = {k: row.get(k) for k in ("generation", "at")}
     return held
 
 
@@ -8092,10 +8103,13 @@ def hold_id(scope: str, reason: str, stamp: object) -> str:
 def _deliver(root: Path, hold: dict) -> dict:
     """One delivery attempt: the policy's `decision_channel` through `HOLD_SENDER`, else the
     board. A failed channel leaves the hold on the board; the next tick tries again."""
+    lease = _live_lease(root) if autopilot_flag(root, "lease") else None
     try:
         channel = load_policy(root).get("decision_channel")
     except SystemExit:
         channel = None
+    if lease is not None:  # U3.1: the live controller's channel first
+        channel = lease.get("channel") or channel
     channel = channel.strip() if isinstance(channel, str) and channel.strip() else None
     ok = None
     if channel is not None:
@@ -8106,7 +8120,7 @@ def _deliver(root: Path, hold: dict) -> dict:
             except Exception:  # noqa: BLE001 — a failed channel is a failed delivery, never a crash
                 ok = False
     return {"kind": "delivery", "id": hold["id"], "via": "channel" if ok else "board", "channel": channel,
-            "ok": ok, "at": int(time.time())}
+            "ok": ok, "at": int(time.time()), **({"generation": lease["generation"]} if lease else {})}
 
 
 def deliver_hold(root: Path, scope: str, reason: str, detail: object = None, *, stamp: object = None,
@@ -8128,6 +8142,12 @@ def deliver_hold(root: Path, scope: str, reason: str, detail: object = None, *, 
             held = _fold_holds(_hold_rows(root))
             if hid in held:
                 last = held[hid].get("delivery") or {}
+                lease = _live_lease(root) if autopilot_flag(root, "lease") else None
+                if lease is not None and last.get("generation") != lease["generation"] and "ack" not in held[hid]:
+                    # U3.1: delivered under another generation and not acknowledged — re-offered
+                    # to the current holder with the same id (the recipient deduplicates by id)
+                    _append_rows(root, [_deliver(root, held[hid])])
+                    return hid
                 if last.get("channel") and not last.get("ok") and HOLD_SENDER is not None:
                     again = _deliver(root, held[hid])
                     if again["ok"]:
@@ -8695,10 +8715,228 @@ def _umbrella_cap_rolls(root: Path, policies: dict, *, dry_run: bool) -> None:
             settle(root, "umbrella-cap", held["scope"], "idle", dry_run=dry_run)
 
 
+# --- U3.1 lease, U3.2 cold start, U3.4 next package (each behind its flag; off = the base) ---
+
+def _lease_paths(root: Path) -> tuple[Path, Path]:
+    home = common_dir(root, strict=True) / "process-tower"
+    return home / "controller.json", home / "controller.lock"
+
+
+def _lease_read(root: Path) -> dict | None:
+    path, _lock = _lease_paths(root)
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not (isinstance(data, dict) and _is_strict_int(data.get("generation"))
+            and isinstance(data.get("expiry"), (int, float))):
+        raise ValueError(f"{path}: not a controller lease")
+    return data
+
+
+def _live_lease(root: Path) -> dict | None:
+    """The live controller lease, or None (none, expired, unreadable: the board decides)."""
+    try:
+        lease = _lease_read(root)
+    except (OSError, ValueError):
+        return None
+    return lease if lease is not None and lease["expiry"] > time.time() else None
+
+
+def lease_claim(root: Path, *, harness: str, session: str, channel: str | None, ttl_s: int,
+                generation: int) -> int:
+    """U3.1 (`autopilot.lease`): take or renew the controller lease by compare-and-replace on
+    its generation under `controller.lock`. A stale generation is refused (exit 2)."""
+    if not autopilot_flag(root, "lease"):
+        print("dispatch: autopilot.lease is off — no lease", file=sys.stderr)
+        return 2
+    path, lock = _lease_paths(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with _FileLock(lock):
+            current = _lease_read(root)
+            have = current["generation"] if current else 0
+            if generation != have:
+                print(f"dispatch: lease refused — generation {generation} is stale (current {have})", file=sys.stderr)
+                return 2
+            lease = {"harness": harness, "session": session, "channel": channel, "generation": have + 1,
+                     "expiry": int(time.time()) + int(ttl_s)}
+            tmp = path.with_name(f"controller.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(lease), encoding="utf-8")
+            tmp.replace(path)
+    except (OSError, ValueError) as exc:
+        print(f"dispatch: lease unknown — {exc}", file=sys.stderr)
+        return 1
+    print(f"dispatch: lease generation {lease['generation']} held by {harness}:{session} until {lease['expiry']}")
+    return 0
+
+
+def hold_ack(root: Path, hold_id: str, generation: int) -> int:
+    """U3.1: the recipient acknowledges a delivered hold; only the live lease's generation
+    counts. Acknowledged is not answered."""
+    lease = _live_lease(root)
+    if lease is None or lease["generation"] != generation:
+        print(f"dispatch: ack refused — generation {generation} is not the live lease's", file=sys.stderr)
+        return 2
+    try:
+        with _holds_lock(root):
+            if hold_id not in _fold_holds(_hold_rows(root)):
+                print(f"dispatch: ack refused — {hold_id} is not an open hold", file=sys.stderr)
+                return 2
+            _append_rows(root, [{"kind": "ack", "id": hold_id, "generation": generation, "at": int(time.time())}])
+    except (OSError, ValueError) as exc:
+        print(f"dispatch: ack not written — {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
+    """U3.2 (`autopilot.cold_start`), hold-only in this release: with no live controller lease,
+    the open non-owner holds that wait for a controller are named in one board hold. No
+    controller turn is spawned (the template has no turn runner); owner questions keep their
+    own route."""
+    if not autopilot_flag(root, "cold_start"):
+        return 0
+    scope = "repo:cold-start"
+    if _live_lease(root) is not None:
+        settle(root, "cold-start", scope, "idle", dry_run=dry_run)
+        return 0
+    waiting = sorted(h["id"] for h in open_holds(root)
+                     if h.get("source") not in ("owner", "cold-start") and "ack" not in h)
+    if not waiting:
+        settle(root, "cold-start", scope, "idle", dry_run=dry_run)
+        return 0
+    deliver_hold(root, scope, "cold-start-eligible",
+                 {"holds": waiting, "why": "no live controller lease; no turn runner spawns one — start the "
+                                           "controller session by hand"},
+                 stamp=waiting, source="cold-start", dry_run=dry_run)
+    return 0
+
+
+# U3.4: a project's issue reader, (root, label) -> [{"number": int, "labels": [str], "blocked": bool}],
+# None when it cannot tell. The template has none: armed, the next package holds visibly.
+ISSUE_READER: Callable[[Path, str], list[dict] | None] | None = None
+NEXT_PACKAGE_FILE = "next-package.json"  # in the queue folder: {intent id: issue}
+
+
+def _next_package_claims(root: Path) -> dict[str, int]:
+    path = _queue_dir(root) / NEXT_PACKAGE_FILE
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(data, dict) or not all(_is_strict_int(v) for v in data.values()):
+        raise ValueError(f"{path}: not a next-package claim list")
+    return data
+
+
+def _next_package_save(root: Path, claims: dict[str, int]) -> None:
+    path = _queue_dir(root) / NEXT_PACKAGE_FILE
+    tmp = path.with_name(f"{NEXT_PACKAGE_FILE}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(claims), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _next_package_settings(root: Path) -> tuple[str, int]:
+    block = autopilot_settings(root)
+    return str(block.get("ready_label") or "ready-for-agent"), int(block.get("max_parallel") or 2)
+
+
+def _ready_issues(root: Path, label: str) -> list[dict] | None:
+    if ISSUE_READER is None:
+        return None
+    try:
+        got = ISSUE_READER(root, label)
+    except Exception:  # noqa: BLE001 — unreadable is no candidate (fail closed)
+        return None
+    if not isinstance(got, list) or not all(isinstance(i, dict) and _is_strict_int(i.get("number")) for i in got):
+        return None
+    return [i for i in got if label in (i.get("labels") or []) and not i.get("blocked")]
+
+
+def _active_count(root: Path, entries: list[dict]) -> int:
+    live = sum(1 for r in records(root) if r.get("state") in ("live", "remote", "unknown"))
+    return live + sum(1 for e in entries if "intent" in e and e["intent"]["state"] in ("pending", "attempting"))
+
+
+def _autopilot_next_package(root: Path, *, dry_run: bool = False) -> int:
+    """U3.4 (`autopilot.next_package`): claim one labelled, unblocked issue that has no queue
+    entry, record or dispatch history, while active work stays under `max_parallel`. The
+    claim is a tagged intent (`_enqueue_start`); its launch rechecks label and capacity."""
+    if not autopilot_flag(root, "next_package"):
+        return 0
+    scope = "repo:next-package"
+    label, cap = _next_package_settings(root)
+    ready = _ready_issues(root, label)
+    if ready is None:
+        deliver_hold(root, scope, "next-package-unknown",
+                     {"why": "no issue reader, or the issues cannot be read — nothing is claimed"},
+                     stamp=[label, ISSUE_READER is None], source="next-package", dry_run=dry_run)
+        return 0
+    settle(root, "next-package", scope, "idle", dry_run=dry_run)
+    if dry_run:
+        return 0
+    try:
+        entries = queue_load(root)
+        known = {_queue_entry(e)["issue"] for e in entries}
+        known |= {r.get("issue") for r in _record_files(root, strict=True)}
+        if _active_count(root, entries) >= cap:
+            return 0
+        for issue in sorted(ready, key=lambda i: i["number"]):
+            n = issue["number"]
+            if n in known or history_starts(issue_history(root, n)):
+                continue
+            payload = {"issue": n, "phase": "brainstorm", "tier": None, "refs": [],
+                       **{k: False for k in _INTENT_BOOLS}, **{k: None for k in _INTENT_TEXT}}
+            if _enqueue_start(root, payload) != 0:
+                return 0
+            claimed = next(e["intent"]["id"] for e in queue_load(root)
+                           if "intent" in e and e["intent"]["start"]["issue"] == n)
+            claims = _next_package_claims(root)
+            claims[claimed] = n
+            _next_package_save(root, claims)
+            return 0
+    except (OSError, ValueError, _QueueReadError) as exc:
+        deliver_hold(root, scope, "next-package-unknown", {"why": str(exc)}, stamp=str(exc),
+                     source="next-package")
+    return 0
+
+
+def _next_package_gate(root: Path, entries: list[dict], entry: dict) -> bool:
+    """U3.4, under the queue lock before a claimed intent launches: the label, an open blocker
+    and capacity are read again. A withdrawn, unreadable or over-capacity candidate is held and
+    its entry dropped. True: not launched now."""
+    try:
+        claims = _next_package_claims(root)
+    except (OSError, ValueError):
+        claims = None
+    iid = entry["intent"]["id"]
+    if claims is not None and iid not in claims:
+        return False  # not a next-package claim: the base drain
+    label, cap = _next_package_settings(root)
+    ready = _ready_issues(root, label) if claims is not None else None
+    issue = entry["intent"]["start"]["issue"]
+    why = None
+    if ready is None:
+        why = "the issues cannot be read"
+    elif issue not in {i["number"] for i in ready}:
+        why = f"#{issue} lost `{label}` or is blocked"
+    elif _active_count(root, [e for e in entries if e is not entry]) >= cap:
+        why = f"active work is at max_parallel {cap}"
+    if why is None:
+        return False
+    entries.remove(entry)
+    _queue_save(root, entries)
+    if claims is not None:
+        claims.pop(iid, None)
+        _next_package_save(root, claims)
+    deliver_hold(root, f"repo:next-package:{issue}", "next-package-dropped", {"issue": issue, "why": why},
+                 stamp=[iid, why], source="next-package")
+    return True
+
+
 TICK_STEPS = (
     ("exit_holds", "_autopilot_exit_holds", "controller"),  # before anything retires a record
     ("review_handoffs", "_autopilot_review_handoffs", "controller"),
     ("watch_prompts", "_autopilot_prompts", "controller"),
+    ("next_package", "_autopilot_next_package", "controller"),
+    ("cold_start", "_autopilot_cold_start", "controller"),
     ("chain", "_run_chain_unlocked", "controller"),
     ("umbrella", "_autopilot_umbrella", "controller"),
     ("dwell", "_autopilot_dwell", "controller"),
@@ -9893,6 +10131,15 @@ def main(argv: list[str]) -> int:
     sy = sub.add_parser("say")
     sy.add_argument("branch")
     sy.add_argument("text")
+    ls = sub.add_parser("lease", help="U3.1: take or renew the controller lease (autopilot.lease)")
+    ls.add_argument("--harness", required=True)
+    ls.add_argument("--session", required=True)
+    ls.add_argument("--channel")
+    ls.add_argument("--ttl", type=int, default=900)
+    ls.add_argument("--generation", type=int, required=True, help="the generation you hold (0: none)")
+    ak = sub.add_parser("ack", help="U3.1: acknowledge a delivered hold under the live lease's generation")
+    ak.add_argument("hold_id")
+    ak.add_argument("generation", type=int)
     st = sub.add_parser("stop")
     st.add_argument("branch")
     st.add_argument("--force", action="store_true")
@@ -9990,6 +10237,11 @@ def main(argv: list[str]) -> int:
         return say(root, a.branch, a.text)
     if a.command == "stop":
         return stop_branch(root, a.branch, force=a.force)
+    if a.command == "lease":
+        return lease_claim(root, harness=a.harness, session=a.session, channel=a.channel, ttl_s=a.ttl,
+                           generation=a.generation)
+    if a.command == "ack":
+        return hold_ack(root, a.hold_id, a.generation)
     if a.command == "chain":
         return chain(root, dry_run=a.dry_run)
     if a.command == "watch-prompts":

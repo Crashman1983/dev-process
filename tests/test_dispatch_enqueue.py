@@ -453,3 +453,72 @@ def test_deferred_plan_review_uses_its_cell_and_inherits_track(local, monkeypatc
     assert _chain_drain(d, root) == 0
     assert seen == [("sonnet", "product")]
     assert d.queue_load(root) == []
+
+
+# --- U3.4 next package (`autopilot.next_package`, AC-11) -------------------------------------
+
+def _arm(root, block):
+    pol = root / "docs/process/model-policy.json"
+    data = json.loads(pol.read_text())
+    data["autopilot"] = block
+    pol.write_text(json.dumps(data))
+
+
+def _intents(d, root):
+    return [e["intent"] for e in d.queue_load(root) if "intent" in e]
+
+
+def _holds_of(d, root, reason):
+    return [h for h in d.open_holds(root) if h["reason"] == reason]
+
+
+def test_next_package_without_an_issue_reader_holds(local, monkeypatch):
+    d, root = local
+    _arm(root, {"next_package": True})
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    d.autopilot(root)
+    assert _intents(d, root) == [] and _holds_of(d, root, "next-package-unknown")
+
+
+def test_next_package_takes_only_eligible_issues_in_order(local, monkeypatch):
+    d, root = local
+    _arm(root, {"next_package": True})
+    issues = [{"number": 9, "labels": ["ready-for-agent"]}, {"number": 8, "labels": ["ready-for-agent"]},
+              {"number": 3, "labels": ["ready-for-agent"], "blocked": True}, {"number": 4, "labels": ["other"]}]
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: issues, raising=False)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)  # the claim is what is judged here
+    d.autopilot(root)
+    assert [i["start"]["issue"] for i in _intents(d, root)] == [8]
+
+
+def test_next_package_a_label_withdrawn_while_queued_is_held_at_launch(local, monkeypatch):
+    d, root = local
+    _arm(root, {"next_package": True})
+    issues = [{"number": 8, "labels": ["ready-for-agent"]}]
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: issues, raising=False)
+    launched = []
+    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)  # the claim only
+    d.autopilot(root)
+    assert [i["start"]["issue"] for i in _intents(d, root)] == [8]
+    issues[0]["labels"] = []  # the owner withdraws the label
+    _chain_drain(d, root)
+    assert launched == [] and _intents(d, root) == [] and _holds_of(d, root, "next-package-dropped")
+
+
+def test_next_package_capacity_is_rechecked_at_launch(local, monkeypatch):
+    d, root = local
+    _arm(root, {"next_package": True, "max_parallel": 1})
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: [{"number": 8, "labels": ["ready-for-agent"]}],
+                        raising=False)
+    launched = []
+    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)
+    d.autopilot(root)
+    assert [i["start"]["issue"] for i in _intents(d, root)] == [8]
+    monkeypatch.setattr(d, "records", lambda *_a, **_k: [{"branch": "x", "issue": 1, "state": "live"}])
+    _chain_drain(d, root)
+    assert launched == [] and _holds_of(d, root, "next-package-dropped")

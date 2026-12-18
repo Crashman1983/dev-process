@@ -6879,3 +6879,12 @@ def test_the_autopilot_policy_block_is_validated(render, tmp_path):
         mod.load_policy(out)
     local.write_text(json.dumps({"umbrella": {"cap_roll": False, "authoritative_integration": False}}))
     mod.load_policy(out)
+    # B2's settings join the validator with their flags
+    local.write_text(json.dumps({"autopilot": {"budget_limits": {"per_start": 10, "issue": 30, "umbrella": 90},
+                                               "max_parallel": 2, "ready_label": "ready-for-agent"}}))
+    mod.load_policy(out)
+    for bad in ({"budget_limits": {"issue": 30}}, {"budget_limits": {"per_start": 0, "issue": 1}},
+                {"budget_limits": {"per_start": 1, "cost": 1}}, {"max_parallel": 0}, {"ready_label": " "}):
+        local.write_text(json.dumps({"autopilot": bad}))
+        with pytest.raises(SystemExit, match="autopilot"):
+            mod.load_policy(out)
