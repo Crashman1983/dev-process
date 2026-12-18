@@ -301,3 +301,121 @@ def test_dwell_never_fires_on_a_waiting_umbrella_part(dwell_case):
     _age_clocks(d, root, 5)
     d.autopilot(root)
     assert len(_holds(d, root, "dwell")) == 1
+
+
+# --- U4.2 budget (`autopilot.budget`): admission keyed on the launch id, direct and queued (AC-9) ---
+
+BUDGET = {"budget": True, "budget_limits": {"per_start": 10, "issue": 10}}
+
+
+class _Kill(BaseException):
+    """A process death: no handler on the path writes state for it."""
+
+
+@pytest.fixture
+def budget_case(render, tmp_path):
+    import os
+    import signal
+    from types import SimpleNamespace
+
+    from test_dispatch import _fake_command, _load_dispatch, _repo
+    out = render(tmp_path / "repo", {"project_name": "b", "modules": {}})
+    _repo(out)
+    launches = tmp_path / "launches"
+    _fake_command(out, f'echo "$PROCESS_PHASE $PROCESS_WORKER $$" >> {launches}\nexec sleep 30\n')
+    d = _load_dispatch(out)
+
+    def lines():
+        return launches.read_text().splitlines() if launches.exists() else []
+
+    def kill():
+        for ln in lines():
+            try:
+                os.killpg(int(ln.split()[-1]), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, ValueError):
+                pass
+        time.sleep(0.3)
+
+    def policy(block):
+        pol = out / "docs/process/model-policy.json"
+        data = json.loads(pol.read_text())
+        data["autopilot"] = block
+        pol.write_text(json.dumps(data))
+
+    def start(branch, issue=7):
+        try:
+            return d.start(out, issue=issue, phase="plan", tier=1, branch=branch, title=None, dry_run=False)
+        except SystemExit as exc:  # an unknown policy key on an older release
+            return f"exit {exc.code}"
+
+    def launched():
+        time.sleep(1.0)  # a fake worker writes its line asynchronously
+        return len(lines())
+
+    case = SimpleNamespace(d=d, out=out, kill=kill, policy=policy, start=start, launched=launched)
+    yield case
+    kill()
+
+
+def _ledger(case):
+    path = case.d.common_dir(case.out) / "process-budget.json"
+    return json.loads(path.read_text()) if path.exists() else {"reservations": {}, "spent": {}}
+
+
+def test_budget_direct_and_queued_admission_share_the_last_slot(budget_case):
+    c = budget_case
+    c.policy(BUDGET)
+    assert c.start("b7") == 0
+    assert c.start("b7x") == 3  # direct: a phase of #7 is unsettled
+    c.d.queue_add(c.out, issue=7, phase="plan", tier=1, branch="b7y")
+    c.d.drain(c.out)  # queued: the same admission
+    assert c.launched() == 1 and len(c.d.queue_load(c.out)) == 1
+    [held] = _holds(c.d, c.out, "launch-refused")
+    assert "budget" in held["detail"]["why"]
+    c.kill()  # the first phase ends: settled at per_start, the issue's limit is spent
+    c.d.drain(c.out)
+    assert c.launched() == 1 and _ledger(c)["spent"] == {"issue:7": 10}
+    c.policy({**BUDGET, "budget_limits": {"per_start": 10, "issue": 20}})
+    c.d.drain(c.out)
+    assert c.launched() == 2 and c.d.queue_load(c.out) == []
+
+
+def test_budget_a_refusal_before_any_runner_releases_the_reservation(budget_case, monkeypatch):
+    c = budget_case
+    c.policy(BUDGET)
+    monkeypatch.setattr(c.d, "lane_verdict", lambda *_a, **_k: "held (fixture)")
+    assert c.start("b7") != 0
+    assert _ledger(c)["reservations"] == {}
+    monkeypatch.undo()
+    assert c.start("b7") == 0 and c.launched() == 1
+
+
+def test_budget_an_ambiguous_attempt_keeps_its_reservation(budget_case, monkeypatch):
+    c = budget_case
+    c.policy({**BUDGET, "repair": True})
+    lid = "ab" * 16
+    path = c.d._queue_path(c.out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"issue": 7, "phase": "plan", "tier": 1, "branch": "b7", "launch_id": lid,
+                                 "source": {"started": 1, "phase": "brainstorm", "worktree": str(c.out)}}]))
+    real = c.d._write_record
+
+    def die(root, branch, rec):
+        if branch == "b7":
+            raise _Kill()
+        return real(root, branch, rec)
+    monkeypatch.setattr(c.d, "_write_record", die)
+    with pytest.raises(_Kill):
+        c.d.drain(c.out)
+    monkeypatch.undo()
+    c.kill()
+    c.d.drain(c.out)
+    assert _holds(c.d, c.out, "attempting") and lid in _ledger(c)["reservations"]
+    assert c.start("b7z") == 3 and c.launched() == 1
+
+
+def test_budget_unset_changes_nothing(budget_case):
+    c = budget_case
+    c.policy({"budget": True})  # the flag without a limit: no admission
+    assert c.start("b7") == 0 and c.start("b7x") == 0 and c.launched() == 2
+    assert not (c.d.common_dir(c.out) / "process-budget.json").exists()

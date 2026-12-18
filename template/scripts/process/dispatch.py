@@ -3727,6 +3727,105 @@ def _spawn_mark() -> None:
         seen.append(True)
 
 
+BUDGET_FILE = "process-budget.json"  # in the Git common dir: one ledger per controller clone
+BUDGET_KEYS = ("per_start", "issue", "umbrella")
+
+
+def budget_limits(root: Path) -> dict | None:
+    """U4.2 (`autopilot.budget`): the project's limits (`autopilot.budget_limits`, tokens);
+    None — flag off or no limit set — changes nothing."""
+    block = autopilot_settings(root)
+    limits = block.get("budget_limits")
+    if block.get("budget") is not True or not isinstance(limits, dict) or "per_start" not in limits:
+        return None
+    return limits if any(k in limits for k in ("issue", "umbrella")) else None
+
+
+def _budget_lock(root: Path) -> _FileLock:
+    return _FileLock(common_dir(root, strict=True) / "process-budget.lock")
+
+
+def _budget_load(root: Path) -> dict:
+    path = common_dir(root, strict=True) / BUDGET_FILE
+    if not path.exists():
+        return {"reservations": {}, "spent": {}}
+    data = json.loads(path.read_text(encoding="utf-8"))  # unreadable: raises — admission refuses
+    if not (isinstance(data, dict) and isinstance(data.get("reservations"), dict)
+            and isinstance(data.get("spent"), dict)):
+        raise ValueError(f"{path}: not a budget ledger")
+    return data
+
+
+def _budget_save(root: Path, data: dict) -> None:
+    path = common_dir(root, strict=True) / BUDGET_FILE
+    tmp = path.with_name(f"{BUDGET_FILE}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _budget_scopes(issue: int, umbrella: str | None) -> list[str]:
+    return [f"issue:{issue}", *([f"umbrella:{umbrella}"] if umbrella else [])]
+
+
+def _budget_settle(root: Path, data: dict, per_start: int) -> None:
+    """Settle reservations on positive termination evidence: the record carrying the launch
+    id is gone or dead. Usage per invocation is not measured here: each settled phase is
+    charged `per_start` (the spec's charge for unknown usage). A reservation that no record
+    and no queue entry carries is charged too — it cannot tell "never launched" from
+    "launched and retired"; only `start` itself releases, on a pre-runner failure."""
+    held = {e.get("launch_id") for e in queue_load(root, read_only=True)} | {
+        e["intent"]["id"] for e in queue_load(root, read_only=True) if "intent" in e}
+    by_id = {}
+    for rec in records(root):
+        if isinstance(rec.get("launch_id"), str):
+            by_id[rec["launch_id"]] = rec
+    for lid, res in list(data["reservations"].items()):
+        rec = by_id.get(lid)
+        if rec is not None and rec.get("state") not in ("gone", "dead"):
+            continue  # live, unknown or remote: unsettled
+        if rec is None and lid in held:
+            continue  # an `attempting` hold or a queued retry: kept
+        for scope in res.get("scopes") or []:
+            data["spent"][scope] = data["spent"].get(scope, 0) + per_start
+        del data["reservations"][lid]
+
+
+def _budget_admit(root: Path, limits: dict, launch_id: str, issue: int, umbrella: str | None) -> str | None:
+    """Under the ledger lock: settle, then admit when no phase of the issue (or its umbrella)
+    is unsettled and spent + per_start stays within each limit; the reservation is keyed by
+    the launch id. A refusal (or an unreadable ledger) is a reason, nothing reserved."""
+    per_start = limits["per_start"]
+    try:
+        with _budget_lock(root):
+            data = _budget_load(root)
+            _budget_settle(root, data, per_start)
+            scopes = [sc for sc in _budget_scopes(issue, umbrella) if sc.split(":", 1)[0] in limits]
+            for scope in scopes:
+                open_ = [lid for lid, r in data["reservations"].items() if scope in (r.get("scopes") or [])]
+                if open_ and open_ != [launch_id]:
+                    _budget_save(root, data)
+                    return f"a phase of {scope} is not settled yet (launch {open_[0][:12]})"
+                spent, limit = data["spent"].get(scope, 0), limits[scope.split(":", 1)[0]]
+                if spent + per_start > limit:
+                    _budget_save(root, data)
+                    return f"{scope} spent {spent} of {limit}; a start reserves {per_start}"
+            data["reservations"][launch_id] = {"scopes": scopes, "at": int(time.time())}
+            _budget_save(root, data)
+    except (OSError, ValueError) as exc:
+        return f"the ledger cannot be read ({exc})"
+    return None
+
+
+def _budget_release(root: Path, launch_id: str) -> None:
+    try:
+        with _budget_lock(root):
+            data = _budget_load(root)
+            if data["reservations"].pop(launch_id, None) is not None:
+                _budget_save(root, data)
+    except (OSError, ValueError):
+        pass  # kept: charged at the next settlement (fail closed)
+
+
 def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str | None, title: str | None,
           dry_run: bool, owner_approved: bool = False, plan_review: bool = False,
           stale_plan_ok: bool = False, harness: str | None = None, cls: str | None = None,
@@ -3753,7 +3852,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
         kw["_queued_intent"] = True
     if _resume is not None:
         kw["_resume"] = _resume
-    if _launch_id is None and not dry_run and autopilot_flag(root, "repair"):
+    limits = None if dry_run else budget_limits(root)
+    if _launch_id is None and not dry_run and (limits or autopilot_flag(root, "repair")):
         _launch_id = uuid.uuid4().hex  # armed, every record carries a launch id (U1.2 evidence)
     if _launch_id is not None:
         kw["_launch_id"] = _launch_id
@@ -3762,7 +3862,24 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
     observations: list[Callable[[], None]] = []
     try:
         with lock, _remote_heads_scope(root, fresh=_queued_intent):
-            return _start(root, **kw, net=net, observations=observations)
+            if not limits:
+                return _start(root, **kw, net=net, observations=observations)
+            # U4.2: admission for direct and queued starts alike, under the start lock
+            if why := _budget_admit(root, limits, _launch_id, issue, umbrella):
+                print(f"dispatch: not starting — budget: {why}", file=sys.stderr)
+                return 3
+            spawned = _SPAWNED.get()
+            token = _SPAWNED.set([]) if spawned is None else None
+            spawned = _SPAWNED.get()
+            rc = 1
+            try:
+                rc = _start(root, **kw, net=net, observations=observations)
+            finally:
+                if rc != 0 and not spawned:  # certainly not launched: the reservation goes
+                    _budget_release(root, _launch_id)
+                if token is not None:
+                    _SPAWNED.reset(token)
+            return rc
     finally:
         # Keep the optional evidence work outside the start lock and after
         # publishing the record that lets the steward manage the process.
@@ -7819,6 +7936,7 @@ DWELL_FILE = "dwell.json"  # the dwell clocks: {key: first seen epoch}
 AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # Group B (off until each task lands; the validator knows them first)
                    "repair", "budget", "execute_publish", "lease", "cold_start", "next_package")
+AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
                "queued": 2}
 # A project's transport to its policy `decision_channel`: (channel, hold) -> True when delivered.
@@ -7835,6 +7953,11 @@ def _check_autopilot(block: object, name: str) -> None:
         if key in AUTOPILOT_FLAGS:
             if not isinstance(value, bool):
                 raise SystemExit(f"dispatch: {name} `autopilot.{key}` must be true or false, got {value!r}")
+        elif key == "budget_limits":
+            if not (isinstance(value, dict) and value and set(value) <= set(BUDGET_KEYS) and "per_start" in value
+                    and all(_is_strict_int(v) and v > 0 for v in value.values())):
+                raise SystemExit(f"dispatch: {name} `autopilot.budget_limits` must map per_start and issue|umbrella "
+                                 f"to positive token counts, got {value!r}")
         elif key == "dwell_hours":
             if not (isinstance(value, dict) and all(
                     k in DWELL_HOURS and not isinstance(v, bool) and isinstance(v, (int, float))
@@ -7843,7 +7966,7 @@ def _check_autopilot(block: object, name: str) -> None:
                                  f"({'|'.join(DWELL_HOURS)}) to positive hours, got {value!r}")
         else:
             raise SystemExit(f"dispatch: {name} `autopilot.{key}` is not a known key "
-                             f"({'|'.join((*AUTOPILOT_FLAGS, 'dwell_hours'))})")
+                             f"({'|'.join((*AUTOPILOT_FLAGS, *AUTOPILOT_SETTINGS))})")
 
 
 UMBRELLA_FLAGS = ("cap_roll", "authoritative_integration")  # v2.135 U3.6, off by default
