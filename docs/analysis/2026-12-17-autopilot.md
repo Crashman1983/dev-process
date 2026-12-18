@@ -49,6 +49,7 @@ The verbatim answers are in Decisions.
 - **No remote review outcome.** `_remote_review_outcome` stays a stub that holds (`dispatch.py:7608–7618`). Remote rows keep their hold and are named in the release notes.
 - **No Copilot dispatch handoff.** Copilot keeps its prompts. Its dispatch harness stays `other` (`dispatch.py:586–589`).
 - **No #558, #382, #284 or #378.** All are in the next release.
+- **No flake quarantine (U7.3).** Rolled to the next release (owner 2026-12-18, roadmap deviation).
 - **No new required prose rule where a check can do the job** (fix hierarchy, earlier release). The new rule text is limited to the repair and plan rule files, and those files may not grow in words (AC-17).
 - **No calibration on downstream numbers.** Defaults come from general practice. Project values go into project config with their source.
 
@@ -143,7 +144,7 @@ Four plan rounds did not converge: 9, 7, 9 and 10 review blockers. Each round at
 2. **Invariants instead of protocols for irreversible acts.** The plan states what must never happen. Each invariant is proven by a crash-point and interleaving test through the real entry points: kill at every write of the sequence, and stop or veto at every pause point. Lock order, row sequences and file formats in the design sections are sketches. Code review judges them, not plan review.
    - **I1** No launch after a recorded stop or veto of its source or branch.
    - **I2** At most one launch per transition. A launch counts only on invocation-bound runner evidence; an ambiguous start holds.
-   - **I3** No controller push unless this invocation's pinned process hook proved green for exactly (old ref, new OID), and no stop or veto was recorded before transport. No `pushed` report without a recorded successful transport for that attempt plus an exact remote read.
+   - **I3** No controller push unless this invocation's pinned process hook proved green for exactly (old ref, new OID), and no stop or veto was recorded before **the pinned hook's final check under the branch lock** (git sends after the hook exits, so a later stop cannot stop the transport; it only withholds the report and holds). No `pushed` report without a recorded successful transport for that attempt (an `outcome` row with rc 0, written after git exits; a green proof is not a transport) plus an exact remote read. *(Wording fixed after spike S2.)*
    - **I4** No reusable green (stamp, memo, certificate, publish proof) unless every failure of that run is positively attributed, no touched-file failure healed or was suppressed, and reuse sees the same attribution inputs, including the comparison range.
    - **I5** Where authoritative integration is enabled, no umbrella closes (report or archive) without a green integration run bound to its policy and target.
 3. **Two groups.**
@@ -158,7 +159,7 @@ Four plan rounds did not converge: 9, 7, 9 and 10 review blockers. Each round at
      - U7.1 adaptive train;
      - U8 plan quality;
      - U9 shadow measures.
-   - **Group B, spike first.** These parts sit on the seams I1–I5: U1.2/U1.4 handoff and repair, U2.1–U2.3 controller publication, U3.7 closing integration, U6 receipts, U7.2/U7.3 touched tests and quarantine. The armed-only mechanisms that consume transitions and launch ids ride with them: U3.1/U3.2 lease and cold start, U3.4 next package, U4.2 budget.
+   - **Group B, spike first.** These parts sit on the seams I1–I5: U1.2/U1.4 handoff and repair, U2.1–U2.3 controller publication, U3.7 closing integration, U6 receipts, U7.2 touched tests (U7.3 quarantine rolled to the next release, owner 2026-12-18). The armed-only mechanisms that consume the handoff seam and its launch ids ride with them: U3.1/U3.2 lease and cold start, U3.4 next package, U4.2 budget.
      - Each seam gets a small throwaway spike with its invariant test.
      - The Group B sections are then rewritten from the spike's findings.
      - One short plan round follows, on Group B's changed text only.
@@ -169,12 +170,12 @@ Four plan rounds did not converge: 9, 7, 9 and 10 review blockers. Each round at
 
 Each behaviour-changing mechanism has a flag in project config (`autopilot.*`, `checks.*`, `train.*`), off by default. Each flag has module prerequisites (Activation order). The always-on deltas are listed one by one in Activation order with their expected upgrade outcome; with every flag off, all other decisions are the base's (AC-19).
 
-**Shared contracts.** One lock order everywhere: the branch lock (`_review_slot_lock`, `dispatch.py:4668`) before the queue lock. Drain takes the entry's branch lock before the queue lock.
+**Shared contracts** (rewritten from spike S1; no transition log). Group B anchors are on the Group A merge (`2d7ef733`), not on the plan's `Base:`; function names lead. Names not on that merge are new (`_launch_gate`, `receipts.reusable`, `execute_publish.py`).
 
-- **Transition log** `<queue_dir>/transitions.jsonl`. It is append-only and written under the branch lock. Each row has `{id, branch, source_invocation, launch_id, kind, state}`, with `state ∈ queued | retired | offered | launched | cancelled | consumed`.
-  - The `launch_id` is allocated when the row is queued. It is the invocation id that budget and publication use later.
-  - The rows of one branch form its dispatch state while no session record exists. Examples: a successor that has not launched yet, or a passenger offered to the train.
-- **Hold** `hold_id` = digest of (scope, reason, input stamp). The scope is a record, an invocation, a transition, or `repo:<source>`. Holds are stored in `<queue_dir>/holds.jsonl`. For each hold, delivery, acknowledgement and answer are separate rows.
+- **Lock order: the queue lock, then the branch lock** (`_review_slot_lock`). This is the order today: the drain holds the queue lock around `start`, and `start` takes the branch lock (`codex_refused`, `_fallback_launch`). `FileLock` is not reentrant, so the inverse order deadlocks. `veto()` takes the branch lock inside its owner-record lock (`_owner_record_lock`), around its commit (U1.3); no dispatch path takes the owner-record lock while holding the queue or branch lock (contract for code review).
+- **Existing structures carry the dispatch state:** a queue entry is "queued"; the removal of the source record is "retired" (the commit point); the entry's `attempt` mark is "launch attempted"; the `launch_id` written into the new record is the launch evidence; removing an entry under the queue lock is "cancelled". A second launch log would need its own crash order against queue and record, so the launch seam has none (U1.4's train offers keep their own small store).
+- **`launch_id`.** Allocated when a successor entry is written (U1.2) and passed to `start`, which writes it into the record as its `invocation`. Armed, every record gets an `invocation` (today only supervised runs have one; no flag-off decision reads it); budget (U4.2) and publication (U2) use the same id.
+- **Hold** `hold_id` = digest of (scope, reason, input stamp). The scope is a record, an invocation, a queue entry (`launch_id`), or `repo:<source>`. Holds are stored in `<queue_dir>/holds.jsonl`. For each hold, delivery, acknowledgement and answer are separate rows.
 - **Board.** The Tower board view (`tower.py`) lists every open hold. It is the durable fallback; showing a hold there counts neither as acknowledged nor as answered.
 
 ### U1 · Chain: no silent end, bounded repair (flag `autopilot.repair`; holds always on)
@@ -187,43 +188,50 @@ Each behaviour-changing mechanism has a flag in project config (`autopilot.*`, `
    - **Owner effects:** an owner-answer enqueue failure or a dropped owner resume (`owner_questions.py:1733–1744`, `dispatch.py:6579–6605`).
    - **Failed handoff steps:** review and execute handoffs.
    - **Launch refusals** in drain.
-   - **Queue recovery:** an `attempting` entry (6077). If a `launched` row with its `launch_id` exists, the worker started; liveness decides what happens. Without one, the entry returns to `pending` once if its transition is still `retired`, otherwise it is held.
+   - **Queue recovery** (rewritten from S1). An entry with an `attempt` mark is recovered only on evidence. If the record on its branch carries the entry's `launch_id`, the launch happened: the entry is removed and liveness decides from there. Otherwise the outcome is unknown: one `attempting` hold, never relaunched; `queue drop` or `dispatch stop` clears it. There is no "return to `pending` once": the mark is written before `start`'s own refusals and before the spawn, so missing evidence cannot prove that nothing spawned (I2).
 
    A repeated tick adds nothing. A hold closes when its input stamp changes or a later hold supersedes it. A dry run writes nothing.
-2. **One commit point per handoff** (review R1, refute F1).
-   - Under the branch lock the advance appends `queued`, then `retired`, and only then removes the source record. **`retired` is the commit point.**
-   - Recovery:
-     - `queued` without `retired`, record present → retire.
-     - `retired`, record still present → remove the record.
-     - Removal never comes before `retired`, so no third case exists.
-   - Launch: drain takes the branch lock and the queue lock, appends `launched {launch_id}`, then spawns.
-   - **`dispatch stop <branch>`** works on what the branch has:
-     - a live record → `cancelled` for its invocation, then removal (today's path, `dispatch.py:5441ff`);
-     - no record → `cancelled` for every unlaunched or `offered` transition of that branch.
-
-     A cancelled transition never launches; drain refuses it with a hold.
-   - The owner-answer path keeps its separate pin and recheck (6111–6137).
+2. **One locked handoff step** (rewritten from spike S1; armed by `autopilot.repair`). Today the chain stops the source (`_chain_stop` → `stop`) and queues the successor (`queue_add`) in two separate locked steps with pauses between them; S1 reproduced I1 and I2 breaks at each pause.
+   - **Handoff, one critical section** under the queue lock, then the branch lock:
+     1. re-read the source record and require the judged identity (`started`, `phase`, plus `invocation` when present); otherwise queue nothing;
+     2. append the successor entry with a fresh `launch_id` and `source {started, phase, invocation?, worktree}`;
+     3. retire the source with `_stop`. **The record removal is the commit point**;
+     4. if the stop is refused, remove the entry again.
+   - **Every successor goes through this step:** chain advances, repair rows (U1.4), and the owner effects in `owner_questions.py` (`_requeue`, proceed, answer), which today stop first and queue afterwards. The owner-answer path keeps its pin and recheck. A successor entry is never written outside the step, except that an entry whose source is already retired may be replaced under the queue lock (the `owner-veto` exit, U1.3).
+   - **Recovery.** Entry present and source record still present (a kill before the commit): the drain does not launch it; the next tick redoes the handoff, deduplicated on the same entry. Record gone: the entry is launchable. There is no third state.
+   - **Launch,** in the drain under the queue lock, for an entry with a `launch_id`: run the launch gate (U1.3); save the `attempt` mark on the entry; call `start(launch_id=…)`. Then:
+     - rc 0 → remove the entry;
+     - a refusal or exception before any runner was invoked → clear the mark; today's retry applies;
+     - a failure after a runner was invoked (an in-process spawn mark set by each of the four runners: process, tmux, Codex, remote) → hold `attempting`.
+     - Tagged intents (`start --enqueue`) recover by `launch_id` the same way.
+   - **`dispatch stop <branch>`** takes the queue lock, removes every queued entry of the branch (successors and tagged intents), then runs today's `stop`; exit 0 when it cancelled something. The drain launches only under the same lock, so a successor either launched before the stop (and the stop stops it) or never launches. Contract: a stop that waits on a drain running `start` gets a timeout with a busy message, not an unbounded wait.
+   - **Flag off with a pending mark.** A flag-off drain never launches an entry that carries `attempt`: it holds `attempting`, as Group A's tagged intents do. `_valid_entry` keeps the fields. Such an entry exists only after the flag was armed, so a never-armed project decides as the base. Migration note: unset the flag and clear held entries (`queue drop`) before downgrading to an older release, whose `_valid_entry` drops the fields and would relaunch.
 3. **Priority before any repair.** These states match first and are never repaired, and the same predicates are rechecked at launch:
-   - stop or `cancelled`;
+   - a stop (the record or the entry is gone);
    - a steward/operator hold;
    - an unresolved or unreadable owner question or veto;
    - `blocked --class decision`;
    - an infra refusal.
+
+   **Launch gate** (from S1; new, armed only). The drain's new `_launch_gate` is the single place for launch-time rechecks, under the queue lock: the source is retired, and the predicates above hold for the source worktree at the successor's phase. Three rules close the spike's residuals:
+   - **Pre-spawn veto recheck** (armed). `veto()` takes the branch lock around its commit (a lock, not a decision change), and `_start` rechecks the veto under the branch lock immediately before the spawn (the shape of `_fallback_launch`). A veto that lands after the drain's gate and before the spawn therefore still stops the launch.
+   - **No fail-open veto probe.** In the launch gate, a source without a worktree, or a missing worktree directory, holds instead of passing (the spike's gate skipped the first, and `veto_state` returns False for the second; `veto_state` itself is unchanged for its other callers).
+   - **`owner-veto` hold exit.** Under the queue lock the held entry is replaced by one for the veto's target phase, so the hold does not wait on a record that no longer exists.
 4. **Repair rows** (armed by `autopilot.repair`; review R7, R8, refute F3, F4).
 
    | Row | Verified trigger | Action |
    |---|---|---|
    | `review.plan.blocked` | the **standing** plan block from the `-plan` review lineage (U8.1's phase-aware lookup) | plan revision `{kind: plan-fix, review_line, reviewed}`; fresh session from round 2; at `PLAN_ROUND_CAP` a hold plus the existing plan-cap owner question |
    | `review.blocked` | the standing code block from `_standing_review` (6955) | execute `{kind: code-fix, review_line, reviewed}` on the repair path (2238–2248); fresh session from round 2; at `ROUND_CAP`, single-plan work → hold plus the owner round-cap question, an umbrella part → roll (U3.6) |
-   | `train.dropped` | a drop receipt matching an `offered` transition by offer id and passenger OID, not `cancelled` | one operation under the branch lock: `consumed` receipt, allowance +1, `queued {kind: train-fix}` |
+   | `train.dropped` | a drop receipt matching an open offer (below) by offer id and passenger OID, not stopped | one operation under the queue lock: the `train-fix` entry, allowance +1, offer `consumed` |
    | conflict / rebuild | `judge_pushed` after its origin and task checks (7653–7674) | conflict: `{kind: rebase}`; rebuild: plan review, then by task state: all tasks complete → code review, otherwise execute |
 
    - **Standing block.** The reviewed OID must be an ancestor of the tip, and the commits since it may only be the attestation and bookkeeping (the existing lineage checks, 6955–6992). The block must be on origin, as the current handoff requires.
    - **Interactive plan review** attests a block as well as a pass (`attest.py:759–781`; prompt at 2249–2260). A block that is reported but not attested gets a hold, `unattested-block`.
-   - **Train offer** (refute F3). When the chain offers a passing review to the train, it appends `offered {offer_id, passenger OID}` before it retires the record. Where the train drops a passenger (`train.py:7005–7027`), it writes a drop receipt to `<common>/process-drops.jsonl` with offer id, passenger OID, cause and round, next to the existing prose report. Each cause has its own disposition:
+   - **Train offer** (refute F3; rewritten after S1, which moved `offered`/`consumed` out of the launch seam into repair). Offers live in `<queue_dir>/offers.jsonl`, U1.4's own state. The chain offers a passing review through the handoff step (U1.2): step 2 appends `offered {offer_id, passenger OID, source}` instead of a successor entry, and step 3 retires the record. `dispatch stop <branch>` appends `stopped` for every open offer of the branch under the queue lock. An `offered` row whose source record still exists (a kill before the commit) is not open; the next tick redoes the handoff, deduplicated on the same offer. Consumption is idempotent: the `train-fix` entry's `launch_id` derives from the offer id, so a repeated consumption after a kill finds the entry (or the record carrying it) and adds nothing; `consumed` follows. **Invariants** (new tests, not spiked): a drop receipt for a stopped offer never queues a repair (I1); one offer yields at most one `train-fix` launch (I2). Where the train drops a passenger (`train.py:7005–7027`), it writes a drop receipt to `<common>/process-drops.jsonl` with offer id, passenger OID, cause and round, next to the existing prose report. Each cause has its own disposition:
      - **`red` attributed to the passenger:** repair.
      - **`env`, no-blame red, or a conflict that does not reproduce against the current integration target** (`git merge-tree`): the passenger rides the next train, as today.
-     - **A receipt without a matching `offered` row, or a cancelled one:** a hold on the board.
+     - **A receipt without a matching open offer, or for a stopped one:** a hold on the board.
    - **Repair bounds** (`<queue_dir>/repairs.jsonl`, across heads):
      - per work item, `autopilot.repair.max_attempts` (default 3) automatic train-fix and rebase repairs, independent of signatures and review rounds;
      - per signature, a second repair for the same normalised signature holds early.
@@ -234,29 +242,33 @@ Each behaviour-changing mechanism has a flag in project config (`autopilot.*`, `
 7. **#563** (always on). `author_models` ignores review and plan-review rows (`attest_evidence.py:438–469`).
 8. **#538** — **rolled to the next release, owner 2026-12-18: the reviewer-unavailable exception grew new gaps every code round; `skipped cross-model` stays the path.** ~~(always on, attest; review R16). `reviewer-unavailable` becomes a kind in the shared skip grammar (`check_review.py:466–475`). The writer (`form.py:998–1012`) and the attest reader (`attest_evidence.py:686–689`) are updated together. The skip binds to work, phase and reviewed artifact. At Tier 2 it is accepted only together with a later cross-model pass on the same artifact.~~
 
-### U2 · Execute publication and worker exit (#556, #570; flag `autopilot.execute_publish`, needs the process hook)
+### U2 · Execute publication and worker exit (#556, #570; flag `autopilot.execute_publish`)
+
+U2.1–U2.3 rewritten from spike S2. The controller publishes because the worker cannot certify or push from its sandbox (#556); a worker-push route leaves that defect in place.
 
 1. **One publisher per invocation, chosen at launch.**
    - `publisher=controller` is chosen only when all of these hold:
-     - the flag is armed;
+     - the flag is armed (`execute_publish` joins `AUTOPILOT_FLAGS`; without it `_check_autopilot` raises, `autopilot_settings` swallows the error and every flag goes silently off);
      - the run is a local supervised execute, not quick or warm;
-     - the clone's effective pre-push hook is the process hook, checked before launch.
-   - In every other case, including a hookless render, the route keeps the legacy contract (2208–2248), where the worker pushes and reports.
-   - Under the controller, the worker commits, writes a completion result (invocation, exit commit, digest) and exits. `execute.md.jinja` gets a launch-mode branch.
-2. **Controller publication** (`_autopilot_execute_handoffs`, a `TICK_STEPS` sibling at 7158).
-   - **Preconditions.** The terminal receipt is ended, successful and bound to the invocation. Digest, exit head and cleanliness match (`_dispatch_codex.py:620–639`). The head is ahead of base. The remote tip is read exactly and differs from the OID; an already-current ref holds (review R2).
-   - **Transport.** Under the branch lock the controller runs the full `publish_guard.revoked` check (`publish_guard.py:135`) and a fresh steward-hold check. It appends `intent {invocation, attempt, ref, oid}` to `<queue_dir>/publish.jsonl`, releases the lock, and pushes the exact OID through `push_argv` with the sanitized environment carrying `PROCESS_PUBLISH_INVOCATION` and the attempt.
-   - **The hook proves itself** (review R2, R3, R5, refute F2). After its test run, the process hook takes the branch lock again. It runs the same full revocation check plus the steward-hold check. The owner-record writer takes the same lock, so whichever comes first wins. A veto recorded after this check is a late veto and takes the existing late-veto route.
-
-     The hook then writes `<queue_dir>/publish-proof/<invocation>-<attempt>.json` with ref, OID and verdict `green | suppressed_red | red | unknown`. Publication needs `green`; any other verdict makes the hook exit non-zero.
-   - **Report.** A report needs a `green` proof for this invocation, ref and OID, plus an exact remote read equal to the OID, whether the report is written live or by recovery. Under the reporting lock the controller rechecks invocation, head, veto and holds, then appends `pushed` carrying the invocation and the execute attribution (model, issue, phase, checkout). Report consumers match on invocation when the field is present (`report.py:207–265`).
-   - **Stopped or replaced session.** No `pushed` report is written. The outcome stays in the invocation's own receipt, `publish.jsonl`, and the board shows it.
-3. **Recovery** at the next tick reads `publish.jsonl`, the proof file and the remote tip. `ls-remote` with exit 0 and no line means absent; a non-zero exit means unread.
-   - **Green proof, remote equals the OID, no report:** recover the report once, with the rechecks.
-   - **Intent without a green proof, remote equals the OID:** hold. This covers a foreign publisher of the same OID and a zero exit without proof.
-   - **Ref absent or unchanged, no proof:** retry once with attempt+1, then hold.
+     - the clone's effective pre-push hook is the standalone guard, or there is none (hookless), checked at launch as the armed train checks it (`test_select.standalone_guard`). Any other hook chain (for example pre-commit pre-push hooks) keeps the legacy route, because the pinned hook replaces the clone's chain. Lead default, not an owner question: such projects do not get controller publication in this release.
+   - In every other case the route keeps the legacy contract, where the worker pushes and reports.
+   - Under the controller, the worker commits, writes a completion result (invocation, exit commit, digest) to a launch-unique path stored in `rec.result`, and exits. A missing result is U2.4's `exit-without-result` hold. The launch prompt and `execute.md.jinja` get a launch-mode branch that tells the worker not to push; a worker that pushes anyway makes the controller hold `already-current`.
+2. **Controller publication** (`execute_publish.py`, a `TICK_STEPS` step before the chain).
+   - **Preconditions.** The terminal receipt is ended, successful and bound to the invocation. Digest, exit head and cleanliness match the completion result. The head is ahead of base. The remote tip is read exactly and differs from the OID; an already-current ref holds. The remote read tells *absent* (`ls-remote` exit 0, no line) from *unread* (non-zero); `publish_guard.remote_tip` returns None for both today; a new exact read is added beside it and existing callers are unchanged.
+   - **Transport.** After the worker's process group has ended, under the branch lock, the controller runs `publish_guard.revoked` and the steward-hold check, picks a fresh `nonce`, and appends `intent {invocation, nonce, ref, oid}` to `<queue_dir>/publish.jsonl`. It releases the lock and pushes the exact OID with `-c core.hooksPath=<tmp>`, whose `pre-push` runs the controller home's frame, never the branch's own `pre_push.py`. The frame's children get no `GIT_CONFIG_*` (`_armed_child_env`). After git exits, the controller appends `outcome {invocation, nonce, rc}`. **The outcome row is the only record of a successful transport.**
+   - **The pinned hook proves green.** After its test run the frame takes the branch lock and runs its final check: same invocation, newest intent, no `revoked`, no steward hold. It then writes `<queue_dir>/publish-proof/<invocation>-<nonce>.json` with verdict `green` (frame exit 0, no skip, exactly one ref line equal to (ref, old, new) of the intent) or `red | unknown | revoked`; anything but `green` exits non-zero. There is no `suppressed_red` in this release (U7.3 rolled).
+   - **Veto.** Publication does not rely on a lock shared with the owner-record writer (the earlier claim that the writer takes the slot lock was wrong; it runs under `_owner_record_lock`). A veto commits the plan on the branch (`_commit_plan`), so HEAD moves, the frame's "pushed commit is HEAD" check goes red before the final check, and `revoked` sees "moved off oid" before the report. No shared lock is needed here. (U1.3's `veto()` branch lock serves the launch gate.)
+   - **Cancellation boundary (I3).** A stop or veto before the hook's final check refuses the push. A stop after it cannot stop git's send; the push lands, no report is written, and one hold names it.
+   - **Report.** Needs outcome rc 0 **and** a green proof for (invocation, nonce, ref, old, new) **and** an exact remote read equal to the OID, rechecked under the branch lock, whether live or by recovery. The controller then appends `pushed` with the invocation and the execute attribution (model, issue, phase, checkout). Only `pushed` consumers match on invocation.
+   - **Red frame.** Holds at once (`frame-red`) and is never re-run. A busy lane (exit 75) is retried without counting.
+3. **Recovery** at the next tick reads `publish.jsonl` (not only the records, so an open publication whose record was stopped or retired stays on the board), the proof and the remote tip:
+   - **Outcome rc 0, green proof, remote = OID, no report:** recover the report once, with the rechecks.
+   - **Green proof, remote = OID, no outcome row:** hold `transport-unrecorded`. A kill during transport cannot be told apart from a foreign push after our hook went green.
+   - **Remote = OID without a green proof, or after a failed transport:** hold.
+   - **Ref absent or unchanged, no green proof:** retry once with a new nonce, then hold. Only a missing proof or a green proof without transport counts toward the one retry.
    - **Ref moved to another OID:** hold.
-   - **Remote unread:** wait one tick, then hold.
+   - **Remote unread:** hold at once; the hold closes when a later read succeeds.
+   - **Implementation contracts (not spiked, for code review):** the steward-hold check (the spike's `steward_held` reads `blocked --by steward` since the start, never clears and is untested); Codex workspace-write access to the completion path (fallback: a git-ignored path in the worktree); the launch wiring with the flag on; the chain after a `pushed` report; the chain lock held while a full frame runs inside the tick (bound it by a per-tick budget, or the tick holds the publication and moves on).
 4. **Exit without result** (always on, hold only). This covers a supervised execute that exits 0 without a required completion result, or with a dirty tree. It gets one hold with the invocation, the heads and the dirty paths. Nothing is pushed.
 
 ### U3 · Tower, questions, next package, effort layer
@@ -267,27 +279,32 @@ Each behaviour-changing mechanism has a flag in project config (`autopilot.*`, `
    - When armed, the channel resolves from the live lease, otherwise from the policy channel, otherwise the board. When disarmed, the lookup is unchanged (4049–4059).
 2. **Cold start** (#567, flag `autopilot.cold_start`).
    - **Eligible:** a non-owner question that is unanswered with no live lease, whether or not it was acknowledged. An acknowledged but unanswered question past the `blocked` dwell limit is shown on the board as "acknowledged, unanswered" and becomes eligible.
-   - **Turn claim.** Before it spawns, the controller appends a `turn {question_id, generation}` row under `controller.lock`. A second tick sees the claim and does not spawn. Each question gets one turn, a failed turn is retried once at the next tick, and then the question is held on the board.
+   - **Turn claim** (simplified after S1; same pattern as the queue's `attempt` mark, independent of the handoff seam, as is U3.1). Before it spawns, the controller appends a `turn {question_id, generation, launch_id}` row under `controller.lock`; after the spawn the turn's session id is its evidence. A second tick sees the claim and does not spawn. A claim without evidence holds the question on the board; it is never retried blind. Each question gets one turn.
    - **Owner questions.** Owner-only questions never enter this lifecycle and keep the existing late-veto route (`owner_questions.py:797–837`).
 3. **Owner questions collected** (always on, rendering only). `owner_questions.py digest` renders the open owner questions of one umbrella, or of one tick, as one message.
 4. **Next package** (flag `autopilot.next_package`; review R12).
    - **Candidates:** open issues with the readiness label (`autopilot.ready_label`, default `ready-for-agent`; setting it is the owner's approval act) that have no queue entry, record, open branch, merged work or open blocker.
    - **Capacity:** `autopilot.max_parallel` (new key, default 2).
    - **Claim:** through `_enqueue_start` (5810).
-   - **At launch** under both locks, the controller rechecks the label, dependencies, active capacity and competing claims. A revoked, unreadable or over-capacity candidate is held and its entry dropped.
+   - **At launch** the drain's launch gate (U1.3) rechecks the label, dependencies, active capacity and competing claims under the queue lock alone (simplified after S1: the claim is already a tagged intent with `attempting`, and "both locks" would invert the lock order). A revoked, unreadable or over-capacity candidate is held and its entry dropped.
    - **Order:** inside an umbrella, parts go in `after=` order. Ties go to declaration order, then issue number.
 5. **Umbrella order** (always on, only where declared). `umbrella-part` gains `after=<part>[,…]`, validated acyclic.
    - A part with unlanded predecessors is `waiting`, which has no dwell clock.
    - `check_range` (`umbrella.py:471ff`) refuses landing before the predecessors.
    - A dropped predecessor gives its dependents one owner-question hold.
 6. **Cap roll in an umbrella** (armed with `autopilot.repair`). At a part's `rounds=` cap, the controller writes `umbrella-drop: <part> — round cap, rolls to next release` through the existing policy route, and no owner `DECISION` is written. Single-plan work keeps the owner round-cap question (`attest.py:523–542`). Amended — owner 2026-12-18: at the cap the controller raises a cap-roll hold carrying the exact drop line and lead-route command; it does not land the policy edit itself.
-7. **Umbrella integration is authoritative** (always on for umbrellas; review R6, refute F6).
-   - **Closing part.** The landing boundary identifies the closing part from the pinned policy and the archive snapshot.
-   - **Full run, no quiet skip.** For the closing part only, the quiet-range skip and bare `--apply` are not allowed. It must run one full suite: the configured `merge_suite`, the umbrella's pinned suite (`umbrella-suite: <cmd>` in the lead policy), or an explicit `--tests CMD`. Today's `--tests CMD` route therefore keeps working unchanged, with no configuration.
-   - **Reuse.** A receipt is reused only for the configured suite with exact evidence.
-   - **Integrity.** A red leaves the target unchanged, and the existing exact-target publication check stays (`finish.py:888–929`).
-   - **Touched tests.** The run uses the shared certifying path with the U7.2 touched-test rule.
-   - **Closing by drop.** If a drop closes the effort after all other parts have landed, the policy update is accepted, but the effort is reported closed only after the suite has run green on the integration target. A red there gets a hold.
+7. **Umbrella integration is authoritative** (rewritten from spike S4 in a narrower form; flag `umbrella.authoritative_integration` in the policy's `umbrella` block, needs a configured `merge_suite`; off = base).
+   - **The close is gated, not the parts.** Part landings are unchanged, including the quiet range, `--tests CMD` and `--tests-passed`. No closing part is identified.
+   - **The closing landing** is the exact archive move of the policy, or the lead drop of its last open part (`umbrella._lead_change` names the umbrella it closes). It is never quiet. It lands only through `finish --apply --tests`, which runs the configured `merge_suite` on the rebased lead tip (the target's code plus bookkeeping) and pushes with the existing lease on the exact target. Refused with the exact command and nothing applied: bare `--apply`, `--tests-passed`, another command, or no configured suite.
+   - **Reuse.** An exact `merge` certificate (suite, scope, lanes) for the same code tree replaces the run, read through `receipts.reusable` (U6.1). The policy lives in `.process-work/`, outside the evidence tree, so an archive or drop leaves the tree equal; a target that moved with code changes it, and the run is fresh. This is how the run binds to policy and target (I5).
+   - **Report.** Until such a certificate covers the target's code, the tower shows `umbrella-integration-due` (medium) with the command, instead of `umbrella-closed`.
+   - **Integrity.** A red, a kill or a moved target leaves origin unchanged; the lease is the commit point. A rerun is fresh unless an exact certificate exists.
+   - **Every route** (gaps S4 found):
+     - the pre-push hook refuses a closing push that bypasses `finish` (it judges the lead range today but does not consult the close);
+     - the flag read fails closed for this gate: an unreadable policy refuses the closing landing (`dispatch.umbrella_flag` returns off today);
+     - the train refuses a quiet passenger that would close an umbrella.
+   - **Touched tests.** The run is `finish`'s certifying run, so U7.2 applies there; I5 inherits I4.
+   - **Rolled to the next release:** the hook recording its merge-route green as a certificate. Until then a close after a hook-only green pays one more suite run.
 
 ### U4 · Watchdog (flags `autopilot.dwell`, `autopilot.budget`)
 
@@ -298,7 +315,7 @@ Each behaviour-changing mechanism has a flag in project config (`autopilot.*`, `
    - **Veto deadline:** the veto deadline keeps its own classification (`veto_hours`, `owner_questions.py:443–445`; proceeded records 658–663, 817–837).
 2. **Budget per issue and per umbrella** (review R10, refute F8).
    - **Ledger and scope.** One controller clone (Git common dir), one ledger `<common>/process-budget.json`, one ledger lock for reservation and settlement. Limits come from project config; there is no template default.
-   - **Admission.** Under the ledger lock, admission requires `spent + open reservations + per_start ≤ limit` for the issue and its umbrella. The reservation is keyed by the transition's `launch_id`, allocated before admission.
+   - **Admission.** Under the ledger lock, admission requires `spent + open reservations + per_start ≤ limit` for the issue and its umbrella. The reservation is keyed by the queue entry's `launch_id`, allocated at enqueue (U1.2), before admission.
    - **Measurement per invocation.** Usage is filtered to the invocation's session (`_usage_events`, 2631ff), not the issue aggregate.
    - **Settlement** is idempotent per `launch_id`. It happens on positive termination evidence for the route:
      - supervised: the terminal receipt;
@@ -306,8 +323,8 @@ Each behaviour-changing mechanism has a flag in project config (`autopilot.*`, `
      - a route without liveness: its end report.
 
      Unknown usage is charged once at `per_start`.
-   - **Never launched.** A reservation with no `launched` row after its start returned is released.
-   - **Launched, liveness unknown.** The reservation stays and the chain delivers a hold.
+   - **Never launched.** The entry is gone and no record carries the `launch_id`: the reservation is released.
+   - **Launched, liveness unknown.** The entry is held `attempting` (U1.1): the reservation stays. (Simplified after S1; the overrun bound is unchanged.)
    - **One unsettled phase per budget scope.** The stated bound is therefore "overrun ≤ one phase". With no budget set, nothing is serialised.
    - **Cold-start turns** count in `ticks.jsonl`, not against an issue budget, and are capped at one per question.
 3. **Zero idle model calls** (always on, observation). Each tick appends rows run, model calls started and holds to `<queue_dir>/ticks.jsonl`.
@@ -324,21 +341,20 @@ Each behaviour-changing mechanism has a flag in project config (`autopilot.*`, `
 
 ### U6 · Check once, read the receipt
 
-1. **Every reusable receipt binds the run that produced it** (review R14).
+U6.1 and U7.2 rewritten from spike S3. Flags live in `docs/process/testing.local.json` (`checks.receipt_binding`, `checks.reuse_gates`, `train.touched_never_heal`), not in `plan_quality.*`. They are emitted into the push `proved` hash only when set, so with flags off the hash is unchanged; arming binding changes it, so every old push stamp misses once, as intended.
 
-   | Receipt | Writer | Key (all must match, else miss) |
-   |---|---|---|
-   | merge/selected certificate | `certificate.py` (168–205) | merge evidence + `env` + `heal_policy` |
-   | pre-push "proved" stamp | `pre_push.py` (592–607) | testing config + lane suffix + `env` + `heal_policy` |
-   | train memo | `train._suite_key` (2611–2618) | `certificate.merge_evidence` + `evidence_hash` + `env` + `heal_policy` |
-   | gate stamp | `gate_runner.py` (645–754) | its existing key + comparison base + route, versioned, explicit `result: green` |
-
-   - **`env`** comes from the shared evidence constructor, built from the actual execution environment. It covers the interpreter path and version, the runner version, lockfile hashes and, on a scoped lane, the lane's executable identity. Unknown or old `env` is a miss.
-   - **`heal_policy`** is the version of the touched-test rule (U7.2), so a heal from before this release is never reused.
-   - **Before writing.** Attribution (U7.2) runs before any memo or certificate that can return green is written (`train.py:6731–6770, 7450–7487`).
+1. **One predicate binds every reusable receipt** (flag `checks.receipt_binding`; review R14).
+   - **Where I4 breaks today** (S3): a narrowed unit heal (`train._heal_units`, `flakes.certifying_run`) writes a certificate with `retried` that no reader checks; a `--retry` green and a whole re-run (`run_judged(retry_full)`) write a plain certificate and train memo; a quiet-load re-run certifies with stage names; a branch-push heal writes the push stamps; the push stamp's tree hit accepts any comparison base.
+   - **Attribution with the green.** Every reusable receipt (certificate, train memo, full-run record, push stamp) carries `attribution` in the same atomic write as its green: `heal_policy`, the digest of the touched set of its comparison range (`base...tree`), and the healed ids. Line receipts (train memo, push stamps) append `hp=<heal_policy>` to their key. Every writer goes through one attribution constructor and one range constructor; a writer not wired (scoped, nightly, frontend lane) writes no attribution and therefore never hits when armed.
+   - **One reader predicate.** Armed, every reader goes through `receipts.reusable(record, reader)`: no or an old `heal_policy` is a miss; a receipt whose run healed hits only a reader whose touched-set digest is equal; a first-run-clean receipt had nothing to attribute, so its range is not compared. Readers read the flag themselves (`certificate.find` included); the `reader` argument only supplies the range, so a caller that passes none is bound, not fail-open.
+   - **The writer decides once per tree and invocation.** A tree that a suite run of this invocation saw red gets a reusable receipt **only** through the narrowed heal of named ids, none of them touched. `--retry`, the whole re-run and the load re-run may still decide the merge as today, but write no memo, certificate or full-run record.
+   - **Push stamps.** A tree hit needs the exact key, comparison base included (today the tree regex accepts any `base=`). `test_select.run` returns a small outcome (`rc`, `healed`) — the only slice of U7.3's outcome object that stays — so a branch-push heal writes no sha, tree or reach stamp under binding.
+   - **Gate stamps** (decided fail-closed): under the flag, a gate run that went red→green in the same invocation writes no reusable gate stamp. Today a train gate flake re-runs and the second run writes a clean stamp.
+   - **`env`** stays as specified, and like `hp=` enters a key only when binding is armed: from the shared evidence constructor (interpreter path and version, runner version, lockfile hashes, on a scoped lane the lane's executable identity); unknown or old `env` is a miss. It binds the environment, not attribution, so I4 does not depend on it.
+   - **Contracts for code review:** the range is built by one owner across stations (train `base...tree`, hook since the fork, `finish` merge base); a mismatch is a miss (one extra suite run), never a false green. A tainted green must still meet the train's fresh-full obligation (`fresh_full`).
 2. **One duplicate removed: branch-push gates against review preflight** (review R4, refute F5; flag `checks.reuse_gates`).
    - Today a branch push runs the gates (`pre_push.py:625–634`), and the same-head review-bundle preflight runs them again (`make_review_bundle.py:164–177`).
-   - Armed, both callers and `finish` (503–520) look up the gate runner's receipt by the effective gate contract: the key in the table above. The station is recorded as provenance only.
+   - Armed, both callers and `finish` (503–520) look up the gate runner's receipt by the effective gate contract: the gate stamp's existing key (head, branch, targets, refs including the comparison base, configs, scripts) plus route, versioned, with an explicit `result: green`. The lookup calls `receipts.reusable`. The station is recorded as provenance only.
    - A station whose inputs or obligations differ changes the key and misses.
    - The armed exact-SHA push path no longer returns early (614–631); it goes through the gate runner lookup, and test reuse stays.
    - The existing fresh-verdict exclusions are kept.
@@ -352,17 +368,13 @@ Each behaviour-changing mechanism has a flag in project config (`autopilot.*`, `
    - **Adjustment.** After a first-run green round with k passengers aboard, `k = min(k + 1, max_aboard)`. After a red round attributed to the batch (not environment, lane, load, disk or base), `k = max(1, ⌊k / 2⌋)`. k is stored in `phases.jsonl` with round id, passengers, first-run verdict and red cause class.
    - **Overflow.** Passengers that did not fit board first on the next train (by first offer time).
    - **Departure.** The departure threshold uses min(`min_candidates`, k), and `plan` prints k.
-2. **Touched tests never heal** (always on). The first red is attributed before any heal, memo, certify or merge decision, in the shared certifying path. That path is used by the train (incl. quiet-load 7403–7427 and the FLAKY branch 7450–7487), by `finish` (837–852) and by U3.7.
-   - A failed id in a touched file stays red.
-   - If identities are unknown, the run stays red.
-   - The whole-suite path writes ledger entries.
-3. **Quarantine** (flag `train.quarantine`, needs the train module; review R5).
-   - **Entries.** `<common>/process-quarantine.json`: test id, issue, expiry ≤ 14 days, and an author who is not the branch author.
-   - **Scope.** Read on branch-push runs only.
-   - **Verdicts.** Both paths carry one of four verdicts: `green | suppressed_red | red | unknown`. The local path returns an outcome object from `test_select.run`. The scoped path gets a distinct exit code from the remote command, which the hook maps to the verdict.
-   - **When suppression applies.** Only when every failure is positively attributed to a quarantined id. Any other failure, or an unattributed one, is `red`.
-   - **Proof.** `suppressed_red` writes no stamp, no certificate and no green publish proof. The hook's transport markers stay distinct from reusable proof (`pre_push.py:563–570, 800–828`).
-   - **Where it is ignored.** The merge boundary, the train and the nightly ignore the list.
+2. **Touched tests never heal** (flag `train.touched_never_heal`; the earlier "always on" contradicted the Activation order, and the flag wins). A merge-decision rule, independent of I4.
+   - **The decision comes first,** on the first red and before the whole retry ladder (`flakes.retry_plan`), in the train and in `flakes.plan_narrow`, which serves `finish` and `test_select`. Refusing only the narrowed heal would fall through to `--retry` and the whole re-run, which heal blind.
+   - **A known touched id stays red:** a failed id whose file (resolved from its session rootdir) is in `base...tree` ends the ladder; no retry, the search runs.
+   - **Unknown ids** (no per-id report) follow the base merge decision; with binding armed they write no receipt. Making them red blamed an innocent passenger for an untouched flake on main in S3, and would remove all flake tolerance for projects without per-id reports.
+   - **Contract:** the narrowed unit re-run still runs on a touched red, for localization only (so #378's rule keeps its input); its green is never accepted.
+   - The whole-suite path needs no ledger entries for I4: it no longer certifies.
+3. **Quarantine — rolled to the next release** (owner 2026-12-18, roadmap deviation). No quarantine file, no `suppressed_red` verdict and no remote exit-code mapping in this release. Only the `healed` signal of `test_select.run` stays (U6.1). Without quarantine, I4's "or was suppressed" clause is vacuous.
 
 ### U8 · Plan quality at the source
 
@@ -442,21 +454,21 @@ Each AC names its executable cases. Each case is marked **[R]** (regression: fai
 
 | ID | Criterion | Proof |
 |---|---|---|
-| AC-1 | Every exit of the top-level tick advances, is explicitly idle or completed, or holds once. The cases are: every `report.STATES` value; a corrupt report stream (repo-scope hold); an existing `launch_refusal` record; a damaged queue; `attempting` with and without a `launched` row; an owner-resume drop; a failed handoff step; ready-to-land on a minimal render. A repeated tick adds nothing, and a dry run writes nothing. | `tests/test_dispatch_chain_table.py::test_every_tick_exit_has_a_disposition` [R], `::test_snapshot_failure_holds_at_repo_scope` [R] |
-| AC-2 | No repair for any of these: a decision, a veto, a stop, a steward hold, an infra refusal, or an unattested block. A stop that arrives with the record present, after `retired`, or after `offered` prevents the launch. A crash between `queued` and `retired`, and between `retired` and record removal, recovers to exactly one launch. | `…::test_repair_never_overrides_owner_stop_or_infra` [R], `tests/test_dispatch.py::test_stop_cancels_unlaunched_transition` [R], `::test_handoff_crash_recovery` [R] |
+| AC-1 | Every exit of the top-level tick advances, is explicitly idle or completed, or holds once. The cases are: every `report.STATES` value; a corrupt report stream (repo-scope hold); an existing `launch_refusal` record; a damaged queue; `attempting` with and without a record carrying its `launch_id`; an owner-resume drop; a failed handoff step; ready-to-land on a minimal render. A repeated tick adds nothing, and a dry run writes nothing. | `tests/test_dispatch_chain_table.py::test_every_tick_exit_has_a_disposition` [R], `::test_snapshot_failure_holds_at_repo_scope` [R] |
+| AC-2 | No repair for any of these: a decision, a veto, a stop, a steward hold, an infra refusal, or an unattested block. *(Rewritten after S1.)* Through `chain`/`drain`/`dispatch stop`: a stop at each pause of the handoff (before it, inside it, between it and the drain) prevents the launch, and an owner stop-and-restart before the handoff leaves the replacement alone (I1); a veto after the handoff, an unreadable veto, and a veto landing between the launch gate and the spawn hold `owner-veto` (I1); a kill after the spawn, a kill after the record write, and an exception after the spawn give at most one launch or one `attempting` hold, and a kill at each armed write (entry saved, source retired, `attempt` saved, record written) has its exact outcome (I2); a failure before any runner retries once; two ticks give one launch [P]; owner effects (`_requeue`, proceed, answer) go through the same step; flag off with an `attempt` mark holds. | `tests/test_dispatch_chain_table.py::test_repair_never_overrides_owner_stop_or_infra` [R], `tests/test_dispatch_handoff_invariants.py` (S1's cases [R], plus new: owner-effect handoffs, pre-spawn veto, flag-off mark) |
 | AC-3 | Built from real attestation commits: a standing plan or code block (attestation and bookkeeping after the reviewed OID) queues its typed repair; an unpublished block does not. An interactive plan-review block is attested. At the plan cap and the code cap: single-plan work gets a hold plus an owner question, and an umbrella part rolls (amended — owner 2026-12-18: at the cap the controller raises a cap-roll hold carrying the exact drop line and lead-route command; it does not land the policy edit itself; the test asserts the hold and its command). A rebuild routes by task state. | `…::test_standing_block_queues_typed_repair` [R], `tests/test_umbrella.py::test_cap_rolls_part_without_owner_decision` [R] |
 | AC-4 | Path `review-pass → offered → record retired → drop → train-fix` [R]. The explicit-stop variant does not repair. With budgets unset: `max_attempts` bounds changing signatures, and the same signature holds early. `env`, no-blame and batch-only conflict ride the next train. | `tests/test_dispatch_train_drop.py::test_offered_passenger_drop_repairs`, `::test_repair_allowance_bounds_changing_signatures` [R] |
 | AC-5 | Armed: Tier 2 is redirected and a warm Tier 2 build is refused [R]. Tier-2-Light, Tier 3 and the flag-off case are unchanged [P]. | `tests/test_dispatch_chain_table.py::test_tier2_plan_review_dispatched`, `tests/test_dispatch.py::test_warm_tier2_refused_when_armed` |
-| AC-6 | Through a real `git push`: (a) a controller-mode worker neither pushes nor reports; (b) a green proof plus an exact remote read gives one report with the invocation and attribution; (c) a stop or veto during the paused hook leaves the ref and the reports unchanged; (d) a crash after a green proof gives one recovered report and the next tick proceeds into review; (e) each of these holds: a hookless clone (legacy route at launch), a replaced hook, an already-current ref, a foreign same-OID push, a zero exit without proof, a moved ref, an unread remote, and a `suppressed_red` verdict; (f) a same-second replacement before reporting gets no `pushed`. | `tests/test_dispatch_codex.py::test_execute_publication_*` [R] |
+| AC-6 | *(Rewritten after S2.)* Through a real `git push` and the real tick: one report per invocation with intent, outcome rc 0, green proof and an exact remote read, and a second tick adds nothing; a kill after each write (intent, proof, transport, outcome, report) gives a retry, a recovered report or a `transport-unrecorded` hold, never two reports; a stop or veto in the hook before its final check refuses the push, after it the push lands with no report and one hold; a stop or veto between transport and report withholds the report; a foreign push (before, after our intent, after our green proof) holds; an unread remote holds and recovers once; a hookless render and a branch that rewrites its own `pre_push.py` are judged by the controller home's frame; an exit without a completion result publishes nothing; a red frame holds and is never re-run; flag off decides as the base [P]. Every report satisfies I3. | `tests/test_execute_publish.py` (S2's cases [R]) |
 | AC-7 | Exit 0 without a required result, or with a dirty tree, gives one hold [R]; routes that need no result are unchanged [P]. | `tests/test_dispatch_codex.py::test_exit_without_result_holds_once` |
 | AC-8 | Dwell never fires on an owner wait or on `waiting`, and fires once on a stale `started`; a restart does not reset it [R]. | `tests/test_dispatch_watchdog.py::test_dwell_*` (new) |
-| AC-9 | Two concurrent starts cannot both pass the last slot. A second phase waits while one is unsettled. Settlement happens through a real unsupervised tmux exit, after which the successor is admitted. A crash before spawn releases the reservation. Two phases are charged their own usage, not the issue aggregate twice. With no budget set, nothing changes [P]. | `tests/test_dispatch_watchdog.py::test_budget_*` [R] |
+| AC-9 | Two concurrent starts cannot both pass the last slot. A second phase waits while one is unsettled. Settlement happens through a real unsupervised tmux exit, after which the successor is admitted. A refusal before any runner releases the reservation; an ambiguous attempt (held `attempting`) keeps it. Two phases are charged their own usage, not the issue aggregate twice. With no budget set, nothing changes [P]. | `tests/test_dispatch_watchdog.py::test_budget_*` [R] |
 | AC-10 | Lease: CAS refuses a stale generation. A stale delivery is re-offered with the same id and deduplicated. A handover moves un-acked items. Disarmed, `tests/test_dispatch.py::test_the_policy_decision_channel_reaches_the_prompt` is unchanged [P]. Cold start: a turn claim stops a double spawn between two ticks; an acknowledged but unanswered question becomes eligible after dwell; owner-only questions never qualify. | `tests/test_dispatch_tower.py` (new) [R] |
 | AC-11 | Next package: only eligible issues are taken. A label withdrawn while the issue is queued is held at launch. Capacity is rechecked at launch. Ties follow declaration order. | `tests/test_dispatch_enqueue.py::test_next_package_*` [R] |
-| AC-12 | Umbrella: a cyclic `after=` is refused, a landing before a predecessor is refused, and a dropped predecessor gives one hold. The closing part on a quiet range or bare `--apply` must run a full suite. With no `merge_suite`, `--tests CMD` still lands. A red, a moved target, or a touched test that fails and then passes leaves the target and the certificate store unchanged. A drop that closes the effort reports closed only after a green integration run. | `tests/test_umbrella.py::test_after_order_*` [R], `tests/test_finish.py::test_closing_part_integration_*` [R] |
+| AC-12 | Umbrella: a cyclic `after=` is refused, a landing before a predecessor is refused, and a dropped predecessor gives one hold. *(Closing integration rewritten after S4.)* Armed: the closing landing (archive or last-part drop) is refused bare, as a claim or with another command, and lands only through `finish --apply --tests` or an exact certificate for the same code tree; the tower shows `umbrella-integration-due` until then; a red run, a kill after the suite or at the leased push, and a target moved with code leave origin unchanged; flag off equals the base [P]. A closing push that bypasses `finish`, an unreadable policy, and a train passenger that would close are refused. | `tests/test_umbrella.py::test_after_order_*` [R], `tests/test_umbrella_integration.py` (S4's cases [R], plus new: hook bypass, unreadable flag, train passenger) |
 | AC-13 | Armed parity: the delta is recorded alike for Codex and Claude, and the bundle and obligations stay full [R]. A `codex` cell review is supervised, and the attest note is asserted [R]. | `tests/test_dispatch_codex.py::test_review_delta_navigation`, `tests/test_dispatch_harness.py::test_codex_cell_supervised` |
-| AC-14 | Each receipt in the U6.1 table misses on an unknown or old `env`, a changed lane executable, or an old `heal_policy` [R]. Gate reuse: a branch push followed by a same-head review preflight runs the gates once [R]. It reruns on a red, malformed or old stamp, a changed base or route, a changed gitignored local gate script, or a `.process-work/`-only edit that turns a gate red [P/R]. | `tests/test_certificate.py::test_env_and_heal_policy_in_key`, `tests/test_local_gates.py::test_reuse_*`, `tests/test_pre_push_reuse.py::test_gate_lookup_on_exact_sha` |
-| AC-15 | Adaptive: from a mixed-size history, k rises by one after a green round and halves after an attributed red; overflow boards first next time; invalid `max_aboard` is refused [R]. Touched tests never heal on any path, `finish` included, and the train memo is written only after attribution [R]. Quarantine with both flags armed, locally and scoped: suppression plus a separate real red is `red`; `suppressed_red` writes no stamp, certificate or publish proof; an exact-head push after expiry gates [R]. | `tests/test_train.py::test_adaptive_*`, `tests/test_flakes.py::test_touched_never_heals_*`, `tests/test_pre_push.py::test_quarantine_*` |
+| AC-14 | Each reusable receipt misses on an unknown or old `env`, a changed lane executable, or an old `heal_policy` [R]. *(Binding added after S3.)* Armed binding: a touched red→green and an unattributed red→green leave no reusable green; a healed certificate is reused only under its own range; a push stamp is not reused under another comparison base; a kill after a heal or after a whole-re-run green leaves nothing reusable; a branch-push heal writes no push stamp; a gate red→green in one invocation writes no reusable gate stamp; a reader that passes no range is bound. Gate reuse: a branch push followed by a same-head review preflight runs the gates once [R]. It reruns on a red, malformed or old stamp, a changed base or route, a changed gitignored local gate script, or a `.process-work/`-only edit that turns a gate red [P/R]. | `tests/test_certificate.py::test_env_and_heal_policy_in_key`, `tests/test_receipt_i4.py` (S3's cases [R], plus new: healed signal, gate taint, reader without range), `tests/test_local_gates.py::test_reuse_*`, `tests/test_pre_push_reuse.py::test_gate_lookup_on_exact_sha` |
+| AC-15 | Adaptive: from a mixed-size history, k rises by one after a green round and halves after an attributed red; overflow boards first next time; invalid `max_aboard` is refused [R]. Touched tests (armed): a known touched id that fails and then passes stays red on the train and the certifying path (`finish`, `test_select`), before any retry; unknown ids follow the base decision and write no receipt under binding; ids resolve against their session rootdir [R]. ~~Quarantine with both flags armed, locally and scoped: suppression plus a separate real red is `red`; `suppressed_red` writes no stamp, certificate or publish proof; an exact-head push after expiry gates [R].~~ (U7.3 rolled to the next release, owner 2026-12-18.) | `tests/test_train.py::test_adaptive_*`, `tests/test_receipt_i4.py::test_a_touched_test_red_then_green_leaves_no_reusable_green`, `::test_the_certifying_path_never_heals_a_touched_id`, `::test_ids_resolve_against_their_session_rootdir` |
 | AC-16 | `fix_check`, with harness parity off: it flags a dropped AC in a plan fix [R]. It accepts a moved id, a struck id, `sites: none` and an ordinary Markdown list edit [P]. Signals never block. | `tests/test_fix_check.py::test_a_dropped_criterion_in_a_plan_fix_is_a_finding`, `::test_the_review_start_holds_an_armed_plan_fix_that_drops_a_criterion`, `::test_moved_struck_listed_and_replanned_ids_are_accepted`, `::test_signals_never_block` [no-base: module absent at base] |
 | AC-17 | `ac_base`: a body failure at base plus a pass at candidate is accepted. Collection, setup, overlay import failure, missing, skip and an ambiguous identity are unknown. A base pass is flagged. Dirty bytes are never measured; a symlink and a product file are refused; changed support files are carried. All three proof formats resolve. Plan admission accepts a test that does not exist yet. The rule files do not grow in words. | `tests/test_ac_base.py::test_a_body_assertion_at_base_and_a_pass_at_the_candidate_is_accepted`, `::test_collection_import_skip_ambiguous_missing_and_setup_are_unknown`, `::test_a_base_pass_is_flagged`, `::test_dirty_bytes_are_never_measured`, `::test_a_symlink_in_the_copy_is_refused`, `::test_all_three_proof_formats_resolve_alike`, `tests/test_phase_rules.py::test_u8_the_plan_quality_questions_stand_and_the_rule_does_not_grow` [no-base: module absent at base] |
 | AC-18 | Anchors: the grammar, the base taken from the `Base:` line, the out-of-section case, and a missing base as a signal. Open owner and non-owner decisions stop `planned`. `consumers.py`: aliased imports, re-exports, "no block" vs zero hits, and undeclared Git renames in the bundle. | `tests/test_plan_structure.py::test_plan_facts_anchors_read_the_base_line_and_their_range_endpoints`, `::test_plan_facts_an_anchor_outside_current_state_is_not_read`, `::test_plan_facts_a_missing_base_is_a_signal_and_an_unknown_base_fails`, `::test_plan_facts_an_open_decision_stops_planned`, `tests/test_consumers.py::test_python_definition_aliased_import_and_call_and_reexport_are_found`, `::test_js_reexport_and_aliased_import_are_found`, `::test_no_block_is_said_apart_from_an_empty_block_and_from_zero_hits`, `::test_undeclared_renames_deletions_and_removed_exports_are_advisory` [no-base: module absent at base] |
@@ -487,13 +499,19 @@ The release preflight runs the default, all-modules and copilot renders with the
   - U3.3, U3.5, U3.6 (flag `umbrella.cap_roll`), U7.1, U9.
 
 **Group B (spike first):**
-- [ ] **B0 · Spikes**, throwaway, each with its invariant test:
-  - S1 handoff, stop and launch (I1, I2);
-  - S2 controller publication (I3);
-  - S3 receipts, touched tests and quarantine (I4);
-  - S4 closing integration (I5).
+- [x] **B0 · Spikes**, throwaway, each with its invariant test (findings rewritten into the sections above):
+  - S1 handoff, stop and launch (I1, I2): seven breaks reproduced on the base; one locked handoff step, `launch_id` evidence and `dispatch stop` under the queue lock hold them; the transition log is cut.
+  - S2 controller publication (I3): 19 of the 25 cases fail on the base, all pass with a pinned-hook frame, a nonce after worker exit and an `outcome` row; two I3 wording fixes.
+  - S3 receipts and touched tests (I4): one predicate plus attribution written with the green; binding alone gives I4 in the train; quarantine recommended to roll (owner: rolled).
+  - S4 closing integration (I5): 8 of 9 cases fail on the base; gating the closing landing, not the closing part, is ~100 product lines.
 - [ ] **B1 · Rewrite the Group B sections** from the spikes' findings and the open round-4 findings. Then one plan round on the changed text only.
-- [ ] **B2 to B5 · Implement Group B** per the rewritten sections: U1.2/U1.4 with U3.1/U3.2/U3.4/U4.2; U2.1–U2.3; U3.7; U6 with U7.2/U7.3.
+- [ ] **B2 · Handoff seam and repair** (U1.1 queue recovery, U1.2, U1.3 launch gate, U1.4 repair rows on top, U3.1/U3.2/U3.4, U4.2; AC-1 queue cases, AC-2 to AC-4, AC-9 to AC-11).
+  - `dispatch.py`, `owner_questions.py`: the handoff step, the launch gate with the pre-spawn veto recheck, `veto()` under the branch lock, `dispatch stop` under the queue lock, an `invocation` on every record, spawn marks on all four runners, the flag-off mark guard, `offers.jsonl`.
+  - Every new `autopilot.*` flag joins `AUTOPILOT_FLAGS` with its test, or `_check_autopilot` raises and all flags go silently off.
+  - Invariant tests: S1's `tests/test_dispatch_handoff_invariants.py` moved in (stop at each pause, veto, kills at each write, crash sweep, failure before spawn, two ticks), plus new cases for the owner-effect handoffs, the pre-spawn veto window, the flag-off mark, a stopped offer and a repeated offer consumption.
+- [ ] **B3 · Controller publication** (U2.1–U2.3; AC-6). New `execute_publish.py`; `dispatch.py` launch, prompt and tick step; `pre_push.py` proof writer; `report.py` `pushed` with invocation; `execute.md.jinja`; the board reads `publish.jsonl`; `tower.md`. Invariant tests: S2's suite moved to `tests/test_execute_publish.py` (25 cases), plus the launch wiring with the flag on and the chain after `pushed`.
+- [ ] **B4 · Receipts and touched tests** (U6, U7.2; AC-14, AC-15 touched cases). New `receipts.py`; `certificate.py`, `train.py`, `flakes.py`, `pre_push.py`, `test_select.py`, `finish.py`, `testing_config.py`, `gate_runner.py`. Invariant tests: S3's `tests/test_receipt_i4.py` moved in (flags-off cases stay strict xfail; the armed unattributed case follows the unknown-ids rule), plus new cases for the branch-push `healed` signal, the gate red→green taint, a reader without range, and the full `test_train.py`, `test_pre_push.py`, `test_test_select.py`, `test_finish.py` runs with flags off.
+- [ ] **B5 · Closing integration** (U3.7; AC-12 closing cases). After B4 (reuse goes through `receipts.reusable`). `umbrella.py`, `finish.py`, `tower.py`, `certificate.py`, `pre_push.py`, `train.py`, `umbrella.md`, `tower.md`. Invariant tests: S4's `tests/test_umbrella_integration.py` moved in, plus new cases for the hook bypass, the fail-closed flag read and the train refusal.
 
 **Package:**
 - [ ] **T9 · Shapes and package** (AC-19).
@@ -516,7 +534,7 @@ A tag is not an activation. **With every flag off, decisions equal the base exac
 
 `after=` acts only where an umbrella declares it.
 
-Flags arm one at a time per project with a 14-day window; rollback is unsetting. On dev-process's own maintainer route, the `checks.*` plan-quality flags are on from this release.
+Flags arm one at a time per project with a 14-day window; rollback is unsetting (for `autopilot.repair`, then clear held `attempting` entries, U1.2). On dev-process's own maintainer route, the `checks.*` plan-quality flags are on from this release.
 
 **Order** (checks before the automation that consumes them):
 1. `autopilot.dwell`
@@ -524,23 +542,24 @@ Flags arm one at a time per project with a 14-day window; rollback is unsetting.
 3. `checks.attest_fixes`, `autopilot.tier2_review`, `umbrella.cap_roll`
 4. `autopilot.harness_parity`
 5. `train.adaptive`
-6. **Group B flags**, ordered after the spikes:
-   - `autopilot.repair`
-   - `autopilot.budget`
-   - `autopilot.execute_publish`
-   - `autopilot.lease`
-   - `autopilot.cold_start`
-   - `autopilot.next_package`
-   - `umbrella.authoritative_integration`
-   - `checks.receipt_binding`
-   - `checks.reuse_gates`
-   - `train.touched_never_heal`
-   - `train.quarantine`
+6. **Group B flags**, ordered after the spikes (receipts before the automation that reads them; `train.quarantine` is gone with U7.3):
+   1. `checks.receipt_binding` (testing.local.json)
+   2. `train.touched_never_heal` (testing.local.json; needs the train module)
+   3. `checks.reuse_gates` (testing.local.json)
+   4. `umbrella.authoritative_integration` (policy `umbrella` block; needs a configured `merge_suite`; after 1, so the close reuses only bound certificates)
+   5. `autopilot.repair` (handoff seam, launch gate, repair rows)
+   6. `autopilot.budget` (needs 5's `launch_id`)
+   7. `autopilot.execute_publish` (needs a local supervised execute and the standalone guard or no hook; after 1, since the frame's green reuses receipts)
+   8. `autopilot.lease`, then `autopilot.cold_start`
+   9. `autopilot.next_package` (needs 5's launch gate)
 
 ## Risks
 
 - **A repair loops.** It is bounded by the unchanged caps, the per-work-item allowance, the per-signature bound, dwell and budget.
-- **Controller push.** A publisher is chosen only with the process hook in place. The hook writes an invocation-bound green proof after a final full revocation check. A report needs that proof plus an exact remote read.
+- **Controller push.** A publisher is chosen only with the standalone guard or no hook. The pinned frame writes a nonce-bound green proof after its final check; a report needs that proof, an `outcome` row with rc 0 and an exact remote read. The frame runs inside the tick under the chain lock (bounded per tick, B3 contract).
+- **Stops wait on the queue lock.** `dispatch stop` waits while a drain runs `start`, and `_stop` runs under the queue lock (up to the SIGTERM wait); a timeout with a busy message bounds it (B2 contract).
+- **Fail-closed costs.** Holds instead of retries after an ambiguous spawn; healed trees are re-measured once; a close after a hook-only green pays one suite run.
+- **Effort.** Group B is about 1,200–1,400 product lines and 1,700 test lines by the spikes' estimates; the spike suites run minutes, not seconds.
 - **Over-blocking checks.** `fix_check` blocks only on dropped ids and red named tests, and honours the declared exceptions. `ac_base` has `[no-base]` and an "unknown" outcome. Everything starts in shadow.
 - **Scope.** Nine parts. The cut rule applies.
 
@@ -549,6 +568,8 @@ Flags arm one at a time per project with a 14-day window; rollback is unsetting.
 Every part is owner scope. A part that leaks in code review twice is brought to the owner with a recommendation to roll it. The lead's own discretionary pieces may be cut without asking:
 1. U3.3 digest grouping across ticks.
 2. U8.4 language extensions beyond Python and JS/TS.
+
+Group B, after the spikes: U7.3 quarantine is rolled (owner 2026-12-18, roadmap deviation). If U2 leaks twice, the recommendation is to ship only an exact remote = `terminal.head_at_exit` check with U2.4 and roll U2.1–U2.3. U3.7 already rolls "the hook records its green as a certificate".
 
 ## Decisions
 
@@ -564,6 +585,10 @@ DECISION 2026-12-17 owner: "Dritte Planrunde, alles drin" — after round 2 (not
 DECISION 2026-12-17 owner: "Vierte Runde, alles drin" — after round 3 (not-ready), the plan keeps its full scope and gets a fourth Codex plan round.
 DECISION 2026-12-17 owner: "Methode wechseln (Empfohlen)" — after round 4 (not-ready, 10 BLOCKER): full scope stays; fail-closed clause, invariants with crash-point tests instead of protocol text, Group A released for implementation, spikes for the Group B seams, then one short plan round on Group B only; findings outside the BLOCKER definition go to residuals.
 DECISION 2026-12-17 owner: "Hier aktiv, downstream Opt-in (Empfohlen)" — plan-quality checks block on dev-process's own maintainer route from this release; rendered projects get them in shadow and arm them per project.
+
+DECISION 2026-12-18 owner: "B bauen, Quarantäne nach v2.136 (Empfohlen)" — Group B is built as rewritten from the spikes; U7.3 quarantine rolls to the next release, only S3's `healed` signal from `test_select.run` stays (a branch-push heal writes no push stamp under binding). **Roadmap deviation:** flake quarantine was owner scope for this release.
+DECISION 2026-12-18 owner, earlier the same day (A3): U1.8 #538 rolled to the next release; `skipped cross-model` stays the path.
+DECISION 2026-12-18 owner, earlier the same day (A4): the umbrella cap roll is hold-only; the controller raises a cap-roll hold with the drop line and the lead-route command and does not land the policy edit.
 
 - Lead 2026-12-17: train drops keep not counting toward the round cap (verified: only REVIEW block lines count). The target picture's "zählt zur Runde" is corrected; a change of round counting would be an owner decision and is not proposed.
 - Lead 2026-12-17: activation one mechanism at a time (Activation order); new capabilities opt-in until proven in more than one deployment (MAINTAINING.md, Grenzen).
