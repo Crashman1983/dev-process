@@ -32,7 +32,6 @@ import hashlib
 import os
 import posixpath
 import subprocess
-import sys
 from pathlib import Path
 
 HEAL_POLICY = 1  # the version of the binding; a receipt of another version is a miss
@@ -139,22 +138,62 @@ def attribution(paths, retried=(), *, base: str | None = None, root=None,
     return {"heal_policy": HEAL_POLICY, "touched": digest(paths), "base": base, "healed": sorted(retried)}
 
 
+def _venv(root: Path) -> Path | None:
+    """The project's virtualenv the tests run in: the checkout's own `.venv`, else the main
+    checkout's (a linked worktree shares it); None without one."""
+    for base in (root, _main_checkout(root)):
+        if base is not None and (base / ".venv" / "pyvenv.cfg").is_file():
+            return base / ".venv"
+    return None
+
+
+def _main_checkout(root: Path) -> Path | None:
+    try:
+        done = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    common = Path(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
+    return common.parent if common is not None and common.name == ".git" else None
+
+
+def _project_python(root: Path) -> tuple[str, str] | None:
+    """`(interpreter, runner)` of the project's test environment, read without running it:
+    the venv's base interpreter (`home`, implementation, version) and its pytest version;
+    `("none", "absent")` without a venv; None when a venv exists but cannot be read."""
+    venv = _venv(root)
+    if venv is None:
+        return "none", "absent"
+    try:
+        lines = (venv / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    cfg = {k.strip(): v.strip() for k, sep, v in (ln.partition("=") for ln in lines) if sep}
+    version = cfg.get("version_info") or cfg.get("version")
+    if not version or not cfg.get("home"):
+        return None
+    dists = sorted(d.name for d in venv.glob("lib*/*/site-packages/pytest-*.dist-info")) \
+        or sorted(d.name for d in venv.glob("Lib/site-packages/pytest-*.dist-info"))
+    runner = dists[0][len("pytest-"):-len(".dist-info")] if dists else "absent"
+    return f"{cfg['home']} {cfg.get('implementation', '')} {version}".strip(), runner
+
+
 def env_evidence(root: Path) -> str | None:
-    """The shared evidence constructor (U6.1 `env`): the interpreter (real path, version,
-    cache tag), the test runner's version, the tracked lockfiles' blobs (the project's
-    dependency set) and the lane identity (`certificate.lane_suffix`: a remote lane's host
-    and fingerprint). None when any part cannot be named — unknown `env` is a miss."""
+    """The shared evidence constructor (U6.1 `env`): the project's test interpreter (the
+    venv's base interpreter path and version) and its pytest version, the tracked lockfiles'
+    blobs (the dependency set) and the lane identity (`certificate.lane_suffix`: a remote
+    lane's host and fingerprint). It names the test environment, not the interpreter that
+    runs these scripts (the hook, `uv run` and a plain `python` differ). None when any part
+    cannot be named — unknown `env` is a miss."""
     import certificate  # noqa: PLC0415
     root = Path(root)
     lanes = certificate.lane_suffix(root)
     if lanes is None:
         return None
-    here = f"{os.path.realpath(sys.executable)} {sys.version.split()[0]} {sys.implementation.cache_tag}"
-    try:
-        from importlib import metadata  # noqa: PLC0415
-        runner = metadata.version("pytest")
-    except Exception:  # noqa: BLE001 — not installed here: a known "absent"
-        runner = "absent"
+    project = _project_python(root)
+    if project is None:
+        return None
+    python, runner = project
     try:
         done = subprocess.run(["git", "-C", str(root), "--no-optional-locks", "ls-files", "-s", "-z"],
                               capture_output=True, timeout=60)
@@ -167,7 +206,7 @@ def env_evidence(root: Path) -> str | None:
         meta, sep, name = rec.partition("\t")
         if sep and posixpath.basename(name) in LOCKFILES:
             locks.append(f"{name}@{meta.split()[1] if len(meta.split()) > 1 else '?'}")
-    return "\n".join([f"env v{ENV_VERSION}", f"python={here}", f"runner=pytest {runner}",
+    return "\n".join([f"env v{ENV_VERSION}", f"python={python}", f"runner=pytest {runner}",
                       "locks=" + " ".join(sorted(locks)), "lanes=" + lanes.strip()])
 
 
@@ -198,14 +237,17 @@ def healed(record: dict) -> bool:
 
 def reusable(record: dict, reader: dict | None) -> tuple[bool, str]:
     """The predicate, for a bound reader (`bound`). `reader` supplies the reader's range
-    (`touched`) and `env`; the readers here (`certificate.find`, the gate runner) add their
-    own `env`. No range: still bound, so a healed receipt misses; no `env`: a miss."""
+    (`touched`) and, under `checks.receipt_binding`, its `env` (`certificate.find` and the
+    gate runner add their own). No range: still bound, so a healed receipt misses."""
     att = record.get("attribution") if isinstance(record, dict) else None
     if not isinstance(att, dict) or att.get("heal_policy") != HEAL_POLICY:
         return False, "written without the current receipt binding (heal_policy) — not reused"
-    env = att.get("env")
-    if not env or env != (reader or {}).get("env"):
-        return False, "written under another or an unknown environment (env) — not reused"
+    if "env" in att or "env" in (reader or {}):
+        # `env` binds with `checks.receipt_binding`: a bound reader names its own, and a
+        # receipt written bound hits only an equal, known one
+        env = att.get("env")
+        if not env or env != (reader or {}).get("env"):
+            return False, "written under another or an unknown environment (env) — not reused"
     if healed(record):
         mine = (reader or {}).get("touched")
         if not att.get("touched") or not mine or mine != att.get("touched"):

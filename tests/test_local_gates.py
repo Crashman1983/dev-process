@@ -523,7 +523,7 @@ def test_registry_failure_uses_runner_mode_and_is_outside_form_check(render_git,
 
 # --- v2.135 U6.2 (`checks.reuse_gates`): one gate run per head across stations ------------
 
-def _reuse_project(render, tmp_path, *, armed: bool):
+def _reuse_project(render, tmp_path, *, armed: bool, binding: bool = False):
     """A rendered project on a feature branch with a probe gate that counts its runs and
     goes red while `.process-work/probe-state` says so; `checks.reuse_gates` armed in the
     gitignored testing.local.json (an untracked config changes no tree)."""
@@ -541,7 +541,8 @@ def _reuse_project(render, tmp_path, *, armed: bool):
         "red = s.exists() and s.read_text().strip() == 'red'\n"
         "print('probe: FAIL' if red else 'probe: OK')\nsys.exit(1 if red else 0)\n",
         encoding="utf-8")
-    cfg = {"stacks": {}, **({"checks": {"reuse_gates": True}} if armed else {})}
+    checks = {**({"reuse_gates": True} if armed else {}), **({"receipt_binding": True} if binding else {})}
+    cfg = {"stacks": {}, **({"checks": checks} if checks else {})}
     (out / "docs/process/testing.local.json").write_text(json.dumps(cfg), encoding="utf-8")
     for cmd in (["config", "user.email", "t@t"], ["config", "user.name", "t"], ["add", "-A"],
                 ["commit", "-qm", "base"], ["checkout", "-q", "-b", "feature"]):
@@ -592,7 +593,7 @@ def test_reuse_branch_push_then_review_preflight_runs_gates_once(render, tmp_pat
     body = json.loads(stamp.read_text())
     if armed:
         assert body["v"] == 3 and body["result"] == "green" and body["station"] == "push", body
-        assert body["attribution"]["heal_policy"] == 1 and body["attribution"]["env"], body
+        assert body["attribution"]["heal_policy"] == 1 and "env" not in body["attribution"], body  # unbound
     else:
         assert set(body) == {"head", "branch", "mode", "shadow_failed"}, body  # the base format
     r2 = preflight()
@@ -601,20 +602,23 @@ def test_reuse_branch_push_then_review_preflight_runs_gates_once(render, tmp_pat
 
 
 def test_reuse_reruns_on_a_red_malformed_or_old_stamp(render, tmp_path):
-    """AC-14 [P/R]: armed, only an affirmative receipt of this version under this env is
-    reused — a red, malformed, base-format, older-version or other-env body at the key reruns;
-    a red run writes nothing, and a stamp written with the flag off is not read once armed."""
+    """AC-14 [P/R]: armed (with `checks.receipt_binding`, so `env` binds), only an
+    affirmative receipt of this version under this env is reused — a red, malformed,
+    base-format, older-version, other-env or old-heal-policy body at the key reruns; a red
+    run writes nothing, and a stamp written with the flags off is not read once armed."""
     out, push, preflight, runs = _reuse_project(render, tmp_path, armed=False)
     assert push().returncode == 0 and runs() == 1
     (out / "docs/process/testing.local.json").write_text(
-        json.dumps({"stacks": {}, "checks": {"reuse_gates": True}}), encoding="utf-8")
+        json.dumps({"stacks": {}, "checks": {"reuse_gates": True, "receipt_binding": True}}), encoding="utf-8")
     assert push().returncode == 0 and runs() == 2  # the flag-off (v2) stamp is another key
     stamp = _gate_stamps(out)[-1]
     good = json.loads(stamp.read_text())
+    assert good["attribution"]["env"], good
     assert push().returncode == 0 and runs() == 2  # the warm hit
     att = good["attribution"]
     for body in ({**good, "result": "red"}, "not json", {k: good[k] for k in ("head", "branch", "mode", "shadow_failed")},
                  {**good, "v": 2}, {**good, "attribution": {**att, "env": "0" * 16}},
+                 {**good, "attribution": {k: v for k, v in att.items() if k != "env"}},
                  {**good, "attribution": {**att, "heal_policy": 0}}):
         before = runs()
         stamp.write_text(body if isinstance(body, str) else json.dumps(body))

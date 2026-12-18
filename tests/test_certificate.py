@@ -490,9 +490,10 @@ def test_full_coverage_requires_unique_declared_stages(repo, names):
 def test_env_and_heal_policy_in_key(repo, monkeypatch):
     """v2.135 AC-14 (U6.1 `env`): armed binding, a certificate carries the shared evidence
     constructor's `env` with its `heal_policy`, and misses on an unknown or another `env`
-    (interpreter, runner, lane executable), an old `env` version or an old `heal_policy`.
+    (the project's interpreter, its runner, a lockfile, the lane executable), an old `env`
+    version or an old `heal_policy`. A linked worktree without its own venv reads the main
+    checkout's, so stations agree.
     Unbound (flags off) the record carries nothing and is read as before."""
-    import importlib.metadata
     import json
 
     monkeypatch.syspath_prepend(str(PROC))
@@ -501,6 +502,16 @@ def test_env_and_heal_policy_in_key(repo, monkeypatch):
     (repo / "docs/process").mkdir(parents=True)
     (repo / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {}}))
     (repo / "uv.lock").write_text("version = 1\n")
+    (repo / ".git/info/exclude").write_text(".venv/\n")
+
+    def venv(version="3.13.1", pytest_version="9.0.0", home="/opt/python/bin"):
+        v = repo / ".venv"
+        if v.exists():
+            import shutil
+            shutil.rmtree(v)
+        (v / f"lib/python{version[:4]}/site-packages/pytest-{pytest_version}.dist-info").mkdir(parents=True)
+        (v / "pyvenv.cfg").write_text(f"home = {home}\nimplementation = CPython\nversion_info = {version}\n")
+    venv()
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "config and lockfile")
 
@@ -525,15 +536,25 @@ def test_env_and_heal_policy_in_key(repo, monkeypatch):
     assert rec["attribution"]["heal_policy"] == receipts.HEAL_POLICY
     assert receipts.line_suffix(repo, True) == f"{receipts.HP_SUFFIX} env={env}"
     evidence = receipts.env_evidence(repo)
-    assert "uv.lock@" in evidence and "runner=pytest " in evidence and "python=" in evidence
-
-    # another interpreter, another runner, another or an unknown lane executable: a miss
-    with monkeypatch.context() as m:
-        m.setattr(sys, "executable", "/elsewhere/python3")
-        assert find() is None
-    with monkeypatch.context() as m:
-        m.setattr(importlib.metadata, "version", lambda name: "0.0.0")
-        assert find() is None
+    assert "uv.lock@" in evidence and "runner=pytest 9.0.0" in evidence, evidence
+    assert "python=/opt/python/bin CPython 3.13.1" in evidence, evidence
+    # a linked worktree without its own venv names the main checkout's: the same env
+    wt = repo.parent / "wt"
+    _git(repo, "worktree", "add", "-q", str(wt), "HEAD")
+    assert receipts.env_digest(wt) == env
+    # another interpreter, another runner, no venv, an unreadable venv: another or no env
+    for kw in ({"version": "3.13.2"}, {"pytest_version": "9.0.1"}, {"home": "/usr/bin"}):
+        venv(**kw)
+        assert find() is None, kw
+    import shutil
+    shutil.rmtree(repo / ".venv")
+    assert "python=none" in receipts.env_evidence(repo) and find() is None
+    venv()
+    (repo / ".venv/pyvenv.cfg").write_text("implementation = CPython\n")  # no home, no version
+    assert receipts.env_digest(repo) is None and find() is None
+    venv()
+    assert find() is not None
+    # another or an unknown lane executable: a miss
     with monkeypatch.context() as m:
         m.setattr(certificate, "lane_suffix", lambda root: "\nlanes=remote@host:fp-other")
         assert find() is None
@@ -549,6 +570,7 @@ def test_env_and_heal_policy_in_key(repo, monkeypatch):
     _git(repo, "commit", "-qam", "lock")
     assert receipts.env_digest(repo) != env
     _git(repo, "reset", "-q", "--hard", "HEAD~1")
+    venv()
     assert find() is not None and receipts.env_digest(repo) == env
 
     # an old env version, a record without env, an old heal_policy: a miss

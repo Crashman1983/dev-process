@@ -141,6 +141,20 @@ def test_an_unreadable_config_binds(tmp_path):
     assert certificate.find(root, ("push",), {"push": "pytest -q"}) is None
 
 
+def test_an_unreadable_config_makes_even_a_flags_off_certificate_miss(tmp_path):
+    """Accepted fail-closed (release note): a testing.local.json that exists but cannot be
+    read might arm the binding, so every certificate lookup misses — even a plain one
+    written with the flags off — until it parses. The cost is one suite run, never a green."""
+    import certificate
+    root = _commit_repo(tmp_path / "r", {"a.py": "a = 1\n",
+                                         "docs/process/testing.local.json": json.dumps({"stacks": {}})})
+    ok, why = certificate.write(root, "push", "pytest -q", before_tree=certificate.evidence_tree(root), writer="t")
+    assert ok, why
+    assert certificate.find(root, ("push",), {"push": "pytest -q"}) is not None  # flags off: the base
+    (root / "docs/process/testing.local.json").write_text("{not json")
+    assert certificate.find(root, ("push",), {"push": "pytest -q"}) is None
+
+
 # --- the healed signal of `test_select.run` (U6.1; the slice B3 reads) ---------------------
 
 def _select_repo(tmp_path, monkeypatch):

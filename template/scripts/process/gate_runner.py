@@ -674,7 +674,8 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
         return None
     try:
         import receipts  # noqa: PLC0415
-        reuse = receipts.flags(cfg)["reuse_gates"]
+        armed = receipts.flags(cfg)
+        reuse = armed["reuse_gates"]
     except Exception:  # noqa: BLE001
         return None
     hb = _head_and_branch(root)
@@ -741,8 +742,9 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
     mode_label = "merge" if is_integration else "branch"
     bound = None
     if reuse:
-        stamp_env = receipts.env_digest(root)
-        if stamp_env is None:  # an unknown environment reads and writes no receipt
+        # `env` binds with `checks.receipt_binding`; bound, an unknown one reads and writes nothing
+        stamp_env = receipts.env_digest(root) if armed["receipt_binding"] else None
+        if armed["receipt_binding"] and stamp_env is None:
             return None
         route = {"mode": mode_label, "merge_route": env.get("PROCESS_MERGE_ROUTE", "")}
         payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route}
@@ -773,7 +775,7 @@ def _stamp_hit(store: Path, key: str, bound: dict | None = None) -> tuple[bool, 
             print("gate-runner: the gate stamp is no green receipt of this version — gates run",
                   file=sys.stderr)
             return False, []
-        ok, why = receipts.reusable(data, {"env": bound["env"]})
+        ok, why = receipts.reusable(data, {"env": bound["env"]} if bound["env"] else {})
         if not ok:
             print(f"gate-runner: gate stamp {why}", file=sys.stderr)
             return False, []
@@ -802,7 +804,8 @@ def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str,
         import receipts  # noqa: PLC0415
         record.update({"v": receipts.GATE_STAMP_VERSION, "result": "green", "route": bound["route"],
                        "station": bound["station"],
-                       "attribution": {**receipts.attribution(None), "env": bound["env"]}})
+                       "attribution": {**receipts.attribution(None),
+                                       **({"env": bound["env"]} if bound["env"] else {})}})
     try:
         store.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".stamp-", dir=str(store))
