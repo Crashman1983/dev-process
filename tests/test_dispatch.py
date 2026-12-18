@@ -6871,3 +6871,11 @@ def test_the_autopilot_policy_block_is_validated(render, tmp_path):
     local.write_text(json.dumps({"autopilot": {"dwel": True}}))
     with pytest.raises(SystemExit, match="not a known key"):
         mod.load_policy(out)
+    # every flag of this release is known to the validator before its task lands (a missing one
+    # would make `_check_autopilot` raise and every flag go silently off)
+    for key in ("dwell", "tier2_review", "harness_parity", "repair", "budget", "execute_publish",
+                "lease", "cold_start", "next_package"):
+        local.write_text(json.dumps({"autopilot": {key: False}}))
+        mod.load_policy(out)
+    local.write_text(json.dumps({"umbrella": {"cap_roll": False, "authoritative_integration": False}}))
+    mod.load_policy(out)

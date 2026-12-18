@@ -7540,7 +7540,9 @@ def _autopilot_host_tidy(root: Path, *, dry_run: bool = False, tidy_hours: float
 HOLDS_FILE = "holds.jsonl"  # in the queue folder: `hold`, `delivery` and `close` rows
 TICKS_FILE = "ticks.jsonl"  # one observation row per tick (U4.3)
 DWELL_FILE = "dwell.json"  # the dwell clocks: {key: first seen epoch}
-AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity")
+AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
+                   # Group B (off until each task lands; the validator knows them first)
+                   "repair", "budget", "execute_publish", "lease", "cold_start", "next_package")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
                "queued": 2}
 # A project's transport to its policy `decision_channel`: (channel, hold) -> True when delivered.
@@ -7568,7 +7570,7 @@ def _check_autopilot(block: object, name: str) -> None:
                              f"({'|'.join((*AUTOPILOT_FLAGS, 'dwell_hours'))})")
 
 
-UMBRELLA_FLAGS = ("cap_roll",)  # v2.135 U3.6, off by default
+UMBRELLA_FLAGS = ("cap_roll", "authoritative_integration")  # v2.135 U3.6, off by default
 
 
 def _check_umbrella_flags(block: object, name: str) -> None:
