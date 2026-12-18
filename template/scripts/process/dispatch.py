@@ -7531,7 +7531,7 @@ def _autopilot_host_tidy(root: Path, *, dry_run: bool = False, tidy_hours: float
 HOLDS_FILE = "holds.jsonl"  # in the queue folder: `hold`, `delivery` and `close` rows
 TICKS_FILE = "ticks.jsonl"  # one observation row per tick (U4.3)
 DWELL_FILE = "dwell.json"  # the dwell clocks: {key: first seen epoch}
-AUTOPILOT_FLAGS = ("dwell", "tier2_review")
+AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
                "queued": 2}
 # A project's transport to its policy `decision_channel`: (channel, hold) -> True when delivered.
