@@ -8792,7 +8792,7 @@ def hold_ack(root: Path, hold_id: str, generation: int) -> int:
 def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
     """U3.2 (`autopilot.cold_start`), hold-only in this release: with no live controller lease,
     the open non-owner holds that wait for a controller are named in one board hold. No
-    controller turn is spawned (the template has no turn runner); owner questions keep their
+    controller turn is spawned (the template has no turn runner); an owner hold keeps its
     own route."""
     if not autopilot_flag(root, "cold_start"):
         return 0
