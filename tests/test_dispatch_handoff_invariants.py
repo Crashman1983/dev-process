@@ -822,6 +822,23 @@ def test_owner_proceed_still_holds_on_a_newer_block(world):
     assert _executes(w) == 1 and w.holds("launch-held") and len(_queued(w)) == 1
 
 
+def test_owner_proceed_bound_epoch_does_not_accept_a_steward_block(world):
+    """R2-8: the binding accepts only the worker's own decision block it resolved — a steward
+    block carrying the same epoch still holds."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the launch gate")
+    _decision_block_in_b5(w)
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()
+    w.mp.undo()
+    [entry] = _queued(w)
+    rep = {"state": "blocked", "epoch": entry["source"]["report"], "by": "steward", "branch": "b5",
+           "phase": "execute", "class": "decision"}
+    assert not w.d._resolved_block(entry["source"]["worktree"], "b5", entry["source"], rep,
+                                   _git(entry["source"]["worktree"], "rev-parse", "HEAD"))
+
+
 def test_stop_in_a_never_armed_project_reads_no_policy(world, monkeypatch):
     """R2-13: never armed, no queue — `dispatch stop` is the base stop; the model policy is not
     read (an OS error on it cannot stop the stop)."""
@@ -829,12 +846,14 @@ def test_stop_in_a_never_armed_project_reads_no_policy(world, monkeypatch):
     if w.armed:
         pytest.skip("never armed")
 
+    reads = []
+
     def unreadable(*_a, **_k):
+        reads.append(1)
         raise PermissionError("model-policy.json: permission denied (fixture)")
-    monkeypatch.setattr(w.d, "load_policy", unreadable)
     monkeypatch.setattr(w.d, "autopilot_settings", unreadable)
     assert w.owner_stop() == 0
-    assert w.d._load_record(w.out, "b5") is None
+    assert w.d._load_record(w.out, "b5") is None and reads == []
 
 
 def test_stop_in_a_never_armed_project_with_queued_work_is_the_base(world, monkeypatch):

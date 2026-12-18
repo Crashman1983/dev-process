@@ -554,10 +554,9 @@ Flags arm one at a time per project with a 14-day window; rollback is unsetting 
    3. `checks.reuse_gates` (testing.local.json)
    4. `umbrella.authoritative_integration` (policy `umbrella` block; needs a configured `merge_suite`; after 1, so the close reuses only bound certificates)
    5. `autopilot.repair` (handoff seam, launch gate, repair rows)
-   6. `autopilot.budget` (needs 5's `launch_id`)
+   6. `autopilot.budget` (display only; any time)
    7. `autopilot.execute_publish` (needs a local supervised execute and the standalone guard or no hook; after 1, since the frame's green reuses receipts)
-   8. `autopilot.lease`, then `autopilot.cold_start`
-   9. `autopilot.next_package` (needs 5's launch gate)
+   8. `autopilot.next_package` (display only; any time) — `autopilot.lease` and `autopilot.cold_start` rolled to the next release
 
 ## Risks
 

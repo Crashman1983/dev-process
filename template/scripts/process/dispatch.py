@@ -6609,7 +6609,7 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
         head = _out(Path(wt), "rev-parse", "HEAD")
-        if rep is not None and rep.get("state") == "blocked" and not _resolved_block(wt, src, rep, head) and (
+        if rep is not None and rep.get("state") == "blocked" and not _resolved_block(wt, branch, src, rep, head) and (
                 not oq.worker_wrote({"branch": branch, "phase": src.get("phase")}, rep)
                 or _report.blocked_class(rep) in ("decision", "infra")):
             who = "the steward" if rep.get("by") == "steward" or not oq.worker_wrote(
@@ -6634,13 +6634,19 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
     return ("owner-veto", state if isinstance(state, str) and state else "the veto cannot be read", None)
 
 
-def _resolved_block(wt: str, src: dict, rep: dict, head: str) -> bool:
+def _resolved_block(wt: str, branch: str, src: dict, rep: dict, head: str) -> bool:
     """The successor was queued for this very block: an owner-proceed binds the blocked report
     it resolved and its conversion commit. That report, with the conversion still in the
     worktree, does not hold the launch; a newer report does."""
     commit, epoch = src.get("commit"), src.get("report")
-    return (isinstance(commit, str) and epoch is not None and rep.get("epoch") == epoch and bool(head)
-            and _git(Path(wt), "merge-base", "--is-ancestor", commit, head).returncode == 0)
+    if not (isinstance(commit, str) and epoch is not None and rep.get("epoch") == epoch and head):
+        return False
+    # only the worker's own decision block is the one resolved — a steward or infra block in
+    # the same second is not
+    if (rep.get("by") == "steward" or _report.blocked_class(rep) != "decision"
+            or not _owner_questions().worker_wrote({"branch": branch, "phase": src.get("phase")}, rep)):
+        return False
+    return _git(Path(wt), "merge-base", "--is-ancestor", commit, head).returncode == 0
 
 
 def _launch_gate(root: Path, entries: list[dict], e: dict) -> bool:
@@ -6764,7 +6770,8 @@ def stop_branch(root: Path, branch: str, *, force: bool) -> int:
     row (staged by an armed handoff — a later disarm does not unstage it), or queued work in a
     project armed with `autopilot.repair`. Then the stop also cancels the branch's queued work,
     under the queue lock the drain holds around every start — a successor either launched
-    before this stop (and is stopped here) or never launches."""
+    before this stop (and is stopped here) or never launches. With an empty queue at the peek
+    the base stop runs unlocked; a successor a handoff staged meanwhile is cancelled after it."""
     peek = _queue_peek(root)
     if peek == "marked" or (peek != "empty" and _repair_armed_quiet(root)):
         return _stop_cancelling(root, branch, force=force)
