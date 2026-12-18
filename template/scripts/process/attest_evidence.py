@@ -474,10 +474,11 @@ def author_models(root: Path, issues: set[int], branch: str, plan_review: bool,
     out: list[str | None] = []
     for r in read_reports(root, remote=True):
         epoch = r.get("epoch")
-        if reviewers_out and r.get("phase") in REVIEW_PHASES:
-            continue
         if (r.get("issue") in issues and r.get("state") == state and r.get("branch") == branch
                 and isinstance(epoch, (int, float)) and not isinstance(epoch, bool) and epoch >= since):
+            phase = r.get("phase")  # only a recognized string phase leaves; any other: no phase
+            if reviewers_out and isinstance(phase, str) and phase in REVIEW_PHASES:
+                continue
             model = str(r.get("model") or "")
             out.append(None if model in ("", UNMEASURED) else model)
     return out
@@ -725,13 +726,26 @@ UNAVAILABLE_LINE = re.compile(
 _SHARD_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})[^/]*$")
 
 
+def _origin(rel: str, lines: list[str], i: int) -> str:
+    """The shard a journal line was recorded in: `rel` itself, or — in a monthly archive of
+    `compact_journal.py` — the folded shard its section heading names (`## <path>`)."""
+    if "/archive/" not in f"/{rel}":
+        return rel
+    for line in reversed(lines[:i - 1]):
+        if line.startswith("## "):
+            return line[3:].strip()
+    return rel
+
+
 def _journal_lines(records: list[tuple[str, str]] | None):
-    """(rel, line number, rendered line) of every journal record line — fences and comments
-    removed; a plan quoting one records nothing."""
+    """(origin shard, line number, rendered line) of every journal record line — fences and
+    comments removed; a plan quoting one records nothing."""
     for rel, text in records or ():
         if record_kind(rel) in ("journal", None):
-            for i, raw in fenced_lines(readable(text))[0]:
-                yield rel, i, raw
+            text = readable(text)
+            lines = text.splitlines()
+            for i, raw in fenced_lines(text)[0]:
+                yield _origin(rel, lines, i), i, raw
 
 
 def _later(a: tuple[str, int], b: tuple[str, int]) -> bool:
@@ -746,10 +760,13 @@ def _later(a: tuple[str, int], b: tuple[str, int]) -> bool:
 
 def unavailable_cleared(records: list[tuple[str, str]] | None, ids: set, keys: set[str], tier: int,
                         base: str | None, head: str | None) -> tuple[bool, bool]:
-    """(a bound `reviewer-unavailable` skip names this head, a cross-model REVIEW pass of the
+    """(a bound `reviewer-unavailable` skip names this head, a measured cross-model pass of the
     same work and phase stands after it on the same artifact — base and head — at this tier or
-    higher). A lower tier (a Tier 1 self-check) or a pass recorded before the skip lifts
-    nothing (#538)."""
+    higher). The pass is an attest block (`panel_lens`): a REVIEW `verdict=pass` line that
+    meets the shared independence floor (`independence_problems`) and claims `cross-model`,
+    with its `FAMILY relation=cross` line of the same work, tier, base and head. A lower tier
+    (a Tier 1 self-check), a pass under an owner's exception (no FAMILY line), a hand-typed
+    pass below the floor, or one recorded before the skip lifts nothing (#538)."""
     if not records or not base or not head:
         return False, False
     skips = [(rel, i) for rel, i, raw in _journal_lines(records)
@@ -759,13 +776,28 @@ def unavailable_cleared(records: list[tuple[str, str]] | None, ids: set, keys: s
     for rel, text in records:
         if record_kind(rel) not in ("journal", None):
             continue
-        for ln, f in parse_review_lines(readable(text))[0]:
-            if f.get("verdict") == "pass" and work_key(f["work"]) in keys and f.get("base") == base \
-                    and f.get("head") == head and f.get("tier", "").isdigit() and int(f["tier"]) >= tier \
-                    and "cross-model" in f.get("independence", "").split(",") \
-                    and any(_later((rel, ln), s) for s in skips):
+        text = readable(text)
+        lines = text.splitlines()
+        passes = {ln: f for ln, f in parse_review_lines(text)[0]}
+        for i, raw in fenced_lines(text)[0]:
+            m = FAMILY_LINE.match(raw)
+            f = _family_fields(m.group("body")) if m else None
+            if not f or f["relation"] != "cross" or work_key(f["work"]) not in keys or f["base"] != base \
+                    or f["head"] != head or not f["tier"].isdigit() or int(f["tier"]) < tier:
+                continue
+            j = i - 1  # the block: back over one optional SIZE line to the REVIEW line
+            if j >= 1 and lines[j - 1].lstrip().startswith("SIZE "):
+                j -= 1
+            rv = passes.get(j)
+            tokens = rv.get("independence", "").split(",") if rv else []
+            if rv and rv.get("verdict") == "pass" and rv.get("work") == f["work"] \
+                    and rv.get("tier") == f["tier"] and rv.get("base") == base and rv.get("head") == head \
+                    and "cross-model" in tokens and not independence_problems(int(f["tier"]), "pass", tokens) \
+                    and any(_later((_origin(rel, lines, j), j), s) for s in skips):
                 return True, True
     return True, False
+
+
 _LIST_LEAD = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)?")
 # a reason after `sites: none —`, not the brief's placeholder
 _REASON = re.compile(r"^" + PLACEHOLDER + r"\S")
@@ -3201,10 +3233,10 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         root, issues, _current_branch(root), plan_review, _commit_time(root, review_base))] \
         if verdict == "pass" and tier >= 2 else []
     lens_keys = {work_key(work)} | {work_key(f"{i}-plan" if plan_review else i) for i in ids}
-    # the companion pass of this phase only: a code pass never clears a plan review's skip
-    phase_keys = {k for k in lens_keys if (isinstance(k, str) and k.endswith("-plan")) == plan_review}
+    # the companion pass of this phase only: `lens_keys` is the resolved work as attest writes
+    # it (`X-plan` for a plan review, a code slug such as `release-plan` as it stands)
     unavailable, cross_on_artifact = unavailable_cleared(
-        snapshot.records_T0, phase_ids, phase_keys, tier, base, head) \
+        snapshot.records_T0, phase_ids, lens_keys, tier, base, head) \
         if verdict == "pass" and tier >= 2 and snapshot is not None and attest_fixes_armed(root) \
         else (False, False)
     mentions = tuple(gate_code_mentions(plan_text))  # read once (Neon 11)
@@ -3379,7 +3411,8 @@ def _cross_model(ev: Evidence, what: str) -> list[str]:
             return []
         return [f"{what} declares single-family under a `{UNAVAILABLE}` skip for this head — it clears "
                 f"the cross-model duty only beside a later cross-model pass of work {ev.work} at Tier "
-                f"{ev.tier} or higher on the same artifact (base and head); run the second family on this head, or commit "
+                f"{ev.tier} or higher on the same artifact (base and head), measured (`FAMILY "
+                f"relation=cross`) and at the independence floor; run the second family on this head, or commit "
                 f"{_skip('cross-model', ev)}"]
     if ev.single_family:
         msg = f"{what} declares single-family without a reason — commit {_skip('cross-model', ev)}"

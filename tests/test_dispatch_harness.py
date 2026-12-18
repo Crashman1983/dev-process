@@ -1178,3 +1178,44 @@ def test_queued_lens_with_a_codex_cell_is_refused_when_armed(review_repo, tmp_pa
         in capsys.readouterr().err
     assert [e.get("lens") for e in d.queue_load(out)] == [lens]
     assert not d._record_path(out, "7-widget").exists()
+
+
+def test_two_due_plans_under_a_parity_codex_cell_name_a_real_exit(review_repo, tmp_path, monkeypatch, capsys):
+    """Code review r2-5: armed, the base policy's own `codex` plan-review cell is supervised, and a
+    schema run attests one plan — with two due the refusal names the exit that resolves
+    differently (parity off for this start, or a non-codex cell), never `--harness claude`."""
+    from test_dispatch_codex import PASS, _git
+    out, d, _codex = review_repo(PASS, tier=3)
+    second = out / ".process-work/plans/2026-10-16-gadget.md"
+    second.write_text((out / ".process-work/plans/2026-10-15-widget.md").read_text().replace("widget", "gadget"))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "docs: a second plan")
+    _git(out, "push", "-q", "origin", "7-widget")
+    binary = tmp_path / "bin" / "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    cell = {"model": "gpt-6-sol", "command": f"{binary} exec --model {{model}} --sandbox read-only {{prompt}}"}
+    with (out / ".git/info/exclude").open("a") as fh:
+        fh.write("\n/docs/process/model-policy.local.json\n")
+    local = out / "docs/process/model-policy.local.json"
+    policy = {"tiers": {"3": {**pol["tiers"]["3"], "plan_review": cell}}}
+    local.write_text(json.dumps({**policy, "autopilot": {"harness_parity": True}}))
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    spawned: list[list[str]] = []
+    real_popen = subprocess.Popen
+
+    def popen(argv, *a, **k):
+        if "exec" in argv and any(Path(str(x)).name == "codex" for x in argv[:6]):
+            spawned.append(list(argv))
+            argv = ["true"]
+        return real_popen(argv, *a, **k)
+    monkeypatch.setattr(d.subprocess, "Popen", popen)
+
+    def start(**k) -> int:
+        return d.start(out, issue=7, phase="review", tier=3, branch="7-widget", title=None, dry_run=False,
+                       plan_review=True, **k)
+    assert start() == 3
+    err = capsys.readouterr().err
+    assert "2 plans are due" in err and '"harness_parity": false' in err and "--harness claude" not in err, err
+    assert start(harness="claude") == 3 and "2 plans are due" in capsys.readouterr().err  # the same cell
+    local.write_text(json.dumps({**policy, "autopilot": {"harness_parity": False}}))  # the named exit
+    assert start() == 0 and len(spawned) == 1, capsys.readouterr().err

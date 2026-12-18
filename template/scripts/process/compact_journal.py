@@ -47,12 +47,15 @@ DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})")
 RECORD = re.compile(
     r"^\s*(?:[-*+]\s+)?[*_]*(?:REVIEW-EXCEPTION|REVIEW|FAMILY|GRADE|SIZE|COST|ROOT-CAUSE|REPLAN|REFUTE)\b"
 )
+# v2.135 U1.8 (#538): a `reviewer-unavailable` skip (its own grammar, `attest_evidence.
+# UNAVAILABLE_LINE`) is kept beside the REVIEW lines, in its shard's section and line order
+UNAVAILABLE = re.compile(r"^\s*(?:[-*+]\s+)?skipped[ \t]+reviewer-unavailable\b")
 
 
 def _records(text: str) -> list[str]:
     out: list[str] = []
     for _ln, line in visible_lines(text):
-        if RECORD.match(line) or SKIP_LINE.match(line) or OWNER_DECISION.match(line):
+        if RECORD.match(line) or SKIP_LINE.match(line) or UNAVAILABLE.match(line) or OWNER_DECISION.match(line):
             out.append(line.rstrip())
     return out
 

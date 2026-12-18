@@ -4100,6 +4100,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         build_argv(policy, model, "", branch, issue, phase, effort, cell.command)))
     word = "" if remote else cell_word
     armed = phase == "review" and _harness_parity(root)
+    promoted = False  # U5.2: parity, not `--harness codex`, put this cell under the supervisor
     if armed and not codex and cell_word == "codex" and not remote:
         # U5.2 (#476): a `codex` cell of a local review — a queued second lens too — runs under
         # the Codex supervisor: its strict CLI shape or no start (`_dispatch_codex.executable`),
@@ -4110,7 +4111,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
-        codex = True
+        codex = promoted = True
     delta_head = reviewed_tip(root, branch, remote=remote, fetch=False) if armed and not lens else None
     delta = review_delta(root, branch, issue, plan_review=plan_review, head=delta_head) \
         if armed and not lens else None
@@ -4121,9 +4122,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if (codex or (cell_word == "agy" and phase == "review" and not remote)) and plan_review \
             and len(plan_paths) > 1:
         # one schema verdict attests one plan (`_dispatch_codex.handoff`)
+        # armed parity supervises the base policy's own `codex` cell: `--harness claude` would
+        # resolve that same cell, so the exit is the policy itself (no per-start plan selector)
+        way = (f"this `{cell_key}` cell's command is `codex`, supervised under `autopilot.harness_parity` — "
+               f"for this start set `\"autopilot\": {{\"harness_parity\": false}}` in {LOCAL_POLICY}, or give "
+               f"`{cell_key}` a non-codex command there" if promoted
+               else "review them one by one, or with --harness claude")
         print(f"dispatch: not starting — {len(plan_paths)} plans are due ({', '.join(plan_paths)}); a schema plan "
-              f"review attests one plan per run — review them one by one, or with --harness claude",
-              file=sys.stderr)
+              f"review attests one plan per run — {way}", file=sys.stderr)
         return 3
     drift_note = None
     if phase == "execute" and not quick:
