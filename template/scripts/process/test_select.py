@@ -458,14 +458,52 @@ def merge_certificate_evidence(root: Path, cfg: dict) -> str | None:
     return certificate.merge_evidence(root, cfg["merge_suite"], cfg.get("merge_scope"))
 
 
+class Outcome(int):
+    """What `run` returns (v2.135 U6.1): the exit code, as before, plus `healed` — this
+    run went red and was green only through a heal (the narrowed re-run of named ids).
+    A caller that writes a reusable receipt on its green (the push stamps, the publish
+    proof) reads it: under `checks.receipt_binding` a healed run leaves none."""
+
+    healed: bool
+
+    def __new__(cls, rc: int, healed: bool = False):
+        obj = super().__new__(cls, int(rc))
+        obj.healed = bool(healed)
+        return obj
+
+    @property
+    def rc(self) -> int:
+        return int(self)
+
+
 def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         owed: list[str] | None = None, tree: str | None = None, hits: list[str] | None = None,
         push_range: tuple[str, str] | None = None, lookup: bool = True,
         certified: list[tuple[str, list[str]]] | None = None, timeout: float | None = None,
-        full_head: str | None = None) -> int:
+        full_head: str | None = None, touched_range: frozenset[str] | set[str] | None = None) -> Outcome:
     """`owed`, when given, receives the stacks this branch push left to the gate host;
-    `hits`, when given, the kind of the certificate that spared the run (no test ran)."""
+    `hits`, when given, the kind of the certificate that spared the run (no test ran).
+    `touched_range` (v2.135 I4): the touched set of this run's comparison range (None:
+    unknown) — what a certificate reader under `checks.receipt_binding`
+    compares a healed certificate's range with. Returns an `Outcome` (an int)."""
+    seen: dict = {}
+    rc = _run(root, cfg, changed, klass, certify=certify, owed=owed, tree=tree, hits=hits,
+              push_range=push_range, lookup=lookup, certified=certified, timeout=timeout,
+              full_head=full_head, touched_range=touched_range,
+              seen=seen)
+    return Outcome(rc, bool(seen.get("healed")) and int(rc) == 0)
+
+
+def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
+         owed: list[str] | None, tree: str | None, hits: list[str] | None,
+         push_range: tuple[str, str] | None, lookup: bool,
+         certified: list[tuple[str, list[str]]] | None, timeout: float | None,
+         full_head: str | None, touched_range, seen: dict) -> int:
     import lane  # noqa: PLC0415 — fcntl only where tests run
+    import receipts  # noqa: PLC0415
+
+    # the reader's range for the one predicate; the flag itself is read by `certificate.find`
+    reader = receipts.reader_of(touched_range) if receipts.flags(cfg)["receipt_binding"] else None
 
     # P4.1 (v2.105 M3): check local certificate before running stack preflights — a merge
     # certificate is only written locally by `train.py`/`finish.py` after every stack's
@@ -478,16 +516,16 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     elif klass == "merge":
         wanted = merge_certificate_evidence(root, cfg) if cfg["merge_suite"] else None
         if wanted:
-            hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
+            hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree, reader=reader)
         if hit is None and not certify and "train_select" in cfg and push_range is not None:
             hit = _selection_hit(root, cfg, tree, push_range)
     else:
         pushed = push_evidence(cfg, root)
-        hit = certificate.find(root, ("push",), {"push": pushed}, tree=tree) if pushed else None
+        hit = certificate.find(root, ("push",), {"push": pushed}, tree=tree, reader=reader) if pushed else None
         if hit is None and cfg["merge_suite"]:
             wanted = merge_certificate_evidence(root, cfg)
             if wanted:
-                hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
+                hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree, reader=reader)
     if hit:
         if hit.get("kind") == "merge-select":
             print(f"test_select: merge-select certificate of tree {hit['tree'][:12]} — "
@@ -603,6 +641,7 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                                nightly=full_head is not None)
             if isinstance(healed, int):
                 return healed
+            seen["healed"] = bool(healed.retried)
             if full_head is not None:
                 # The current markers belong to this attempt while it still holds the lane.
                 return _certify(root, cfg, certify, before, klass=klass, healed=healed,
@@ -3087,7 +3126,8 @@ def main(argv: list[str]) -> int:
                 for s in steps:
                     print(f"{s['name']}: {s['action']}" + (f" — {' '.join(s['targets'])}" if s["targets"] else ""))
             return 0
-        return run(root, cfg, changed, args.klass, certify=args.certify)
+        return run(root, cfg, changed, args.klass, certify=args.certify,
+                   touched_range=None if args.klass == "merge" else changed)
     except (testing_config.ConfigError, Unjudgeable) as exc:
         print(f"test_select: {exc} — nothing run", file=sys.stderr)
         return 2

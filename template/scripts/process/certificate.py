@@ -494,13 +494,19 @@ def store_log(root: Path, attempt: str, text: str) -> tuple[str | None, str | No
     return str(path), None
 
 
-def find(root: Path, kinds: tuple[str, ...], evidence: dict[str, str], tree: str | None = None) -> dict | None:
+def find(root: Path, kinds: tuple[str, ...], evidence: dict[str, str], tree: str | None = None,
+         reader: dict | None = None) -> dict | None:
     """The first certificate of `kinds` for the evidence tree, as its record
     (kind, writer, time, evidence); None when there is none or git cannot tell.
-    `evidence` maps each kind to what it must have run."""
+    `evidence` maps each kind to what it must have run. Under `checks.receipt_binding`
+    (v2.135 I4) every hit passes the one predicate (`receipts.reusable`); the flag is read
+    here, and `reader` only supplies the reader's comparison range (`receipts.reader_of`),
+    so a caller that passes none is bound, not fail-open."""
     tree = tree or evidence_tree(root)
     if not tree:
         return None
+    import receipts  # noqa: PLC0415
+    bound = receipts.bound(root, reader)
     for kind in kinds:
         store = _store(root, kind)
         if store is None or kind not in evidence:
@@ -511,6 +517,11 @@ def find(root: Path, kinds: tuple[str, ...], evidence: dict[str, str], tree: str
         except (OSError, ValueError):
             continue
         if isinstance(record, dict) and record.get("tree") == tree:
+            if bound:
+                ok, why = receipts.reusable(record, reader)
+                if not ok:
+                    print(f"certificate: {kind} certificate of tree {tree[:12]} — {why}", file=sys.stderr)
+                    continue
             return {**record, "kind": kind}
     return None
 
@@ -543,7 +554,7 @@ def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writ
           env_names: list[str] | tuple[str, ...] = (), retried: list[str] | None = None,
           first_log: str | None = None, first_log_error: str | None = None,
           before_suffix=_UNSET, hosts: list[str] | None = None, reason: str | None = None,
-          load: dict | None = None) -> tuple[bool, str]:
+          load: dict | None = None, attribution: dict | None = None) -> tuple[bool, str]:
     """Certify the evidence tree for `evidence` when the run proved it:
     (True, path) or (False, why not). `before_tree` is the evidence tree the
     caller saw before its run, with a clean worktree.
@@ -588,6 +599,8 @@ def write(root: Path, kind: str, evidence: str, *, before_tree: str | None, writ
         record["load"] = dict(load)
     if hosts:
         record["hosts"] = list(hosts)
+    if attribution is not None:  # v2.135 I4: in the same atomic write as the green it binds
+        record["attribution"] = dict(attribution)
     try:
         with _locked(root):
             store.mkdir(parents=True, exist_ok=True)
