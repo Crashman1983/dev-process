@@ -487,73 +487,78 @@ def test_full_coverage_requires_unique_declared_stages(repo, names):
     assert c.healed_complete(repo, now, expected={"unit", "lint"}) == (names == "unit lint")
 
 
+def _fake_python(path: Path, line: str) -> None:
+    """An executable named like an interpreter that reports `line` to the env probe."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\necho '{line}'\n")
+    path.chmod(0o755)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a POSIX shell stands in for the interpreter")
 def test_env_and_heal_policy_in_key(repo, monkeypatch):
-    """v2.135 AC-14 (U6.1 `env`): armed binding, a certificate carries the shared evidence
-    constructor's `env` with its `heal_policy`, and misses on an unknown or another `env`
-    (the project's interpreter, its runner, a lockfile, the lane executable), an old `env`
-    version or an old `heal_policy`. A linked worktree without its own venv reads the main
-    checkout's, so stations agree.
+    """v2.135 AC-14 (U6.1 `env`, review B4-r1 #2): armed binding, a certificate carries the
+    `env` of the interpreter its configured test command actually runs (named by the
+    command's own words), sampled before and after the run; it misses on another
+    interpreter or runner version, a changed lockfile or lane executable, an old `env`
+    version or `heal_policy`. A command whose interpreter cannot be told (`make …`) has no
+    `env` — no bound certificate — and a `.venv` the command does not name is never used.
     Unbound (flags off) the record carries nothing and is read as before."""
     import json
 
     monkeypatch.syspath_prepend(str(PROC))
     import certificate
     import receipts
+    py = repo / "tools/python3.99"
+    _fake_python(py, "/fake/bin/python3.99 3.99.0 cpython-399 9.9.9")
+    suite = "tools/python3.99 -m pytest -q"
+    cfg = {"stacks": {}, "merge_suite": suite}
     (repo / "docs/process").mkdir(parents=True)
-    (repo / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {}}))
+    (repo / "docs/process/testing.local.json").write_text(json.dumps(cfg))
     (repo / "uv.lock").write_text("version = 1\n")
     (repo / ".git/info/exclude").write_text(".venv/\n")
-
-    def venv(version="3.13.1", pytest_version="9.0.0", home="/opt/python/bin"):
-        v = repo / ".venv"
-        if v.exists():
-            import shutil
-            shutil.rmtree(v)
-        (v / f"lib/python{version[:4]}/site-packages/pytest-{pytest_version}.dist-info").mkdir(parents=True)
-        (v / "pyvenv.cfg").write_text(f"home = {home}\nimplementation = CPython\nversion_info = {version}\n")
-    venv()
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "config and lockfile")
+    _git(repo, "commit", "-q", "-m", "config, interpreter and lockfile")
+
+    def write(env="sample"):
+        att = receipts.attribution(frozenset())
+        if env == "sample":
+            env = receipts.env_digest(repo, suite)  # the writer's sample before its run
+        if env is not None:
+            att = {**att, "env": env}
+        return certificate.write(repo, "merge", suite, before_tree=certificate.evidence_tree(repo), writer="t",
+                                 attribution=att)
 
     def find():
-        return certificate.find(repo, ("push",), {"push": "pytest -q"})
+        return certificate.find(repo, ("merge",), {"merge": suite})
 
     # flags off: the base — no attribution written, none required
     assert receipts.line_suffix(repo, False) == ""
-    ok, why = certificate.write(repo, "push", "pytest -q", before_tree=certificate.evidence_tree(repo), writer="t")
+    ok, why = certificate.write(repo, "merge", suite, before_tree=certificate.evidence_tree(repo), writer="t")
     assert ok, why
     assert find() is not None and "attribution" not in find()
-    # armed (the local config is the tracked one here; arming changes nothing else)
-    (repo / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {}, "checks": {"receipt_binding": True}}))
+    (repo / "docs/process/testing.local.json").write_text(json.dumps({**cfg, "checks": {"receipt_binding": True}}))
     _git(repo, "commit", "-qam", "arm")
-    assert find() is None  # the unbound record of the old tree is not this tree's; and an unbound one misses
-    ok, why = certificate.write(repo, "push", "pytest -q", before_tree=certificate.evidence_tree(repo), writer="t",
-                                attribution=receipts.attribution(frozenset()))
+    assert find() is None  # an unbound record misses a bound reader
+    ok, why = write()
     assert ok, why
     rec = find()
-    env = receipts.env_digest(repo)
+    env = receipts.env_digest(repo, suite)
     assert rec is not None and env and rec["attribution"]["env"] == env
     assert rec["attribution"]["heal_policy"] == receipts.HEAL_POLICY
-    assert receipts.line_suffix(repo, True) == f"{receipts.HP_SUFFIX} env={env}"
-    evidence = receipts.env_evidence(repo)
-    assert "uv.lock@" in evidence and "runner=pytest 9.0.0" in evidence, evidence
-    assert "python=/opt/python/bin CPython 3.13.1" in evidence, evidence
-    # a linked worktree without its own venv names the main checkout's: the same env
-    wt = repo.parent / "wt"
-    _git(repo, "worktree", "add", "-q", str(wt), "HEAD")
-    assert receipts.env_digest(wt) == env
-    # another interpreter, another runner, no venv, an unreadable venv: another or no env
-    for kw in ({"version": "3.13.2"}, {"pytest_version": "9.0.1"}, {"home": "/usr/bin"}):
-        venv(**kw)
-        assert find() is None, kw
-    import shutil
-    shutil.rmtree(repo / ".venv")
-    assert "python=none" in receipts.env_evidence(repo) and find() is None
-    venv()
-    (repo / ".venv/pyvenv.cfg").write_text("implementation = CPython\n")  # no home, no version
-    assert receipts.env_digest(repo) is None and find() is None
-    venv()
+    evidence = receipts.env_evidence(repo, suite)
+    assert "python=/fake/bin/python3.99 3.99.0 cpython-399 9.9.9" in evidence and "uv.lock@" in evidence, evidence
+
+    # another interpreter version, another runner version: a miss
+    for line in ("/fake/bin/python3.99 3.99.1 cpython-399 9.9.9", "/fake/bin/python3.99 3.99.0 cpython-399 9.9.10"):
+        _fake_python(py, line)
+        assert find() is None, line
+    _fake_python(py, "/fake/bin/python3.99 3.99.0 cpython-399 9.9.9")
     assert find() is not None
+    # sampled before and after: an environment that changed during the run writes nothing
+    ok, why = write(env="0" * 16)
+    assert not ok and "changed during the run" in why, why
+    ok, why = write(env=None)  # no sample before the run
+    assert not ok and "env" in why, why
     # another or an unknown lane executable: a miss
     with monkeypatch.context() as m:
         m.setattr(certificate, "lane_suffix", lambda root: "\nlanes=remote@host:fp-other")
@@ -562,19 +567,24 @@ def test_env_and_heal_policy_in_key(repo, monkeypatch):
         m.setattr(certificate, "lane_suffix", lambda root: None)  # the lane host is unknown
         assert find() is None
         assert receipts.line_suffix(repo, True) is None  # line receipts: no read, no write
-        ok, why = certificate.write(repo, "push", "pytest -q", before_tree=certificate.evidence_tree(repo),
-                                    writer="t", attribution=receipts.attribution(frozenset()))
+        ok, why = write()
         assert not ok and "env" in why
-    # a changed lockfile is another environment (and here another tree)
+    # a command whose interpreter its words do not name: unknown, even beside a `.venv`
+    _fake_python(repo / ".venv/bin/python", "/venv/python 3.99.0 cpython-399 9.9.9")
+    (repo / ".venv/pyvenv.cfg").write_text("home = /x\nversion_info = 3.99.0\n")
+    for other in ("make test-merge", "sh -c 'pytest'", "pytest -q && true"):
+        assert receipts.env_digest(repo, other) is None, other
+    # `uv run …` names uv's project environment — that `.venv`
+    assert "python=/venv/python 3.99.0" in receipts.env_evidence(repo, "uv run pytest -q")
+    # a changed lockfile is another environment
     (repo / "uv.lock").write_text("version = 2\n")
     _git(repo, "commit", "-qam", "lock")
-    assert receipts.env_digest(repo) != env
+    assert receipts.env_digest(repo, suite) != env
     _git(repo, "reset", "-q", "--hard", "HEAD~1")
-    venv()
-    assert find() is not None and receipts.env_digest(repo) == env
+    assert find() is not None and receipts.env_digest(repo, suite) == env
 
     # an old env version, a record without env, an old heal_policy: a miss
-    path = certificate._store(repo, "push") / f"{certificate.evidence_tree(repo)}-{certificate.evidence_hash('pytest -q')}"
+    path = certificate._store(repo, "merge") / f"{certificate.evidence_tree(repo)}-{certificate.evidence_hash(suite)}"
     good = json.loads(path.read_text())
     for att in ({**good["attribution"], "env": "0" * 16}, {k: v for k, v in good["attribution"].items() if k != "env"},
                 {**good["attribution"], "heal_policy": receipts.HEAL_POLICY - 1}):

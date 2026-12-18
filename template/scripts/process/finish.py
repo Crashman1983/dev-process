@@ -818,6 +818,8 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         import receipts  # noqa: PLC0415
         armed = receipts.flags(cfg)
         fork_range = receipts.touched(root, None) if armed["receipt_binding"] or armed["touched_never_heal"] else None
+        # the test environment before the run, compared after it (the suite is `--tests`)
+        env_before = receipts.sample_env(root, tests) if armed["receipt_binding"] and tests else None
         if is_configured_suite and cfg and not local_only:
             import test_select as _select  # noqa: PLC0415
             ev = _select.merge_certificate_evidence(root, cfg)
@@ -885,7 +887,7 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             bound = {}
             if armed["receipt_binding"]:
                 att = receipts.attribution(fork_range, result.retried, root=root, rootkeys=result.rootkeys)
-                bound = {"attribution": att} if att is not None else {}
+                bound = {"attribution": {**att, "env": env_before}} if att is not None else {}
             if evidence is None:
                 ok, why = False, "the scope of the run is unknown"
             elif armed["receipt_binding"] and not bound:

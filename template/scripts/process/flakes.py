@@ -824,6 +824,14 @@ class NarrowPlan(NamedTuple):
     rootkeys: dict = {}  # v2.135 I4: each retried id's session rootdir (the sidecar's `key[0]`)
 
 
+def receipts_add_rootkeys(rootkeys: dict, failed, key) -> None:
+    """v2.135 I4 (review B4-r1 #6): every session rootdir an id failed under — two sessions
+    with different rootdirs may fail the same bare id, and each is classified."""
+    root0 = key[0] if isinstance(key, list) and key else None
+    for i in failed:  # a tuple of rootkeys (a remote rootkey is itself a list)
+        rootkeys[str(i)] = (*rootkeys.get(str(i), ()), root0)
+
+
 def failed_ids(folder: Path, attempt: str, since: float) -> tuple[list[str], dict] | None:
     """v2.135 U7.2: the failed ids the first run's sidecars name, with each id's session
     rootdir (the sidecar's `key[0]`) — read where the narrowed re-run was refused, so a
@@ -838,7 +846,7 @@ def failed_ids(folder: Path, attempt: str, since: float) -> tuple[list[str], dic
         failed = [str(i) for i in rec.get("failed") or []]
         key = rec.get("key")
         ids.extend(failed)
-        rootkeys.update({i: key[0] if isinstance(key, list) and key else None for i in failed})
+        receipts_add_rootkeys(rootkeys, failed, key)
     return (ids, rootkeys) if ids else None
 
 
@@ -930,7 +938,7 @@ def plan_narrow(root: Path, red_ids: list[dict], *, folder: Path, attempt: str, 
         retried.extend(failed)
         unit_of.update({i: units[n] for i in failed})
         key = (rec or {}).get("key")
-        rootkeys.update({i: key[0] if isinstance(key, list) and key else None for i in failed})
+        receipts_add_rootkeys(rootkeys, failed, key)
         # N-M1: every unit that narrows — red, or green and asked for nothing — binds its lane
         kind = "stack" if unit is not None else "stage"
         lanes[units[n]] = opted[(kind, units[n])].get("lane")

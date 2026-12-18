@@ -741,14 +741,19 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
     }
     mode_label = "merge" if is_integration else "branch"
     bound = None
-    if reuse:
-        # `env` binds with `checks.receipt_binding`; bound, an unknown one reads and writes nothing
-        stamp_env = receipts.env_digest(root) if armed["receipt_binding"] else None
+    if reuse or armed["receipt_binding"]:
+        # bound: the versioned, affirmative receipt. `checks.receipt_binding` governs every
+        # gate stamp (its `env`; an unknown one reads and writes nothing — no legacy stamp
+        # is read or written); `checks.reuse_gates` governs only cross-station reuse: without
+        # it the station is in the key, so each station reuses only its own runs
+        stamp_env = receipts.env_digest(root, "") if armed["receipt_binding"] else None
         if armed["receipt_binding"] and stamp_env is None:
             return None
         route = {"mode": mode_label, "merge_route": env.get("PROCESS_MERGE_ROUTE", "")}
-        payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route}
-        bound = {"env": stamp_env, "route": route, "station": env.get(receipts.STATION_ENV, "")}
+        station = env.get(receipts.STATION_ENV, "")
+        payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route,
+                   **({} if reuse else {"station": station})}
+        bound = {"env": stamp_env, "route": route, "station": station}
     key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     return common / STAMP_STORE, key, head, branch, mode_label, bound
 
@@ -1250,7 +1255,11 @@ def main() -> int:
         try:
             import certificate  # noqa: PLC0415
             store, key, s_head, s_branch, s_mode, s_bound = stamp_ctx
-            if (certificate.clean_tree_problem(root) is None
+            env_same = True
+            if s_bound is not None and s_bound["env"]:
+                import receipts  # noqa: PLC0415
+                env_same = receipts.env_digest(root, "") == s_bound["env"]  # unchanged during the run
+            if (env_same and certificate.clean_tree_problem(root) is None
                     and _head_and_branch(root) == (s_head, s_branch)):
                 _stamp_write(store, key, s_head, s_branch, s_mode, shadow_failed=shadow_failed, bound=s_bound)
         except Exception:  # noqa: BLE001

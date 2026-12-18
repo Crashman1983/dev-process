@@ -697,9 +697,15 @@ certifies that tree — also for the merge.
   `--retry`, whole or load re-run may still merge, but writes no memo or
   certificate. A push green only through a heal writes no stamp, and a gate
   run that went red then green in one train writes no gate stamp. Every
-  bound receipt also names its test environment (`env`: the project
-  venv's interpreter and pytest version, tracked lockfiles, remote lane
-  identity); another or an unknown environment is a miss. Arming it changes the stamp key, so older stamps
+  bound receipt also names its test environment (`env`: the interpreter
+  and pytest version each configured test command runs, tracked lockfiles,
+  remote lane identity), sampled before and after the run; another, a
+  changed or an unknown environment is a miss. A suite command wrapped in
+  `make`, npm or a shell line has an unknown environment, so it keeps no
+  reusable receipt. The nightly full-run record carries its certificate's
+  attribution and is read the same way; a miss runs the full suite again.
+  Binding alone governs the gate runner's stamps (older stamps are neither
+  read nor written). Arming it changes the stamp key, so older stamps
   miss once. With
   `"train": {"touched_never_heal": true}`, a failed test whose file the
   change touches stays red on the train, in `finish` and in `test_select`,

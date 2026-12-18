@@ -630,7 +630,11 @@ def parse(data) -> dict:
         for flag, value in raw.items():
             if type(value) is not bool:
                 raise ConfigError(f"checks.{flag} must be true or false")
-        parsed["checks"] = dict(raw)
+        # a flag set false is the default: parsed like an absent one, so writing the
+        # defaults out keeps the push stamp's hash (review B4-r1 #8)
+        armed = {flag: True for flag, value in raw.items() if value is True}
+        if armed:
+            parsed["checks"] = armed
     return parsed
 
 
@@ -650,7 +654,7 @@ def _train_block(raw) -> dict:
         raise ConfigError(f"train.max_aboard must be an integer from 1 to 20, got {ceiling!r}")
     # U7.2's flag only when set: an unchanged block keeps its parsed form (and the stamp hash)
     return {"adaptive": raw.get("adaptive", False), "max_aboard": ceiling,
-            **{f: raw[f] for f in TRAIN_FLAGS if f in raw}}
+            **{f: True for f in TRAIN_FLAGS if raw.get(f) is True}}
 
 
 def config_at(root: Path, ref: str | None) -> dict | None:

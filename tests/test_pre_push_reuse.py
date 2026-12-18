@@ -712,3 +712,32 @@ def test_gate_lookup_on_exact_sha(project, tmp_path, armed):
     r = _push(git, "origin", "feature:refs/heads/copy2")
     assert r.returncode == 0 and "tests not run again" in r.stderr, r.stderr
     assert _probe(tmp_path) == ["g"]
+
+
+# --- review B4-r1 #7: a bound stamp names the selection's own range -------------------------
+
+@pytest.mark.parametrize("flags", [
+    pytest.param(None, marks=pytest.mark.xfail(strict=True, reason="base: the tree stamp ignores the range"),
+                 id="off"),
+    pytest.param({"checks": {"receipt_binding": True}}, id="armed")])
+def test_a_bound_stamp_is_not_reused_under_another_selection_range(project, tmp_path, flags):
+    """No integration ref: the selector falls back to the advertised old ref, while the form
+    gate's base is `none`. The same tree pushed over two different old refs selects from two
+    ranges; bound, the second push tests again."""
+    out, bare, git = project
+    if flags:
+        _write(out, CFG, json.dumps(_cfg(out, **flags)))
+        git("commit", "-qam", "arm")
+    c1 = _head(git)
+    main = git("rev-parse", "main").stdout.strip()
+    git("push", "-q", "--no-verify", "origin", f"{main}:refs/heads/x", f"{c1}:refs/heads/y")
+    c2 = _commit(out, git, {"app/more.py": "y = 1\n"})
+    git("branch", "-q", "-D", "main")
+    git("update-ref", "-d", "refs/remotes/origin/main")
+    git("update-ref", "-d", "refs/remotes/origin/feature")
+    r = _push(git, "origin", "feature:refs/heads/x")  # old ref = main: the range main..c2
+    assert r.returncode == 0, r.stderr
+    assert any(line.startswith("t") for line in _probe(tmp_path)), r.stderr
+    r = _push(git, "origin", "feature:refs/heads/y")  # the same tree, old ref c1: the range c1..c2
+    assert r.returncode == 0 and _head(git) == c2, r.stderr
+    assert any(line.startswith("t") for line in _probe(tmp_path)), r.stderr

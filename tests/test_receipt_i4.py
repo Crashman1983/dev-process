@@ -57,8 +57,12 @@ def test_the_receipt_flags_parse_only_when_set():
     assert "checks" not in base and "train" not in base
     got = testing_config.parse({"checks": {"receipt_binding": True, "reuse_gates": False},
                                 "train": {"touched_never_heal": True}})
-    assert got["checks"] == {"receipt_binding": True, "reuse_gates": False}
+    assert got["checks"] == {"receipt_binding": True}  # a false flag parses like an absent one
     assert got["train"] == {"adaptive": False, "max_aboard": 4, "touched_never_heal": True}
+    # review B4-r1 #8: the defaults written out keep the parsed form — and the push `proved` hash
+    assert testing_config.parse({"checks": {"receipt_binding": False, "reuse_gates": False}}) == base
+    assert testing_config.parse({"train": {"adaptive": True, "touched_never_heal": False}}) \
+        == testing_config.parse({"train": {"adaptive": True}})
     # A4's block keeps its parsed form when the new flag is absent (the push stamp's hash)
     assert testing_config.parse({"train": {"adaptive": True}})["train"] == {"adaptive": True, "max_aboard": 4}
     for bad in ({"checks": {"receipt_binding": 1}}, {"checks": {"quarantine": True}}, {"checks": []},
@@ -119,7 +123,8 @@ def _certificate_store(tmp_path, flags):
     rng = frozenset({"a.py"})
     ok, why = certificate.write(root, "push", "pytest -q", before_tree=certificate.evidence_tree(root),
                                 writer="test", retried=["t.py::x"],
-                                attribution=receipts.attribution(rng, ["t.py::x"]))
+                                attribution={**receipts.attribution(rng, ["t.py::x"]),
+                                             "env": receipts.env_digest(root)})
     assert ok, why
     return certificate, root, rng
 
@@ -194,7 +199,7 @@ FLAKY_PATH = "tests_app/test_flaky.py"
 
 
 def _world(render, tmp_path, monkeypatch, passengers, *, main_files=None, red_ids=(UNIT,), file_flags=None,
-           stub_gates=True):
+           stub_gates=True, local_gates=None):
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     (out / ".gitignore").open("a").write("\n.pytest_cache/\n__pycache__/\n")
     (out / "app.py").write_text(APP)
@@ -205,6 +210,8 @@ def _world(render, tmp_path, monkeypatch, passengers, *, main_files=None, red_id
     for rel, text in (main_files or {}).items():
         (out / rel).write_text(text)
     (out / "docs/process/testing.local.json").write_text(json.dumps({"red_ids": list(red_ids), **(file_flags or {})}))
+    if local_gates:
+        (out / "docs/process/gates.local.json").write_text(json.dumps(local_gates))
     _repo(out)
     for name, files, start in passengers:
         _branch(out, name, files, start=start, tier=1, reviewed=False)
@@ -369,7 +376,7 @@ def test_a_healed_untouched_certificate_is_reused_only_under_its_own_range(rende
     assert att["heal_policy"] == receipts.HEAL_POLICY and att["healed"] == [f"{FLAKY_PATH}::test_flaky"]
     same = receipts.touched(out, att["base"], cert["head"])  # base...tree, as the train reads it
     assert "src/b.py" in same and att["touched"] == receipts.digest(same), (att, log[-2000:])
-    env = {"env": receipts.env_digest(out)}
+    env = {"env": receipts.env_digest(out, receipts.suite_of("merge", cert["evidence"]))}
     assert env["env"] and att["env"] == env["env"], att  # written at the train's worktree, same env
     assert receipts.reusable(cert, {**receipts.reader_of(same), **env})[0]
     for other in (frozenset(), same | {FLAKY_PATH}, None):  # a base check; a range touching the test; unread
@@ -618,3 +625,85 @@ def test_a_bound_heal_of_an_unknown_id_writes_no_certificate(tmp_path, monkeypat
                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env})
     assert r.returncode == 0 and "flaky" in r.stdout, r.stdout + r.stderr
     assert "no certificate — a healed failure is touched or cannot be attributed (I4)" in r.stdout, r.stdout
+
+
+# --- review B4-r1 #4/#9: a touched red through the real entry points ----------------------
+
+@pytest.mark.parametrize("entry", ["finish", "merge-cli"])
+@pytest.mark.parametrize("flags", _off_breaks("a touched flaky test heals to green"))
+def test_a_touched_red_never_heals_through_finish_or_the_merge_cli(render, tmp_path, entry, flags):
+    """`tu/test_u.py` is added on the feature branch (touched since the fork); its test
+    fails once. Armed, `finish --tests` and `test_select.py run --class merge --certify`
+    (the range from `--base`) stay red and certify nothing; the base heals it green."""
+    from test_finish import _heal_repo, _merge_certificate
+    argv = None
+    if entry == "merge-cli":
+        argv = ["scripts/process/test_select.py", "run", "--class", "merge", "--certify", "--base", "main"]
+    out, suite, r = _heal_repo(render, tmp_path, cfg_extra=flags or {}, argv=argv)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "never heals" in r.stdout + r.stderr, r.stdout + r.stderr
+    assert _merge_certificate(out, suite) is None
+
+
+_GATE_FLAKE = """import os, subprocess, sys
+from pathlib import Path
+state = Path(os.environ["HEAL_STATE"])
+head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+with (state / "gate-runs").open("a") as f:
+    f.write(head + "\\n")
+flake = state / "GATE_FLAKE"
+if flake.exists():
+    flake.unlink()
+    (state / "gate-red-head").write_text(head)
+    print("gate-flake: FAIL once")
+    sys.exit(1)
+print("gate-flake: OK")
+"""
+
+
+@pytest.mark.parametrize("flags", _off_breaks("a gate red then green on one head writes a reusable gate stamp",
+                                              BINDING_ONLY))
+def test_a_real_gate_flake_leaves_no_stamp_of_its_head(render, tmp_path, monkeypatch, flags):
+    """Review B4-r1 #9: the real gate runner on a train gate retry — a local gate red once,
+    then green on the same head. The runner's own stamp store holds no stamp of that head."""
+    for k in ("CI", "GITHUB_ACTIONS", "SKIP_SBOM"):
+        monkeypatch.delenv(k, raising=False)
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {"src/b.py": "b = 1\n"}, "main")],
+                               main_files={"scripts/gate_flake.py": _GATE_FLAKE}, stub_gates=False,
+                               local_gates={"gate-flake": {"module": None, "command": ["scripts/gate_flake.py"]}})
+    (state / "GATE_FLAKE").write_text("x")
+    rc, _row, _written, log = _ride(out, train, tmp_path, monkeypatch, flags)
+    runs = (state / "gate-runs").read_text().split()
+    red_head = (state / "gate-red-head").read_text().strip()
+    assert rc == 0 and runs.count(red_head) >= 2 and "gate flake" in log, (rc, runs, log[-3000:])
+    store = out / ".git/process-gates-ok"
+    heads = [json.loads(p.read_text()).get("head") for p in store.iterdir() if not p.name.startswith(".")] \
+        if store.is_dir() else []
+    assert red_head not in heads, (heads, log[-2000:])
+
+
+# --- review B4-r1 #6: an id is attributed by its session rootdir, not its bare name --------
+
+def test_one_bare_id_failing_under_two_rootdirs_is_touched_if_either_is(tmp_path):
+    """Two sessions (rootdirs `a/` and `b/`) fail the same bare id; only `b/`'s file is in
+    the range. The id is touched, whichever session the sidecars list last."""
+    import time
+
+    import flakes
+    import receipts
+    proj = tmp_path / "repo"
+    (proj / "a").mkdir(parents=True)
+    (proj / "b").mkdir()
+    folder = tmp_path / "attempt"
+    first = folder / "first"
+    first.mkdir(parents=True)
+    tid = "tests/test_x.py::test_one"
+    for n, sub in enumerate(("b", "a")):  # the touched session first: a last-wins map loses it
+        (first / f"{n:04d}.claim").write_text("")
+        (first / f"{n:04d}.json").write_text(json.dumps(
+            {"n": n, "attempt": "att", "failed": [tid], "key": [str(proj / sub), "x"]}))
+    got = flakes.failed_ids(folder, "att", time.time() - 60)
+    assert got is not None
+    ids, rootkeys = got
+    hit, unknown = receipts.classify(ids, {"b/tests/test_x.py"}, proj, rootkeys)
+    assert tid in hit and not unknown

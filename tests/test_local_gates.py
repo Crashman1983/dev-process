@@ -523,7 +523,7 @@ def test_registry_failure_uses_runner_mode_and_is_outside_form_check(render_git,
 
 # --- v2.135 U6.2 (`checks.reuse_gates`): one gate run per head across stations ------------
 
-def _reuse_project(render, tmp_path, *, armed: bool, binding: bool = False):
+def _reuse_project(render, tmp_path, *, armed: bool, binding: bool = False, stacks: dict | None = None):
     """A rendered project on a feature branch with a probe gate that counts its runs and
     goes red while `.process-work/probe-state` says so; `checks.reuse_gates` armed in the
     gitignored testing.local.json (an untracked config changes no tree)."""
@@ -542,12 +542,12 @@ def _reuse_project(render, tmp_path, *, armed: bool, binding: bool = False):
         "print('probe: FAIL' if red else 'probe: OK')\nsys.exit(1 if red else 0)\n",
         encoding="utf-8")
     checks = {**({"reuse_gates": True} if armed else {}), **({"receipt_binding": True} if binding else {})}
-    cfg = {"stacks": {}, **({"checks": checks} if checks else {})}
+    cfg = {"stacks": stacks or {}, **({"checks": checks} if checks else {})}
     (out / "docs/process/testing.local.json").write_text(json.dumps(cfg), encoding="utf-8")
     for cmd in (["config", "user.email", "t@t"], ["config", "user.name", "t"], ["add", "-A"],
                 ["commit", "-qm", "base"], ["checkout", "-q", "-b", "feature"]):
         subprocess.run(["git", *cmd], cwd=out, check=True, capture_output=True)
-    (out / ".git/info/exclude").write_text("docs/process/testing.local.json\n", encoding="utf-8")
+    (out / ".git/info/exclude").write_text("docs/process/testing.local.json\ntools/\n", encoding="utf-8")
     subprocess.run(["git", "rm", "-q", "--cached", "docs/process/testing.local.json"], cwd=out, check=True)
     subprocess.run(["git", "commit", "-qm", "untrack the local config"], cwd=out, check=True)
     clean = {k: v for k, v in os.environ.items()
@@ -675,3 +675,32 @@ def test_reuse_reruns_on_a_process_work_only_edit_that_turns_a_gate_red(render, 
     subprocess.run(["git", "commit", "-qm", "bookkeeping only"], cwd=out, check=True)
     r = preflight()
     assert r.returncode == 1 and runs() == 2 and "probe" in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell stands in for the interpreter")
+def test_reuse_binding_alone_governs_gate_stamps(render, tmp_path):
+    """Review B4-r1 #3: `checks.receipt_binding` without `checks.reuse_gates` — no legacy
+    stamp is read or written: the stamp is the bound receipt (its `env`), so a changed test
+    environment reruns the gates; without `reuse_gates` the station is in the key, so a
+    station reuses only its own runs."""
+    tool = "tools/python3.99"
+    stack = {"paths": ["app/"], "runner": [tool, "-m", "pytest", "{paths}"], "tests": ["tests/test_*.py"],
+             "map": [{"from": "app/*.py", "to": ["tests"]}], "unmapped": "skip"}
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=False, binding=True, stacks={"app": stack})
+
+    def interpreter(version):
+        p = out / tool
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"#!/bin/sh\necho '/fake/python3.99 {version} cpython-399 9.9.9'\n")
+        p.chmod(0o755)
+    interpreter("3.99.0")
+    r = push()
+    assert r.returncode == 0 and runs() == 1, r.stdout + r.stderr
+    (stamp,) = _gate_stamps(out)
+    body = json.loads(stamp.read_text())
+    assert body["v"] == 3 and body["result"] == "green" and body["attribution"]["env"], body
+    assert push().returncode == 0 and runs() == 1  # the same station: its own receipt
+    assert preflight().returncode == 0 and runs() == 2  # another station: no cross-station reuse
+    interpreter("3.99.1")  # the test environment changed: the receipt misses
+    r = push()
+    assert r.returncode == 0 and "— cached" not in r.stdout and runs() == 3, r.stdout + r.stderr

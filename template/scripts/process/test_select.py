@@ -506,7 +506,10 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     # `certificate.find`); a bound writer's range; the touched-test rule (U7.2)
     armed = receipts.flags(cfg)
     reader = receipts.reader_of(touched_range) if armed["receipt_binding"] else None
-    bind = {"range": touched_range} if armed["receipt_binding"] else None
+    # bound: the range, and the environment before the run (the writer compares it after)
+    bind = ({"range": touched_range,
+             "env": receipts.env_digest(root, cfg.get("merge_suite") if klass == "merge" else "")}
+            if armed["receipt_binding"] else None)
     touched = touched_range if armed["touched_never_heal"] else flakes.NOT_ARMED
 
     # P4.1 (v2.105 M3): check local certificate before running stack preflights — a merge
@@ -708,7 +711,8 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
             print(f"test_select: red — {label}", file=sys.stderr)
             return 1
         retried.extend(result.retried)
-        rootkeys.update(result.rootkeys)
+        for tid, keys in (result.rootkeys or {}).items():  # every session's rootdir (review B4-r1 #6)
+            rootkeys[tid] = (*rootkeys.get(tid, ()), *(keys if isinstance(keys, tuple) else (keys,)))
         pending.extend(result.pending)
         complete = complete and result.complete
         if result.retried:
@@ -753,7 +757,7 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
         if att is None:
             unbound = "a healed failure is touched or cannot be attributed (I4)"
         else:
-            extra["attribution"] = att
+            extra["attribution"] = {**att, "env": bind.get("env")}
     if healed is not None and healed.retried:
         extra.update({"retried": list(healed.retried), "first_log": healed.first_log,
                       "first_log_error": healed.first_log_error})
@@ -1877,6 +1881,13 @@ def selection_decision(root: Path, wt: Path, base: str, cfg: dict, *,
         return off(f"cannot read full-run health ({exc})", fresh=True)
     if problem:
         return off(problem, fresh=True)
+    import receipts  # noqa: PLC0415
+    if receipts.flags(cfg)["receipt_binding"] or receipts.binding_at(root):
+        # v2.135 I4: a bound reader takes the full-run record only through the one predicate
+        # (its attribution, `heal_policy`, `env`); a miss owes a fresh full run
+        ok, why = receipts.reusable(rec, {"env": receipts.env_digest(wt, receipts.suite_of("merge", rec.get("evidence")))})
+        if not ok:
+            return off(f"the full-run record is {why}", fresh=True)
     if not (route() if callable(route) else route):
         return off("this departure has no supported standalone push guard")
     try:
@@ -2030,6 +2041,9 @@ def record_full_run(root: Path, tree: str, evidence: str | None, verdict: str, *
             if why := _green_refusal(root, baseline, head, started, cert["time"]):
                 return refuse(why)
             row.update(ended=cert["time"], green_head=head, proved_stages=sorted(stages))
+            if isinstance(cert.get("attribution"), dict):
+                # v2.135 I4: the certificate's attribution, in this same atomic write
+                row["attribution"] = cert["attribution"]
         else:
             bhead = baseline.get("head")
             if bhead != head and _is_ancestor(root, head, bhead) and _is_ancestor(root, bhead, _integration_tip(root)[1]):
@@ -3150,8 +3164,16 @@ def main(argv: list[str]) -> int:
                 for s in steps:
                     print(f"{s['name']}: {s['action']}" + (f" — {' '.join(s['targets'])}" if s["targets"] else ""))
             return 0
-        return run(root, cfg, changed, args.klass, certify=args.certify,
-                   touched_range=None if args.klass == "merge" else changed)
+        touched_range = changed
+        if args.klass == "merge":
+            # the full suite is selected regardless of the range; the range only binds
+            # (I4) and stops touched heals (U7.2): built from `--base` when a flag needs it,
+            # None (unknown — no receipt, the base decision) when it cannot be read
+            import receipts  # noqa: PLC0415
+            armed = receipts.flags(cfg)
+            touched_range = (receipts.touched(root, args.base)
+                             if armed["receipt_binding"] or armed["touched_never_heal"] else None)
+        return run(root, cfg, changed, args.klass, certify=args.certify, touched_range=touched_range)
     except (testing_config.ConfigError, Unjudgeable) as exc:
         print(f"test_select: {exc} — nothing run", file=sys.stderr)
         return 2

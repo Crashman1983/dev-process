@@ -611,7 +611,14 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     import receipts  # noqa: PLC0415
     armed = receipts.flags(cfg)
     binding = armed["receipt_binding"]
-    line_suffix = receipts.line_suffix(root, binding)
+    # a branch push runs the stacks' runners only; a merge push the configured suite too
+    push_suite = "" if klass == "branch" else None
+    line_suffix = receipts.line_suffix(root, binding, push_suite)
+    env_line = line_suffix  # the env before the run; compared again before a stamp is written
+    if binding and line_suffix is not None:
+        # the selection's own range, not the form gate's base: two pushes of one tree from
+        # different old refs select differently (review B4-r1 #7); no range — no reuse
+        line_suffix = None if changed is None else f"{line_suffix} rng={receipts.digest(changed)}"
     hp = line_suffix or ""
     sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}"
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
@@ -705,7 +712,9 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                        or expected_base != comparison_base(root, head) else None)
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
-        problem = problem or ("the environment (env) cannot be named" if line_suffix is None else None)
+        problem = problem or ("the test environment (env) cannot be told" if line_suffix is None else None) \
+            or ("the test environment (env) changed during the run"
+                if binding and receipts.line_suffix(root, binding, push_suite) != env_line else None)
         if problem:
             _say(f"no stamp — {problem}")
         else:

@@ -31,6 +31,8 @@ from __future__ import annotations
 import hashlib
 import os
 import posixpath
+import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -38,7 +40,7 @@ HEAL_POLICY = 1  # the version of the binding; a receipt of another version is a
 HP_SUFFIX = f" hp={HEAL_POLICY}"  # line-keyed receipts (train memo, push stamps) when armed
 STATION_ENV = "PROCESS_GATE_STATION"  # who ran the gates (push, review, finish): provenance only
 GATE_STAMP_VERSION = 3  # the affirmative gate stamp (`checks.reuse_gates`, U6.2)
-ENV_VERSION = 1  # the version of `env_evidence`; another version's digest differs, so it misses
+ENV_VERSION = 2  # the version of `env_evidence`; another version's digest differs, so it misses
 # the lockfiles whose tracked blobs name the dependency set (basename match, any depth)
 LOCKFILES = frozenset({"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock", "package-lock.json",
                        "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
@@ -117,11 +119,14 @@ def classify(ids, paths, root=None, rootkeys: dict | None = None) -> tuple[list[
     hit: list[str] = []
     unknown: list[str] = []
     for i in ids:
-        f = id_path(i, root, (rootkeys or {}).get(i))
-        if f is None or paths is None:
-            unknown.append(str(i))
-        elif f in paths:
+        # an id may have failed in several sessions (a tuple of rootkeys): each is resolved,
+        # and the id is touched if any resolves into the range, unknown if any cannot be named
+        keys = (rootkeys or {}).get(i)
+        files = [id_path(i, root, k) for k in (keys if isinstance(keys, tuple) and keys else (keys,))]
+        if any(f is not None and paths is not None and f in paths for f in files):
             hit.append(str(i))
+        elif paths is None or any(f is None for f in files):
+            unknown.append(str(i))
     return hit, unknown
 
 
@@ -138,62 +143,117 @@ def attribution(paths, retried=(), *, base: str | None = None, root=None,
     return {"heal_policy": HEAL_POLICY, "touched": digest(paths), "base": base, "healed": sorted(retried)}
 
 
-def _venv(root: Path) -> Path | None:
-    """The project's virtualenv the tests run in: the checkout's own `.venv`, else the main
-    checkout's (a linked worktree shares it); None without one."""
-    for base in (root, _main_checkout(root)):
-        if base is not None and (base / ".venv" / "pyvenv.cfg").is_file():
-            return base / ".venv"
+_PY_NAME = re.compile(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?")
+_PROBE = ("import os, sys\n"
+          "try:\n    from importlib import metadata\n    v = metadata.version('pytest')\n"
+          "except Exception:\n    v = 'absent'\n"
+          "print(os.path.realpath(sys.executable), sys.version.split()[0], sys.implementation.cache_tag, v)")
+
+
+def _command_interpreter(root: Path, argv: list[str], cwd: str) -> Path | None:
+    """The interpreter a configured test command runs its tests under, from its own words
+    (review B4-r1 #2): an explicit `python…` (a path, else from PATH), `uv run …` (uv's project
+    environment: `UV_PROJECT_ENVIRONMENT`, else `.venv` of the command's directory), or a
+    `pytest` script (its shebang). Anything else — `make`, a shell line, npm — cannot be told:
+    None. A `.venv` the command does not name is never used."""
+    words = list(argv)
+    while words and ("=" in words[0] and not words[0].startswith("=") or words[0] == "env"):
+        words.pop(0)  # `VAR=value …` and `env VAR=value …`
+    if not words:
+        return None
+    here = (root / cwd).resolve()
+    w0 = words[0]
+    name = posixpath.basename(w0)
+
+    def located(word: str) -> Path | None:
+        if "/" in word:
+            path = (here / word) if not os.path.isabs(word) else Path(word)
+            return path if path.is_file() else None
+        found = shutil.which(word)
+        return Path(found) if found else None
+    if name == "uv" and len(words) > 1 and words[1] == "run":
+        env_dir = os.environ.get("UV_PROJECT_ENVIRONMENT")
+        venv = Path(env_dir) if env_dir and os.path.isabs(env_dir) else here / (env_dir or ".venv")
+        py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return py if py.exists() else None
+    if _PY_NAME.fullmatch(name):
+        return located(w0)
+    if name in ("pytest", "py.test"):
+        script = located(w0)
+        if script is None:
+            return None
+        try:
+            first = script.read_bytes()[:256].split(b"\n", 1)[0].decode("utf-8")
+        except (OSError, UnicodeError):
+            return None
+        if not first.startswith("#!"):
+            return None
+        shebang = first[2:].split()
+        if shebang[:1] == ["/usr/bin/env"] and len(shebang) > 1:
+            shebang = shebang[1:]
+        return located(shebang[0]) if shebang and _PY_NAME.fullmatch(posixpath.basename(shebang[0])) else None
     return None
 
 
-def _main_checkout(root: Path) -> Path | None:
+def _interpreter_identity(python: Path) -> str | None:
+    """`<realpath> <version> <cache tag> pytest=<version>` as that interpreter reports it."""
     try:
-        done = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                              capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
+        done = subprocess.run([str(python), "-c", _PROBE], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    common = Path(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
-    return common.parent if common is not None and common.name == ".git" else None
+    out = done.stdout.strip()
+    return out if done.returncode == 0 and out and "\n" not in out else None
 
 
-def _project_python(root: Path) -> tuple[str, str] | None:
-    """`(interpreter, runner)` of the project's test environment, read without running it:
-    the venv's base interpreter (`home`, implementation, version) and its pytest version;
-    `("none", "absent")` without a venv; None when a venv exists but cannot be read."""
-    venv = _venv(root)
-    if venv is None:
-        return "none", "absent"
-    try:
-        lines = (venv / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return None
-    cfg = {k.strip(): v.strip() for k, sep, v in (ln.partition("=") for ln in lines) if sep}
-    version = cfg.get("version_info") or cfg.get("version")
-    if not version or not cfg.get("home"):
-        return None
-    dists = sorted(d.name for d in venv.glob("lib*/*/site-packages/pytest-*.dist-info")) \
-        or sorted(d.name for d in venv.glob("Lib/site-packages/pytest-*.dist-info"))
-    runner = dists[0][len("pytest-"):-len(".dist-info")] if dists else "absent"
-    return f"{cfg['home']} {cfg.get('implementation', '')} {version}".strip(), runner
+def _test_commands(cfg: dict, suite: str | None = None) -> list[tuple[list[str], str]] | None:
+    """Every test command as `(argv, cwd)`: the suite that ran (`suite`; default the
+    configured merge suite — one plain command; a shell line with operators cannot be told:
+    None) and each stack's runner."""
+    import shlex  # noqa: PLC0415
+    commands: list[tuple[list[str], str]] = []
+    suite = cfg.get("merge_suite") if suite is None else suite  # "": no suite (a branch push)
+    if suite:
+        try:
+            argv = shlex.split(suite)
+        except ValueError:
+            return None
+        if any(w in ("&&", "||", ";", "|", "&") or w.endswith(";") for w in argv):
+            return None
+        commands.append((argv, "."))
+    stacks = cfg.get("stacks") or []
+    for stack in (stacks.values() if isinstance(stacks, dict) else stacks):
+        if isinstance(stack, dict) and stack.get("runner"):
+            commands.append(([str(w) for w in stack["runner"]], str(stack.get("cwd") or ".")))
+    return commands
 
 
-def env_evidence(root: Path) -> str | None:
-    """The shared evidence constructor (U6.1 `env`): the project's test interpreter (the
-    venv's base interpreter path and version) and its pytest version, the tracked lockfiles'
-    blobs (the dependency set) and the lane identity (`certificate.lane_suffix`: a remote
-    lane's host and fingerprint). It names the test environment, not the interpreter that
-    runs these scripts (the hook, `uv run` and a plain `python` differ). None when any part
-    cannot be named — unknown `env` is a miss."""
+def env_evidence(root: Path, suite: str | None = None) -> str | None:
+    """The shared evidence constructor (U6.1 `env`): for every configured test command the
+    interpreter it actually runs (`_command_interpreter`: real path, version, cache tag)
+    and the pytest version that interpreter imports, the tracked lockfiles' blobs (the
+    dependency set) and the lane identity (`certificate.lane_suffix`: a remote lane's host
+    and fingerprint). None when any part cannot be told — a command whose interpreter its
+    own words do not name, among them — and unknown `env` is a miss."""
     import certificate  # noqa: PLC0415
+    import testing_config  # noqa: PLC0415
     root = Path(root)
     lanes = certificate.lane_suffix(root)
     if lanes is None:
         return None
-    project = _project_python(root)
-    if project is None:
+    try:
+        cfg = testing_config.load(root) or {}
+    except testing_config.ConfigError:
         return None
-    python, runner = project
+    commands = _test_commands(cfg, suite)
+    if commands is None:
+        return None
+    pythons = []
+    for argv, cwd in commands:
+        python = _command_interpreter(root, argv, cwd)
+        ident = _interpreter_identity(python) if python is not None else None
+        if ident is None:
+            return None
+        pythons.append(ident)
     try:
         done = subprocess.run(["git", "-C", str(root), "--no-optional-locks", "ls-files", "-s", "-z"],
                               capture_output=True, timeout=60)
@@ -206,22 +266,33 @@ def env_evidence(root: Path) -> str | None:
         meta, sep, name = rec.partition("\t")
         if sep and posixpath.basename(name) in LOCKFILES:
             locks.append(f"{name}@{meta.split()[1] if len(meta.split()) > 1 else '?'}")
-    return "\n".join([f"env v{ENV_VERSION}", f"python={python}", f"runner=pytest {runner}",
+    return "\n".join([f"env v{ENV_VERSION}", *(f"python={p}" for p in sorted(set(pythons))),
                       "locks=" + " ".join(sorted(locks)), "lanes=" + lanes.strip()])
 
 
-def env_digest(root: Path) -> str | None:
+def suite_of(kind: str, evidence: str | None) -> str | None:
+    """The suite command a `merge` evidence names (its first line); "" for other kinds —
+    a push certificate ran the stacks' runners only. None: the merge evidence is unknown."""
+    if kind != "merge":
+        return ""
+    return evidence.split("\n", 1)[0] if evidence else None
+
+
+def env_digest(root: Path, suite: str | None = None) -> str | None:
     """16 hex digits of `env_evidence`; None: unknown."""
-    ev = env_evidence(root)
+    ev = env_evidence(root, suite)
     return None if ev is None else hashlib.sha256(ev.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
-def line_suffix(root: Path, binding: bool) -> str | None:
+sample_env = env_digest  # the before-run sample a writer puts in its attribution
+
+
+def line_suffix(root: Path, binding: bool, suite: str | None = None) -> str | None:
     """What a line-keyed receipt (train memo, push stamps) appends: "" unbound (the base);
     bound, `hp=… env=…`; None when bound and `env` is unknown — no read, no write."""
     if not binding:
         return ""
-    env = env_digest(root)
+    env = env_digest(root, suite)
     return None if env is None else f"{HP_SUFFIX} env={env}"
 
 
