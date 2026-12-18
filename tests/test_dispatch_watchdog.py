@@ -303,13 +303,9 @@ def test_dwell_never_fires_on_a_waiting_umbrella_part(dwell_case):
     assert len(_holds(d, root, "dwell")) == 1
 
 
-# --- U4.2 budget (`autopilot.budget`): admission keyed on the launch id, direct and queued (AC-9) ---
+# --- U4.2 budget (`autopilot.budget`): display only — armed, it decides nothing (AC-9) ---
 
 BUDGET = {"budget": True, "budget_limits": {"per_start": 10, "issue": 10}}
-
-
-class _Kill(BaseException):
-    """A process death: no handler on the path writes state for it."""
 
 
 @pytest.fixture
@@ -343,10 +339,7 @@ def budget_case(render, tmp_path):
         pol.write_text(json.dumps(data))
 
     def start(branch, issue=7):
-        try:
-            return d.start(out, issue=issue, phase="plan", tier=1, branch=branch, title=None, dry_run=False)
-        except SystemExit as exc:  # an unknown policy key on an older release
-            return f"exit {exc.code}"
+        return d.start(out, issue=issue, phase="plan", tier=1, branch=branch, title=None, dry_run=False)
 
     def launched():
         time.sleep(1.0)  # a fake worker writes its line asynchronously
@@ -357,153 +350,44 @@ def budget_case(render, tmp_path):
     kill()
 
 
-def _ledger(case):
-    path = case.d.common_dir(case.out) / "process-budget.json"
-    return json.loads(path.read_text()) if path.exists() else {"reservations": {}, "spent": {}}
-
-
-def test_budget_direct_and_queued_admission_share_the_last_slot(budget_case):
+def test_budget_shadow_over_its_limit_refuses_and_reserves_nothing(budget_case):
+    """Armed past its limit, issue 7 runs exactly like issue 8 did flags-off: the same starts,
+    queue and records; no refusal, no ledger."""
     c = budget_case
-    c.policy(BUDGET)
-    assert c.start("b7") == 0
-    assert c.start("b7x") == 3  # direct: a phase of #7 is unsettled
-    c.d.queue_add(c.out, issue=7, phase="plan", tier=1, branch="b7y")
-    c.d.drain(c.out)  # queued: the same admission
-    assert c.launched() == 1 and len(c.d.queue_load(c.out)) == 1
-    [held] = _holds(c.d, c.out, "launch-refused")
-    assert "budget" in held["detail"]["why"]
-    c.kill()  # the first phase ends: settled at per_start, the issue's limit is spent
-    c.d.drain(c.out)
-    assert c.launched() == 1 and _ledger(c)["spent"] == {"issue:7": 10}
-    c.policy({**BUDGET, "budget_limits": {"per_start": 10, "issue": 20}})
-    c.d.drain(c.out)
-    assert c.launched() == 2 and c.d.queue_load(c.out) == []
 
-
-def test_budget_a_refusal_before_any_runner_releases_the_reservation(budget_case, monkeypatch):
-    c = budget_case
-    c.policy(BUDGET)
-    monkeypatch.setattr(c.d, "lane_verdict", lambda *_a, **_k: "held (fixture)")
-    assert c.start("b7") != 0
-    assert _ledger(c)["reservations"] == {}
-    monkeypatch.undo()
-    assert c.start("b7") == 0 and c.launched() == 1
-
-
-def test_budget_an_ambiguous_attempt_keeps_its_reservation(budget_case, monkeypatch):
-    c = budget_case
-    c.policy({**BUDGET, "repair": True})
-    assert c.d.autopilot_settings(c.out).get("budget") is True  # the limits are a known setting
-    monkeypatch.setattr(c.d, "_launch_verdict", lambda *_a, **_k: None, raising=False)  # the budget only
-    lid = "ab" * 16
-    path = c.d._queue_path(c.out)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps([{"issue": 7, "phase": "plan", "tier": 1, "branch": "b7", "launch_id": lid,
-                                 "source": {"started": 1, "phase": "brainstorm", "worktree": str(c.out)}}]))
-    real = c.d._write_record
-
-    def die(root, branch, rec):
-        if branch == "b7":
-            raise _Kill()
-        return real(root, branch, rec)
-    monkeypatch.setattr(c.d, "_write_record", die)
-    with pytest.raises(_Kill):
+    def run(issue):
+        before = c.launched()
+        rcs = [c.start(f"b{issue}", issue), c.start(f"b{issue}x", issue)]
+        c.d.queue_add(c.out, issue=issue, phase="plan", tier=1, branch=f"b{issue}y")
         c.d.drain(c.out)
-    monkeypatch.undo()
-    c.kill()
-    c.d.drain(c.out)
-    assert _holds(c.d, c.out, "attempting") and lid in _ledger(c)["reservations"]
-    assert c.start("b7z") == 3 and c.launched() == 1
+        queued = [(e["phase"], e["branch"][2:]) for e in c.d.queue_load(c.out) if e["issue"] == issue]
+        recs = sorted(r["branch"][2:] for r in c.d.records(c.out) if r["issue"] == issue)
+        return rcs, c.launched() - before, queued, recs
 
-
-def test_budget_unset_changes_nothing(budget_case):
-    c = budget_case
-    c.policy({"budget": True})  # the flag without a limit: no admission
-    assert c.start("b7") == 0 and c.start("b7x") == 0 and c.launched() == 2
+    pol = c.out / "docs/process/model-policy.json"
+    pol.write_text(json.dumps({**json.loads(pol.read_text()), "max_workers": 8}))  # both issues fit
+    c.policy({"budget": False})
+    off = run(8)
+    c.policy(BUDGET)
+    assert run(7) == off and off[0] == [0, 0]
+    assert _holds(c.d, c.out, "launch-refused") == []
     assert not (c.d.common_dir(c.out) / "process-budget.json").exists()
 
 
-# --- B2 code review round 1: budget scope and settlement ---------------------------------------
-
-def test_budget_concurrent_starts_cannot_both_take_the_last_slot(budget_case):
-    """R1-12 (AC-9): two starts of one issue at once — one admitted, one refused."""
-    import threading
+def test_budget_shadow_shows_the_estimate_on_the_tick(budget_case, capsys):
     c = budget_case
     c.policy(BUDGET)
-    rcs = []
-    threads = [threading.Thread(target=lambda b=b: rcs.append(c.start(b))) for b in ("b7a", "b7b")]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(120)
-    assert sorted(rcs) == [0, 3] and c.launched() == 1
+    assert c.start("b7") == 0 and c.start("b7x") == 0
+    capsys.readouterr()
+    c.d.autopilot(c.out)
+    out = capsys.readouterr().out
+    assert "budget (estimate, per_start x starts; shadow" in out and "#7: 20 of 10" in out
 
 
-def test_budget_scope_follows_the_committed_umbrella_binding(budget_case):
-    """R1-7: two parts of one umbrella, one started directly without `--umbrella`, one queued:
-    both count against the umbrella's limit."""
+def test_budget_flag_off_shows_nothing(budget_case, capsys):
     c = budget_case
-    _git(c.out, "checkout", "-q", "main")
-    pol = c.out / ".process-work/umbrellas/2026-07-04-package.md"
-    pol.parent.mkdir(parents=True, exist_ok=True)
-    pol.write_text("# Package\n\n"
-                   "umbrella-part: a issue=#41 branch=41-alpha plan=2026-07-04-alpha owns=app/\n"
-                   "umbrella-part: b issue=#42 branch=42-beta plan=2026-07-04-beta owns=frontend/\n")
-    _git(c.out, "add", "-A")
-    _git(c.out, "commit", "-qm", "umbrella")
-    origin = c.out.parent / "origin.git"  # the umbrella policy is read on origin's integration branch
-    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
-    subprocess.run(["git", "remote", "remove", "origin"], cwd=c.out, capture_output=True)
-    _git(c.out, "remote", "add", "origin", str(origin))
-    _git(c.out, "push", "-q", "--no-verify", "origin", "main")
-    c.policy({"budget": True, "budget_limits": {"per_start": 10, "umbrella": 20}})
-    assert c.d.start(c.out, issue=41, phase="plan", tier=1, branch=None, title=None, dry_run=False) == 0
-    c.d.queue_add(c.out, issue=42, phase="plan", tier=1, branch=None)
-    c.d.drain(c.out)
-    assert c.launched() == 1  # the umbrella has one unsettled phase
-    [res] = _ledger(c)["reservations"].values()
-    assert res["scopes"] == ["umbrella:2026-07-04-package"]
-
-
-def test_budget_a_spawn_without_its_record_keeps_the_reservation(budget_case, monkeypatch):
-    """R1-8: the runner spawned, the controller died before the record: no evidence either way
-    — the reservation stays (held visibly), another phase of the issue is not admitted."""
-    c = budget_case
-    c.policy({"budget": True, "budget_limits": {"per_start": 10, "issue": 30}})
-    real = c.d._write_record
-
-    def die(root, branch, rec):
-        if branch == "b7":
-            raise _Kill()
-        return real(root, branch, rec)
-    monkeypatch.setattr(c.d, "_write_record", die)
-    with pytest.raises(_Kill):
-        c.start("b7")
-    monkeypatch.undo()
-    assert c.start("b7x") == 3 and c.launched() == 1
-    assert _holds(c.d, c.out, "budget-unsettled") and _ledger(c)["spent"] == {}
-
-
-def test_budget_a_retired_phase_settles(budget_case):
-    """R1-8: a phase whose record was written and is retired since settles at `per_start`."""
-    c = budget_case
-    c.policy({"budget": True, "budget_limits": {"per_start": 10, "issue": 30}})
+    c.policy({"budget": False, "budget_limits": {"per_start": 10, "issue": 10}})
     assert c.start("b7") == 0
-    assert c.d.stop(c.out, "b7", force=True) == 0
-    assert c.start("b7x") == 0 and _ledger(c)["spent"] == {"issue:7": 10}
-
-
-def test_budget_a_remote_record_settles_from_its_end_report(budget_case):
-    """R1-8: a retained remote record has no liveness here; its own end report settles it."""
-    c = budget_case
-    c.policy({"budget": True, "budget_limits": {"per_start": 10, "issue": 30}})
-    lid = "cd" * 16
-    path = c.d.common_dir(c.out) / "process-budget.json"
-    path.write_text(json.dumps({"reservations": {lid: {"scopes": ["issue:7"], "at": 1, "per_start": 10}},
-                                "spent": {}}))
-    started = int(time.time()) - 60
-    c.d._write_record(c.out, "b7r", {"branch": "b7r", "phase": "plan", "issue": 7, "tier": 1, "remote": True,
-                                     "state": "remote", "started": started, "launch_id": lid})
-    assert c.start("b7x") == 3  # still running elsewhere: unsettled
-    c.d._report.write_report(c.out, "planned", issue=7, note="", worker="b7r")
-    assert c.start("b7x") == 0 and _ledger(c)["spent"] == {"issue:7": 10}
+    capsys.readouterr()
+    c.d.autopilot(c.out)
+    assert "budget" not in capsys.readouterr().out

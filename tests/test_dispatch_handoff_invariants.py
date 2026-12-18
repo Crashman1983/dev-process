@@ -700,3 +700,154 @@ def test_owner_effect_through_the_chain_with_a_stop_at_the_retirement(world, eff
         assert rcs == [0] and _queued(w) == [] and live == []
     else:  # base: the stop finds no record (exit 2) and the effect's successor runs on
         assert rcs == [2] and [r["phase"] for r in live] == ["execute"]
+
+
+# --- B2 code review round 2 ------------------------------------------------------------------
+
+def test_crash_sweep_stop_while_disarmed_then_rearm(world):
+    """R2-1: killed after staging the successor (source kept); the flag goes off, the owner
+    stops the branch, the flag comes back. The marked row is cancelled by that stop under the
+    queue lock whatever the flag says — nothing launches after it."""
+    w = world
+    if not w.armed:
+        pytest.skip("follows the armed write sequence")
+    name, after, _n, _h = ARMED_POINTS["entry-saved"]
+    w.wrap(name, after=after)
+    with pytest.raises(Kill):
+        w.tick()
+    w.mp.undo()
+    w.kill_workers()
+    w.set_autopilot({})
+    assert w.owner_stop() == 0
+    assert _queued(w) == [] and w.d._load_record(w.out, "b5") is None
+    w.set_autopilot({"repair": True})
+    w.tick()
+    w.tick()
+    assert w.reviews() == 0 and _queued(w) == []
+
+
+def test_a_second_veto_without_a_record_replaces_the_first_return(world):
+    """R2-2: no record (the successor staged, its source retired, then cancelled); a first veto
+    queues its return, marked; a second veto on the branch commits while that return waits.
+    The drain's launch gate reads both: the first return is replaced, never launched, and the
+    rework that runs carries both vetoes."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the return is marked")
+    oq, wt, q1 = _ask_in_b5(w)
+    second = Q_BLOCK.replace("Which list order does the overview use?", "Which colour does the badge use?")
+    assert oq.ask(wt, B5_PLAN, second.encode(), now=ASKED) == 0
+    q2 = _git(wt, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    assert q2 != q1
+    _stage_review(w)
+    assert w.owner_stop() == 0 and _queued(w) == [] and w.d._load_record(w.out, "b5") is None
+    assert oq.veto(w.out, q1, b"no, by name", now=VETOED) == 0
+    [first] = _queued(w)
+    assert first.get("launch_id") and first["source"]["worktree"] == str(wt) and f"q={q1}" in first["brief"]
+    assert oq.veto(w.out, q2, b"no, blue", now=VETOED) == 0
+    assert [e["brief"] for e in _queued(w)] == [first["brief"]]  # the second return was not added
+    w.tick()
+    assert _executes(w) == 1 and w.holds("owner-veto")  # held at the gate, not launched
+    [fresh] = _queued(w)
+    assert f"q={q1}" in fresh["brief"] and f"q={q2}" in fresh["brief"]
+    w.tick()
+    assert _executes(w) == 2 and _queued(w) == []
+
+
+def test_stop_preserves_rows_it_cannot_resolve_and_refuses(world, monkeypatch):
+    """R2-3: a branchless queued start whose branch cannot be told (an unreadable umbrella
+    policy) is never deleted by a stop; the stop refuses visibly and the source stands."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the stop cancels queued work")
+    w.d.queue_add(w.out, issue=9, phase="plan", tier=1, branch=None)
+    w.d.queue_add(w.out, issue=8, phase="plan", tier=1, branch="b8")
+    before = w.d._queue_path(w.out).read_bytes()
+
+    def unreadable(*_a, **_k):
+        raise w.d._umbrella.PolicyError("umbrella policy unreadable (fixture)")
+    monkeypatch.setattr(w.d, "_umbrella_binding", unreadable)
+    assert w.owner_stop() == 1
+    assert w.d._queue_path(w.out).read_bytes() == before
+    assert w.d._load_record(w.out, "b5") is not None
+    monkeypatch.undo()
+    assert w.owner_stop() == 0
+    assert sorted(e["issue"] for e in w.d.queue_load(w.out)) == [8, 9]
+
+
+def _decision_block_in_b5(w):
+    """b5's execute worker wrote a reversible owner question and reported `blocked --class
+    decision` from its own checkout; then the session ended."""
+    import sys
+    wt = Path(w.d._load_record(w.out, "b5")[1]["worktree"])
+    (wt / B5_PLAN).parent.mkdir(parents=True, exist_ok=True)
+    (wt / B5_PLAN).write_text(Q_PLAN_TEXT.replace("#7", "#5") + Q_BLOCK)
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-qm", "worker: a question for the owner")
+    r = subprocess.run([sys.executable, str(w.out / "scripts/process/report.py"), "blocked", "--class", "decision",
+                        "--issue", "5", "--note", "Owner choice"], cwd=wt,
+                       env={**os.environ, "PROCESS_PHASE": "execute"}, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    w.kill_workers()
+    return wt
+
+
+def test_owner_proceed_chain_then_drain_launches_the_resolved_block(world):
+    """R2-8: owner-proceed converts the question and retires the parked session; the launch gate
+    accepts the very block it resolved (bound report and conversion commit) — chain → drain,
+    no stop in between — and the phase resumes once."""
+    w = world
+    wt = _decision_block_in_b5(w)
+    w.tick()
+    w.tick()
+    assert _git(wt, "log", "-1", "--format=%s").startswith("decision: controller-proceeded q=")
+    assert _executes(w) == 2 and _queued(w) == []
+    assert not w.holds("launch-held")
+
+
+def test_owner_proceed_still_holds_on_a_newer_block(world):
+    """R2-8: the bound block is accepted; a newer `blocked` written after the conversion holds."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the launch gate")
+    _decision_block_in_b5(w)
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()
+    w.mp.undo()
+    [entry] = _queued(w)
+    assert entry["source"]["commit"] and entry["source"]["report"]
+    time.sleep(1.1)  # a later epoch
+    w.d._report.write_report(w.out, "blocked", issue=5, note="infra down", worker="b5", blocked_class="infra")
+    w.tick()
+    assert _executes(w) == 1 and w.holds("launch-held") and len(_queued(w)) == 1
+
+
+def test_stop_in_a_never_armed_project_reads_no_policy(world, monkeypatch):
+    """R2-13: never armed, no queue — `dispatch stop` is the base stop; the model policy is not
+    read (an OS error on it cannot stop the stop)."""
+    w = world
+    if w.armed:
+        pytest.skip("never armed")
+
+    def unreadable(*_a, **_k):
+        raise PermissionError("model-policy.json: permission denied (fixture)")
+    monkeypatch.setattr(w.d, "load_policy", unreadable)
+    monkeypatch.setattr(w.d, "autopilot_settings", unreadable)
+    assert w.owner_stop() == 0
+    assert w.d._load_record(w.out, "b5") is None
+
+
+def test_stop_in_a_never_armed_project_with_queued_work_is_the_base(world, monkeypatch):
+    """R2-13: never armed, unmarked queued work, an unreadable policy: the base stop; the
+    queued row stays (base)."""
+    w = world
+    if w.armed:
+        pytest.skip("never armed")
+    w.d.queue_add(w.out, issue=9, phase="plan", tier=1, branch="b9")
+    before = w.d._queue_path(w.out).read_bytes()
+
+    def unreadable(*_a, **_k):
+        raise PermissionError("model-policy.json: permission denied (fixture)")
+    monkeypatch.setattr(w.d, "autopilot_settings", unreadable)
+    assert w.owner_stop() == 0
+    assert w.d._queue_path(w.out).read_bytes() == before

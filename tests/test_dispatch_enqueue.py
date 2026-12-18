@@ -473,78 +473,43 @@ def _holds_of(d, root, reason):
     return [h for h in d.open_holds(root) if h["reason"] == reason]
 
 
-def test_next_package_without_an_issue_reader_holds(local, monkeypatch):
+def _snapshot(d, root):
+    q = d._queue_path(root)
+    return (q.read_bytes() if q.exists() else None, sorted(r["branch"] for r in d.records(root)))
+
+
+def test_next_package_shadow_claims_queues_and_starts_nothing(local, monkeypatch, capsys):
+    """Armed, it only shows the candidate: queue bytes, records and starts equal flags-off."""
+    d, root = local
+    issues = [{"number": 9, "labels": ["ready-for-agent"]}, {"number": 8, "labels": ["ready-for-agent"]},
+              {"number": 3, "labels": ["ready-for-agent"], "blocked": True}, {"number": 4, "labels": ["other"]}]
+    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: issues)
+    launched = []
+    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    _arm(root, {"next_package": False})
+    d.autopilot(root)
+    off = _snapshot(d, root)
+    assert "next package" not in capsys.readouterr().out
+    _arm(root, {"next_package": True})
+    d.autopilot(root)
+    assert _snapshot(d, root) == off and launched == []
+    assert not (d._queue_dir(root) / "next-package.json").exists()
+    assert "next package would be: #8 (lowest ready issue" in capsys.readouterr().out
+
+
+def test_next_package_shadow_without_an_issue_reader_says_so(local, monkeypatch, capsys):
     d, root = local
     _arm(root, {"next_package": True})
     monkeypatch.setattr(d, "ISSUE_READER", None)
     monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
     d.autopilot(root)
-    assert _intents(d, root) == [] and _holds_of(d, root, "next-package-unknown")
-
-
-def test_next_package_takes_only_eligible_issues_in_order(local, monkeypatch):
-    d, root = local
-    _arm(root, {"next_package": True})
-    issues = [{"number": 9, "labels": ["ready-for-agent"]}, {"number": 8, "labels": ["ready-for-agent"]},
-              {"number": 3, "labels": ["ready-for-agent"], "blocked": True}, {"number": 4, "labels": ["other"]}]
-    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: issues, raising=False)
-    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
-    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)  # the claim is what is judged here
-    d.autopilot(root)
-    assert [i["start"]["issue"] for i in _intents(d, root)] == [8]
-
-
-def test_next_package_a_label_withdrawn_while_queued_is_held_at_launch(local, monkeypatch):
-    d, root = local
-    _arm(root, {"next_package": True})
-    issues = [{"number": 8, "labels": ["ready-for-agent"]}]
-    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: issues, raising=False)
-    launched = []
-    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
-    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
-    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)  # the claim only
-    d.autopilot(root)
-    assert [i["start"]["issue"] for i in _intents(d, root)] == [8]
-    issues[0]["labels"] = []  # the owner withdraws the label
-    _chain_drain(d, root)
-    assert launched == [] and _intents(d, root) == [] and _holds_of(d, root, "next-package-dropped")
-
-
-def test_next_package_capacity_is_rechecked_at_launch(local, monkeypatch):
-    d, root = local
-    _arm(root, {"next_package": True, "max_parallel": 1})
-    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: [{"number": 8, "labels": ["ready-for-agent"]}],
-                        raising=False)
-    launched = []
-    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
-    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
-    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)
-    d.autopilot(root)
-    assert [i["start"]["issue"] for i in _intents(d, root)] == [8]
-    monkeypatch.setattr(d, "records", lambda *_a, **_k: [{"branch": "x", "issue": 1, "state": "live"}])
-    _chain_drain(d, root)
-    assert launched == [] and _holds_of(d, root, "next-package-dropped")
-
-
-def test_next_package_a_claim_starts_through_a_successful_tick(local, monkeypatch, tmp_path):
-    """B2 R1-9: the claim is a first-phase request real `start` accepts — one tick claims and the
-    same tick's drain creates the runner."""
-    from test_dispatch import _fake_command
-    d, root = local
-    launches = tmp_path / "launches"
-    _fake_command(root, f'echo "$PROCESS_PHASE $PROCESS_WORKER" >> {launches}\nexit 0\n')
-    _arm(root, {"next_package": True})
-    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: [{"number": 8, "labels": ["ready-for-agent"]}])
-    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
-    d.autopilot(root)
-    time.sleep(1.0)
-    assert _intents(d, root) == []
-    assert [r["issue"] for r in d.records(root)] == [8]
-    assert launches.read_text().split()[0] == "plan"
+    assert "next package would be: none (no issue reader" in capsys.readouterr().out
+    assert _intents(d, root) == [] and _holds_of(d, root, "next-package-unknown") == []
 
 
 def test_next_package_default_reader_reads_gh(local, monkeypatch, tmp_path):
-    """B2 R1-9: the template's reader is `gh issue list`; a `blocked` label is an open blocker."""
+    """The template's reader is `gh issue list`; a `blocked` label is an open blocker."""
     d, root = local
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -562,23 +527,9 @@ def test_next_package_default_reader_reads_gh(local, monkeypatch, tmp_path):
     assert d._gh_issue_reader(root, "ready-for-agent") is None
 
 
-def test_next_package_a_claim_binds_its_own_intent_only(local, monkeypatch):
-    """B2 R1-9: an interrupted claim never governs a later manual start of the same issue."""
-    d, root = local
-    _arm(root, {"next_package": True})
-    monkeypatch.setattr(d, "ISSUE_READER", lambda _root, _label: [])  # the label is gone
-    d._queue_dir(root).mkdir(parents=True, exist_ok=True)
-    d._next_package_save(root, {"f" * 32: 8})  # a claim whose intent never got queued
-    assert _start_cli(d, root, "--enqueue", issue=8) == 0
-    launched = []
-    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
-    _chain_drain(d, root)
-    assert launched == [8] and not _holds_of(d, root, "next-package-dropped")
-
-
-def test_next_package_follows_the_umbrella_order(local, monkeypatch):
-    """B2 R1-9 (U3.4 order): inside an umbrella, a part waits for its `after=` predecessor; parts
-    go in declaration order ahead of the issue number."""
+def test_next_package_shadow_follows_the_umbrella_order(local, monkeypatch, capsys):
+    """U3.4 order, shown: inside an umbrella a part waits for its `after=` predecessor; parts go in
+    declaration order ahead of the issue number."""
     d, root = local
     pol = root / ".process-work/umbrellas/2026-07-04-package.md"
     pol.parent.mkdir(parents=True, exist_ok=True)
@@ -598,6 +549,8 @@ def test_next_package_follows_the_umbrella_order(local, monkeypatch):
     monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
     monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)
     d.autopilot(root)
+    assert "next package would be: #41 (next umbrella part" in capsys.readouterr().out
+    assert _intents(d, root) == []
+    ready.pop(1)  # 41 is gone; 42 still waits for a
     d.autopilot(root)
-    d.autopilot(root)
-    assert [i["start"]["issue"] for i in _intents(d, root)] == [41, 40]  # 42 waits for a
+    assert "next package would be: #40 (lowest ready issue" in capsys.readouterr().out

@@ -40,6 +40,7 @@ import stat
 import tempfile
 import time
 import unicodedata
+import uuid
 import re
 import subprocess
 import sys
@@ -975,9 +976,14 @@ def _enqueue_return_locked(root: Path, branch: str, wt: Path, qid: str, proceede
         if any(e.get("branch") == branch for e in d.queue_load(root)):
             return  # a queued phase returns when it ends
         tier = highest_tier(own_plan_texts(wt, "HEAD", branch) or [])
+        # armed (`locked`): the return is marked like every handoff successor — the drain's launch
+        # gate and pre-spawn recheck read the veto again, so a later veto replaces it
+        mark = ({"launch_id": uuid.uuid4().hex, "_locked": True,
+                 "source": {"started": int(time.time()), "phase": proceeded.phase, "worktree": str(wt)}}
+                if locked else {})
         d.queue_add(root, issue=next(iter(issues)), phase=proceeded.phase, tier=tier, branch=branch,
                     brief=veto_brief(qid, proceeded.question, words, proceeded.phase, proceeded.option, plan, date),
-                    **({"_locked": True} if locked else {}))
+                    **mark)
         print(f"q={qid}: {proceeded.phase} of {branch} queued again")
     except (OSError, ValueError, SystemExit) as exc:
         print(f"q={qid}: the veto is committed, but the rework could not be queued ({exc}) — "
@@ -1604,12 +1610,12 @@ def return_brief(vetoes: tuple[Veto, ...]) -> str:
     return brief[:MAX_TEXT]
 
 
-def _requeue(ctx, d, phase: str, brief: str) -> dict | None:
+def _requeue(ctx, d, phase: str, brief: str, bind: dict | None = None) -> dict | None:
     """Stop the session and queue `phase`. A queue failure after the stop returns
     {phase, why, command}: the controller holds the handoff until the successor exists."""
     rec, branch = ctx.record, ctx.record["branch"]
     if d.autopilot_flag(ctx.root, "repair"):
-        return _requeue_handoff(ctx, d, phase, brief)
+        return _requeue_handoff(ctx, d, phase, brief, bind)
     with d._strict_record_reads():
         rc = d.stop(ctx.root, branch, force=False, keep_report=True)
     if rc != 0:
@@ -1633,7 +1639,7 @@ def _requeue(ctx, d, phase: str, brief: str) -> dict | None:
     return None
 
 
-def _requeue_handoff(ctx, d, phase: str, brief: str) -> None:
+def _requeue_handoff(ctx, d, phase: str, brief: str, bind: dict | None = None) -> None:
     """U1.2 (`autopilot.repair`): the same successor through dispatch's one handoff step —
     queued and the session retired in one critical section, or nothing changes."""
     rec, branch = ctx.record, ctx.record["branch"]
@@ -1643,7 +1649,7 @@ def _requeue_handoff(ctx, d, phase: str, brief: str) -> None:
     try:
         d.handoff_step(ctx.root, rec, {"issue": ctx.issue, "phase": phase, "tier": tier, "branch": branch,
                                   "plan_review": False, "brief": brief, "cls": rec.get("cls"),
-                                  "harness": d.carried_harness(rec, phase)})
+                                  "harness": d.carried_harness(rec, phase)}, bind=bind)
     except d.HandoffRefused as exc:
         print(f"dispatch: {branch} — {exc}; retried next tick", file=sys.stderr)
         return None
@@ -1926,7 +1932,13 @@ def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> dict | None:
             return
     else:
         option = _proceeded_option(ctx.worktree, state.id, branch, d)
-    return _requeue(ctx, d, phase, proceed_brief(state.id, option, phase))
+    # U1.2: the successor is bound to the block it resolves — that report and the conversion
+    # commit (the worktree's HEAD now); the launch gate still holds on a newer report
+    head = d._out(ctx.worktree, "rev-parse", "HEAD") if ctx.worktree is not None else ""
+    epoch = (ctx.report or {}).get("epoch")
+    bind = ({"report": epoch, "commit": head}
+            if head and isinstance(epoch, (int, float)) and not isinstance(epoch, bool) else None)
+    return _requeue(ctx, d, phase, proceed_brief(state.id, option, phase), bind)
 
 
 def _proceeded_option(wt: Path, qid: str, branch: str, d) -> str:
