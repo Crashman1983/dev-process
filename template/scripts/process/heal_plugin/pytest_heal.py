@@ -14,6 +14,11 @@ with the same key and a list of ids it keeps exactly those items (deselected aft
 `ids: null`, an unknown key or no entry it runs whole. A session asked to keep
 nothing, whose items all passed in the first run, exits 0 instead of 5.
 
+v2.136 Q (#490): an ids file with `"mode": "quarantine"` whose `attempt` is this
+session's `PROCESS_HEAL_ATTEMPT` is a quarantine replay: the session runs whole except
+the entry's `skip` ids, deselected after collection like the narrowed re-run's. Every
+other attempt reads the file as above and ignores `skip`.
+
 A nested pytest (a test that runs pytest, in a subprocess or in-process) is no top
 session: the first session of a process tree claims `PROCESS_HEAL_TOP`, and an
 in-process session has its own plugin manager, which the recorder never joins.
@@ -185,20 +190,29 @@ def pytest_configure(config):
     os.environ[TOP_ENV] = str(os.getpid())
     n = _claim(folder)
     key = _key(config)
-    select, known = None, False
+    select, known, skip = None, False, None
     ids = os.environ.get(IDS_ENV)
     if ids:
         try:
             with open(ids, encoding="utf-8") as fh:
-                sessions = json.load(fh).get("sessions", [])
+                data = json.load(fh)
+            sessions = data.get("sessions", [])
         except (OSError, ValueError, AttributeError):
+            data, sessions = {}, []
+        if not isinstance(sessions, list):
             sessions = []
+        attempt = os.environ.get("PROCESS_HEAL_ATTEMPT")
+        # the quarantine replay: only the attempt the file names (never a narrowed re-run)
+        replay = data.get("mode") == "quarantine" and bool(attempt) and data.get("attempt") == attempt
         entry = sessions[n] if n < len(sessions) and isinstance(sessions[n], dict) else None
         if entry is not None and entry.get("key") == key:
             known = True
-            if isinstance(entry.get("ids"), list):
+            if replay:
+                skip = sorted(str(i) for i in entry["skip"]) if isinstance(entry.get("skip"), list) else []
+            elif isinstance(entry.get("ids"), list):
                 select = [str(i) for i in entry["ids"]]
-    st = {"folder": folder, "n": n, "key": key, "select": select, "known": known, "start": time.time(),
+    st = {"folder": folder, "n": n, "key": key, "select": select, "known": known, "skip": skip,
+          "start": time.time(),
           "items": None, "phases": {}, "params": {}, "testsfailed_reports": 0, "collect_errors": 0,
           "interrupted": False, "nodes_down": 0, "session": None}
     config._process_heal = st
@@ -209,13 +223,20 @@ def pytest_configure(config):
 def pytest_configure_node(node):
     st = _state(node.config)
     if st is not None:
-        node.workerinput[SIDE_KEY] = {"select": st["select"]}
+        node.workerinput[SIDE_KEY] = {"select": st["select"], "skip": st["skip"]}
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
     st = _state(config)
     side = st if st is not None else (getattr(config, "_process_heal_worker", None) or {})
+    skip = side.get("skip")
+    if skip:  # the quarantine replay: those ids out, everything else whole
+        gone = set(skip)
+        drop = [i for i in items if i.nodeid in gone]
+        if drop:
+            config.hook.pytest_deselected(items=drop)
+        items[:] = [i for i in items if i.nodeid not in gone]
     select = side.get("select")
     if select is None:
         return
@@ -263,7 +284,7 @@ def pytest_unconfigure(config):
     rec = {
         "n": st["n"], "key": st["key"], "pid": os.getpid(), "start": st["start"], "end": time.time(),
         "attempt": os.environ.get("PROCESS_HEAL_ATTEMPT"), "stage": os.environ.get("PROCESS_HEAL_STAGE"),
-        "known": st["known"], "select": st["select"],
+        "known": st["known"], "select": st["select"], "skip": st["skip"],
         "items": st["items"] if st["items"] is not None else [], "phases": phases, "failed": failed,
         "testsfailed": int(session.testsfailed), "testsfailed_reports": st["testsfailed_reports"],
         "collect_errors": st["collect_errors"],

@@ -1352,3 +1352,47 @@ def test_launch_with_the_flag_off_is_the_base(render, tmp_path):
     rec, _ = _start_execute(out, tmp_path)
     assert "publisher" not in rec and "result" not in rec
     assert "Do not push" not in (tmp_path / "prompt.txt").read_text()
+
+
+def test_a_quarantined_red_gives_no_publish_proof(project):
+    """[P] v2.136 Q (AC-7): a controller publication ignores the quarantine — armed, with a
+    valid entry for its only red (an untouched, opted-in test of a direct pytest step), the
+    frame reaches the suite, is red, and the proof is red; no stamp, no transport. A frame
+    route named `suppressed` is no green route either."""
+    p = project()
+    from test_receipt_i4 import Q_ID, Q_STACK, Q_TESTS, _q_entry, _q_ledger
+    testing_config = p.mod("testing_config")  # the home's
+    heal = p.tmp / "heal-state"
+    heal.mkdir()
+    (heal / "RED_Q").write_text("x")
+    probe = p.tmp / "probe"  # the publication's frame hands the suite no test variables: fixed paths
+    tests = Q_TESTS.replace('os.environ["PROBE"]', repr(str(probe))).replace('os.environ["HEAL_STATE"]',
+                                                                              repr(str(heal)))
+    armed = {"checks": {"quarantine": True}} if "quarantine" in testing_config.CHECK_FLAGS else {}
+    # the worker's `code.py` shadows the stdlib under `python -m` (cwd on sys.path): pytest's own script
+    stack = {**Q_STACK, "runner": [str(Path(sys.executable).parent / "pytest"), *Q_STACK["runner"][3:]]}
+    cfg = {"stacks": {"app": stack}, "red_ids": [{"stack": "app", "narrow": True}], **armed}
+    for rel, text in {"pytest.ini": "[pytest]\n", "app_tests/test_q.py": tests, "app/code.py": "x = 1\n",
+                      "docs/process/testing.local.json": json.dumps(cfg)}.items():
+        (p.wt / rel).parent.mkdir(parents=True, exist_ok=True)
+        (p.wt / rel).write_text(text)
+    _git(p.wt, "add", "-A")
+    _git(p.wt, "commit", "-q", "-m", "the quarantined test, before the work")
+    _git(p.wt, "push", "-q", "--no-verify", "origin", BRANCH)
+    (p.home / ".git/process-quarantine.json").write_text(json.dumps({"entries": [_q_entry()]}))
+    p.launch_worker(files={"app/code.py": "x = 2\n"})
+    r = p.tick(env={"PYTEST_ADDOPTS": "", "PYTHONPATH": "",
+                    "PYTEST_PLUGINS": "", "PYTHONDONTWRITEBYTECODE": "1"})
+    proofs = p.proofs()
+    assert len(proofs) == 1 and proofs[0]["verdict"] == "red", (proofs, r.stdout[-3000:], r.stderr[-3000:])
+    assert probe.exists() and "t suite" in probe.read_text(), (proofs, r.stderr[-3000:])
+    assert "red only from quarantined tests" not in r.stdout + r.stderr, r.stderr[-3000:]
+    stamps = Path(_git(p.wt, "rev-parse", "--path-format=absolute", "--git-path", "process-push-ok"))
+    assert not stamps.exists() or stamps.read_text().strip() == "", stamps.read_text()
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+    assert not [e for e in _q_ledger(p.home) if e.get("event") == "suppressed"]
+    ep = p.mod("execute_publish")
+    line = type("L", (), {"remote_ref": "refs/heads/x", "remote_sha": "a" * 40, "local_sha": "b" * 40})
+    ctx = {"ref": "refs/heads/x", "old": "a" * 40, "new": "b" * 40}
+    assert ep.proof_verdict(p.home, ctx, [line], 0, set(), {"green": "suppressed", "suppressed": [Q_ID]})[0] \
+        != "green"

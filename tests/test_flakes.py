@@ -1290,3 +1290,111 @@ def test_quarantine_entries_are_tower_findings(tmp_path):
     for x in got.values():  # the tower's schema (`tower._valid_finding`)
         assert x["severity"] in ("high", "medium", "low")
         assert all(isinstance(x[k], str) and x[k].strip() for k in ("kind", "what", "because"))
+
+
+# --- v2.136 Q: the plugin deselects only in the matching quarantine replay (AC-10) ---------
+
+def test_the_plugin_skips_only_in_the_matching_quarantine_replay(tmp_path):
+    proj = tmp_path / "p"
+    proj.mkdir()
+    (proj / "pytest.ini").write_text("[pytest]\n")
+    (proj / "test_p.py").write_text("def test_a(): pass\n\n\ndef test_q(): pass\n\n\ndef test_c(): pass\n")
+    f = _flakes()
+    folder = tmp_path / "heal"
+    ids_all = ["test_p.py::test_a", "test_p.py::test_c", "test_p.py::test_q"]
+
+    def run(phase, attempt, ids=None, *extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PROCESS_HEAL", "PYTEST_"))}
+        env.update({"PYTEST_PLUGINS": "pytest_heal", "PYTHONPATH": str(f.PLUGIN_DIR),
+                    "PROCESS_HEAL_DIR": str(folder / phase), "PROCESS_HEAL_ATTEMPT": attempt,
+                    "PYTHONDONTWRITEBYTECODE": "1"})
+        if ids:
+            env["PROCESS_HEAL_IDS"] = str(ids)
+        r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *extra, "test_p.py"],
+                           cwd=proj, env=env, capture_output=True, text=True)
+        return r, json.loads((folder / phase / "0000.json").read_text())
+    r, first = run("first", "att")  # the base control: a whole first run
+    assert r.returncode == 0 and sorted(first["items"]) == ids_all, r.stdout
+    key = first["key"]
+    replay = tmp_path / "replay.json"
+    replay.write_text(json.dumps({"mode": "quarantine", "attempt": "att-q",
+                                  "sessions": [{"key": key, "skip": ["test_p.py::test_q"]}]}))
+    r, got = run("quarantine", "att-q", replay)
+    assert r.returncode == 0 and sorted(got["items"]) == ["test_p.py::test_a", "test_p.py::test_c"], (got, r.stdout)
+    assert got["skip"] == ["test_p.py::test_q"] and got["known"] and got["select"] is None, got
+    _r, xfirst = run("first-xdist", "att", None, "-n", "2")  # the key names the args
+    xreplay = tmp_path / "xreplay.json"
+    xreplay.write_text(json.dumps({"mode": "quarantine", "attempt": "att-q",
+                                   "sessions": [{"key": xfirst["key"], "skip": ["test_p.py::test_q"]}]}))
+    r, got = run("quarantine-xdist", "att-q", xreplay, "-n", "2")  # the workers get the skip too
+    assert r.returncode == 0 and "test_p.py::test_q" not in got["items"] and len(got["items"]) == 2, (got, r.stdout)
+    assert "test_p.py::test_q" not in got["phases"], got
+    # a narrowed re-run (another attempt) whose ids file is a stale quarantine one keeps its base selection
+    stale = tmp_path / "stale.json"
+    stale.write_text(json.dumps({"mode": "quarantine", "attempt": "att-q",
+                                 "sessions": [{"key": key, "ids": ["test_p.py::test_q"],
+                                               "skip": ["test_p.py::test_a", "test_p.py::test_q"]}]}))
+    r, got = run("rerun", "att", stale)
+    assert got["select"] == ["test_p.py::test_q"] and got["items"] == ["test_p.py::test_q"], got
+    assert not got.get("skip") and r.returncode == 0, got
+
+
+def test_an_invalid_quarantine_entry_says_why(render, tmp_path):
+    """AC-6: expired, overlong, issue-less and same-branch entries suppress nothing, and the
+    real branch push names why for each."""
+    from test_receipt_i4 import Q_ARMED, Q_ID, _q_config, _q_entry, _q_iso, _q_ledger, _q_project, _q_push, \
+        _q_store, _q_stores
+    out, _bare, git, _state, cfg = _q_project(render, tmp_path)
+    _q_store(out, [_q_entry(until=_q_iso(-60), added=_q_iso(-86400)),
+                   _q_entry(until=_q_iso(13 * 86400), added=_q_iso(-2 * 86400)),
+                   _q_entry(issue=""),
+                   _q_entry(**{"from": "feature"})])
+    _q_config(out, git, cfg)
+    before = _q_stores(out)
+    r, said = _q_push(git, tmp_path, "origin", "feature")  # the base control: red, no quarantine line
+    assert r.returncode == 1 and "quarantine:" not in said, said
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 1, said
+    for why in ("expired ", "longer than 14 days", "no issue", "added from the pushing branch feature"):
+        assert f"pre-push: quarantine: {Q_ID} skips nothing — {why}" in said, (why, said)
+    assert "red only from quarantined tests" not in said and not _q_ledger(out) and _q_stores(out) == before
+
+
+def test_quarantine_flag_off_reads_no_file(render, tmp_path, monkeypatch):
+    """AC-7 [P]: `checks.quarantine` off — the branch push (the hook in-process) and the
+    tower's findings never open the store, even with a valid entry for the only red."""
+    import builtins
+    import io
+    from _helpers import TEMPLATE_SCRIPTS, load_script
+    from test_pre_push import _env
+    from test_receipt_i4 import Q_ENV, _q_config, _q_entry, _q_project, _q_store
+    out, _bare, git, state, cfg = _q_project(render, tmp_path)
+    store = _q_store(out, [_q_entry()])
+    head = _q_config(out, git, cfg)
+    for k, v in {**Q_ENV, "PROBE": str(tmp_path / "probe"), "HEAL_STATE": str(state),
+                 "PYTHONDONTWRITEBYTECODE": "1"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.chdir(out)
+    mod = load_script(TEMPLATE_SCRIPTS / "pre_push.py")
+    f = _flakes()
+    opened: list = []
+    real_os_open, real_open = os.open, builtins.open
+
+    def spy_os_open(path, *a, **k):
+        if store.name in str(path):
+            opened.append(str(path))
+        return real_os_open(path, *a, **k)
+
+    def spy_open(path, *a, **k):
+        if store.name in str(path):
+            opened.append(str(path))
+        return real_open(path, *a, **k)
+    monkeypatch.setattr(os, "open", spy_os_open)
+    monkeypatch.setattr(builtins, "open", spy_open)
+    monkeypatch.setattr(io, "open", spy_open)
+    line = mod.merge_route.RefLine("refs/heads/feature", head, "refs/heads/feature", "0" * 40)
+    assert mod.run(out, [line], _env(tmp_path, Q_ENV)) == 1  # red: the entry is never read
+    assert "t suite" in (tmp_path / "probe").read_text()
+    assert not [x for x in f.flaky_findings(out) if x["kind"].startswith("quarantine")]
+    assert opened == [], opened

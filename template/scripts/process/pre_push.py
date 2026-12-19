@@ -720,6 +720,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
     healed = False  # v2.135 I4: that run was green only through a heal
     repeated = False  # B4 verify #4: ... or only on the repeat of an aborted attempt
     hits: list[str] = []
+    suppressed: tuple = ()  # v2.136 Q: the run was red only from these quarantined ids
     wants_tests = testable and scope == "code" and "tests" not in skips
     delta = (_delta_hit(root, head, stamps, scope, reach)
              if wants_tests and not tree_hit and stamps and reach and klass == "branch" else None)
@@ -739,18 +740,26 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
                 and env.get(merge_route.ROUTE_ENV) == "train" and test_select.selection_guard(root)):
             line = updates[0]
             route["push_range"] = (line.remote_sha, line.local_sha)
+        quarantine = _quarantine(root, cfg, klass, updates, changed) \
+            if klass == "branch" and not publish_home and not skips else None
         try:
             rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree,
-                                 hits=hits, touched_range=changed, lookup=not publish_home, **route)
+                                 hits=hits, touched_range=changed, lookup=not publish_home, **route,
+                                 **({"quarantine": quarantine} if quarantine is not None else {}))
         except test_select.Unjudgeable as exc:
             _say(f"cannot select tests: {exc}")
             return 2
-        if rc:
+        suppressed = tuple(getattr(rc, "suppressed", ()) or ()) if quarantine is not None and rc == 1 else ()
+        if rc and not suppressed:
             return rc
         selected = not hits
         healed = bool(getattr(rc, "healed", False))
         repeated = bool(getattr(rc, "repeated", False))
-    if "merge-select" in hits:
+    if suppressed:
+        # v2.136 Q (I4): the push goes on, nothing reusable stays — no sha, tree or reach
+        # stamp, no certificate; `ran["green"]` names no green route, so no publish proof
+        _say(f"no stamp — red only from quarantined tests: {', '.join(suppressed)}")
+    elif "merge-select" in hits:
         _say("no stamp — a selection certificate is no full pass")
     elif owed:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
@@ -796,11 +805,35 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
             _write_stamps(root, keys)
             if notes:
                 _say(f"stamp written — uncommitted notes left aside ({notes} file(s))")
+    if suppressed:  # no green route at all: a publish proof reads "unknown", never "green"
+        ran.update(green="suppressed", suppressed=list(suppressed), binding=binding, owed=list(owed),
+                   healed=healed, hits=list(hits))
+        return 0
     # v2.135 U2: how this push went green, for a controller publication's proof (I4)
     ran.update(green=("tree-stamp" if tree_hit else "delta-stamp" if delta else
                       ("certificate" if hits else "run") if wants_tests else "no-tests"),
                binding=binding, owed=list(owed), healed=healed, hits=list(hits))
     return 0
+
+
+def _quarantine(root: Path, cfg: dict, klass: str, updates: list, changed) -> dict | None:
+    """v2.136 Q (`checks.quarantine`, #490): the local branch push's valid entries and the
+    change's touched set, or None (flag off: the store is never opened). An entry from a
+    pushing branch, or any other invalid one, suppresses nothing; the push says why."""
+    import flakes  # noqa: PLC0415
+    if klass != "branch" or not flakes.quarantine_armed(cfg):
+        return None
+    pushing = {ln.remote_ref.removeprefix("refs/heads/") for ln in updates}
+    here = _git_out(root, "symbolic-ref", "--short", "-q", "HEAD")
+    if here:
+        pushing.add(here)
+    valid, invalid, why = flakes.quarantine_split(root, pushing=frozenset(pushing))
+    if why:
+        _say(f"quarantine: {why} — nothing is suppressed")
+        valid = []
+    for entry, problem in invalid:
+        _say(f"quarantine: {flakes._entry_name(entry)} skips nothing — {problem}")
+    return {"entries": valid, "touched": None if changed is None else frozenset(changed)}
 
 
 ARMED_CONTEXT_ENV = merge_route.ARMED_CONTEXT_ENV

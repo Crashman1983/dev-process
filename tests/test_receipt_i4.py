@@ -944,3 +944,371 @@ def test_a_narrowed_heal_after_a_memory_repeat_keeps_the_repeated_mark(heal):  #
     r = heal.go({"unit": [kill, ["tu/test_u.py"], ["tu/test_v.py"]]}, flake=["FLAKE"])
     assert r.state == "green" and r.retried == (FLAKY_ID,), (r, heal.said[-4:])
     assert r.repeated, r
+
+
+# === v2.136 B · Q: a quarantined red never becomes a reusable green (#490) ==================
+# The store is `<git-common-dir>/process-quarantine.json`, outside every tree; only the
+# local branch push reads it, under `checks.quarantine`. Every armed case first runs a
+# base-valid control (no new key); on the base the arm step's ConfigError (exit 2) is
+# what makes the change assertion fail.
+
+Q_ID = "app_tests/test_q.py::test_q"
+Q_TESTS = """import os
+from pathlib import Path
+
+
+def test_ok():
+    with open(os.environ["PROBE"], "a") as fh:
+        fh.write("t suite\\n")
+
+
+def test_q():
+    assert not (Path(os.environ["HEAL_STATE"]) / "RED_Q").exists(), "quarantined red"
+"""
+Q_STACK = {"paths": ["app/"], "runner": [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "{paths}"],
+           "tests": ["app_tests/test_*.py"], "map": [{"from": "app/*.py", "to": ["app_tests"]}], "unmapped": "skip"}
+Q_ARMED = {"checks": {"quarantine": True}}
+Q_ENV = {"PYTEST_ADDOPTS": "", "PYTHONPATH": "", "PYTEST_PLUGINS": ""}
+
+
+def _q_iso(seconds: float) -> str:
+    import datetime as dt
+    t = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=seconds)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _q_entry(tid=Q_ID, **over) -> dict:
+    return {"file": tid.split("::")[0], "id": tid, "issue": "#7", "added": _q_iso(-3600),
+            "until": _q_iso(7 * 86400), "from": "main", **over}
+
+
+def _q_store(out: Path, entries) -> Path:
+    path = out / ".git/process-quarantine.json"
+    path.write_text(json.dumps({"entries": list(entries)}))
+    return path
+
+
+def _q_project(render, tmp_path, *, stacks=None, main_files=None, red=True):
+    """The rendered project with a bare origin and the installed hook, on `feature`.
+    The quarantined test lives on main (untouched by the branch); RED_Q makes it red."""
+    from test_pre_push import _make_project, _write
+    out, bare, git = _make_project(render, tmp_path)
+    git("checkout", "-q", "main")
+    files = {"pytest.ini": "[pytest]\n", "app_tests/test_q.py": Q_TESTS, **(main_files or {})}
+    for rel, text in files.items():
+        _write(out, rel, text)
+    git("add", "-A")
+    git("commit", "-qm", "quarantine fixtures")
+    git("push", "-q", "--no-verify", "origin", "main")
+    git("checkout", "-q", "feature")
+    git("rebase", "-q", "main")
+    state = tmp_path / "heal-state"
+    state.mkdir(exist_ok=True)
+    if red:
+        (state / "RED_Q").write_text("x")
+    cfg = {"stacks": stacks or {"app": Q_STACK}, "red_ids": [{"stack": n, "narrow": True} for n in (stacks or {"app": 0})]}
+    return out, bare, git, state, cfg
+
+
+def _q_config(out, git, cfg, flags=None, message="config"):
+    from test_pre_push import _write
+    _write(out, "docs/process/testing.local.json", json.dumps({**cfg, **(flags or {})}))
+    git("add", "-A")
+    git("commit", "-qm", message)
+    return git("rev-parse", "HEAD").stdout.strip()
+
+
+def _q_stores(out) -> dict:
+    """The stores a reusable green lives in: push stamps, certificates, publish proofs."""
+    common = out / ".git"
+    found = {}
+    for p in [common / "process-push-ok", *(common / "process-certificates").rglob("*"),
+              *common.rglob("publish-proof/*")]:
+        if p.is_file() and not p.name.startswith(".lock"):
+            found[str(p.relative_to(common))] = p.read_bytes()
+    return found
+
+
+def _q_ledger(out) -> list[dict]:
+    p = out / ".git/process-flakes.jsonl"
+    return [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()] if p.exists() else []
+
+
+def test_a_kill_after_the_suppression_ledger_append_leaves_nothing_reusable(render, tmp_path, monkeypatch):
+    """AC-7 (I4 crash point): the hook in-process, killed right after the `suppressed`
+    ledger append. Nothing reusable is left: no push stamp, certificate or publish proof."""
+    from _helpers import TEMPLATE_SCRIPTS, load_script
+    from test_pre_push import _env
+    out, _bare, git, state, cfg = _q_project(render, tmp_path)
+    _q_store(out, [_q_entry()])
+    for k, v in {**Q_ENV, "PROBE": str(tmp_path / "probe"), "HEAL_STATE": str(state),
+                 "PYTHONDONTWRITEBYTECODE": "1"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.chdir(out)
+    mod = load_script(TEMPLATE_SCRIPTS / "pre_push.py")
+    import flakes
+    real = flakes.record
+    appended: list = []
+
+    def record(root, entries):
+        ok = real(root, entries)
+        if any(e.get("event") == "suppressed" for e in entries):
+            appended.append(ok)
+            raise Killed()
+        return ok
+    monkeypatch.setattr(flakes, "record", record)
+
+    def push(head):
+        line = mod.merge_route.RefLine("refs/heads/feature", head, "refs/heads/feature", "0" * 40)
+        return mod.run(out, [line], _env(tmp_path, Q_ENV))
+    # the base control: flags off, the quarantined red is red, nothing appended or stamped
+    head = _q_config(out, git, cfg)
+    before = _q_stores(out)
+    assert push(head) == 1 and not appended
+    assert "t suite" in (tmp_path / "probe").read_text()  # the suite ran
+    assert _q_stores(out) == before
+    head = _q_config(out, git, cfg, Q_ARMED, "arm")
+    killed = False
+    try:
+        push(head)
+    except Killed:
+        killed = True
+    assert killed and appended == [True], appended
+    assert [e["id"] for e in _q_ledger(out) if e.get("event") == "suppressed"] == [Q_ID]
+    assert _q_stores(out) == before, set(_q_stores(out)) - set(before)
+
+
+def _q_push(git, tmp_path, *args):
+    from test_pre_push import _push
+    state = tmp_path / "heal-state"
+    r = _push(git, *args, env={**Q_ENV, "HEAL_STATE": str(state)})
+    return r, r.stdout + r.stderr
+
+
+def _q_probe(tmp_path) -> list[str]:
+    from test_pre_push import _probe
+    return _probe(tmp_path)
+
+
+def _q_gate_stamps(out) -> dict:
+    store = out / ".git/process-gates-ok"
+    return {p.name: p.read_bytes() for p in store.iterdir() if not p.name.startswith(".")} if store.is_dir() else {}
+
+
+def test_a_quarantined_red_pushes_and_leaves_no_reusable_green(render, tmp_path):
+    """AC-5: a real branch push; the red comes only from a valid entry's untouched, opted-in
+    (file, id), whose clean replay without it is green. It pushes, prints the ids and leaves
+    nothing reusable; the gate stamp is untouched by the quarantine; a second push of the
+    same head runs the tests again."""
+    out, _bare, git, _state, cfg = _q_project(render, tmp_path)
+    _q_store(out, [_q_entry()])
+    _q_config(out, git, cfg)
+    before = _q_stores(out)
+    r, said = _q_push(git, tmp_path, "origin", "feature")  # the base control: red, nothing stored
+    assert r.returncode == 1 and "t suite" in _q_probe(tmp_path), said
+    assert _q_stores(out) == before and not _q_ledger(out), said
+    gates = _q_gate_stamps(out)
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 0, said
+    assert f"pre-push: no stamp — red only from quarantined tests: {Q_ID}" in said, said
+    assert _q_probe(tmp_path).count("t suite") == 2  # the first run and the replay
+    assert _q_stores(out) == before, set(_q_stores(out)) - set(before)
+    assert [(e["event"], e["id"], e["issue"]) for e in _q_ledger(out)] == [("suppressed", Q_ID, "#7")]
+    # the gate stamp proves gates only: the gate runner's own rule writes it (as for a green
+    # push), the suppressed test red neither writes nor removes one
+    after = _q_gate_stamps(out)
+    assert set(gates) <= set(after), (gates, after)
+    assert all(json.loads(after[k]).get("result") == "green" for k in set(after) - set(gates)), after
+    r, said = _q_push(git, tmp_path, "origin", "HEAD:refs/heads/feature-again")
+    assert r.returncode == 0 and "t suite" in _q_probe(tmp_path), said  # no test stamp: the tests run again
+    assert "passed this push before" not in said and _q_stores(out) == before, said
+
+
+def _q_refused(out, git, tmp_path, cfg, why: str, *, store=None, partial=False):
+    """The base control (flag off: red, nothing stored), then armed: still red, the exact
+    verdict line, no `suppressed` event and no reusable green."""
+    _q_store(out, store or [_q_entry()])
+    _q_config(out, git, cfg)
+    before = _q_stores(out)
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 1 and "t suite" in _q_probe(tmp_path), said
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 1 and "t suite" in _q_probe(tmp_path), said
+    assert f"flakes: the quarantine suppresses nothing — {why}" in said, said
+    assert ("pre-push: no stamp — red only" if partial else "red only from quarantined tests") not in said, said
+    assert not [e for e in _q_ledger(out) if e.get("event") == "suppressed"], _q_ledger(out)
+    assert _q_stores(out) == before
+    return said
+
+
+_Q_WRAPPER = """import os, subprocess, sys
+from pathlib import Path
+rc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *sys.argv[1:]]).returncode
+state = Path(os.environ["HEAL_STATE"])
+once = state / "CHECK_ONCE"
+red = (state / "CHECK_RED").exists() or (once.exists() and (once.unlink() or True))
+print("wrapper check: " + ("FAIL" if red else "ok"))
+sys.exit(rc or (1 if red else 0))
+"""
+_Q_WRAPPED = {**Q_STACK, "runner": [sys.executable, "tools/run_q.py", "{paths}"]}
+_Q_NOT_DIRECT = "the step is no direct pytest invocation (pytest, python -m pytest, uv run pytest)"
+
+
+def test_a_failing_wrapper_check_is_never_suppressed(render, tmp_path):
+    """AC-6: the quarantined pytest failure plus a wrapper's own failing check — red."""
+    out, _bare, git, state, cfg = _q_project(render, tmp_path, stacks={"app": _Q_WRAPPED},
+                                             main_files={"tools/run_q.py": _Q_WRAPPER})
+    (state / "CHECK_RED").write_text("x")
+    _q_refused(out, git, tmp_path, cfg, _Q_NOT_DIRECT)
+
+
+def test_a_wrapper_red_only_on_the_first_attempt_is_refused(render, tmp_path):
+    """AC-6: the wrapper's check fails only on the first attempt; a replay would be green.
+    The command is ambiguous, so the base ladder decides: red."""
+    out, _bare, git, state, cfg = _q_project(render, tmp_path, stacks={"app": _Q_WRAPPED},
+                                             main_files={"tools/run_q.py": _Q_WRAPPER})
+    (state / "CHECK_ONCE").write_text("x")
+    _q_store(out, [_q_entry()])
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 1 and "wrapper check: FAIL" in said and not (state / "CHECK_ONCE").exists(), said
+    assert f"flakes: the quarantine suppresses nothing — {_Q_NOT_DIRECT}" in said, said
+    assert "flakes: no narrowed re-run" in said or "does not heal" in said, said  # the base ladder ran
+    assert not [e for e in _q_ledger(out) if e.get("event") == "suppressed"]
+
+
+_Q_NO_REPORT = """import os
+import pytest
+
+if os.environ.get("PROCESS_HEAL_IDS"):
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_protocol(item, nextitem):
+        return True if item.name == "test_ok" else None  # no report at all for test_ok
+"""
+_Q_FORCED_EXIT = """import os
+
+if os.environ.get("PROCESS_HEAL_IDS"):
+    def pytest_sessionfinish(session, exitstatus):
+        session.exitstatus = 0  # exits 0 although a test failed
+
+
+    def pytest_runtest_call(item):
+        if item.name == "test_ok":
+            raise AssertionError("red in the replay only")
+"""
+
+
+@pytest.mark.parametrize("conftest, why", [
+    (_Q_NO_REPORT, "app_tests/test_q.py::test_ok did not pass in the replay (no report)"),
+    (_Q_FORCED_EXIT, "the replay session is not green"),
+], ids=["no-report", "failure"])
+def test_an_incomplete_replay_suppresses_nothing(render, tmp_path, conftest, why):
+    """AC-6: the replay exits 0, but a retained item has no report, or its session reports
+    a failure."""
+    out, _bare, git, _state, cfg = _q_project(render, tmp_path, main_files={"app_tests/conftest.py": conftest})
+    said = _q_refused(out, git, tmp_path, cfg, why)
+    assert "the command once more without them" in said, said  # the replay ran
+
+
+_Q_X_TESTS = """import os
+from pathlib import Path
+
+
+def test_one():
+    assert not (Path(os.environ["HEAL_STATE"]) / "RED_X").exists(), "red"
+"""
+
+
+def _q_two_rootdirs(render, tmp_path):
+    stacks = {name: {"paths": [f"{name}/"], "tests": [f"{name}/tests/test_*.py"],
+                     "runner": [*Q_STACK["runner"][:-1], "{paths}"],
+                     "map": [{"from": f"{name}/*.py", "to": [f"{name}/tests"]}], "unmapped": "skip"}
+              for name in ("a", "b")}
+    files = {f"{n}/{rel}": text for n in ("a", "b")
+             for rel, text in (("pytest.ini", "[pytest]\n"), ("tests/test_x.py", _Q_X_TESTS),
+                               ("tests/test_ok.py", Q_TESTS.split("\n\n\ndef test_q")[0] + "\n"))}
+    out, bare, git, state, cfg = _q_project(render, tmp_path, stacks=stacks, main_files=files, red=False)
+    from test_pre_push import _write
+    for n in ("a", "b"):
+        _write(out, f"{n}/code.py", "x = 2\n")
+    (state / "RED_X").write_text("x")
+    return out, git, cfg
+
+
+def test_a_bare_id_in_another_rootdir_is_never_suppressed(render, tmp_path):
+    """AC-6: `tests/test_x.py::test_one` fails under the rootdirs `a/` and `b/`; the entry
+    names `a/`'s file only. `a`'s step is suppressed, `b`'s stays red: the push is red and
+    nothing is recorded."""
+    out, git, cfg = _q_two_rootdirs(render, tmp_path)
+    said = _q_refused(out, git, tmp_path, cfg,
+                      "tests/test_x.py::test_one has no valid quarantine entry for its file",
+                      store=[_q_entry("a/tests/test_x.py::test_one")], partial=True)
+    assert "flakes: red only from quarantined tests: a/tests/test_x.py::test_one" in said, said  # a's step
+
+
+def _q_case(case, render, tmp_path):
+    from test_pre_push import _write
+    main = {}
+    if case == "another-red":
+        main["app_tests/test_q.py"] = Q_TESTS + "\n\ndef test_r():\n    assert 0, 'not quarantined'\n"
+    if case == "unattributed":
+        main["app_tests/test_teardown.py"] = (  # its failure is no test call's: a teardown error
+            "import os\nfrom pathlib import Path\nimport pytest\n\n\n@pytest.fixture\ndef fx():\n    yield\n"
+            "    assert not (Path(os.environ['HEAL_STATE']) / 'RED_Q').exists()\n\n\ndef test_t(fx):\n    pass\n")
+    out, _bare, git, _state, cfg = _q_project(render, tmp_path, main_files=main)
+    if case == "touched":
+        _write(out, "app_tests/test_q.py", Q_TESTS + "\n# touched by the branch\n")
+    if case == "no-sidecars":
+        cfg = {**cfg, "red_ids": []}
+    return out, git, cfg
+
+
+@pytest.mark.parametrize("case, why", [
+    ("another-red", "app_tests/test_q.py::test_r has no valid quarantine entry for its file"),
+    ("touched", "app_tests/test_q.py::test_q is in a file the change touches"),
+    ("unattributed", "the pytest session: a setup or teardown error"),
+    ("no-sidecars", "no sidecars (the stack is not opted in with red_ids narrow, or the plugin cannot load)"),
+])
+def test_suppression_needs_every_failure_quarantined(render, tmp_path, case, why):
+    """AC-6: a suppressed id beside another red, a touched file, an unattributed failure (a
+    teardown error, no test call's), or no sidecars: the base ladder, red."""
+    out, git, cfg = _q_case(case, render, tmp_path)
+    _q_refused(out, git, tmp_path, cfg, why)
+
+
+def _q_arm_if_known() -> dict:
+    """[P] cases arm the flag only where it parses (on the base it is a ConfigError)."""
+    import testing_config
+    return Q_ARMED if "quarantine" in testing_config.CHECK_FLAGS else {}
+
+
+def test_quarantine_is_ignored_outside_the_branch_push(render, tmp_path):
+    """AC-7 [P]: armed, with a valid entry for the only red, the merge-class push, the
+    `test_select` CLI (branch and merge class) each reach their suite and report red; no
+    proof file is written and nothing is suppressed. `finish --tests` blocks on readiness
+    before its suite in this fixture; `certifying_run` drops `quarantine` for any certifying
+    or self-recording caller (finish, train), which the kill test's in-process run covers."""
+    from test_pre_push import _env
+    out, _bare, git, state, cfg = _q_project(render, tmp_path)
+    _q_store(out, [_q_entry()])
+    suite = f"{sys.executable} -m pytest -q -p no:cacheprovider app_tests"
+    cfg = {**cfg, "merge_suite": suite, "red_ids": [*cfg["red_ids"], {"stage": "unit", "narrow": True}]}
+    _q_config(out, git, cfg, _q_arm_if_known(), "arm")
+    before = _q_stores(out)
+    env = _env(tmp_path, {**Q_ENV, "HEAL_STATE": str(state)})
+    said = {}
+    from test_pre_push import _push
+    r = _push(git, "origin", "HEAD:main", env={**Q_ENV, "HEAL_STATE": str(state), "PROCESS_MERGE_ROUTE": "finish"})
+    said["merge-push"] = (r.returncode, r.stdout + r.stderr, _q_probe(tmp_path))
+    for name, argv in (("select-branch", ["scripts/process/test_select.py", "run"]),
+                       ("select-merge", ["scripts/process/test_select.py", "run", "--class", "merge", "--base", "main"])):
+        r = subprocess.run([sys.executable, *argv], cwd=out, capture_output=True, text=True, env=env)
+        said[name] = (r.returncode, r.stdout + r.stderr, _q_probe(tmp_path))
+    for name, (rc, text, probe) in said.items():
+        assert rc == 1 and "t suite" in probe, (name, rc, text[-3000:])
+        assert "red only from quarantined tests" not in text and "quarantine:" not in text \
+            and "flakes: quarantine" not in text and "suppress" not in text, (name, text[-3000:])
+    assert not [e for e in _q_ledger(out) if e.get("event") == "suppressed"]
+    assert _q_stores(out) == before, set(_q_stores(out)) - set(before)
