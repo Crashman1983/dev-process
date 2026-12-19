@@ -6,6 +6,7 @@ never edits: no ruff, a non-Python file or a timeout is silent with exit 0.
 The hook runs as a subprocess with the payload Claude Code sends on stdin."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -55,6 +56,39 @@ def _payload(out: Path, file_path: Path, tool="Edit"):
             "tool_response": {"success": True}}
 
 
+def _python_only_bin(bindir: Path) -> Path:
+    """A PATH directory with `python` (no `python3`) — the installed command must find it."""
+    bindir.mkdir(parents=True, exist_ok=True)
+    (bindir / "python").symlink_to(sys.executable)
+    return bindir
+
+
+def _registered_context(out: Path, payload: dict, path: str, log: Path | None = None) -> str:
+    """Install the opt-in, then run every PostToolUse command the project's settings register
+    for the payload's tool, as Claude Code does (a shell, the payload on stdin). No registered
+    hook is no context."""
+    subprocess.run(["git", "init", "-q", str(out)], check=True)
+    subprocess.run([sys.executable, str(out / "scripts/process/install_hooks.py"), "--write-lint"],
+                   cwd=out, capture_output=True, text=True)
+    settings = out / ".claude/settings.json"
+    groups = json.loads(settings.read_text(encoding="utf-8")).get("hooks", {}).get(
+        "PostToolUse", []) if settings.is_file() else []
+    env = {"PATH": path, "CLAUDE_PROJECT_DIR": str(out), "HOME": os.environ.get("HOME", "")}
+    if log is not None:
+        env["FAKE_RUFF_LOG"] = str(log)
+    contexts = []
+    for group in groups:
+        if not re.fullmatch(group.get("matcher", ""), payload["tool_name"]):
+            continue
+        for hook in group.get("hooks", []):
+            r = subprocess.run(hook["command"], shell=True, input=json.dumps(payload), env=env,
+                               cwd=out, capture_output=True, text=True, timeout=60)
+            assert r.returncode == 0, r.stderr
+            if r.stdout.strip():
+                contexts.append(json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
+    return "\n".join(contexts)
+
+
 def test_flagged_file_returns_findings(render, tmp_path):
     out = _render(render, tmp_path)
     src = out / "pkg" / "mod.py"
@@ -62,7 +96,7 @@ def test_flagged_file_returns_findings(render, tmp_path):
     src.write_text("import os\n", encoding="utf-8")
     before = src.read_bytes()
     log = tmp_path / "ruff.log"
-    bindir = tmp_path / "bin"
+    bindir = _python_only_bin(tmp_path / "bin")
     _fake_ruff(bindir, LOGGING_RUFF + """
 if sys.argv[1] == "check":
     print("pkg/mod.py:1:8: F401 [*] `os` imported but unused")
@@ -70,18 +104,15 @@ if sys.argv[1] == "check":
 print("Would reformat: pkg/mod.py")
 sys.exit(1)
 """)
-    r, _ = _hook(out, _payload(out, src), str(bindir), log=log)
-    assert r.returncode == 0, r.stderr
-    reply = json.loads(r.stdout)
-    spec = reply["hookSpecificOutput"]
-    assert spec["hookEventName"] == "PostToolUse"
-    assert "F401" in spec["additionalContext"]
-    assert "Would reformat: pkg/mod.py" in spec["additionalContext"]
+    context = _registered_context(out, _payload(out, src), str(bindir), log=log)
+    assert "F401" in context, context
+    assert "Would reformat: pkg/mod.py" in context
     assert src.read_bytes() == before
     calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     # ruff check and ruff format --check on that one file, from the repository root
     assert [c["argv"][0] for c in calls] == ["check", "format"]
     assert "--check" in calls[1]["argv"]
+    assert {"--no-fix", "--no-fix-only"} <= set(calls[0]["argv"])
     for c in calls:
         assert Path(c["cwd"]).resolve() == out.resolve()
         assert c["argv"][-1] == "pkg/mod.py"
@@ -101,15 +132,11 @@ def test_nested_config_applies(render, tmp_path):
     outer = out / "script.py"
     inner.write_text(body, encoding="utf-8")
     outer.write_text(body, encoding="utf-8")
-    path = str(Path(ruff).parent)
+    bindir = _python_only_bin(tmp_path / "bin")
+    (bindir / "ruff").symlink_to(ruff)
 
-    r, _ = _hook(out, _payload(out, inner, tool="Write"), path)
-    assert r.returncode == 0, r.stderr
-    assert "T201" in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
-
-    r, _ = _hook(out, _payload(out, outer, tool="Write"), path)
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == "", r.stdout
+    assert "T201" in _registered_context(out, _payload(out, inner, tool="Write"), str(bindir))
+    assert _registered_context(out, _payload(out, outer, tool="Write"), str(bindir)) == ""
 
     assert inner.read_text(encoding="utf-8") == body and outer.read_text(encoding="utf-8") == body
     assert not (out / ".ruff_cache").exists()
@@ -162,3 +189,18 @@ def test_hook_renders_only_with_git_hooks_and_claude(render, tmp_path):
     assert (other / "scripts/process/install_hooks.py").is_file()
     off = render(tmp_path / "c", {"project_name": "d", "modules": {"git_hooks": False}})
     assert not (off / HOOK).exists()
+
+
+def test_project_autofix_settings_leave_edited_file_unchanged(render, tmp_path):
+    ruff = shutil.which("ruff")
+    assert ruff, "real ruff is a dev dependency and must be on PATH (no skip)"
+    out = _render(render, tmp_path)
+    # fix settings are read from the configuration at the root ruff runs from
+    for name, cfg in (("fix", "fix = true\n"), ("fix-only", "fix-only = true\n")):
+        (out / "ruff.toml").write_text(cfg + '[lint]\nselect = ["F401"]\n', encoding="utf-8")
+        src = out / "mod.py"
+        src.write_text("import os\n", encoding="utf-8")
+        r, _ = _hook(out, _payload(out, src), str(Path(ruff).parent))
+        assert r.returncode == 0, r.stderr
+        assert src.read_text(encoding="utf-8") == "import os\n", name
+        assert "F401" in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"], name

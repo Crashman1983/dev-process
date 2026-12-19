@@ -659,7 +659,8 @@ def test_follow_ups_bundle_is_an_allowed_alternative(render_ro):
     # the default routing is worded as before
     assert "Follow-up issues are grouped by cause: one issue per cause" in findings
     # the bundle is an allowed alternative, no longer a pending proposal
-    assert ("An allowed alternative is one bundle issue per work, with one checklist item "
-            "per cause.") in findings
+    # with the exceptions that keep their own issue
+    assert ("Allowed alternative: one bundle issue per work, one checklist item per cause, "
+            "except another assignee, surface or tier, or an urgent lead item.") in findings
     assert "separate proposal" not in findings
     assert len(text.split()) <= REFUTE_WORDS_AT_BASE

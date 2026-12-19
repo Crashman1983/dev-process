@@ -26,8 +26,9 @@ Opt-in write-time lint (Claude harness): `--write-lint` also merges one
 PostToolUse entry for `scripts/process/write_lint.py` into the project's
 `.claude/settings.json`, keeping every other key; a second run changes
 nothing, `--no-write-lint` removes exactly that entry, and a file that is not
-a JSON object of the expected shape is refused untouched. A plain run never
-touches that file. Pure stdlib.
+a JSON object of the expected shape is refused untouched; the file is
+replaced atomically with its mode kept. `--no-write-lint` touches only that
+file. A plain run never touches it. Pure stdlib.
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 GUARD_MARKER = "dev-process merge guard"
@@ -114,18 +116,45 @@ def install(root: Path) -> tuple[int, str]:
 
 WRITE_LINT_REL = "scripts/process/write_lint.py"
 WRITE_LINT_MATCHER = "Edit|Write|MultiEdit"
-WRITE_LINT_ENTRY = {
-    "matcher": WRITE_LINT_MATCHER,
-    "hooks": [{"type": "command",
-               "command": f'python3 "$CLAUDE_PROJECT_DIR/{WRITE_LINT_REL}"',
-               "timeout": 30}],
-}
+# the same python3-then-python lookup as the guard; no interpreter is a silent no-op
+WRITE_LINT_COMMAND = ('py=$(command -v python3 || command -v python) || exit 0; '
+                      f'"$py" "$CLAUDE_PROJECT_DIR/{WRITE_LINT_REL}"')
+WRITE_LINT_HOOK = {"type": "command", "command": WRITE_LINT_COMMAND, "timeout": 30}
 
 
-def _is_write_lint(group: object) -> bool:
-    return isinstance(group, dict) and any(
-        isinstance(h, dict) and WRITE_LINT_REL in str(h.get("command", ""))
-        for h in group.get("hooks", []) if isinstance(group.get("hooks"), list))
+def _is_write_lint_hook(hook: object) -> bool:
+    """Exactly the hook this installer writes: its type and its command, nothing similar."""
+    return (isinstance(hook, dict) and hook.get("type") == "command"
+            and hook.get("command") == WRITE_LINT_COMMAND)
+
+
+def _owns_write_lint(group: object) -> bool:
+    return (isinstance(group, dict) and group.get("matcher") == WRITE_LINT_MATCHER
+            and isinstance(group.get("hooks"), list)
+            and any(_is_write_lint_hook(h) for h in group["hooks"]))
+
+
+def _replace_atomically(path: Path, text: str) -> None:
+    """Write `text` to a sibling temp file, then rename it over `path`, keeping the old
+    file's mode — an interrupted write leaves the old bytes, never a truncated file."""
+    payload = text.encode("utf-8")
+    if path.exists():
+        mode = path.stat().st_mode & 0o7777
+    else:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def set_write_lint(root: Path, enable: bool) -> tuple[int, str]:
@@ -135,6 +164,8 @@ def set_write_lint(root: Path, enable: bool) -> tuple[int, str]:
     if enable and not (root / WRITE_LINT_REL).is_file():
         return 1, (f"install_hooks: {WRITE_LINT_REL} is not in this project (it ships with "
                    f"the git-hooks module and the Claude harness) - {shown} left unchanged")
+    if settings.is_symlink() or (settings.exists() and not settings.is_file()):
+        return 1, f"install_hooks: {shown} is not a regular file - left unchanged"
     data: object = {}
     if settings.exists():
         try:
@@ -146,22 +177,20 @@ def set_write_lint(root: Path, enable: bool) -> tuple[int, str]:
     if not isinstance(post, list):
         return 1, (f"install_hooks: {shown} is not a settings object with a hooks.PostToolUse "
                    f"list - left unchanged")
-    present = [g for g in post if _is_write_lint(g)]
+    present = any(_owns_write_lint(g) for g in post)
     if enable and present:
         return 0, f"install_hooks: write-lint hook already in {shown} (unchanged)"
     if not enable and not present:
         return 0, f"install_hooks: no write-lint hook in {shown} (unchanged)"
     if enable:
-        post.append(WRITE_LINT_ENTRY)
+        post.append({"matcher": WRITE_LINT_MATCHER, "hooks": [dict(WRITE_LINT_HOOK)]})
         hooks["PostToolUse"] = post
         data["hooks"] = hooks
     else:
         kept = []
         for group in post:
-            if _is_write_lint(group):
-                group["hooks"] = [h for h in group["hooks"]
-                                  if not (isinstance(h, dict)
-                                          and WRITE_LINT_REL in str(h.get("command", "")))]
+            if _owns_write_lint(group):
+                group["hooks"] = [h for h in group["hooks"] if not _is_write_lint_hook(h)]
                 if not group["hooks"]:
                     continue
             kept.append(group)
@@ -170,25 +199,38 @@ def set_write_lint(root: Path, enable: bool) -> tuple[int, str]:
             del hooks["PostToolUse"]
         if not hooks:
             del data["hooks"]
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    try:
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        _replace_atomically(settings, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    except (OSError, ValueError) as exc:
+        return 1, f"install_hooks: could not write {shown} ({exc}) - left unchanged"
     if enable:
         return 0, (f"install_hooks: wrote the write-lint hook to {shown} (PostToolUse "
                    f"{WRITE_LINT_MATCHER} -> {WRITE_LINT_REL}; the push gate stays the guarantee)")
     return 0, f"install_hooks: removed the write-lint hook from {shown}"
 
 
+WRITE_LINT_FLAGS = ("--write-lint", "--no-write-lint")
+
+
 def main(argv: list[str]) -> int:
-    flags = [a for a in argv if a in ("--write-lint", "--no-write-lint")]
-    rest = [a for a in argv if a not in flags]
-    if len(set(flags)) > 1 or len(rest) > 1 or any(a.startswith("-") for a in rest):
+    flags = [a for a in argv if a in WRITE_LINT_FLAGS]
+    if not flags:                       # exactly the base: the first argument is the root
+        root = Path(argv[0] if argv else ".").resolve()
+        code, message = install(root)
+        print(message, file=sys.stderr if code else sys.stdout)
+        return code
+    rest = [a for a in argv if a not in WRITE_LINT_FLAGS]
+    if len(set(flags)) > 1 or len(rest) > 1:
         print("usage: install_hooks.py [--write-lint | --no-write-lint] [ROOT]", file=sys.stderr)
         return 2
     root = Path(rest[0] if rest else ".").resolve()
-    code, message = install(root)
-    print(message, file=sys.stderr if code else sys.stdout)
-    if code or not flags:
-        return code
+    if flags[0] == "--write-lint":      # the opt-in extends the guard install
+        code, message = install(root)
+        print(message, file=sys.stderr if code else sys.stdout)
+        if code:
+            return code
+    # removal touches only the settings file, whatever state the guard is in
     code, message = set_write_lint(root, flags[0] == "--write-lint")
     print(message, file=sys.stderr if code else sys.stdout)
     return code

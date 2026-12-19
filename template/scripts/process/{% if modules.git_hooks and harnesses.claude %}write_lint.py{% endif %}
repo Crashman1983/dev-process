@@ -8,7 +8,8 @@ An opt-in Claude Code PostToolUse hook on `Edit|Write|MultiEdit`, installed by
 own discovery applies the nearest configuration. Findings go back to the agent
 as `hookSpecificOutput.additionalContext` on stdout, exit 0.
 
-It never blocks and never edits: no `--fix`, no cache written. Without ruff
+It never blocks and never edits: `--no-fix --no-fix-only` override a project's
+fix settings, and no cache is written. Without ruff
 (neither on PATH nor in the project's `.venv`), on a non-Python file, a file
 outside the repository, an unreadable payload or after the 10 s budget it is
 silent with exit 0. The push gate stays the guarantee. Pure stdlib.
@@ -26,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BUDGET_SECONDS = 10.0
 CHECKS = (
-    ("check", "--no-cache", "--force-exclude", "--output-format", "concise"),
+    ("check", "--no-fix", "--no-fix-only", "--no-cache", "--force-exclude", "--output-format", "concise"),
     ("format", "--check", "--no-cache", "--force-exclude"),
 )
 

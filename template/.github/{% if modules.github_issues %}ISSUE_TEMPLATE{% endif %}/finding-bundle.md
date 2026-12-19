@@ -4,9 +4,10 @@ about: The follow-ups of one work in one issue, one checklist item per cause —
 labels: type:finding
 ---
 
-<!-- One bundle per work, never per finding. A cause for another owner or
-surface, another tier, or a lead item that must not wait keeps its own issue
-(`finding.md`). A small finding fixed on the branch is not a follow-up. -->
+<!-- One bundle per work, never per finding (`refute.md`, "What happens with
+the findings"). A cause for another assignee, surface or tier, or an urgent
+lead item, keeps its own issue (`finding.md`). A small finding fixed on the
+branch is not a follow-up. -->
 
 ## Origin
 
@@ -19,17 +20,19 @@ surface, another tier, or a lead item that must not wait keeps its own issue
 ## Checklist
 
 One item per cause, named once, with the findings it explains. Group the
-items by owner. Under each item write one acceptance criterion in an EARS
-pattern, so it is gradeable. Mark the one item to take first `**Lead item**`.
+items by owner: the mechanism that owns the cause (mandatory rule 4), all on
+this work's surface and tier. Under each item write one acceptance criterion
+in an EARS pattern, so it is gradeable. Mark the one item to take first
+`**Lead item**`; a lead item that cannot wait for the bundle gets its own issue.
 
-### Owner: <owner or surface>
+### Owner: <the mechanism that owns the cause>
 
 - [ ] **Lead item** — <cause> — findings: <FINDING titles, verbatim> — severity: <blocker|major|minor|nit>
   When <trigger>, the system shall <response>.
 - [ ] <cause> — findings: <FINDING titles, verbatim> — severity: <…>
   If <unwanted condition>, then the system shall <response>.
 
-### Owner: <owner or surface>
+### Owner: <the mechanism that owns the cause>
 
 - [ ] <cause> — findings: <FINDING titles, verbatim> — severity: <…>
   When <trigger>, the system shall <response>.

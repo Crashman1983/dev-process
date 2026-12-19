@@ -137,7 +137,9 @@ FOREIGN = {
 
 def _write_lint_entries(settings):
     return [(group, hook) for group in settings.get("hooks", {}).get("PostToolUse", [])
-            for hook in group.get("hooks", []) if "write_lint.py" in hook.get("command", "")]
+            for hook in group.get("hooks", [])
+            if hook.get("type") == "command" and hook.get("command", "").endswith(
+                '"$CLAUDE_PROJECT_DIR/scripts/process/write_lint.py"')]
 
 
 def test_write_lint_install_is_idempotent(render, tmp_path):
@@ -148,12 +150,12 @@ def test_write_lint_install_is_idempotent(render, tmp_path):
     settings.write_text(json.dumps(FOREIGN, indent=2) + "\n", encoding="utf-8")
 
     r = _install(out, "--write-lint")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert ".claude/settings.json" in r.stdout            # it prints what it wrote
     first = settings.read_bytes()
     data = json.loads(first)
     entries = _write_lint_entries(data)
-    assert len(entries) == 1, data
+    assert len(entries) == 1, (data, r.stdout + r.stderr)  # the settings entry first
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ".claude/settings.json" in r.stdout            # it prints what it wrote
     group, hook = entries[0]
     assert group["matcher"] == "Edit|Write|MultiEdit"
     # every foreign key kept as it was
@@ -172,6 +174,7 @@ def test_write_lint_install_is_idempotent(render, tmp_path):
     # the installed command launches the hook (a Python file with a logging fake ruff)
     bindir = tmp_path / "bin"
     bindir.mkdir()
+    (bindir / "python").symlink_to(sys.executable)         # `python` only, no `python3`
     fake = bindir / "ruff"
     fake.write_text(f"#!{sys.executable}\nimport os, sys\n"
                     "open(os.environ['FAKE_RUFF_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n",
@@ -180,8 +183,7 @@ def test_write_lint_install_is_idempotent(render, tmp_path):
     src = out / "x.py"
     src.write_text("x = 1\n", encoding="utf-8")
     log = tmp_path / "ruff.log"
-    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(out), FAKE_RUFF_LOG=str(log),
-               PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    env = {"CLAUDE_PROJECT_DIR": str(out), "FAKE_RUFF_LOG": str(log), "PATH": str(bindir)}
     payload = {"hook_event_name": "PostToolUse", "tool_name": "Edit", "cwd": str(out),
                "tool_input": {"file_path": str(src)}}
     ran = subprocess.run(hook["command"], shell=True, input=json.dumps(payload), env=env,
@@ -229,3 +231,79 @@ def test_module_doc_names_the_write_lint_opt_in(render, tmp_path):
     flat = " ".join(doc.split("## Install (once per clone)", 1)[1].split("\n## ", 1)[0].split())
     assert ("Optional (Claude): `install_hooks.py --write-lint` adds a non-blocking hook showing "
             "ruff's findings per edited `*.py` file; `--no-write-lint` removes it.") in flat
+
+
+def test_write_lint_preserves_foreign_commands_with_similar_paths(render, tmp_path):
+    out = _render(render, tmp_path)
+    _git_init(out)
+    settings = out / ".claude/settings.json"
+    settings.parent.mkdir(exist_ok=True)
+    similar = {"type": "command", "command": "python3 scripts/process/write_lint.py.audit.py"}
+    other_type = {"type": "prompt", "prompt": "python3 \"$CLAUDE_PROJECT_DIR/scripts/process/write_lint.py\""}
+    mine = {"hooks": {"PostToolUse": [{"matcher": "Edit|Write|MultiEdit",
+                                       "hooks": [similar, other_type]}]}}
+    settings.write_text(json.dumps(mine), encoding="utf-8")
+    r = _install(out, "--write-lint")
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert len(_write_lint_entries(data)) == 1, (data, r.stdout + r.stderr)
+    assert data["hooks"]["PostToolUse"][0] == mine["hooks"]["PostToolUse"][0]
+    r = _install(out, "--no-write-lint")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert json.loads(settings.read_text(encoding="utf-8")) == mine
+
+
+def _load_installer(out):
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("install_hooks_under_test", out / "scripts/process/install_hooks.py")
+    mod = module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_failed_write_lint_update_preserves_settings_bytes(render, tmp_path, monkeypatch):
+    out = _render(render, tmp_path)
+    _git_init(out)
+    settings = out / ".claude/settings.json"
+    settings.parent.mkdir(exist_ok=True)
+    original = (json.dumps(FOREIGN, indent=2) + "\n").encode()
+    settings.write_bytes(original)
+    settings.chmod(0o640)
+    mod = _load_installer(out)
+    # the serialised text cannot be encoded: a write that fails part-way
+    monkeypatch.setattr(mod.json, "dumps", lambda *a, **k: "\ud800")
+    try:
+        code = mod.main(["--write-lint", str(out)])
+    except Exception:  # noqa: BLE001 — the file state is the property under test
+        code = None
+    monkeypatch.undo()
+    assert settings.read_bytes() == original
+    assert code == 1
+    assert not [p.name for p in settings.parent.iterdir() if p.name.endswith(".tmp")]
+    # a successful update keeps the file's mode
+    r = _install(out, "--write-lint")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert settings.stat().st_mode & 0o777 == 0o640
+
+
+def test_write_lint_can_be_removed_with_a_foreign_pre_push_hook(render, tmp_path):
+    out = _render(render, tmp_path)
+    _git_init(out)
+    assert _install(out, "--write-lint").returncode == 0
+    pre_push = out / ".git/hooks/pre-push"
+    pre_push.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    pre_push.chmod(0o755)
+    r = _install(out, "--no-write-lint")
+    settings = json.loads((out / ".claude/settings.json").read_text(encoding="utf-8"))
+    assert _write_lint_entries(settings) == [], r.stdout + r.stderr
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert pre_push.read_text(encoding="utf-8") == "#!/bin/sh\nexit 0\n"
+
+
+def test_plain_install_accepts_dash_prefixed_root(render, tmp_path):
+    out = render(tmp_path / "-app", {"project_name": "d", "modules": {"git_hooks": True}})
+    _git_init(out)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/install_hooks.py"), "-app"],
+                       cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "merge guard installed" in r.stdout
+    assert not (out / ".claude/settings.json").exists()
