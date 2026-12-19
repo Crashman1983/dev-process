@@ -199,8 +199,8 @@ FLAKY_PATH = "tests_app/test_flaky.py"
 
 
 def _world(render, tmp_path, monkeypatch, passengers, *, main_files=None, red_ids=(UNIT,), file_flags=None,
-           stub_gates=True, local_gates=None):
-    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+           stub_gates=True, local_gates=None, origin=False):
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {"git_hooks": True} if origin else {}})
     (out / ".gitignore").open("a").write("\n.pytest_cache/\n__pycache__/\n")
     (out / "app.py").write_text(APP)
     (out / "tests_app").mkdir()
@@ -213,6 +213,16 @@ def _world(render, tmp_path, monkeypatch, passengers, *, main_files=None, red_id
     if local_gates:
         (out / "docs/process/gates.local.json").write_text(json.dumps(local_gates))
     _repo(out)
+    if origin:  # a bare origin and the installed guard: the train's push goes through the hook
+        bare = tmp_path / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+        _git(out, "remote", "add", "origin", str(bare))
+        _git(out, "push", "-q", "--no-verify", "origin", "main")
+        _git(out, "branch", "-q", "--set-upstream-to=origin/main", "main")
+        _git(out, "config", "user.email", "t@t")
+        _git(out, "config", "user.name", "t")
+        subprocess.run([sys.executable, "scripts/process/install_hooks.py"], cwd=out, check=True,
+                       capture_output=True)
     for name, files, start in passengers:
         _branch(out, name, files, start=start, tier=1, reviewed=False)
     for k in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTHONPATH", "PYTEST_PLUGINS"):
@@ -227,7 +237,8 @@ def _world(render, tmp_path, monkeypatch, passengers, *, main_files=None, red_id
     return out, train, state
 
 
-def _ride(out, train, tmp_path, monkeypatch, flags, red_ids=(UNIT,), *, from_file=False):
+def _ride(out, train, tmp_path, monkeypatch, flags, red_ids=(UNIT,), *, from_file=False, suite=None,
+          push=False, preflight=None):
     import testing_config
     written: list = []
     monkeypatch.setattr(train, "_write", lambda root, state, note, worker: written.append((state, worker)))
@@ -236,8 +247,9 @@ def _ride(out, train, tmp_path, monkeypatch, flags, red_ids=(UNIT,), *, from_fil
         _raw, cfg = train._load_train_config(out)
     elif flags:  # the parsed form of the two blocks, nothing else (a truthy cfg turns no other path on)
         cfg = {**flags, **({"train": testing_config._train_block(flags["train"])} if "train" in flags else {})}
-    rc = train.run(out, suite=_stage(tmp_path), deploy=None, push=False, min_candidates=1, max_wait_hours=0,
-                   force=True, keep_branches=False, dry_run=False, red_ids=[dict(e) for e in red_ids], cfg=cfg)
+    rc = train.run(out, suite=suite or _stage(tmp_path), deploy=None, push=push, min_candidates=1,
+                   max_wait_hours=0, force=True, keep_branches=False, dry_run=False,
+                   red_ids=[dict(e) for e in red_ids], cfg=cfg, preflight=preflight)
     rows = (out / ".git/process-train/phases.jsonl")
     row = json.loads(rows.read_text().splitlines()[-1]) if rows.exists() else {}
     logs = sorted((out / ".git/process-train").glob("*.log"))
@@ -707,3 +719,118 @@ def test_one_bare_id_failing_under_two_rootdirs_is_touched_if_either_is(tmp_path
     ids, rootkeys = got
     hit, unknown = receipts.classify(ids, {"b/tests/test_x.py"}, proj, rootkeys)
     assert tid in hit and not unknown
+
+
+# --- review B4-r2 #1: touched ids from a measure-only report, and from a partial sidecar set --
+
+_LASTFAILED = {"stage": "unit", "lastfailed": ".pytest_cache/v/cache/lastfailed", "rootdir": "."}
+
+
+def _cache_stage(tmp_path):
+    """The unit stage, but pytest keeps its cache: `lastfailed` names the failed ids."""
+    from test_train import _UNIT_STAGE
+    script = tmp_path / "stage_cache.py"
+    script.write_text(_UNIT_STAGE.replace('"-p", "no:cacheprovider", ',
+                                          '"--rootdir", ".", "-o", "cache_dir=.pytest_cache", '))
+    assert script.read_text() != _UNIT_STAGE
+    return f"{sys.executable} {script} tests_app"
+
+
+@pytest.mark.parametrize("flags", _off_breaks("a touched id a measure-only report names heals by a whole re-run"))
+def test_a_touched_id_from_a_measure_only_report_stays_red(render, tmp_path, monkeypatch, flags):
+    """No `narrow`: no sidecars, yet the project's `red_ids` `lastfailed` names the failed
+    id. Armed, the touched test stays red before any retry."""
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {FLAKY_PATH: FLAKY}, "main")],
+                               red_ids=(_LASTFAILED,))
+    (state / "FLAKE").write_text("x")
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, flags, red_ids=(_LASTFAILED,),
+                                  suite=_cache_stage(tmp_path))
+    assert "a touched test never heals; no retry" in log and "retry_full" not in log, log[-3000:]
+    assert rc == 1 and ("blocked", "alpha") in written and not _has(out, "main", FLAKY_PATH), (rc, written)
+
+
+def test_a_partial_sidecar_set_keeps_the_ids_it_names(tmp_path):
+    """One session finished and named its failed id; another never wrote its sidecar. The
+    finished session's id is still known (the base read: nothing known)."""
+    import time
+
+    import flakes
+    first = tmp_path / "attempt/first"
+    first.mkdir(parents=True)
+    tid = "tests/test_x.py::test_one"
+    (first / "0000.claim").write_text("")
+    (first / "0000.json").write_text(json.dumps({"n": 0, "attempt": "att", "failed": [tid],
+                                                 "key": [str(tmp_path / "repo"), "x"]}))
+    (first / "0001.claim").write_text("")  # claimed, never written: an unfinished session
+    got = flakes.failed_ids(tmp_path / "attempt", "att", time.time() - 60)
+    assert got is not None and got[0] == [tid], got
+
+
+# --- review B4-r2 #3: a red that started dirty still taints its committed tree ---------------
+
+@pytest.mark.parametrize("flags", _off_breaks("a red run that started dirty leaves the clean rerun's green "
+                                              "reusable", BINDING_ONLY))
+def test_a_red_that_started_dirty_taints_its_commit(render, tmp_path, monkeypatch, flags):
+    """A one-time preflight leaves an untracked file: the first suite run starts dirty and
+    goes red; the clean rebuild of the same commit goes green. Bound, that green is no
+    reusable receipt."""
+    plain = ()
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {"src/b.py": "b = 1\n"}, "main")],
+                               main_files={FLAKY_PATH: FLAKY}, red_ids=plain)
+    (state / "FLAKE").write_text("x")
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, flags, red_ids=plain,
+                                  preflight="touch preflight-left-this.txt")
+    assert "before the suite" in log, log[-3000:]  # the first run started dirty
+    red_tree_certs = [r for r in _reusable(out, flags) if _has(out, r["head"], "src/b.py")]
+    assert not red_tree_certs and not _memo_with(out, "src/b.py"), (red_tree_certs, _memo(out), log[-3000:])
+
+
+# --- review B4-r2 #4: the in-memory green is bound like the memo --------------------------------
+
+@pytest.mark.parametrize("flags", [pytest.param(None, id="off"), pytest.param(BINDING_ONLY, id="binding")])
+def test_the_in_memory_green_is_held_to_the_memos_env_check(render, tmp_path, monkeypatch, flags):
+    """b1+b2 red, the probe [b1] green, b2 dropped, [b1] rebuilt. The test environment
+    changes while the probe runs (sampled before, again after). Flags off the rebuild reuses
+    the probe's green (the base). Bound, the probe left no memo — and no in-memory green
+    either: the rebuild runs the suite."""
+    import receipts
+    from test_train import _aborting
+    env = {"v": "e1"}
+    monkeypatch.setattr(receipts, "env_digest", lambda root, suite=None: env["v"])
+
+    def sh(sub, cmd, nth):
+        if len(sub) == 2:
+            return "red"
+        if len(sub) == 1 and env["v"] == "e1":
+            env["v"] = "e2"  # the environment moves during the probe's run
+        return "green"
+    r = _aborting(render, tmp_path, monkeypatch, n=2, cfg=flags, sh=sh)
+    reused = "suite green earlier in this train" in r.log
+    assert reused is (flags is None), r.log[-3000:]
+
+
+# --- review B4-r2 #5: the gate taint reaches the push hook ----------------------------------
+
+@pytest.mark.parametrize("flags", _off_breaks("the push hook writes a reusable gate stamp of a gate-flake head",
+                                              BINDING_ONLY))
+def test_a_gate_flake_head_pushed_by_the_train_leaves_no_stamp(render, tmp_path, monkeypatch, flags):
+    """`train --push`: a local gate red once, green on the retry, the same head pushed
+    through the installed hook. Bound, neither the train nor the hook leaves a gate stamp
+    of that head."""
+    for k in ("CI", "GITHUB_ACTIONS", "SKIP_SBOM"):
+        monkeypatch.delenv(k, raising=False)
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {"src/b.py": "b = 1\n"}, "main")],
+                               main_files={"scripts/gate_flake.py": _GATE_FLAKE}, stub_gates=False, origin=True,
+                               local_gates={"gate-flake": {"module": None, "command": ["scripts/gate_flake.py"]}},
+                               file_flags=flags)  # the hook reads the committed config
+    (state / "GATE_FLAKE").write_text("x")
+    rc, _row, _written, log = _ride(out, train, tmp_path, monkeypatch, flags, push=True, from_file=True)
+    runs = (state / "gate-runs").read_text().split()
+    red_head = (state / "gate-red-head").read_text().strip()
+    pushed = subprocess.run(["git", "--git-dir", str(tmp_path / "origin.git"), "rev-parse", "main"],
+                            capture_output=True, text=True).stdout.strip()
+    assert rc == 0 and pushed == red_head and runs.count(red_head) >= 3, (rc, pushed, runs, log[-3000:])
+    store = out / ".git/process-gates-ok"
+    heads = [json.loads(p.read_text()).get("head") for p in store.iterdir() if not p.name.startswith(".")] \
+        if store.is_dir() else []
+    assert red_head not in heads, (heads, log[-2000:])

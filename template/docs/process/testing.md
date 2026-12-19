@@ -696,20 +696,27 @@ certifies that tree — also for the merge.
   through the narrowed heal of named tests the change does not touch; a
   `--retry`, whole or load re-run may still merge, but writes no memo or
   certificate. A push green only through a heal writes no stamp, and a gate
-  run that went red then green in one train writes no gate stamp. Every
+  run that went red then green in one train writes no gate stamp — nor
+  does the push hook when `train --push` publishes that head. A commit
+  that went red once in a train (a dirty start included) keeps no reusable
+  green of that train, in memory or on disk. Every
   bound receipt also names its test environment (`env`: the interpreter
   and pytest version each configured test command runs, tracked lockfiles,
   remote lane identity), sampled before and after the run; another, a
-  changed or an unknown environment is a miss. A suite command wrapped in
-  `make`, npm or a shell line has an unknown environment, so it keeps no
-  reusable receipt. The nightly full-run record carries its certificate's
+  changed or an unknown environment is a miss. Each command that may run
+  (the suite, each stack's `runner` and `full`) is probed itself; one
+  wrapped in `make`, npm or a shell line, with an inline assignment
+  (`VAR=… cmd`) or a `uv run` option that picks the interpreter has an
+  unknown environment, so it keeps no reusable receipt. The nightly full-run record carries its certificate's
   attribution and is read the same way; a miss runs the full suite again.
   Binding alone governs the gate runner's stamps (older stamps are neither
   read nor written). Arming it changes the stamp key, so older stamps
   miss once. With
   `"train": {"touched_never_heal": true}`, a failed test whose file the
   change touches stays red on the train, in `finish` and in `test_select`,
-  before any retry; a test that cannot be named follows the old decision.
+  before any retry or load wait — named by the narrowing sidecars or by a
+  `red_ids` `lastfailed` report; a test that cannot be named follows the
+  old decision.
   With `"checks": {"reuse_gates": true}`, the gate runner writes an
   affirmative gate receipt (versioned, `result: green`, its route, with
   binding armed its environment; the calling station only as provenance),

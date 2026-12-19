@@ -106,10 +106,11 @@ def _read_bounded(path: Path, since: float | None = None, limit: int | None = No
     return raw
 
 
-def lastfailed_ids(path: Path) -> list[str]:
+def lastfailed_ids(path: Path, since: float | None = None) -> list[str]:
     """The node ids of a pytest `lastfailed` file: a regular file (no symlink), at most
-    1 MiB, a UTF-8 JSON object whose keys are the ids. Measure-only (v2.88)."""
-    raw = _read_bounded(path)
+    1 MiB, a UTF-8 JSON object whose keys are the ids. Measure-only (v2.88). `since`:
+    written by this run, else `Unread`."""
+    raw = _read_bounded(path, since)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -838,11 +839,13 @@ def failed_ids(folder: Path, attempt: str, since: float) -> tuple[list[str], dic
     known touched id still ends the ladder. None: unknown (unread, an unfinished session,
     no pytest failure named)."""
     first, why = read_sidecars(folder / "first", attempt, since)
-    if why or not first or any(rec is None for rec in first):
+    if why or not first:
         return None
     ids: list[str] = []
     rootkeys: dict = {}
     for rec in first:
+        if rec is None:  # an unfinished session names nothing; the finished ones still do (r2 #1)
+            continue
         failed = [str(i) for i in rec.get("failed") or []]
         key = rec.get("key")
         ids.extend(failed)

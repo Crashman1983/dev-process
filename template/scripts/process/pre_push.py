@@ -157,7 +157,8 @@ def _changed(root: Path, updates: list) -> set[str]:
 
 
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
-           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False) -> int:
+           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False,
+           no_cache: bool = False) -> int:
     """The process gates, launched as every other caller launches them
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
     the push goes — the merge-only checks are hard only on a merge push."""
@@ -173,6 +174,8 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
     if fresh_verdict:
         # the armed push: no clean-HEAD cache, and B's runner verdict, never a lookalike text
         argv = [*argv, "--no-cache", "--dispatch-verdict"]
+    elif no_cache:  # a tainted head (r2 #5): the gates run, and leave no stamp
+        argv = [*argv, "--no-cache"]
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
         r = run_isolated(argv, cwd=root, timeout=GATES_TIMEOUT_S,
@@ -619,6 +622,11 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         # the selection's own range, not the form gate's base: two pushes of one tree from
         # different old refs select differently (review B4-r1 #7); no range — no reuse
         line_suffix = None if changed is None else f"{line_suffix} rng={receipts.digest(changed)}"
+    # review B4-r2 #5: a head whose gates went red in the pushing train is tainted — its
+    # gates run fresh and no reusable gate or push stamp of it is read or written
+    tainted = binding and bool(head) and head in env.get(receipts.GATE_TAINT_ENV, "").split()
+    if tainted:
+        line_suffix = None
     hp = line_suffix or ""
     sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}"
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
@@ -650,7 +658,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         with tempfile.TemporaryDirectory(prefix="process-form-receipt-") as directory:
             receipt = Path(directory) / "form"
             gate_env = {**env, RECEIPT_ENV: str(receipt), "PRE_COMMIT_TO_REF": updates[0].local_sha}
-            if _gates(root, gate_env, [ln.remote_ref for ln in lines]):
+            # the base call when untainted (flags off: unchanged)
+            if _gates(root, gate_env, [ln.remote_ref for ln in lines], **({"no_cache": True} if tainted else {})):
                 return 1
             try:
                 gate_report = receipt.read_text(encoding="utf-8").strip()
@@ -712,7 +721,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                        or expected_base != comparison_base(root, head) else None)
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
-        problem = problem or ("the test environment (env) cannot be told" if line_suffix is None else None) \
+        problem = problem or ("its gates went red in this train (a gate flake)" if tainted else None) \
+            or ("the test environment (env) cannot be told" if line_suffix is None else None) \
             or ("the test environment (env) changed during the run"
                 if binding and receipts.line_suffix(root, binding, push_suite) != env_line else None)
         if problem:

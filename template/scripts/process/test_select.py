@@ -1733,7 +1733,12 @@ def _selection_hit(root: Path, cfg: dict, tree: str | None, push_range: tuple[st
         sel = train_selection(root, root, old, cfg, log=lambda line: print(f"test_select: {line}", file=sys.stderr))
         if not sel or not sel.evidence or sel.tree != tree:
             return None
-        hit = certificate.find(root, ("merge",), {"merge": sel.evidence}, tree=tree)
+        import receipts  # noqa: PLC0415
+        # the pinned range old..new (review B4-r2 #6): a healed, attributed certificate of
+        # this selection is read under its own range
+        reader = (receipts.reader_of(receipts.touched(root, old, new))
+                  if receipts.flags(cfg)["receipt_binding"] else None)
+        hit = certificate.find(root, ("merge",), {"merge": sel.evidence}, tree=tree, reader=reader)
         return {**hit, "kind": "merge-select"} if hit and hit.get("evidence") == sel.evidence else None
     except Exception:
         return None

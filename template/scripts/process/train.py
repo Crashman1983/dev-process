@@ -6326,6 +6326,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         bound with an unknown `env`: no read, no write."""
         return receipts.line_suffix(wt, binding, suite)
     tainted: set[str] = set()  # evidence trees a suite run of this invocation saw red
+    # the committed tree (HEAD^{tree}) of each worktree's last suite run, and every committed
+    # tree a run of this invocation saw red — dirty start or not (review B4-r2 #3)
+    suite_head: dict[Path, str] = {}
+    red_heads: set[str] = set()
     gate_red: set[str] = set()  # heads whose gates this invocation saw red
     suite_env: dict[Path, str | None] = {}  # each worktree's `env` before its last suite run
 
@@ -6335,8 +6339,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         saw red is reusable only through the narrowed heal of named, untouched ids."""
         if not binding:
             return None
-        tree = suite_before.get(wt)
-        if tree is None or (tree in tainted and not retried):
+        tree, head_tree = suite_before.get(wt), suite_head.get(wt)
+        if tree is None or not head_tree or ((tree in tainted or head_tree in red_heads) and not retried):
             return False
         att = receipts.attribution(receipts.touched(wt, base), retried, base=base, root=wt, rootkeys=rootkeys)
         env = suite_env.get(wt)
@@ -6344,16 +6348,34 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
 
     def _touched_red(wt: Path | None) -> list[str]:
         """U7.2 (`train.touched_never_heal`): the known touched ids of `wt`'s last suite run,
-        read from its first run's sidecars before any path retries that red; [] when unarmed
-        or none is known (unknown ids follow the base decision)."""
-        if not never_heal or wt is None or wt not in suite_started \
-                or (suite_heal.get(wt) or {}).get("folder") is None:
+        read before any path retries that red — from its first run's sidecars (the finished
+        sessions of a partial set too) and, narrowing or not, from every `red_ids`
+        `lastfailed` this run wrote (review B4-r2 #1); [] when unarmed or none is known
+        (unknown ids follow the base decision)."""
+        if not never_heal or wt is None or wt not in suite_started:
             return []
-        h = suite_heal[wt]
-        known = flakes.failed_ids(h["folder"], h["attempt"], suite_started[wt][0])
-        if not known:
+        started = suite_started[wt][0]
+        ids: list[str] = []
+        rootkeys: dict = {}
+        h = suite_heal.get(wt) or {}
+        if h.get("folder") is not None:
+            known = flakes.failed_ids(h["folder"], h["attempt"], started)
+            if known:
+                ids += known[0]
+                for i, keys in known[1].items():
+                    rootkeys[i] = (*rootkeys.get(i, ()), *keys)
+        for e in red_ids or []:
+            if e.get("stack") is not None or not e.get("lastfailed"):
+                continue
+            try:
+                got = flakes.lastfailed_ids(wt / e["lastfailed"], since=started - certificate.FRESH_SLACK_S)
+            except (flakes.Unread, OSError):
+                continue  # missing, stale or unreadable: names nothing
+            flakes.receipts_add_rootkeys(rootkeys, got, [str(wt / (e.get("rootdir") or "."))])
+            ids += got
+        if not ids:
             return []
-        return receipts.classify(known[0], receipts.touched(wt, base), wt, known[1])[0]
+        return receipts.classify(list(dict.fromkeys(ids)), receipts.touched(wt, base), wt, rootkeys)[0]
 
     def _reader(wt: Path, bare: bool) -> dict | None:
         """The reader's range: base...tree; the bare base is the empty range."""
@@ -6543,6 +6565,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             log(f"no merge certificate for this run: {dirty} before the suite")
         before = certificate.evidence_tree(wt) if dirty is None else None
         suite_before[wt] = before
+        if binding:
+            suite_head[wt] = _out(wt, "rev-parse", "HEAD^{tree}")
         # v2.135 I4: the environment before the run; the writers compare it after (r1 #2)
         suite_env[wt] = receipts.env_digest(wt, suite) if binding else None
         attempt = flakes.new_attempt()
@@ -6576,8 +6600,15 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             return full_suite(wt, key, kind, sel, rebound, board=board)
         if state == "aborted":
             return state
-        if state == "red" and binding and before:
-            tainted.add(before)
+        if state == "red" and binding:
+            if before:
+                tainted.add(before)
+            if suite_head.get(wt):
+                red_heads.add(suite_head[wt])
+            # r2 #4: a tree that went red keeps no in-memory green either
+            green_here.discard(key)
+            green_line.pop(key, None)
+            load_greens.pop(key, None)
         receipt = _receipt(wt) if state == "green" else None
         _collect_stage_times(wt, stages, stage_seen, log)
         if state == "green" and (noop := certificate.noop_problem()):
@@ -6589,12 +6620,16 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         if state == "green" and key and ran is not None and sel is None and receipt is not False \
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
             line = _line(wt)
-            # bound: the memo names the env sampled before the run, unchanged after it (r1 #2)
+            # bound: the memo names the env sampled before the run, unchanged after it (r1 #2);
+            # the in-memory green is held to the same check and names that env (r2 #4)
             if line is not None and (not binding or (suite_env.get(wt) and line.endswith(f"env={suite_env[wt]}"))):
                 _remember_green_suite(root, key + line)
-            green_here.add(key)
-            if load_ctx is not None:
-                load_greens[key] = load_ctx
+                if binding:
+                    green_line[key] = line
+            if not binding or key in green_line:
+                green_here.add(key)
+                if load_ctx is not None:
+                    load_greens[key] = load_ctx
         if state == "green" and rebound:
             # LQ3: a base check or probe of a Selection round localizes only — no certificate,
             # no memo, no green marker a later `--retry` or heal could read
@@ -6783,6 +6818,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     last_wt: Path | None = None
     judged_lane_sha: str | None = None
     green_here: set[str] = set()  # trees whose suite this run saw green
+    green_line: dict[str, str] = {}  # bound: each green_here key's memo suffix (`hp=… env=…`)
     # v2.120 (S wiring): per worktree the Selection its last suite run ran under; the last
     # judged suite run (kind, verdict, Selection); the whole-suite greens this train certified
     # (before-tree → evidence, start) — the full-run record's input; the Selection of the
@@ -6975,7 +7011,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         if board and needs_full:
             return full_suite(wt, "", kind, board=True)
         key = _suite_key(wt, suite, merge_scope)
-        if key and key in green_here and memo and not fresh:
+        if key and key in green_here and memo and not fresh \
+                and (not binding or (green_line.get(key) is not None and green_line.get(key) == _line(wt))):
             # a bisection probe went green on this very tree minutes ago; the
             # rebuild after the drop is the same tree (downstream: ~25 minutes
             # paid twice for one tree). Only this run's verdicts: an earlier
@@ -7545,8 +7582,14 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 # 5 s lock wait and a 5.1 s UI test under load 10 on 6 CPUs), not
                 # an offender — bisecting a flake blames whoever sits in the prefix
                 retried = True
+                # v2.135 U7.2 (`train.touched_never_heal`): decided on the first red, before the
+                # load wait and the whole ladder (review B4-r2 #1) — refusing only the narrowed
+                # heal would fall through to `--retry` or a whole re-run that heals blind. Only
+                # known ids: unknown ones follow the base
+                touched_stop: list[str] = (_touched_red(last_wt)
+                                           if never_heal and red_in == "suite" and state == "red" else [])
                 # v2.119 T: red under host load waits first; that retry is the quiet re-run
-                first_v = _load_after_red("first", quiet=False) if state == "red" else None
+                first_v = _load_after_red("first", quiet=False) if state == "red" and not touched_stop else None
                 quiet = first_v is not None and first_v.load
                 if quiet:
                     _load_wait(first_v, "first")
@@ -7562,20 +7605,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                                               make_failed=flakes.make_failed_targets("\n".join(h["keep"])))
                     if heal.no:
                         log(f"no narrowed re-run: {heal.no}")
-                # v2.135 U7.2 (`train.touched_never_heal`): decided on the first red, before the
-                # whole ladder — refusing only the narrowed heal would fall through to `--retry`
-                # or a whole re-run that heals blind. Only known ids: unknown ones follow the base
-                touched_stop: list[str] = []
-                if never_heal and red_in == "suite" and last_wt is not None:
-                    known = None
-                    if heal is not None and heal.no is None:
-                        known = (list(heal.retried), heal.rootkeys)
-                    if known:
-                        touched_stop, _unknown = receipts.classify(known[0], receipts.touched(last_wt, base),
-                                                                   last_wt, known[1])
-                    elif not (quiet and not first_v.known):
-                        # the narrowed re-run was refused, yet the first run may name its ids
-                        touched_stop = _touched_red(last_wt)
+                if never_heal and red_in == "suite" and last_wt is not None and heal is not None \
+                        and heal.no is None:
+                    hit, _unknown = receipts.classify(list(heal.retried), receipts.touched(last_wt, base),
+                                                      last_wt, heal.rootkeys)
+                    touched_stop = list(dict.fromkeys([*touched_stop, *hit]))
                 # under a Selection no `--retry`: it re-runs what failed of the whole suite (T5)
                 how, why = retry_plan(red_in, None if round_sel is not None or needs_full else retry,
                                       healable=heal is not None and heal.no is None)
@@ -7959,8 +7993,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             if hook is None or not hook.is_file() or not os.access(hook, os.X_OK):
                 raise EnvironmentRed("frontend lane publication requires the project's executable pre-push hook")
             push_args = ["--no-follow-tags", f"{staged}:refs/heads/{local}"]
+        # v2.135 I4 (review B4-r2 #5): the heads whose gates went red here ride on the push;
+        # the hook then writes no reusable gate or push stamp of them
+        taint = {receipts.GATE_TAINT_ENV: " ".join(sorted(gate_red))} if binding and gate_red else {}
         r = timed("push", lambda: _git(push_wt, "push", "origin", *push_args,
-                                       env={MERGE_ROUTE_ENV: MERGE_ROUTE}))
+                                       env={MERGE_ROUTE_ENV: MERGE_ROUTE, **taint}))
         if r.returncode != 0:
             _end_round(measure, "push-rejected")
             log(f"push of {branch} to origin/{local} rejected: {r.stderr.strip()}")

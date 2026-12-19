@@ -38,6 +38,7 @@ from pathlib import Path
 
 HEAL_POLICY = 1  # the version of the binding; a receipt of another version is a miss
 HP_SUFFIX = f" hp={HEAL_POLICY}"  # line-keyed receipts (train memo, push stamps) when armed
+GATE_TAINT_ENV = "PROCESS_GATE_TAINT"  # heads whose gates went red in the pushing train (r2 #5)
 STATION_ENV = "PROCESS_GATE_STATION"  # who ran the gates (push, review, finish): provenance only
 GATE_STAMP_VERSION = 3  # the affirmative gate stamp (`checks.reuse_gates`, U6.2)
 ENV_VERSION = 2  # the version of `env_evidence`; another version's digest differs, so it misses
@@ -150,16 +151,19 @@ _PROBE = ("import os, sys\n"
           "print(os.path.realpath(sys.executable), sys.version.split()[0], sys.implementation.cache_tag, v)")
 
 
+_UV_INERT = frozenset({"--frozen", "--locked", "--no-sync", "--offline", "-q", "--quiet"})
+
+
 def _command_interpreter(root: Path, argv: list[str], cwd: str) -> Path | None:
     """The interpreter a configured test command runs its tests under, from its own words
     (review B4-r1 #2): an explicit `python…` (a path, else from PATH), `uv run …` (uv's project
     environment: `UV_PROJECT_ENVIRONMENT`, else `.venv` of the command's directory), or a
     `pytest` script (its shebang). Anything else — `make`, a shell line, npm — cannot be told:
-    None. A `.venv` the command does not name is never used."""
+    None. A `.venv` the command does not name is never used. An inline assignment
+    (`VAR=value cmd`, `env …`) runs under another environment than the one probed, and a
+    `uv run` option may pick another interpreter: None (review B4-r2 #2)."""
     words = list(argv)
-    while words and ("=" in words[0] and not words[0].startswith("=") or words[0] == "env"):
-        words.pop(0)  # `VAR=value …` and `env VAR=value …`
-    if not words:
+    if not words or words[0] == "env" or "=" in words[0]:
         return None
     here = (root / cwd).resolve()
     w0 = words[0]
@@ -172,6 +176,14 @@ def _command_interpreter(root: Path, argv: list[str], cwd: str) -> Path | None:
         found = shutil.which(word)
         return Path(found) if found else None
     if name == "uv" and len(words) > 1 and words[1] == "run":
+        rest = words[2:]
+        while rest and rest[0].startswith("-"):
+            if rest[0] not in _UV_INERT:
+                return None
+            rest = rest[1:]
+        # what uv runs must itself be the interpreter or pytest, not a wrapper around it
+        if not rest or not (_PY_NAME.fullmatch(rest[0]) or rest[0] in ("pytest", "py.test")):
+            return None
         env_dir = os.environ.get("UV_PROJECT_ENVIRONMENT")
         venv = Path(env_dir) if env_dir and os.path.isabs(env_dir) else here / (env_dir or ".venv")
         py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -222,8 +234,11 @@ def _test_commands(cfg: dict, suite: str | None = None) -> list[tuple[list[str],
         commands.append((argv, "."))
     stacks = cfg.get("stacks") or []
     for stack in (stacks.values() if isinstance(stacks, dict) else stacks):
-        if isinstance(stack, dict) and stack.get("runner"):
-            commands.append(([str(w) for w in stack["runner"]], str(stack.get("cwd") or ".")))
+        # the runner and, when set, the `full` command: each one that may run is probed
+        # itself (review B4-r2 #2)
+        for key in ("runner", "full"):
+            if isinstance(stack, dict) and stack.get(key):
+                commands.append(([str(w) for w in stack[key]], str(stack.get("cwd") or ".")))
     return commands
 
 

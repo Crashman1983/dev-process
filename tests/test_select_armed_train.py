@@ -56,7 +56,7 @@ else:
 """
 
 
-def _world(render, tmp_path, *, opted_in=True, full_paths=(), hook="guard", shadow=False):
+def _world(render, tmp_path, *, opted_in=True, full_paths=(), hook="guard", shadow=False, checks=None):
     repo = render(tmp_path / "repo", {"project_name": "demo", "modules": {"git_hooks": True}})
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("PROCESS_", "GIT_"))}
@@ -87,6 +87,8 @@ def _world(render, tmp_path, *, opted_in=True, full_paths=(), hook="guard", shad
         }
     if shadow:
         config["select_shadow"] = {"full_paths": [], "select_stacks": ["app", "web"]}
+    if checks:
+        config["checks"] = checks
 
     (repo / CONFIG).write_text(json.dumps(config))
     _repo(repo)
@@ -113,6 +115,12 @@ import test_select as ts
 root = Path.cwd()
 cfg = ts.testing_config.load(root)
 head = ts._resolve(root, "HEAD")
+bound = {}
+if cfg.get("checks", {}).get("receipt_binding"):  # a bound nightly record names its attribution
+    import receipts
+    ev = ts.merge_certificate_evidence(root, cfg)
+    bound = {"attribution": {**receipts.attribution(frozenset()),
+                             "env": receipts.env_digest(root, receipts.suite_of("merge", ev))}}
 arm = root / ".git/process-train/select-arm.json"
 arm.parent.mkdir()
 arm.write_text(json.dumps({"v": 1, "mode": "blind", "t": datetime.now(timezone.utc).isoformat(),
@@ -122,7 +130,7 @@ record.parent.mkdir()
 record.write_text(json.dumps({"v": 1, "result": "green", "head": head, "green_head": head,
     "ended": time.time(), "tree": ts.certificate.evidence_tree(root), "writer": "test_select nightly",
     "evidence": ts.merge_certificate_evidence(root, cfg), "stages": ["app", "web"],
-    "proved_stages": ["app", "web"]}))
+    "proved_stages": ["app", "web"], **bound}))
 """
         subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, check=True, capture_output=True, text=True)
     return repo, env
@@ -413,3 +421,52 @@ raise SystemExit(train.main(["run", "--frontend-lane"]))
     assert run.returncode == 0, run.stderr
     assert marker.read_text().splitlines() == [_git(root, "rev-parse", "HEAD").stdout.strip()]
     assert "selected" not in _phase(root)
+
+
+# --- review B4-r2 #6: the selected-certificate reader names its pinned range -----------------
+
+_HEALED_SHIM = """
+import os, sys
+sys.path.insert(0, "scripts/process")
+import receipts, train
+attribution = receipts.attribution
+
+def healed(*args, **kwargs):
+    # the train's selection run healed one attributed, untouched id (synthetic)
+    att = attribution(*args, **kwargs)
+    if att is not None:
+        att = {**att, "healed": ["tests/web/ui/test_stage.py::test_ui"]}
+        if os.environ.get("TRAIN_OTHER_RANGE"):
+            att["touched"] = "0" * 16
+    return att
+
+receipts.attribution = healed
+raise SystemExit(train.main(sys.argv[1:]))
+"""
+
+
+@pytest.mark.parametrize("other", [
+    pytest.param(False, id="same-range"),
+    pytest.param(True, id="other-range")])
+def test_a_healed_selection_certificate_is_read_by_the_hook_under_its_pinned_range(render, tmp_path, other):
+    """Bound: the train's selection green healed an untouched id, so its certificate names
+    the range it was judged under. The push hook pins `old..new` and reads it under that
+    range — a hit on the same range; another range misses and the hook runs full."""
+    repo, env = _world(render, tmp_path, checks={"receipt_binding": True})
+    _change(repo)
+    run_env = {**env, **({"TRAIN_OTHER_RANGE": "1"} if other else {})}
+    r = subprocess.run([sys.executable, "-c", _HEALED_SHIM, "run", "--force", "--push"], cwd=repo, env=run_env,
+                       text=True, capture_output=True, check=False)
+    logs = sorted((repo / ".git/process-train").glob("*.log"), key=lambda p: p.stat().st_mtime_ns)
+    log = r.stdout + r.stderr + (logs[-1].read_text() if logs else "")
+    assert r.returncode == 0, log
+    certs = [c for c in _merge_records(repo).values() if "\nselect=" in c.get("evidence", "")]
+    assert certs and all((c.get("attribution") or {}).get("healed") for c in certs), certs
+    assert all((c.get("attribution") or {}).get("env") for c in certs), certs
+    rows = _runs(env)
+    if other:
+        assert "merge-select certificate of tree" not in log, log
+        assert [row[1:] for row in rows] == [SELECTED, *FULL], log  # the hook ran the full stages
+    else:
+        assert "merge-select certificate of tree" in log, log
+        assert [row[1:] for row in rows] == [SELECTED], log

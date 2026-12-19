@@ -576,6 +576,25 @@ def test_env_and_heal_policy_in_key(repo, monkeypatch):
         assert receipts.env_digest(repo, other) is None, other
     # `uv run …` names uv's project environment — that `.venv`
     assert "python=/venv/python 3.99.0" in receipts.env_evidence(repo, "uv run pytest -q")
+    assert "python=/venv/python 3.99.0" in receipts.env_evidence(repo, "uv run --frozen pytest -q")
+    # review B4-r2 #2: the command that runs is the one probed — an inline assignment (its own
+    # PATH), a `uv run` option that picks the interpreter, or a wrapper under uv: unknown
+    for other in ("PATH=/elsewhere tools/python3.99 -m pytest", "env PATH=/x tools/python3.99 -m pytest",
+                  "uv run --python 3.12 pytest", "uv run --project sub pytest", "uv run make test"):
+        assert receipts.env_digest(repo, other) is None, other
+    # a stack's `full` command runs too: probed itself; one that cannot be told is unknown
+    stack = {"paths": ["app/"], "runner": ["tools/python3.99", "-m", "pytest", "{paths}"], "tests": ["t/test_*.py"],
+             "map": [{"from": "app/*.py", "to": ["t"]}], "unmapped": "full"}
+    armed = {**cfg, "checks": {"receipt_binding": True}}
+    conf = repo / "docs/process/testing.local.json"
+    conf.write_text(json.dumps({**armed, "stacks": {"app": {**stack, "full": ["tools/python3.99", "-m", "pytest"]}}}))
+    assert receipts.env_digest(repo, "") is not None
+    _fake_python(repo / "tools/python3.98", "/fake/bin/python3.98 3.98.0 cpython-398 9.9.9")
+    conf.write_text(json.dumps({**armed, "stacks": {"app": {**stack, "full": ["tools/python3.98", "-m", "pytest"]}}}))
+    assert "python=/fake/bin/python3.98" in receipts.env_evidence(repo, "")
+    conf.write_text(json.dumps({**armed, "stacks": {"app": {**stack, "full": ["make", "test"]}}}))
+    assert receipts.env_digest(repo, "") is None
+    conf.write_text(json.dumps(armed))
     # a changed lockfile is another environment
     (repo / "uv.lock").write_text("version = 2\n")
     _git(repo, "commit", "-qam", "lock")

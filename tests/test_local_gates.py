@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 
-def _project(render, tmp_path: Path, local: object | None) -> Path:
-    out = render(tmp_path / "p", {"project_name": "d", "modules": {}})
+def _project(render, tmp_path: Path, local: object | None, modules: dict | None = None) -> Path:
+    out = render(tmp_path / "p", {"project_name": "d", "modules": modules or {}})
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=out, check=True)
     if local is not None:
         text = local if isinstance(local, str) else json.dumps(local)
@@ -523,7 +523,8 @@ def test_registry_failure_uses_runner_mode_and_is_outside_form_check(render_git,
 
 # --- v2.135 U6.2 (`checks.reuse_gates`): one gate run per head across stations ------------
 
-def _reuse_project(render, tmp_path, *, armed: bool, binding: bool = False, stacks: dict | None = None):
+def _reuse_project(render, tmp_path, *, armed: bool, binding: bool = False, stacks: dict | None = None,
+                   hooks: bool = False):
     """A rendered project on a feature branch with a probe gate that counts its runs and
     goes red while `.process-work/probe-state` says so; `checks.reuse_gates` armed in the
     gitignored testing.local.json (an untracked config changes no tree)."""
@@ -531,7 +532,7 @@ def _reuse_project(render, tmp_path, *, armed: bool, binding: bool = False, stac
     marker = tmp_path / "probe.log"
     out = _project(render, tmp_path / "repo", {
         "probe": {"module": None, "command": ["scripts/probe.py"]},
-    })
+    }, {"git_hooks": True} if hooks else None)
     (out / "scripts").mkdir(exist_ok=True)
     (out / "scripts/probe.py").write_text(
         "import sys\nfrom pathlib import Path\n"
@@ -553,8 +554,22 @@ def _reuse_project(render, tmp_path, *, armed: bool, binding: bool = False, stac
     clean = {k: v for k, v in os.environ.items()
              if not k.startswith(("CI", "GITHUB_", "PROCESS_", "PRE_COMMIT_")) and k != "SKIP_SBOM"}
 
+    if hooks:  # a bare origin and the installed guard: `push` is a real `git push` through the hook
+        bare = tmp_path / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=out, check=True)
+        subprocess.run(["git", "push", "-q", "--no-verify", "origin", "main"], cwd=out, check=True,
+                       capture_output=True)
+        r = subprocess.run([sys.executable, "scripts/process/install_hooks.py"], cwd=out, capture_output=True,
+                           text=True, env=clean)
+        assert r.returncode == 0, r.stdout + r.stderr
+
     def push(extra=None):
-        """The gate runner as a branch push launches it (`pre_push._gates`)."""
+        """The gate runner as a branch push launches it (`pre_push._gates`); with `hooks`, a
+        real `git push` of `feature` through the installed hook."""
+        if hooks:
+            return subprocess.run(["git", "push", "origin", "feature"], cwd=out, capture_output=True, text=True,
+                                  env={**clean, **(extra or {})})
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=out, capture_output=True, text=True).stdout.strip()
         env = {**clean, "PROCESS_PUSH_TARGETS": "refs/heads/feature", "PRE_COMMIT_TO_REF": head,
                "PROCESS_FORM_GATE_RECEIPT": str(tmp_path / "form-receipt"), "PROCESS_GATE_STATION": "push",
@@ -581,12 +596,18 @@ def _gate_stamps(out):
         if store.is_dir() else []
 
 
-@pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
+@pytest.mark.parametrize("armed", [
+    pytest.param(False, marks=pytest.mark.xfail(strict=True, reason="base: the hook and the preflight name the "
+                                                                    "gate interpreter differently (python, python3)"),
+                 id="flags-off"),
+    pytest.param(True, id="armed")])
 def test_reuse_branch_push_then_review_preflight_runs_gates_once(render, tmp_path, armed):
-    """AC-14 [P]: armed, the same-head review preflight reads the branch push's affirmative
-    gate receipt (`result: green`, versioned, the station as provenance) and runs no gate.
-    Flags off: the base's stamp (no version, no result) and the base's count."""
-    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=armed)
+    """AC-14 [R], through a real `git push` and the installed hook (review B4-r2 #7): armed,
+    the same-head review preflight reads the branch push's affirmative gate receipt
+    (`result: green`, versioned, the station as provenance) and runs no gate. Flags off the
+    base writes its stamp, but the hook names the gate interpreter `python`, the preflight
+    `python3`: two keys, two runs (strict xfail)."""
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=armed, hooks=True)
     r1 = push()
     assert r1.returncode == 0 and runs() == 1, r1.stdout + r1.stderr
     (stamp,) = _gate_stamps(out)
@@ -598,7 +619,7 @@ def test_reuse_branch_push_then_review_preflight_runs_gates_once(render, tmp_pat
         assert set(body) == {"head", "branch", "mode", "shadow_failed"}, body  # the base format
     r2 = preflight()
     assert r2.returncode == 0, r2.stdout + r2.stderr
-    assert runs() == 1, (r2.stdout, r2.stderr)  # the base already reuses a sequential clean head
+    assert runs() == 1, (r2.stdout, r2.stderr)
 
 
 def test_reuse_reruns_on_a_red_malformed_or_old_stamp(render, tmp_path):
@@ -664,7 +685,7 @@ def test_reuse_reruns_on_a_changed_gitignored_local_gate_script(render, tmp_path
 
 
 def test_reuse_reruns_on_a_process_work_only_edit_that_turns_a_gate_red(render, tmp_path):
-    """AC-14 [R]: armed, the gate key is the head, not the evidence tree — a commit that
+    """AC-14 [P] (the commit moves HEAD, which the base keys on too): armed, the gate key is the head, not the evidence tree — a commit that
     touches `.process-work/` alone (bookkeeping to the test certificates) and turns a gate
     red is a new key: the gates run and the preflight is red."""
     out, push, preflight, runs = _reuse_project(render, tmp_path, armed=True)

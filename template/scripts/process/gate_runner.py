@@ -751,7 +751,12 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
             return None
         route = {"mode": mode_label, "merge_route": env.get("PROCESS_MERGE_ROUTE", "")}
         station = env.get(receipts.STATION_ENV, "")
-        payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route,
+        # each gate's interpreter by its real path: a push hook launches the runner as
+        # `…/bin/python`, the review preflight as `…/bin/python3` — one interpreter, one key
+        # (review B4-r2 #7, found through a real hook push)
+        active_real = [(n, [os.path.realpath(w) if i == 0 and os.path.isabs(w) else w
+                            for i, w in enumerate(cmd)], meta) for n, cmd, meta in payload["active"]]
+        payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route, "active": active_real,
                    **({} if reuse else {"station": station})}
         bound = {"env": stamp_env, "route": route, "station": station}
     key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
