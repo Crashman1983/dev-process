@@ -44,6 +44,11 @@ LEDGER = "process-flakes.jsonl"  # in the git common dir: never dirties a tree
 LEDGER_LOCK = "process-flakes.lock"
 LEDGER_LINES = 2000
 LEDGER_BYTES = 1 << 20
+# v2.136 Q (code review r1 #5): the quarantine's own events (`suppressed`, `quarantine-replay`)
+# are kept apart, so they never evict a heal the retry rule still reads
+QUARANTINE_EVENTS = ("suppressed", "quarantine-replay")
+SUPPRESS_LINES = 500
+SUPPRESS_BYTES = 1 << 18
 FLAKY_HITS = 3
 FLAKY_DAYS = 14
 FLAKY_SAYS = "flaky — a defect: fix or quarantine today (testing.md, Suite discipline)"
@@ -259,13 +264,14 @@ def record(root: Path, entries: list[dict]) -> bool:
         except FileNotFoundError:
             old = []
         lines = [ln for ln in old if ln.strip()] + new
-        lines = lines[-LEDGER_LINES:]
-        size = sum(len(ln.encode()) + 1 for ln in lines)
-        drop = 0
-        while drop < len(lines) and size > LEDGER_BYTES:
-            size -= len(lines[drop].encode()) + 1
-            drop += 1
-        lines = lines[drop:]
+        quarantine = [i for i, ln in enumerate(lines) if _quarantine_event(ln)]
+        if quarantine:  # each budget trims its own lines; without them, as on the base
+            keep = set(_trimmed([i for i in range(len(lines)) if i not in set(quarantine)], lines,
+                                LEDGER_LINES, LEDGER_BYTES))
+            keep |= set(_trimmed(quarantine, lines, SUPPRESS_LINES, SUPPRESS_BYTES))
+            lines = [ln for i, ln in enumerate(lines) if i in keep]
+        else:
+            lines = [lines[i] for i in _trimmed(list(range(len(lines))), lines, LEDGER_LINES, LEDGER_BYTES)]
         tmp = path.with_name(f".{LEDGER}.{os.getpid()}.tmp")
         tmp.write_text("".join(ln + "\n" for ln in lines), encoding="utf-8")
         os.replace(tmp, path)
@@ -274,6 +280,27 @@ def record(root: Path, entries: list[dict]) -> bool:
     finally:
         os.close(lock)
     return True
+
+
+def _quarantine_event(line: str) -> bool:
+    if '"suppressed"' not in line and '"quarantine-replay"' not in line:
+        return False
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(e, dict) and e.get("event") in QUARANTINE_EVENTS
+
+
+def _trimmed(index: list[int], lines: list[str], most: int, limit: int) -> list[int]:
+    """The newest of `index` within `most` lines and `limit` bytes."""
+    index = index[-most:] if most > 0 else []
+    size = sum(len(lines[i].encode()) + 1 for i in index)
+    drop = 0
+    while drop < len(index) and size > limit:
+        size -= len(lines[index[drop]].encode()) + 1
+        drop += 1
+    return index[drop:]
 
 
 def ledger(root: Path) -> list[dict]:
@@ -296,7 +323,8 @@ def ledger(root: Path) -> list[dict]:
 def flaky_findings(root: Path, now: float | None = None) -> list[dict]:
     """Tower findings (`flaky`, high): a test id healed FLAKY_HITS times within
     FLAKY_DAYS days. A heal in a lane's busy window or after a load wait (v2.119) is
-    recorded, never counted. Also `environment-load` (`load_findings`)."""
+    recorded, never counted. Also `environment-load` (`load_findings`) and, under
+    `checks.quarantine`, `quarantined` / `quarantine-invalid` (`quarantine_findings`)."""
     now = time.time() if now is None else now
     since = now - FLAKY_DAYS * 86400
     hits: dict[str, int] = {}
@@ -312,7 +340,255 @@ def flaky_findings(root: Path, now: float | None = None) -> list[dict]:
              "what": f"{tid} healed {n} times in {FLAKY_DAYS} days",
              "because": "a flaky test is a defect — fix or quarantine it today "
                         "(testing.md, Suite discipline; the ledger is process-flakes.jsonl)"}
-            for tid, n in sorted(hits.items()) if n >= FLAKY_HITS] + load_findings(root, now, entries)
+            for tid, n in sorted(hits.items()) if n >= FLAKY_HITS] + load_findings(root, now, entries) \
+        + quarantine_findings(root, now)
+
+
+# --- the quarantine (v2.136 Q, #490; testing.md, "Suite discipline") ----------------------
+# Data, never a skip marker: `<git-common-dir>/process-quarantine.json`, outside every tree,
+# so no branch carries or inherits an entry. Only the local branch push reads it, and only
+# under `checks.quarantine` (flag off: the file is never opened). An entry names the
+# repository-relative file and test id, the issue, `added`, `until` (at most 14 days after
+# `added`) and `from` (the branch checked out when it was added: the integration branch).
+# Validity is offline: complete, not expired, at most 14 days long, not from the pushing
+# branch. An invalid entry suppresses nothing, and the push says why.
+
+QUARANTINE = "process-quarantine.json"
+QUARANTINE_DAYS = 14
+QUARANTINE_FIELDS = ("file", "id", "issue", "added", "until", "from")
+QUARANTINE_BYTES = 1 << 20
+
+
+def quarantine_armed(cfg: dict | None) -> bool:
+    return ((cfg or {}).get("checks") or {}).get("quarantine") is True
+
+
+def quarantine_path(root: Path) -> Path | None:
+    common = _common(root)
+    return None if common is None else common / QUARANTINE
+
+
+def _iso(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _when(value) -> float | None:
+    import datetime as dt  # noqa: PLC0415
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return None
+    try:
+        t = dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+    return t.timestamp()
+
+
+def quarantine_entries(root: Path) -> tuple[list, str | None]:
+    """The store's entries, or why it cannot be read (then nothing is suppressed). No file:
+    no entries."""
+    path = quarantine_path(root)
+    if path is None:
+        return [], "the git common dir cannot be read"
+    try:
+        raw = _read_bounded(path, limit=QUARANTINE_BYTES)
+    except Unread as exc:
+        return ([], None) if str(exc) == "missing" else ([], f"{QUARANTINE}: {exc}")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return [], f"{QUARANTINE} is not JSON"
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        return [], f"{QUARANTINE} has no `entries` list"
+    return data["entries"], None
+
+
+def quarantine_problem(entry, now: float, pushing=frozenset()) -> str | None:
+    """Why an entry suppresses nothing, or None (valid)."""
+    if not isinstance(entry, dict):
+        return "not an object"
+    for field in QUARANTINE_FIELDS:
+        if not isinstance(entry.get(field), str) or not entry[field].strip():
+            return f"no {field}"
+    path, sep, name = entry["id"].partition("::")
+    if not sep or not path or not name:
+        return "the id names no file (path::name)"
+    if path != entry["file"]:
+        return "the id is not in its file"
+    import posixpath  # noqa: PLC0415
+    if posixpath.normpath(path) != path or path.startswith(("/", "../")):
+        return "the file is not repository-relative"
+    added, until = _when(entry["added"]), _when(entry["until"])
+    if added is None or until is None:
+        return "a date is not YYYY-MM-DDTHH:MM:SSZ"
+    if added > now + 60:
+        return f"added in the future ({entry['added']})"
+    if until <= now:
+        return f"expired {entry['until']}"
+    if until - added > QUARANTINE_DAYS * 86400:
+        return f"longer than {QUARANTINE_DAYS} days"
+    if entry["from"] in pushing:
+        return f"added from the pushing branch {entry['from']}"
+    return None
+
+
+def quarantine_split(root: Path, now: float | None = None, pushing=frozenset()) \
+        -> tuple[list[dict], list[tuple[object, str]], str | None]:
+    """`(valid, [(invalid entry, why)], why the store is unreadable)`."""
+    now = time.time() if now is None else now
+    entries, why = quarantine_entries(root)
+    valid, invalid = [], []
+    for e in entries:
+        problem = quarantine_problem(e, now, pushing)
+        if problem is None:
+            valid.append(e)
+        else:
+            invalid.append((e, problem))
+    return valid, invalid, why
+
+
+def _entry_name(entry) -> str:
+    return entry.get("id") if isinstance(entry, dict) and isinstance(entry.get("id"), str) else "an entry"
+
+
+def quarantine_findings(root: Path, now: float | None = None) -> list[dict]:
+    """Tower findings while `checks.quarantine` is armed: `quarantined` per valid entry and
+    `quarantine-invalid` per invalid one (or an unreadable store). Flag off: the store is
+    never opened."""
+    import testing_config  # noqa: PLC0415
+    try:
+        cfg = testing_config.load(Path(root))
+    except testing_config.ConfigError:
+        return []
+    if not quarantine_armed(cfg):
+        return []
+    valid, invalid, why = quarantine_split(root, now)
+    out = [{"kind": "quarantined", "severity": "medium", "test_id": e["id"],
+            "what": f"{e['id']} quarantined until {e['until']} ({e['issue']})",
+            "because": "a quarantined red passes the branch push only — fix it before the entry expires "
+                       "(testing.md, Suite discipline)"} for e in valid]
+    out += [{"kind": "quarantine-invalid", "severity": "medium",
+             "what": f"{_entry_name(e)}: {problem} — it suppresses nothing",
+             "because": f"fix or drop the entry (flakes.py quarantine list; {QUARANTINE})"} for e, problem in invalid]
+    if why:
+        out.append({"kind": "quarantine-invalid", "severity": "medium", "what": f"{why} — nothing is suppressed",
+                    "because": f"fix or remove {QUARANTINE} (flakes.py quarantine list)"})
+    return out
+
+
+def _git_line(root: Path, *args: str) -> str | None:
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+QUARANTINE_LOCK = "process-quarantine.lock"
+
+
+def quarantine_lock(path: Path):
+    """The store's lock (code review r1 #3): held across each read, change and replace, and
+    by the hook's last re-check before it accepts a suppression."""
+    import process_git  # noqa: PLC0415
+    return process_git.FileLock(path.with_name(QUARANTINE_LOCK))
+
+
+def _one_tracked_file(root: Path, file: str) -> bool:
+    """Exactly one tracked regular file of that literal path (code review r1 #7): no
+    directory prefix, pathspec glob or link."""
+    try:
+        r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "-s", "--", f":(literal){file}"],
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    rows = [row for row in r.stdout.split(b"\0") if row] if r.returncode == 0 else []
+    if len(rows) != 1 or not rows[0].startswith(b"100") \
+            or rows[0].split(b"\t", 1)[-1] != file.encode("utf-8", "surrogateescape"):
+        return False
+    try:  # r2 #4: and present in the checkout as a regular file (an unstaged deletion is none)
+        return stat.S_ISREG(os.lstat(root / file).st_mode)
+    except OSError:
+        return False
+
+
+def _write_quarantine(path: Path, entries: list) -> None:
+    tmp = path.with_name(f".{QUARANTINE}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"entries": entries}, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def quarantine_main(root: Path, a) -> int:
+    """`flakes.py quarantine add|drop|list` (the CLI writes the store; testing.md)."""
+    path = quarantine_path(root)
+    if path is None:
+        print("quarantine: not a git checkout", file=sys.stderr)
+        return 1
+    if a.action != "list":
+        try:
+            with quarantine_lock(path):
+                return _quarantine_edit(root, path, a)
+        except OSError as exc:
+            print(f"quarantine: the store's lock cannot be taken ({exc})", file=sys.stderr)
+            return 1
+    entries, why = quarantine_entries(root)
+    if a.action == "list":
+        if why:
+            print(f"quarantine: {why} — nothing is suppressed")
+        now = time.time()
+        for e in entries:
+            problem = quarantine_problem(e, now)
+            if isinstance(e, dict):
+                print(f"{_entry_name(e)}  {e.get('issue')}  until {e.get('until')}  from {e.get('from')}  "
+                      + ("valid" if problem is None else f"invalid — {problem}"))
+            else:
+                print(f"an entry: invalid — {problem}")
+        return 0
+    return 1
+
+
+def _quarantine_edit(root: Path, path: Path, a) -> int:
+    """`add` / `drop` under the store's lock: read, change, replace."""
+    entries, why = quarantine_entries(root)
+    if why:
+        print(f"quarantine: {why} — fix or remove it first", file=sys.stderr)
+        return 1
+    if a.action == "drop":
+        kept = [e for e in entries if _entry_name(e) != a.id]
+        if len(kept) == len(entries):
+            print(f"quarantine: no entry for {a.id}", file=sys.stderr)
+            return 1
+        _write_quarantine(path, kept)
+        print(f"quarantine: dropped {a.id}")
+        return 0
+    refuse = None
+    file, sep, name = a.id.partition("::")
+    branch = _git_line(root, "symbolic-ref", "--short", "-q", "HEAD")
+    import check_review  # noqa: PLC0415
+    integration = [t.removeprefix("refs/heads/") for t in check_review.integration_targets(root)]
+    if not a.issue or not a.issue.strip():
+        refuse = "an entry needs an issue (--issue)"
+    elif not 1 <= a.days <= QUARANTINE_DAYS:
+        refuse = f"the expiry is at most {QUARANTINE_DAYS} days out (--days 1..{QUARANTINE_DAYS})"
+    elif not sep or not file or not name:
+        refuse = "the id names no file (path::name, repository-relative)"
+    elif (shape := quarantine_problem({"file": file, "id": a.id, "issue": "-", "added": _iso(time.time()),
+                                        "until": _iso(time.time() + 60), "from": "-"}, time.time())):
+        refuse = shape
+    elif not _one_tracked_file(root, file):
+        refuse = f"{file} is not a tracked file"
+    elif branch is None or branch not in integration:
+        refuse = (f"an entry is added only from the integration branch checkout "
+                  f"({', '.join(integration)}; here: {branch or 'a detached HEAD'}) — never from the branch it would unblock")
+    if refuse:
+        print(f"quarantine: {refuse} — not added", file=sys.stderr)
+        return 1
+    now = time.time()
+    entry = {"file": file, "id": a.id, "issue": a.issue.strip(), "added": _iso(now),
+             "until": _iso(now + a.days * 86400), "from": branch}
+    _write_quarantine(path, [e for e in entries if _entry_name(e) != a.id] + [entry])
+    print(f"quarantine: {a.id} until {entry['until']} ({entry['issue']}) — honoured by the branch push "
+          "under checks.quarantine only")
+    return 0
 
 
 # --- the environment's causes (one owner: train's `abort_cause` reads them here) ----------
@@ -594,7 +870,8 @@ def run_once(root: Path, argv: list[str], *, env: dict, out=print, timeout: floa
 
 
 class RunResult(NamedTuple):
-    """The verdict of a certifying run: "green", "red" or "aborted" (exit 75), why,
+    """The verdict of a certifying run: "green", "red", "aborted" (exit 75) or, on the
+    local branch push under `checks.quarantine` only, "suppressed" (a red, never a green), why,
     and on a healed green the ids it re-ran and the first run's log. `again`: a red
     whose retried tests failed once more — a deterministic red, no further retry."""
     state: str
@@ -610,6 +887,9 @@ class RunResult(NamedTuple):
     first_text: str = ""  # with `record=False`: the first run's tail, for the caller's log
     rootkeys: dict = {}  # v2.135 I4: each retried id's session rootdir (the sidecar's `key[0]`)
     repeated: bool = False  # v2.135 I4 (B4-r3 #4): an earlier attempt was repeated — its failures not all known
+    suppressed: tuple = ()  # v2.136 Q: state "suppressed" — red only from these quarantined ids (never green)
+    resume: object = None  # with "suppressed": the base retry ladder on the first attempt's evidence (r2 #2)
+    held: object = None  # with "suppressed": where that evidence is kept until the accept (r3 #2)
 
 
 def _workers_env(workers: int | None, halved: bool) -> dict:
@@ -1084,19 +1364,328 @@ def restore_markers(root: Path, src: Path, keep: str) -> bool:
     return ok
 
 
+# --- the quarantine replay (v2.136 Q, #490) -------------------------------------------------
+# Decided before the base ladder, for a test_select stack step only. All four must hold:
+# one direct pytest invocation whose one session's exit is the command's; that session
+# names every failure completely; every failed (file, id) has a valid entry and no
+# matched file is touched; the command run once more with exactly those ids deselected
+# is clean. Anything else falls through to the base ladder unchanged.
+
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?")
+
+
+_BINARY = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"MZ")
+_ENTRY = {"console_main", "_console_main", "main"}
+
+
+def direct_pytest(argv) -> bool:
+    """`pytest …` or `python -m pytest …` by its name: no shell, make or wrapper. The
+    launcher's identity is `launcher_problem`'s."""
+    if not argv:
+        return False
+    head = os.path.basename(str(argv[0]))
+    words = [str(w) for w in argv[1:3]]
+    return head == "pytest" or (bool(_PYTHON.fullmatch(head)) and words == ["-m", "pytest"])
+
+
+def _resolve(word: str, env: dict, cwd: Path) -> tuple[Path | None, str | None]:
+    """The launcher as the child finds it from `cwd` (its own working directory), or why the
+    lookup is ambiguous: a relative (or empty) `PATH` entry names another file from another
+    directory (code review r2 #1)."""
+    if os.sep in word or (os.altsep and os.altsep in word):
+        p = Path(word) if os.path.isabs(word) else cwd / word
+        return (p if p.is_file() else None), None
+    entries = env.get("PATH", os.defpath).split(os.pathsep)
+    if any(not os.path.isabs(e) for e in entries):
+        return None, f"the launcher {word} is looked up through a relative PATH entry"
+    found = shutil.which(word, path=os.pathsep.join(entries))
+    return (Path(found) if found else None), None
+
+
+def _is_binary(path: Path) -> bool:
+    try:
+        with open(os.path.realpath(path), "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    return any(head.startswith(m) for m in _BINARY)
+
+
+def _entry_script_problem(path: Path) -> str | None:
+    """None when `path` is a console script that only calls pytest's own entry point."""
+    import ast  # noqa: PLC0415
+    try:
+        raw = Path(os.path.realpath(path)).read_bytes()
+    except OSError:
+        return "cannot be read"
+    if len(raw) > 4096:
+        return "is too long for an entry point"
+    first, _, _rest = raw.partition(b"\n")
+    if not first.startswith(b"#!"):
+        return "has no interpreter line"
+    words = first[2:].decode("utf-8", "replace").split()
+    if len(words) != 1 or not os.path.isabs(words[0]) or not _is_binary(Path(words[0])):
+        return "names no interpreter binary by an absolute path"  # a relative one is the child's cwd's
+    try:
+        tree = ast.parse(raw.decode("utf-8"))
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return "is not Python"
+    entry: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import) and {a.name for a in node.names} <= {"sys", "re"} \
+                and all(a.asname is None for a in node.names):
+            continue
+        if isinstance(node, ast.ImportFrom) and node.module in ("pytest", "_pytest.config") and node.level == 0 \
+                and all(a.name in _ENTRY and a.asname is None for a in node.names):
+            entry |= {a.name for a in node.names}
+            continue
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'":
+            continue
+        return "does more than call pytest"
+    calls = {"sys.exit", "re.sub"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func)
+            if name not in calls and name not in entry and not name.endswith(".endswith"):
+                return f"calls {name}"
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(ast.unparse(t) != "sys.argv[0]" for t in targets):
+                return "assigns more than sys.argv[0]"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.With,
+                             ast.For, ast.While, ast.Try, ast.Global, ast.Delete, ast.NamedExpr)):
+            return "does more than call pytest"
+    exits = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "sys.exit"]
+    if not entry or len(exits) != 1 or len(exits[0].args) != 1 \
+            or ast.unparse(exits[0].args[0]) not in {f"{e}()" for e in entry}:
+        return "does not exit with pytest's own exit"
+    return None
+
+
+def launcher_problem(argv, env: dict, cwd: Path) -> str | None:
+    """Why the command's launcher is not pytest itself (code review r1 #1), or None: a
+    `pytest` console script that only calls pytest's entry point, or an interpreter binary
+    with `-m pytest` and no `pytest` module beside it. Anything else is ambiguous."""
+    word = str(argv[0])
+    if env.get("PYTHONPATH"):  # r2 sweep: an import path ahead of site-packages may shadow pytest
+        return "PYTHONPATH is set — pytest's own modules are not certain"
+    path, ambiguous = _resolve(word, env, cwd)
+    if ambiguous:
+        return ambiguous
+    if path is None:
+        return f"the launcher {word} cannot be found"
+    if os.path.basename(word) == "pytest":
+        why = _entry_script_problem(path)
+        return None if why is None else f"the launcher {word} is no pytest entry point ({why})"
+    if not _is_binary(path):
+        return f"the launcher {word} is no interpreter binary"
+    if any((cwd / name).exists() for name in ("pytest.py", "pytest", "_pytest")):
+        return f"a pytest module in {cwd} would shadow pytest"
+    return None
+
+
+def replay_problem(first: dict, replay: list, skip: list[str]) -> str | None:
+    """Why the quarantine replay is no clean run of the first run's other items, or None."""
+    if len(replay) != 1 or replay[0] is None:
+        return f"the replay had {len(replay)} pytest session(s), or one did not end"
+    rec = replay[0]
+    if rec.get("key") != first.get("key"):
+        return "the replay is another pytest command"
+    if not rec.get("known") or rec.get("skip") != skip or rec.get("select") is not None:
+        return "the replay did not deselect exactly the quarantined ids"
+    want = sorted(set(first.get("items") or []) - set(skip))
+    if sorted(rec.get("items") or []) != want:
+        return "the replay ran other items than the first run's rest"
+    if rec.get("exit") != 0 or rec.get("failed") or rec.get("testsfailed") or rec.get("testsfailed_reports") \
+            or rec.get("collect_errors") or rec.get("interrupted") or rec.get("nodes_down") \
+            or rec.get("shouldfail") or rec.get("shouldstop"):
+        return "the replay session is not green"
+    if rec.get("foreign_hooks"):
+        return f"a hook may change the replay's exit ({', '.join(rec['foreign_hooks'][:3])})"
+    phases = rec.get("phases") or {}
+    if any(i in phases for i in skip):
+        return "a quarantined id ran in the replay"
+    for i in want:
+        ph = phases.get(i, {})
+        if ph.get("setup") == "skipped" and "failed" not in ph.values():
+            continue
+        if [ph.get(w) for w in ("setup", "call", "teardown")] != ["passed"] * 3:
+            return f"{i} did not pass in the replay ({ph or 'no report'})"
+    return None
+
+
+def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path, attempt: str, unit,
+                        red_ids: list[dict], host_lanes, quarantine: dict, before_tree: str | None,
+                        complete: bool, repeated: bool, env: dict, workers, memory_repeat: bool,
+                        timeout, cwd, out) -> tuple[tuple, tuple, str | None]:
+    """`(suppressed repository ids, their ledger lines, why not)`."""
+    import certificate  # noqa: PLC0415
+    import receipts  # noqa: PLC0415
+
+    def tree_problem() -> str | None:
+        if before_tree is None or certificate.evidence_tree(root) != before_tree \
+                or certificate.clean_tree_problem(root):
+            return "the tree changed during the run"
+        return None
+    opted = narrow_units(red_ids)
+    if not complete:
+        return (), (), "a marker of an earlier run could not be removed"
+    if repeated:
+        return (), (), "the attempt was repeated — its failures are not all known"
+    if unit is None or unit[0] != "stack":
+        return (), (), "only a stack step of the branch push"
+    if unit not in opted:
+        return (), (), f"the stack {unit[1]} is not opted in (red_ids: narrow)"
+    lane = opted[unit].get("lane")
+    if (lane and lane in host_lanes) or first.lanes:
+        return (), (), "a remote lane stays red"
+    if not direct_pytest(argv):
+        return (), (), "the step is no direct pytest invocation (pytest, python -m pytest)"
+    if (why := launcher_problem(argv, env, Path(cwd) if cwd else root)):
+        return (), (), why
+    if (why := tree_problem()):
+        return (), (), why
+    sessions, why = read_sidecars(folder / "first", attempt, first.start)
+    if why:
+        return (), (), why
+    if len(sessions) != 1 or sessions[0] is None:
+        return (), (), f"{len(sessions)} pytest session(s) — not exactly one that ended"
+    rec = sessions[0]
+    if rec.get("exit") != first.rc:
+        return (), (), f"the session exited {rec.get('exit')}, the command {first.rc}"
+    problem = session_problem(rec, set())
+    if problem:
+        return (), (), f"the pytest session: {problem}"
+    failed = sorted(str(i) for i in rec.get("failed") or [])
+    if not failed:
+        return (), (), "the session names no failed test"
+    key = rec.get("key")
+    rootkey = key[0] if isinstance(key, list) and key else None
+    entries = {e["id"]: e for e in quarantine.get("entries") or []}
+    named: list[tuple[str, dict]] = []
+    for i in failed:
+        path = receipts.id_path(i, root, rootkey)
+        entry = entries.get(f"{path}::{i.partition('::')[2]}") if path is not None else None
+        if entry is None or entry.get("file") != path:
+            return (), (), f"{i} has no valid quarantine entry for its file"
+        if os.path.realpath(root / path) != os.path.join(os.path.realpath(root), *path.split("/")):
+            return (), (), f"{i} is reached through a link"  # its target may be what the change touches
+        named.append((i, entry))
+    hit, unknown = receipts.classify(failed, quarantine.get("touched"), root, {i: (rootkey,) for i in failed})
+    if hit:
+        return (), (), f"{hit[0]} is in a file the change touches"
+    if unknown:
+        return (), (), "the change's range cannot be read"
+    token = f"{attempt}-q"
+    ids = folder / "quarantine-ids.json"
+    try:
+        ids.write_text(json.dumps({"mode": "quarantine", "attempt": token,
+                                   "sessions": [{"key": key, "skip": failed}]}), encoding="utf-8")
+    except OSError as exc:
+        return (), (), f"the replay's ids file cannot be written ({exc})"
+    out(f"flakes: quarantine — {', '.join(e['id'] for _i, e in named)}: the command once more without them")
+    extra = {**heal_env(env, folder, "quarantine", token), "PROCESS_HEAL_IDS": str(ids)}  # no NARROW
+    t0 = time.monotonic()
+    again = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat), **extra}, out=out,
+                     timeout=timeout, cwd=cwd)
+    # its cost (code review r1 #8): one event per replay, whatever it decides
+    cost = {"event": "quarantine-replay", "unit": unit[1], "run": "test_select",
+            "seconds": round(time.monotonic() - t0, 3), "ids": len(named)}
+
+    def refused(why: str):
+        record(root, [{**cost, "tree": certificate.evidence_tree(root), "outcome": "refused", "why": why}])
+        return (), (), why
+    if again.cause:
+        return refused(f"the replay aborted ({again.cause})")
+    if again.rc != 0:
+        return refused(f"the replay is red (exit {again.rc})")
+    replay, why = read_sidecars(folder / "quarantine", token, again.start)
+    if why:
+        return refused(why)
+    problem = replay_problem(rec, replay, failed)
+    if problem:
+        return refused(problem)
+    if (why := tree_problem() or launcher_problem(argv, env, Path(cwd) if cwd else root)):
+        return refused(why)  # re-checked at the decision: the tree and the launcher as they are now
+    tree = certificate.evidence_tree(root)
+    record(root, [{**cost, "tree": tree, "outcome": "clean"}])  # r2 #5: its cost, whatever follows
+    lines = tuple({"event": "suppressed", "id": e["id"], "unit": unit[1], "tree": tree, "run": "test_select",
+                   "issue": e["issue"], "until": e["until"], "entry": e} for _i, e in named)
+    return tuple(e["id"] for _i, e in named), lines, None
+
+
+QUARANTINE_HELD = "process-quarantine-held"  # in the git common dir, outside the run folder
+
+
+def hold_evidence(root: Path, folder: Path) -> Path | None:
+    """Moves a suppressed step's heal folder (its first attempt's sidecars) out of the run
+    folder, where a later step's `clear_run` would delete it, until the accept has either
+    taken the suppression or run that step's base ladder (code review r3 #2). None: it
+    cannot be held — the step takes its base ladder at once."""
+    common = _common(root)
+    if common is None:
+        return None
+    dest = common / QUARANTINE_HELD / folder.name
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(folder, dest)
+    except OSError:
+        return None
+    return dest
+
+
+def release_held(held) -> None:
+    if held is not None:
+        shutil.rmtree(held, ignore_errors=True)
+
+
+def quarantine_accept(root: Path, quarantine: dict, lines: list, pending: list = ()) -> str | None:
+    """Records the suppression's `lines` (and the heals `pending` beside them) under the
+    store's lock once the exact entry each line matched is still in the store, once, and
+    still valid now (code review r1 #2, r2 #6); why not, or None. Nothing is recorded on a
+    why. A malformed neighbour entry is no match and no error."""
+    path = quarantine_path(root)
+    if path is None:
+        return "the git common dir cannot be read"
+    pushing = quarantine.get("pushing") or frozenset()
+    try:
+        with quarantine_lock(path):
+            entries, why = quarantine_entries(root)
+            if why:
+                return f"{why} — nothing is suppressed"
+            for line in lines:
+                matched = line.get("entry")
+                same = [e for e in entries if isinstance(e, dict) and e == matched]
+                if not isinstance(matched, dict) or len(same) != 1 \
+                        or sum(1 for e in entries if isinstance(e, dict) and e.get("id") == matched.get("id")) != 1 \
+                        or quarantine_problem(same[0], time.time(), pushing):
+                    return f"the quarantine entry for {line.get('id')} changed during the run"
+            kept = [{k: v for k, v in ln.items() if k != "entry"} for ln in lines]
+            if not record(root, kept + list(pending)):
+                return "the quarantine's ledger cannot be written"
+    except OSError as exc:
+        return f"the store's lock cannot be taken ({exc})"
+    return None
+
+
 def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict], run: str,
                    before_tree: str | None, workers: int | None = None, heal: bool = True,
                    host_lanes=frozenset(), certify: bool = True, out=print,
                    timeout: float | None = None, cwd: Path | None = None,
                    unit: tuple[str, str] | None = None, budget: int = RETRY_MAX_IDS,
-                   record_heal: bool = True, touched=NOT_ARMED) -> RunResult:
+                   record_heal: bool = True, touched=NOT_ARMED, quarantine: dict | None = None) -> RunResult:
     """A certifying run with the one retry rule (#490): attempts bound to their start
     (`clear_run` first, A3), an environment abort repeated once on memory (workers
     halved) and otherwise 75, and — when the narrowed re-run may run — the whole
     command once more with the failed pytest sessions narrowed. Green only on positive
-    evidence; the ledger and `retried` only after a green verdict."""
+    evidence; the ledger and `retried` only after a green verdict.
+    `quarantine` (v2.136 Q: `{"entries": valid entries, "touched": the range}`, the local
+    branch push only, never with `certify` or `record_heal`): before the base ladder, a red
+    only from quarantined ids may end "suppressed" — a red that pushes, never a green."""
     import certificate  # noqa: PLC0415
     env = clean_env(env)
+    if certify or record_heal:
+        quarantine = None  # a certifying or self-recording caller never suppresses
     narrowing = heal and bool(narrow_units(red_ids)) and not unloadable(root)
     memory_repeat = False
     repeated = False  # B4-r3 #4: any attempt run again (memory, the unloadable plugin)
@@ -1140,82 +1729,112 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
                 f"environment: the run aborted ({(first.abort or ('exit 75',))[0]})"
             return RunResult("aborted", why, complete=False)
         break
-    if folder is None:
-        return RunResult("red", f"exit {first.rc}", complete=complete)
-    plan = plan_narrow(root, red_ids, folder=folder, attempt=attempt, start=first.start, before_tree=before_tree,
-                       complete=complete, unit=unit, budget=budget, make_failed=first.make_failed,
-                       touched=touched)
-    if plan.no:
-        out(f"flakes: no narrowed re-run — {plan.no}")
-        return RunResult("red", f"exit {first.rc}; {plan.no}", complete=complete)
-    out(f"flakes: {len(plan.retried)} failed test(s) in {', '.join(plan.red)}: {', '.join(plan.retried)} — "
-        "the run once more, those tests only where pytest may narrow")
-    saved = save_markers(root, folder / "markers")
-    try:
-        ids = write_ids(folder, plan)
-    except OSError as exc:
-        return RunResult("red", f"exit {first.rc}; the ids file cannot be written ({exc})", complete=complete)
-    if not saved:  # N-M4: the first run's markers are still in place — never cleared for a backup
-        return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
-    if not certificate.clear_run(root, keep=folder.name):
-        restore_markers(root, folder / "markers", folder.name)
-        return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
-    suffix1 = certificate.lane_suffix(root)
-    again = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat),
-                                      **heal_env(env, folder, "rerun", attempt, ids=ids)},
-                     out=out, timeout=timeout, cwd=cwd)
-    rejected = None
-    failed_again = False
-    if again.cause:
-        restore_markers(root, folder / "markers", folder.name)
-        return RunResult("aborted", MEMORY_ABORT if again.cause.startswith("memory") else
-                         f"environment: the re-run aborted ({again.cause})", complete=False)
-    if again.rc != 0:
-        rejected = f"the re-run is red (exit {again.rc})"
-    sidecars, why = read_sidecars(folder / "rerun", attempt, again.start)
-    if why:
-        rejected = rejected or why
-    else:
-        proof, failed_again = rerun_proves(plan, sidecars)
-        rejected = proof if failed_again else (rejected or proof)
-    if rejected is None and (certificate.evidence_tree(root) != before_tree or certificate.clean_tree_problem(root)):
-        rejected = "the tree changed during the re-run"
-    if rejected is None and unit is None and not certificate.healed_complete(root, again.start):
-        rejected = "not every stage has a fresh green marker"
-    if rejected is None and unit is None:
-        dropped = [st for st in plan.stages if st not in (certificate.run_stages(root) or [])]
-        if dropped:
-            rejected = f"the re-run dropped the stage {dropped[0]} of the first run"
-    busy: dict[str, bool] = {}
-    if rejected is None:
-        for name, lane in plan.lanes.items():
-            why, busy[name] = lane_binding(lane, host_lanes, first.lanes, again.lanes,
-                                           [suffix0, suffix1, certificate.lane_suffix(root)])
-            if why:
-                rejected = f"{name}: {why}"
-                break
-    if rejected:
-        restore_markers(root, folder / "markers", folder.name)
-        out(f"flakes: the narrowed re-run does not heal — {rejected}")
-        return RunResult("red", f"exit {first.rc}; {rejected}", complete=complete, again=failed_again)
-    tree = certificate.evidence_tree(root)
-    entries = [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree, "run": run,
-                "certify": certify, "narrowed": True,
-                **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})} for tid in plan.retried]
-    if not record_heal:  # the caller records once every step is green (N-M2)
-        return RunResult("green", "healed", tuple(plan.retried), complete=complete, busy=any(busy.values()),
-                         before_suffix=suffix0, pending=tuple(entries), first_text=first.text,
-                         rootkeys=dict(plan.rootkeys), repeated=repeated)
-    if not record(root, entries):  # a heal nobody can count is no heal (refute hardening)
-        restore_markers(root, folder / "markers", folder.name)
-        out("flakes: the narrowed re-run is green, but the flake ledger cannot be written — red")
-        return RunResult("red", f"exit {first.rc}; the flake ledger cannot be written", complete=complete)
-    for tid in plan.retried:
-        out(f"flakes: {tid} — {FLAKY_SAYS}")
-    log, log_error = certificate.store_log(root, attempt, first.text) if certify else (None, None)
-    return RunResult("green", "healed", tuple(plan.retried), log, log_error, complete=complete,
-                     busy=any(busy.values()), before_suffix=suffix0, rootkeys=dict(plan.rootkeys),
-                     repeated=repeated)
+    box = [folder]  # where the first attempt's evidence lives: held outside the run folder once suppressed
+
+    def ladder() -> RunResult:
+        """The base retry ladder on the first attempt's evidence (`folder`, `first`)."""
+        folder = box[0]
+        if folder is None:
+            return RunResult("red", f"exit {first.rc}", complete=complete)
+        plan = plan_narrow(root, red_ids, folder=folder, attempt=attempt, start=first.start, before_tree=before_tree,
+                           complete=complete, unit=unit, budget=budget, make_failed=first.make_failed,
+                           touched=touched)
+        if plan.no:
+            out(f"flakes: no narrowed re-run — {plan.no}")
+            return RunResult("red", f"exit {first.rc}; {plan.no}", complete=complete)
+        out(f"flakes: {len(plan.retried)} failed test(s) in {', '.join(plan.red)}: {', '.join(plan.retried)} — "
+            "the run once more, those tests only where pytest may narrow")
+        saved = save_markers(root, folder / "markers")
+        try:
+            ids = write_ids(folder, plan)
+        except OSError as exc:
+            return RunResult("red", f"exit {first.rc}; the ids file cannot be written ({exc})", complete=complete)
+        if not saved:  # N-M4: the first run's markers are still in place — never cleared for a backup
+            return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
+        if not certificate.clear_run(root, keep=folder.name):
+            restore_markers(root, folder / "markers", folder.name)
+            return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
+        suffix1 = certificate.lane_suffix(root)
+        again = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat),
+                                          **heal_env(env, folder, "rerun", attempt, ids=ids)},
+                         out=out, timeout=timeout, cwd=cwd)
+        rejected = None
+        failed_again = False
+        if again.cause:
+            restore_markers(root, folder / "markers", folder.name)
+            return RunResult("aborted", MEMORY_ABORT if again.cause.startswith("memory") else
+                             f"environment: the re-run aborted ({again.cause})", complete=False)
+        if again.rc != 0:
+            rejected = f"the re-run is red (exit {again.rc})"
+        sidecars, why = read_sidecars(folder / "rerun", attempt, again.start)
+        if why:
+            rejected = rejected or why
+        else:
+            proof, failed_again = rerun_proves(plan, sidecars)
+            rejected = proof if failed_again else (rejected or proof)
+        if rejected is None and (certificate.evidence_tree(root) != before_tree or certificate.clean_tree_problem(root)):
+            rejected = "the tree changed during the re-run"
+        if rejected is None and unit is None and not certificate.healed_complete(root, again.start):
+            rejected = "not every stage has a fresh green marker"
+        if rejected is None and unit is None:
+            dropped = [st for st in plan.stages if st not in (certificate.run_stages(root) or [])]
+            if dropped:
+                rejected = f"the re-run dropped the stage {dropped[0]} of the first run"
+        busy: dict[str, bool] = {}
+        if rejected is None:
+            for name, lane in plan.lanes.items():
+                why, busy[name] = lane_binding(lane, host_lanes, first.lanes, again.lanes,
+                                               [suffix0, suffix1, certificate.lane_suffix(root)])
+                if why:
+                    rejected = f"{name}: {why}"
+                    break
+        if rejected:
+            restore_markers(root, folder / "markers", folder.name)
+            out(f"flakes: the narrowed re-run does not heal — {rejected}")
+            return RunResult("red", f"exit {first.rc}; {rejected}", complete=complete, again=failed_again)
+        tree = certificate.evidence_tree(root)
+        entries = [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree, "run": run,
+                    "certify": certify, "narrowed": True,
+                    **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})} for tid in plan.retried]
+        if not record_heal:  # the caller records once every step is green (N-M2)
+            return RunResult("green", "healed", tuple(plan.retried), complete=complete, busy=any(busy.values()),
+                             before_suffix=suffix0, pending=tuple(entries), first_text=first.text,
+                             rootkeys=dict(plan.rootkeys), repeated=repeated)
+        if not record(root, entries):  # a heal nobody can count is no heal (refute hardening)
+            restore_markers(root, folder / "markers", folder.name)
+            out("flakes: the narrowed re-run is green, but the flake ledger cannot be written — red")
+            return RunResult("red", f"exit {first.rc}; the flake ledger cannot be written", complete=complete)
+        for tid in plan.retried:
+            out(f"flakes: {tid} — {FLAKY_SAYS}")
+        log, log_error = certificate.store_log(root, attempt, first.text) if certify else (None, None)
+        return RunResult("green", "healed", tuple(plan.retried), log, log_error, complete=complete,
+                         busy=any(busy.values()), before_suffix=suffix0, rootkeys=dict(plan.rootkeys),
+                         repeated=repeated)
+
+    if quarantine is not None and quarantine.get("entries"):
+        why = "no sidecars (the stack is not opted in with red_ids narrow, or the plugin cannot load)"
+        if folder is not None:
+            ids, lines, why = _quarantine_attempt(
+                root, argv, first=first, folder=folder, attempt=attempt, unit=unit, red_ids=red_ids,
+                host_lanes=host_lanes, quarantine=quarantine, before_tree=before_tree, complete=complete,
+                repeated=repeated, env=env, workers=workers, memory_repeat=memory_repeat, timeout=timeout,
+                cwd=cwd, out=out)
+            held = hold_evidence(root, folder) if ids else None
+            if ids and held is None:
+                why = "the first attempt's evidence cannot be held for the base ladder"
+            elif ids:
+                box[0] = held
+
+                def resume() -> RunResult:
+                    try:
+                        return ladder()
+                    finally:
+                        release_held(held)
+                out(f"flakes: red only from quarantined tests: {', '.join(ids)} — suppressed, never green")
+                return RunResult("suppressed", f"exit {first.rc}; red only from quarantined tests",
+                                 complete=complete, pending=lines, suppressed=ids, resume=resume, held=held)
+        out(f"flakes: the quarantine suppresses nothing — {why}")
+    return ladder()
 
 
 # --- a timeout under host load is the environment (v2.119 T, #501) -----------------------
@@ -1506,7 +2125,23 @@ def main(argv: list[str]) -> int:
     t = sub.add_parser("timeouts", help="what the train reads from a red run's output")
     t.add_argument("file", help="the captured output, or - for stdin")
     t.add_argument("--signature", action="append", default=[], help="a literal timeout text (as timeout_signatures)")
+    q = sub.add_parser("quarantine", help="the branch push's quarantine (checks.quarantine; testing.md)",
+                       description=f"Entries live in <git-common-dir>/{QUARANTINE}. `add` works only on the "
+                                   f"integration branch checkout, needs an issue, expires at most "
+                                   f"{QUARANTINE_DAYS} days out. Only the local branch push honours an entry, "
+                                   "and only for a direct pytest step opted in with red_ids narrow.")
+    qs = q.add_subparsers(dest="action", required=True)
+    qa = qs.add_parser("add", help="quarantine one test id (path::name, repository-relative)")
+    qa.add_argument("id")
+    qa.add_argument("--issue", default=None)
+    qa.add_argument("--days", type=int, default=QUARANTINE_DAYS)
+    qd = qs.add_parser("drop", help="remove an entry")
+    qd.add_argument("id")
+    qs.add_parser("list", help="every entry and whether it is valid")
     a = ap.parse_args(argv)
+    if a.command == "quarantine":
+        top = _git_line(Path.cwd(), "rev-parse", "--show-toplevel")
+        return quarantine_main(Path(top) if top else Path.cwd(), a)
     text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text(encoding="utf-8", errors="replace")
     r = scan_text(text, a.signature)
     print(f"records: {r.records}")

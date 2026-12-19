@@ -14,7 +14,7 @@ This umbrella fixes only three things: the scope, the streams with their file ow
 
 | Stream | Plan | Owns |
 |---|---|---|
-| M · Measure | [2026-12-19-v136-measure.md](2026-12-19-v136-measure.md) | `process_kpis.py`, `docs/process/mechanisms.json` (new), the FINDING `via=` token |
+| M · Measure | [2026-12-19-v136-measure.md](2026-12-19-v136-measure.md) | `process_kpis.py`, `mechanisms.py` (new, core), `docs/process/mechanisms.json` (new) |
 | C · Review writer and attest | [2026-12-19-v136-attest.md](2026-12-19-v136-attest.md) | `attest_evidence.py`, `attest.py`, `check_review.py` (skip grammar, tier gate, `GATE_FILES`), `form.py`, `compact_journal.py`, `make_review_bundle.py`, `risk-tiers.md`, `model-policy*.json` |
 | B · Test runs and receipts | [2026-12-19-v136-train.md](2026-12-19-v136-train.md) | `train.py`, `flakes.py`, `receipts.py`, `certificate.py`, `test_select.py`, `lane.py`, `pre_push.py`, `testing.md`, the `gate_runner.py` stamp functions, `finish.py` receipt lines |
 | A · Controller | [2026-12-19-v136-controller.md](2026-12-19-v136-controller.md) | `dispatch.py`, `owner_questions.py`, `service_tick.py`, `tower.py`, `autopilot.md` |
@@ -59,10 +59,9 @@ DECISION 2026-12-19 owner: #378 "Nicht jetzt, weiter messen (Empfohlen)" — rol
 | `tower.py` | A | others add rows to the findings list only |
 | `model-policy*.json` | C | — |
 | `process_kpis.py` | M | other streams that need a number name it in M's registry |
-| FINDING grammar | M adds `via=` only | C does not change the grammar |
-| `via=` writers outside M | M edits the one-token lines in `refute.md`, `check_issues` keys, `risks.py` keys, the telemetry module doc and `_dispatch_codex.py` (one token at the review prompt); C adds the token in `make_review_bundle.py` | no other edits in those files |
 | `docs/process/mechanisms.json` | M creates it | each stream adds the entries for its own new keys in its last task, after M has merged; the completeness test names any missing one |
 | `testing_config.py` parse and `checks`/`train` keys | B | D adds its own key block (`finish`, `d8`, `gates`) after B's |
+| `heal_plugin/pytest_heal.py` | B | quarantine replay deselection only |
 | `testing.md` | B | D adds the content-scoped gate paragraph after B's sections |
 
 ## Integration
@@ -77,7 +76,7 @@ DECISION 2026-12-19 owner: #378 "Nicht jetzt, weiter messen (Empfohlen)" — rol
 
 The decisions are listed in the scope section above. Lead decisions follow here as they are taken.
 
-DECISION 2026-12-19 lead: the unowned files that only need the `via=` token go to M, and the bundle lines go to C; every stream registers its own new keys in `mechanisms.json` after M merges (seams table).
+DECISION 2026-12-19 lead: the `via=` token is cut at M's plan cap (it would change finding identity in existing gates); every stream registers its own new keys in `mechanisms.json` after M merges (seams table).
 DECISION 2026-12-19 lead: D may change the one stamp-hit print in `gate_runner.py` (a skipped gate reads as skipped); B keeps the stamp functions. D's tests go in D's own test file, not in `tests/test_receipt_i4.py`.
 DECISION 2026-12-19 lead: C6 (blocker red-test field) may edit `tools/plan_quality.py` and one sentence in `MAINTAINING.md`; both are maintainer files without a stream owner.
 DECISION 2026-12-19 lead: #275 tier floor rolled to the next release at stream C's plan review round 1 (cut rule; three of six blockers sat in it).

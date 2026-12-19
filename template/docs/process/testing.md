@@ -980,14 +980,16 @@ tests so tests that provoke aborts never abort the outer train.
 
 - A **flaky test is a defect**, not weather: fix it or quarantine it the same
   day with an issue (or an inbox entry, tracker-less) — a suite people retry is a suite people ignore.
-  Where a project quarantines (the template ships none), the quarantine is
-  data, not a skip marker: one entry per test with its issue
-  and an expiry at most 14 days out. Only the branch-push runner honours it;
-  the merge boundary always runs the test, and the switch that enables the
-  quarantine must not be inheritable by the merge suite. An entry without
-  issue or date, dated too far out, past its date, or whose issue is closed
-  skips nothing and says why. The owner or the steward adds an entry, never
-  the author of the branch it would unblock.
+  The quarantine is data, not a skip marker:
+  `<git-common-dir>/process-quarantine.json`, written by
+  `flakes.py quarantine add|drop|list` from the integration-branch checkout
+  only, one entry per test id with its issue, expiring at most 14 days out.
+  Under `checks.quarantine` only the local branch push honours it, for a
+  direct pytest step opted in with `red_ids` `narrow`: a red only from valid,
+  untouched entries whose replay without them is clean pushes, leaving no
+  stamp, certificate or proof. An entry without issue, too long, expired or
+  from the pushing branch skips nothing and says why. Open entries show on
+  the tower; expiry bounds them.
 - A **viewport or device matrix multiplies the whole E2E run**: every extra
   width runs every spec again. Keep the per-push run on the widths the change
   needs (one desktop, one mobile) and run the full matrix nightly.
