@@ -7909,8 +7909,8 @@ def _rebuild_lines(text: str) -> Counter[str]:
 
 
 def _rebuild_plan_paths(root: Path, tip: str, branch: str) -> list[str]:
-    """The own plans at `tip` whose text carries `REPLAN … rebuild` lines: a Spec Kit
-    `specs/<feature>/tasks.md` is read as its `plan.md`."""
+    """The own plan paths at `tip`, where `REPLAN … rebuild` lines are read: a Spec Kit
+    `specs/<feature>/tasks.md` stands for its `plan.md`."""
     out: list[str] = []
     for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
         if rel.endswith("/tasks.md"):
@@ -9792,7 +9792,8 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
     lens, why = second_lens(root, rec, branch, plan_review_state(root, wt_rec, branch)[0])
     if why and why.endswith(NO_EXECUTE):
         return Hold(f"dispatch: {branch} — {why}")
-    if not lens and _repair_armed_quiet(root) and _rebuild_reviewed(root, branch):
+    rebuilt = not lens and _repair_armed_quiet(root) and _rebuild_reviewed(root, branch)
+    if rebuilt:
         # U1.4: after the final lens of a rebuild review, by task state (unknown holds)
         done = work_complete_on_origin(root, branch)
         if done is None:
@@ -9806,7 +9807,7 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
             return Advance("review", note=f"dispatch: {branch} — rebuild reviewed, all tasks done: code review",
                            rebuild=True)
     return Advance("review" if lens else "execute", bool(lens), lens,
-                   note=f"dispatch: {branch} — {why}" if why else None)
+                   note=f"dispatch: {branch} — {why}" if why else None, rebuild=rebuilt)
 
 
 def _branch_code_on_origin(root: Path, branch: str) -> bool | None:

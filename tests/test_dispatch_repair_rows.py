@@ -713,7 +713,7 @@ def test_preboard_receipts_wait_for_the_end_of_the_batch(render, tmp_path, monke
     d._offer_append(out, {"kind": "offered", "offer_id": o, "branch": "bad", "oid": sha, "issue": 1, "tier": 2,
                           "source": {"started": int(time.time()) - 60, "phase": "review"}})
     d._offer_append(out, {"kind": "open", "offer_id": o})
-    d.queue_add = lambda *_a, **_k: True  # the consumption is the subject, not the queued start
+    d.drain = lambda *_a, **_k: 0  # the consumption is the subject, not the launch
 
     def consumed():
         return [r for r in d._offers_load(out) if r["kind"] == "consumed"]
@@ -722,7 +722,7 @@ def test_preboard_receipts_wait_for_the_end_of_the_batch(render, tmp_path, monke
     real_build = train.build_train
 
     def tick_then_build(*a, **k):  # a controller tick at every build, the survivor's batch included
-        d.repair_train_drops(out)
+        assert d.chain(out) == 0
         seen.append(len(consumed()))
         return real_build(*a, **k)
     monkeypatch.setattr(train, "build_train", tick_then_build)
@@ -730,7 +730,7 @@ def test_preboard_receipts_wait_for_the_end_of_the_batch(render, tmp_path, monke
                                         preboard_timeout=60)
     assert rc == 0 and writes and writes[0][2] == "bad"
     assert seen and set(seen) == {0}
-    d.repair_train_drops(out)
+    assert d.chain(out) == 0
     assert len(consumed()) == (1 if armed else 0)
 
 
@@ -957,7 +957,7 @@ def rebuild_review(render, tmp_path):
     by the real `start` and passed at the tip (round 2). `chain` then judges that review."""
     made = []
 
-    def make(armed: bool, done: bool, *, speckit: bool = False, gates_red: bool = False):
+    def make(armed: bool, done: bool, *, speckit: bool = False, gates_red: bool | str = False):
         top = tmp_path / f"r{len(made)}"
         top.mkdir()
         out = render(top / "repo", {"project_name": "d", "modules": {"speckit": True} if speckit else {}})
@@ -1005,7 +1005,9 @@ def rebuild_review(render, tmp_path):
         wt = d._worktrees(out)[BR]
         _plan_pass(wt, base, _git(wt, "rev-parse", "HEAD").stdout.strip(), 2)
         _commit_push(wt, "review: 55-plan rebuild pass")
-        if gates_red:
+        if gates_red == "unreadable":
+            d.plan_gates = lambda *_a, **_k: 0  # not a gate result: unknown
+        elif gates_red:
             d.plan_gates = lambda *_a, **_k: "FAILED gates: plan-quality (synthetic)"
         else:
             d.plan_gates = lambda *_a, **_k: None  # the project's plan gates are not this route's subject
@@ -1036,9 +1038,11 @@ def test_after_the_rebuild_review_open_tasks_go_to_execute(rebuild_review):
 
 
 def test_the_rebuild_successor_holds_on_red_plan_gates(rebuild_review):
-    """Red plan gates hold either successor: nothing launches, the plan review stays."""
+    """Red or unreadable plan gates hold either successor (code review, execute): nothing
+    launches, the plan review stays."""
     for done in (True, False):
-        assert rebuild_review(True, done, gates_red=True) == ([], [("review", True)]), done
+        for gates in (True, "unreadable"):
+            assert rebuild_review(True, done, gates_red=gates) == ([], [("review", True)]), (done, gates)
 
 
 def test_a_spec_kit_rebuild_reaches_code_review(rebuild_review):
