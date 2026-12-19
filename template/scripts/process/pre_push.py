@@ -157,13 +157,21 @@ def _changed(root: Path, updates: list) -> set[str]:
 
 
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
-           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False) -> int:
+           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False,
+           home: str | None = None) -> int:
     """The process gates, launched as every other caller launches them
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
-    the push goes — the merge-only checks are hard only on a merge push."""
+    the push goes — the merge-only checks are hard only on a merge push.
+    `home` (v2.135 U2, a controller publication): the controller checkout's runner
+    orchestrates the gates of this checkout (`--root`) and answers with its verdict code
+    (0 green, red 1, abort 75, anything else unknown 2) — the candidate's own runner
+    never decides."""
+    from gate_invoke import DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED  # noqa: PLC0415
     from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: PLC0415
 
-    argv = gate_runner_argv(root)
+    argv = gate_runner_argv(Path(home) if home else root)
+    if argv is not None and home:
+        argv = [*argv, "--root", str(root), "--dispatch-verdict"]
     if argv is None:
         _say(f"the process gates cannot start — {not_runnable_reason(root)}; the push is refused")
         return 1
@@ -188,6 +196,8 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
              "PyYAML 6); if the lines above are uv's own error (`×`, `Caused "
              "by:`), uv could not provide it — a launch problem, not a gate "
              "finding (docs/process/testing.md, \"Without the package index\")")
+    if home:
+        return {0: 0, DISPATCH_RED: 1, DISPATCH_GIT_RED: 1, DISPATCH_ABORT: 75}.get(r.returncode, 2)
     return 0 if r.returncode == 0 else 1
 
 
@@ -618,7 +628,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
         reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths) + hp)
     stamps = _stamps(root) if not skips and suffix is not None and cacheable_base else set()
-    if head and sha_key in stamps:
+    publish_home = ran.get("publish_home")  # v2.135 U2: a controller publication's pinned frame
+    if head and sha_key in stamps and not publish_home:  # a publication always runs its gates
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
         ran.update(green="sha-stamp", binding=binding)  # what a publish proof reads (U2, I4)
@@ -635,8 +646,10 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         with tempfile.TemporaryDirectory(prefix="process-form-receipt-") as directory:
             receipt = Path(directory) / "form"
             gate_env = {**env, RECEIPT_ENV: str(receipt), "PRE_COMMIT_TO_REF": updates[0].local_sha}
-            if _gates(root, gate_env, [ln.remote_ref for ln in lines]):
-                return 1
+            gated = _gates(root, gate_env, [ln.remote_ref for ln in lines],
+                           **({"home": publish_home} if publish_home else {}))  # the base call otherwise
+            if gated:
+                return gated
             try:
                 gate_report = receipt.read_text(encoding="utf-8").strip()
             except (OSError, UnicodeError):
@@ -695,6 +708,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                        or expected_base != comparison_base(root, head) else None)
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
+        ran["refusal"] = problem  # v2.135 U2: an evidence refusal is no publish proof either
         if problem:
             _say(f"no stamp — {problem}")
         else:
@@ -834,6 +848,10 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
         overrides = [] if armed is None else repository_overrides(env, os.environ, allow=_ARMED_HOOK_ENV)
         drop_local_env(env, os.environ)
         if publish is not None:  # the pinned hooksPath is the push's alone, as the armed train's
+            try:
+                ran["publish_home"] = str(json.loads(publish)["home"])
+            except (ValueError, KeyError, TypeError):
+                ran["publish_home"] = "\0unreadable"  # hook_verdict refuses the context
             env = _armed_child_env(env, route=True)
             for name in [*_ARMED_CONFIG_ENV, *(k for k in os.environ if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")))]:
                 os.environ.pop(name, None)
@@ -844,7 +862,7 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
         if publish is not None:  # the proof writer: final authorization, then the proof (I3)
             import execute_publish  # noqa: PLC0415
             rc = 1 if armed is not None else execute_publish.hook_verdict(
-                publish, root, lines, rc, merge_route.process_skips(env), ran)
+                publish, root, lines, rc, merge_route.process_skips(env), ran, url)
         return rc
     except Exception as exc:  # noqa: BLE001 — a crash is a refusal, never a pass
         _say(f"the frame failed ({type(exc).__name__}: {exc}) — the push is refused")

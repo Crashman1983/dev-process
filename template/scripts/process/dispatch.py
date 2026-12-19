@@ -4580,9 +4580,12 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                             rec["phase_base"] = published
             if phase == "execute":  # v2.135 U2: one publisher per invocation, chosen at launch
                 import execute_publish  # noqa: PLC0415
-                if execute_publish.choose(root, _this(), wt, harness=rec["harness"], phase=phase, quick=quick,
-                                          warm=warm, remote=bool(remote)):
-                    completion = _records_dir(root) / "codex" / f"completion-{uuid.uuid4().hex}.json"
+                completion, why = execute_publish.launch_plan(root, _this(), wt, harness=rec["harness"],
+                                                              phase=phase, quick=quick, warm=warm,
+                                                              remote=bool(remote))
+                if why:
+                    print(f"dispatch: controller publication not chosen — {why}; the worker pushes")
+                if completion is not None:
                     rec.update(publisher="controller", result=str(completion))
                     extra[execute_publish.COMPLETION_ENV] = str(completion)
                     argv = [*argv[:-1], argv[-1] + execute_publish.PROMPT]

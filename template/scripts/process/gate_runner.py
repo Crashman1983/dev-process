@@ -824,6 +824,14 @@ def _run_gate_process(argv: list[str], root: Path,
 
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
+    if "--root" in sys.argv:
+        # v2.135 U2: a controller publication's frame runs THIS runner (the controller
+        # checkout's orchestration) against the candidate checkout it names
+        index = sys.argv.index("--root")
+        if sys.argv.count("--root") != 1 or index + 1 >= len(sys.argv):
+            print("gate-runner: --root needs one checkout path", file=sys.stderr)
+            return 2
+        root = Path(sys.argv[index + 1]).resolve()
     dispatch_verdict = "--dispatch-verdict" in sys.argv
     lane_pins = []
     if "--frontend-lane" in sys.argv:

@@ -72,11 +72,32 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(args, 127, "", str(exc))
 
 
-def remote_read(root: Path, branch: str) -> tuple[str, str | None]:
+def endpoint(root: Path, wt: Path) -> tuple[str | None, str | None]:
+    """(url, None): the one repository origin names for both fetch and push, the same from the
+    controller checkout and the worker's — the URL an intent binds, the hook checks and every
+    remote read uses. (None, why): a configuration this release does not publish to (a
+    `pushurl`, a `pushInsteadOf`, several push URLs, or URLs that differ between checkouts)."""
+    urls = []
+    for cwd in (root, wt):
+        fetch = _git(cwd, "remote", "get-url", "origin")
+        push = _git(cwd, "remote", "get-url", "--push", "--all", "origin")
+        if fetch.returncode or push.returncode:
+            return None, "origin's URL cannot be read"
+        pushes = [u for u in push.stdout.splitlines() if u.strip()]
+        if len(pushes) != 1 or pushes[0].strip() != fetch.stdout.strip():
+            return None, "origin pushes elsewhere than it fetches (pushurl or pushInsteadOf)"
+        urls.append(fetch.stdout.strip())
+    if len(set(urls)) != 1 or not urls[0]:
+        return None, "the controller and the worktree name different origins"
+    return urls[0], None
+
+
+def remote_read(root: Path, branch: str, url: str) -> tuple[str, str | None]:
     """("ok", sha) | ("ok", None) absent — `ls-remote` exit 0 without the exact line |
-    ("unread", None). `publish_guard.remote_tip` says None for both; this one tells them apart."""
+    ("unread", None), always of the bound endpoint `url`. `publish_guard.remote_tip` says None
+    for both; this one tells them apart."""
     ref = f"refs/heads/{branch}"
-    r = _git(root, "ls-remote", "origin", ref)
+    r = _git(root, "ls-remote", url, ref)
     if r.returncode != 0:
         return "unread", None
     for line in r.stdout.splitlines():
@@ -145,24 +166,33 @@ def read_proof(d, root: Path, intent: dict) -> dict | None:
     return proof if isinstance(proof, dict) and all(proof.get(k) == intent.get(k) for k in keys) else None
 
 
-def steward_held(root: Path, rec: dict) -> bool:
-    """A steward's hold on the branch since this run started (`report.py blocked --by steward`)
-    that no later report of the branch has superseded."""
+def steward_held(root: Path, rec: dict) -> str | None:
+    """Why the branch is held, or None: the newest report of the branch since this run started
+    (local and published, read strictly — a damaged stream holds) is `blocked`. A line the
+    worker did not positively write (`owner_questions.worker_wrote`: a steward's
+    `blocked --worker <branch>` from its own checkout, or `--by steward`) is a steward hold;
+    the worker's own `blocked` holds too."""
+    import owner_questions as oq  # noqa: PLC0415
     import report  # noqa: PLC0415
     started = int(rec.get("started") or 0)
-    rows = [r for r in report.read_reports(root)
-            if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started]
-    last = rows[-1] if rows else None
-    return bool(last) and last.get("state") == "blocked" and last.get("by") == "steward"
+    try:
+        rows = report.read_reports(root, remote=True, strict=True)
+    except report.ReportReadError as exc:
+        return f"the reports cannot be read ({exc})"
+    mine = [r for r in rows if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started]
+    last = None
+    for r in mine:  # of two lines in one second the later one wins
+        if last is None or int(r.get("epoch") or 0) >= int(last.get("epoch") or 0):
+            last = r
+    if not last or last.get("state") != "blocked":
+        return None
+    return "the worker reported blocked" if oq.worker_wrote(rec, last) else "a steward hold is open"
 
 
 def _stopped(root: Path, rec: dict, oid: str, d) -> str | None:
     """The full revocation check; the caller holds the branch lock."""
     import publish_guard  # noqa: PLC0415
-    reason = publish_guard.revoked(root, rec, oid, d)
-    if reason:
-        return reason
-    return "a steward hold is open" if steward_held(root, rec) else None
+    return publish_guard.revoked(root, rec, oid, d) or steward_held(root, rec)
 
 
 # --- the hook side (runs inside `pre_push.run` of the controller's home) -----------------------
@@ -191,6 +221,8 @@ def proof_verdict(root: Path, ctx: dict, lines: list, rc: int, skips: set, ran: 
         return "unknown", f"owed on the gate host: {', '.join(ran['owed'])}"
     if ran.get("healed"):
         return "red", "the tests were green only through a heal"
+    if ran.get("refusal"):  # the frame would write no stamp for this run: no proof either
+        return "unknown", f"the frame refused its evidence: {ran['refusal']}"
     if "merge-select" in (ran.get("hits") or ()):
         return "unknown", "a selection certificate is no full pass"
     import receipts  # noqa: PLC0415
@@ -211,7 +243,8 @@ def proof_verdict(root: Path, ctx: dict, lines: list, rc: int, skips: set, ran: 
     return ("green", None) if ok else ("unknown", why)
 
 
-def hook_verdict(raw: str, root: Path, lines: list, rc: int, skips: set, ran: dict) -> int:
+def hook_verdict(raw: str, root: Path, lines: list, rc: int, skips: set, ran: dict,
+                 url: str | None = None) -> int:
     """The pinned frame's proof for this invocation and nonce, written after the final
     authorization under the branch lock — the last cancellation boundary before git sends."""
     try:
@@ -237,6 +270,8 @@ def hook_verdict(raw: str, root: Path, lines: list, rc: int, skips: set, ran: di
         proven = any(x.get("verdict") == "green" and x.get("route") in FRESH_ROUTES
                      and x.get("new") == ctx["new"] for x in earlier)
         verdict, reason = proof_verdict(root, ctx, lines, rc, skips, ran, proven)
+        if verdict == "green" and (not url or url != ctx.get("url")):
+            verdict, reason = "red", "the hook's remote URL is not the intent's bound endpoint"
     except Exception as exc:  # noqa: BLE001 — an unjudgeable green is no green
         verdict, reason = "unknown", f"{type(exc).__name__}: {exc}"
     with d._review_slot_lock(home, branch):
@@ -277,7 +312,45 @@ def hook_script(home: Path) -> str:
                        frame=shlex.quote(str(home / "scripts/process/pre_push.py")))
 
 
-def _transport(root: Path, wt: Path, ctx: dict) -> int:
+MARGIN_S = 300
+CLEANUP_S = 30
+
+
+def transport_deadline(wt: Path) -> float:
+    """Seconds the transport may take: the frame's gate budget, every configured stack's own
+    `timeout` (they run one after another; the default when there is no configuration), the
+    longest remote lane `run_timeout`, and a margin — a valid suite never loses its push to the
+    deadline."""
+    import pre_push  # noqa: PLC0415
+    import testing_config  # noqa: PLC0415
+    suite = testing_config.DEFAULT_TIMEOUT
+    try:
+        cfg = testing_config.load(wt) or {}
+        stacks = sum(float(st.get("timeout") or testing_config.DEFAULT_TIMEOUT) for st in cfg.get("stacks") or ())
+        lanes = [float(ln["run_timeout"]) for ln in (cfg.get("lanes") or {}).values()
+                 if isinstance(ln, dict) and ln.get("run_timeout")]
+        suite = max([suite, stacks, *lanes])
+    except (testing_config.ConfigError, OSError, TypeError, ValueError):
+        pass
+    return pre_push.GATES_TIMEOUT_S + suite + MARGIN_S
+
+
+def _group_gone(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _transport(root: Path, wt: Path, ctx: dict) -> tuple[int, bool]:
+    """(git's exit code, whether the push's process group — the hook and its children — is
+    positively gone). On the deadline the whole group is killed; a group that does not end
+    is reported as not cleaned, and the controller holds instead of retrying."""
+    import signal  # noqa: PLC0415
+
     import publish_guard  # noqa: PLC0415
     env = publish_guard.push_environment()
     env[CONTEXT_ENV] = json.dumps(ctx)
@@ -287,14 +360,28 @@ def _transport(root: Path, wt: Path, ctx: dict) -> int:
         hook.chmod(0o700)
         argv = ["git", "-C", str(wt), "-c", f"core.hooksPath={hooks}", "push", "--porcelain",
                 "--no-follow-tags", "--recurse-submodules=no", "origin", f"{ctx['new']}:{ctx['ref']}"]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                stdin=subprocess.DEVNULL, env=env, start_new_session=True)
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=publish_guard.PUSH_TIMEOUT_S,
-                               stdin=subprocess.DEVNULL, env=env)
+            out, err = proc.communicate(timeout=transport_deadline(wt))
+            rc = proc.returncode
         except subprocess.TimeoutExpired:
-            return 124
-    if r.returncode:
-        print(f"publish: push exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}", file=sys.stderr)
-    return r.returncode
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                out, err = proc.communicate(timeout=CLEANUP_S)
+            except subprocess.TimeoutExpired:
+                out, err = "", ""
+            rc = 124
+        until = time.monotonic() + CLEANUP_S
+        while not _group_gone(proc.pid) and time.monotonic() < until:
+            time.sleep(0.1)
+        cleaned = _group_gone(proc.pid)
+    if rc:
+        print(f"publish: push exited {rc}: {((err or out) or '').strip()[-400:]}", file=sys.stderr)
+    return rc, cleaned
 
 
 def _completion(rec: dict, row: dict) -> str | None:
@@ -342,9 +429,24 @@ def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -
         return _confirm_report(root, rec, rows, d, hold, dry_run=dry_run)
     ref = f"refs/heads/{branch}"
     intents = [r for r in rows if r.get("kind") == "intent"]
-    state, tip = remote_read(root, branch)
+    wt = Path(rec["worktree"])
+    url, why = endpoint(root, wt)
+    if url is None:
+        return hold("endpoint-unsupported", why)  # before any transport
+    if any(r.get("url") != url for r in intents):
+        return hold("endpoint-changed", url)
+    state, tip = remote_read(root, branch, url)
     if state != "ok":
         return hold("remote-unread")
+    outcomes = {r.get("nonce"): r for r in rows if r.get("kind") == "outcome"}
+    landed = [r for r in intents if (outcomes.get(r["nonce"]) or {}).get("rc") == 0]
+    if landed:
+        # a recorded successful transport is final: only an exact read of that commit recovers
+        # the report; any other remote state holds and nothing is pushed again
+        last = landed[-1]
+        if tip == last["new"] == oid and (read_proof(d, root, last) or {}).get("verdict") == "green":
+            return _report(root, rec, oid, last, d, hold, url, dry_run=dry_run)
+        return hold("remote-changed-after-publication", {"nonce": last["nonce"], "tip": tip})
     if intents:
         last = intents[-1]
         outcome = next((r for r in rows if r.get("kind") == "outcome" and r.get("nonce") == last["nonce"]), None)
@@ -358,12 +460,14 @@ def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -
                 return hold("transport-unrecorded", last["nonce"])
             if outcome.get("rc") != 0:
                 return hold("remote-equals-oid-after-failed-transport", last["nonce"])
-            return _report(root, rec, oid, last, d, hold, dry_run=dry_run)
+            return _report(root, rec, oid, last, d, hold, url, dry_run=dry_run)
         if (tip or ZERO) != last["old"]:
             return hold("remote-moved", tip)
         if proof and proof.get("verdict") not in ("green", "busy"):
             # red, unknown (owed, unattributed) or revoked: never re-run
             return hold(f"frame-{proof['verdict']}", {"nonce": last["nonce"], "reason": proof.get("reason")})
+        if outcome is not None and outcome.get("cleaned") is False:
+            return hold("transport-cleanup-unconfirmed", last["nonce"])  # no retry beside a live hook
         # the old ref is unchanged: a missing proof (the hook died) or a green proof whose
         # transport failed (a rejecting remote, a killed git) counts toward the one fresh
         # attempt; a busy lane waits without counting
@@ -379,10 +483,9 @@ def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -
         return hold("not-ahead-of-start", start)
     if dry_run:
         return "would-publish"
-    wt = Path(rec["worktree"])
     nonce = uuid.uuid4().hex
     intent = {"kind": "intent", "invocation": inv, "nonce": nonce, "branch": branch, "ref": ref,
-              "old": tip or ZERO, "new": oid, "at": int(time.time())}
+              "old": tip or ZERO, "new": oid, "url": url, "at": int(time.time())}
     with d._review_slot_lock(root, branch):
         found = d._load_record(root, branch)
         if found is None or found[1].get("invocation") != inv:
@@ -391,23 +494,26 @@ def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -
         if reason:
             return hold("revoked-before-transport", reason)
         _append(d, root, intent)
-    ctx = {"v": 1, "home": str(root), **{k: intent[k] for k in ("invocation", "nonce", "branch", "ref", "old", "new")}}
-    rc = _transport(root, wt, ctx)
-    _append(d, root, {"kind": "outcome", "invocation": inv, "nonce": nonce, "rc": rc})
+    ctx = {"v": 1, "home": str(root),
+           **{k: intent[k] for k in ("invocation", "nonce", "branch", "ref", "old", "new", "url")}}
+    rc, cleaned = _transport(root, wt, ctx)
+    _append(d, root, {"kind": "outcome", "invocation": inv, "nonce": nonce, "rc": rc, "cleaned": cleaned})
     proof = read_proof(d, root, intent)
     if rc != 0:
         if proof and proof.get("verdict") not in ("green", "busy"):
             return hold(f"frame-{proof['verdict']}", {"nonce": nonce, "reason": proof.get("reason")})
+        if not cleaned:
+            return hold("transport-cleanup-unconfirmed", nonce)
         return "transport-refused"  # the next tick: one fresh guarded attempt, then a hold
-    state, tip = remote_read(root, branch)
+    state, tip = remote_read(root, branch, url)
     if state != "ok":
         return hold("remote-unread")
     if tip != oid or not proof or proof.get("verdict") != "green":
         return hold("transport-not-proven", {"rc": rc, "tip": tip, "proof": (proof or {}).get("verdict")})
-    return _report(root, rec, oid, intent, d, hold, dry_run=dry_run)
+    return _report(root, rec, oid, intent, d, hold, url, dry_run=dry_run)
 
 
-def _report(root: Path, rec: dict, oid: str, intent: dict, d, hold, *, dry_run: bool) -> str:
+def _report(root: Path, rec: dict, oid: str, intent: dict, d, hold, url: str, *, dry_run: bool) -> str:
     import report  # noqa: PLC0415
     branch, inv = rec["branch"], rec["invocation"]
     if dry_run:
@@ -419,7 +525,7 @@ def _report(root: Path, rec: dict, oid: str, intent: dict, d, hold, *, dry_run: 
         reason = _stopped(root, found[1], oid, d)
         if reason:
             return hold("revoked-after-transport", reason)
-        state, tip = remote_read(root, branch)
+        state, tip = remote_read(root, branch, url)
         if state != "ok" or tip != oid:
             return hold("remote-changed-before-report", tip)
         if _claimed(journal(d, root, inv)):
@@ -514,13 +620,49 @@ def tick(root: Path, d, *, dry_run: bool = False) -> dict[str, str]:
     return out
 
 
-def choose(root: Path, d, wt: Path, *, harness: str | None, phase: str, quick: bool, warm: bool,
-           remote: bool) -> bool:
-    """`publisher=controller` at launch: the flag armed, a local supervised Codex execute, not
-    quick or warm, the controller home carries the frame its pinned hook runs, and the clone's
-    effective pre-push hook is the standalone guard or none (any other chain keeps the legacy
-    route: the pinned hook would replace it)."""
-    return (harness == "codex" and phase == "execute" and not (quick or warm or remote)
-            and d.autopilot_flag(root, "execute_publish")
-            and (root / "scripts/process/pre_push.py").is_file()
-            and hook_state(wt) in ("guard", "none"))
+COMPLETION_DIR = ".process-work/publish"  # git-ignored (`.process-work/.gitignore`), inside the worktree
+
+
+def completion_path(wt: Path) -> Path | None:
+    """A launch-unique completion path inside the worker's worktree (the one place a sandboxed
+    `workspace-write` worker may write), verified git-ignored there — so the result never
+    dirties the exit receipt. None when git does not ignore it (a project without the
+    template's ignore line): no controller publication."""
+    folder = wt / COMPLETION_DIR
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    path = folder / f"completion-{uuid.uuid4().hex}.json"
+    rel = path.relative_to(wt).as_posix()
+    return path if _git(wt, "check-ignore", "-q", "--no-index", rel).returncode == 0 else None
+
+
+def launch_plan(root: Path, d, wt: Path, *, harness: str | None, phase: str, quick: bool, warm: bool,
+                remote: bool) -> tuple[Path | None, str | None]:
+    """At launch: (the completion path, None) when the controller publishes this run, else
+    (None, why) — why is None when the flag is off or the run is no candidate (the base),
+    and names the reason when the flag is armed but this run keeps the worker route.
+    `publisher=controller` needs: the flag armed, a local supervised Codex execute (not quick,
+    warm or remote), the controller home's frame, a clone whose effective pre-push hook is the
+    standalone guard or none (the pinned hook would replace any other chain), no scoped test
+    lane (its remote run names no bound green yet), and a verified ignored completion path."""
+    if not (harness == "codex" and phase == "execute" and not (quick or warm or remote)
+            and d.autopilot_flag(root, "execute_publish")):
+        return None, None
+    if not (root / "scripts/process/pre_push.py").is_file():
+        return None, "the controller checkout has no pre_push.py"
+    state = hook_state(wt)
+    if state not in ("guard", "none"):
+        return None, "the clone runs another pre-push hook chain than the standalone guard"
+    import testing_config  # noqa: PLC0415
+    try:
+        cfg = testing_config.load(wt) or {}
+    except testing_config.ConfigError as exc:
+        return None, f"the testing configuration cannot be read ({exc})"
+    if cfg.get("scoped_lane"):
+        return None, "a scoped test lane is configured"
+    path = completion_path(wt)
+    if path is None:
+        return None, f"{COMPLETION_DIR}/ is not git-ignored in the worktree"
+    return path, None

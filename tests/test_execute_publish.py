@@ -80,14 +80,16 @@ class Project:
 
     def proofs(self) -> list[dict]:
         d = self.queue / "publish-proof"
-        return [json.loads(p.read_text()) for p in sorted(d.glob("*.json"))] if d.exists() else []
+        files = sorted(d.glob("*.json"), key=lambda f: f.stat().st_mtime_ns) if d.exists() else []
+        return [json.loads(f.read_text()) for f in files]  # in the order they were written
 
     def head(self) -> str:
         return _git(self.wt, "rev-parse", "HEAD")
 
     def launch_worker(self, *, commit: bool = True, completion: bool = True, files: dict | None = None) -> dict:
         d, codex = self.mod("dispatch"), self.mod("_dispatch_codex")
-        completion_path = d._records_dir(self.home) / "codex" / f"completion-{time.time_ns()}.json"
+        # the launch's path: git-ignored, inside the worktree (`execute_publish.completion_path`)
+        completion_path = self.wt / ".process-work/publish" / f"completion-{time.time_ns()}.json"
         completion_path.parent.mkdir(parents=True, exist_ok=True)
         script = textwrap.dedent(f"""
             import json, pathlib, subprocess
@@ -123,7 +125,7 @@ class Project:
                 f"from pathlib import Path\nimport dispatch as d\nroot = Path({str(self.home)!r})\n{stmt}\n")
         return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
 
-    def tick(self, *, driver: str = "", full: bool = False) -> subprocess.CompletedProcess:
+    def tick(self, *, driver: str = "", full: bool = False, env: dict | None = None) -> subprocess.CompletedProcess:
         """The real tick in its own process, limited to the steps this suite owns unless `full`."""
         code = textwrap.dedent(f"""
             import os, sys
@@ -137,7 +139,7 @@ class Project:
             root = Path({str(self.home)!r})
         """) + textwrap.dedent(driver) + "\nraise SystemExit(d.autopilot(root))\n"
         return subprocess.run([sys.executable, "-c", code], cwd=self.home, capture_output=True, text=True,
-                              env=_env(), timeout=600)
+                              env=_env(env), timeout=600)
 
     def hook(self, *, before: str = "", patch: str = "", after: str = "") -> str:
         """A driver that replaces the pinned hook with one that runs `before` (shell), the home's
@@ -310,29 +312,51 @@ def test_a_crash_after_the_report_then_a_trimmed_stream_never_reports_twice(proj
 
 # --- stop and veto at the pause points ---------------------------------------------------------
 
-STOP = "d.stop(root, 'feat/x', force=True)"  # the real stop: branch lock, exit hold, record removal
+STOP = "assert d.stop(root, 'feat/x', force=True) == 0"  # the real stop: branch lock, record removal
+ASKED = "datetime.datetime(2026, 12, 9, 12, 0, tzinfo=datetime.timezone.utc)"
+QPLAN = ".process-work/plans/2026-12-09-x.md"
 
 
-def _veto(p: Project, *, waiting: Path | None = None, done: Path | None = None) -> str:
-    """A veto as `owner_questions.veto()` writes it while the flag is armed (B2): the plan
-    commit on the branch, under the branch lock."""
-    pre = f"Path({str(waiting)!r}).write_text('1')\n" if waiting else ""
-    post = f"Path({str(done)!r}).write_text(str(time.time()))\n" if done else ""
-    return (f"import subprocess, time\n{pre}with d._review_slot_lock(root, 'feat/x'):\n"
-            f"    acquired = time.time()\n"
-            f"    subprocess.run(['git', '-C', {str(p.wt)!r}, 'commit', '-q', '--allow-empty', '-m', "
-            f"'decision: veto q=1'], check=True)\n"
-            + (f"Path({str(done)!r}).write_text(str(acquired))\n" if done else post))
+def _ask(p: Project) -> str:
+    """A real proceeded owner question in the branch's own plan (`owner_questions.ask`), committed
+    before the worker runs; its qid."""
+    from test_dispatch import Q_BLOCK, Q_PLAN_TEXT
+    plan = p.wt / QPLAN
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(Q_PLAN_TEXT)
+    _git(p.wt, "add", "-A")
+    _git(p.wt, "commit", "-qm", "plan")
+    oq = p.mod("owner_questions")
+    import datetime  # noqa: PLC0415
+    asked = datetime.datetime(2026, 12, 9, 12, 0, tzinfo=datetime.timezone.utc)  # ASKED
+    assert oq.ask(p.wt, QPLAN, Q_BLOCK.encode(), now=asked) == 0
+    _git(p.wt, "push", "-q", "--no-verify", "origin", f"HEAD:refs/heads/{BRANCH}")  # the plan phase published it
+    return _git(p.wt, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+
+
+def _veto(qid: str, *, waiting: Path | None = None, done: Path | None = None) -> str:
+    """The real `owner_questions.veto()` (it commits the plan on the branch under the branch lock
+    while the flag is armed, B2). `waiting` is touched when it asks for the branch lock; `done`
+    gets `<rc> <time>` once it returned."""
+    wrap = (f"orig_lock = d._review_slot_lock\n"
+            f"def lock(r, b):\n    Path({str(waiting)!r}).write_text('')\n    return orig_lock(r, b)\n"
+            f"d._review_slot_lock = lock\n") if waiting else ""
+    tail = (f"Path({str(done)!r}).write_text(f'{{rc}} {{time.time()}}')" if done else "assert rc == 0")
+    return (f"import datetime, time\nimport owner_questions as oq\n{wrap}"
+            f"rc = oq.veto(root, {qid!r}, b'no, by name', now={ASKED} + datetime.timedelta(hours=2))\n{tail}")
 
 
 def test_stop_before_transport_publishes_nothing(project):
-    """[R]: no intent, no push."""
+    """[R]: the real stop succeeds under the branch lock before the intent; no intent, no push."""
     p = project()
     p.launch_worker()
+    mark = p.tmp / "stopped"
     driver = ("orig = d._review_slot_lock\nn = [0]\n"
-              "def lock(r, b):\n    n[0] += 1\n    if n[0] == 1:\n        exec(" + repr(STOP) + ")\n"
+              "def lock(r, b):\n    n[0] += 1\n    if n[0] == 1:\n"
+              f"        assert d.stop(root, 'feat/x', force=True) == 0\n        Path({str(mark)!r}).write_text('0')\n"
               "    return orig(r, b)\nd._review_slot_lock = lock\n")
     p.tick(driver=driver)
+    assert mark.read_text() == "0" and p.mod("dispatch")._load_record(p.home, BRANCH) is None
     assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
     assert not any(r["kind"] == "intent" for r in p.journal())
 
@@ -341,8 +365,9 @@ def test_stop_before_transport_publishes_nothing(project):
 def test_stop_or_veto_in_the_hook_before_its_final_check_refuses_the_push(project, what):
     """[R]"""
     p = project()
+    qid = _ask(p)
     p.launch_worker()
-    p.tick(driver=p.hook(before=p.py(STOP if what == "stop" else _veto(p))))
+    p.tick(driver=p.hook(before=p.py(STOP if what == "stop" else _veto(qid))))
     assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
     assert [x["verdict"] for x in p.proofs()] in (["revoked"], ["red"])
     _assert_i3(p)
@@ -353,10 +378,11 @@ def test_a_veto_during_the_final_authorization_waits_for_it_and_is_late(project)
     that arrives while it runs commits only after it: the proof stands, git sends (I3: after
     the final check a veto cannot stop the transport), the report is withheld and held."""
     p = project()
+    qid = _ask(p)
     p.launch_worker()
     oid = p.head()
     waiting, done = p.tmp / "veto-waiting", p.tmp / "veto-done"
-    veto = p.py(_veto(p, waiting=waiting, done=done))
+    veto = p.py(_veto(qid, waiting=waiting, done=done))
     patch = (f"orig = ep._stopped\n"
              f"def _stopped(root_, rec, oid, d_):\n"
              f"    import subprocess\n"
@@ -370,7 +396,9 @@ def test_a_veto_during_the_final_authorization_waits_for_it_and_is_late(project)
     proof, = p.proofs()
     assert proof["verdict"] == "green"
     proof_file = next((p.queue / "publish-proof").glob("*.json"))
-    assert float(done.read_text()) >= proof_file.stat().st_mtime  # the veto waited for the authorization
+    rc, at = done.read_text().split()
+    assert rc == "0"  # the real veto succeeded ...
+    assert float(at) >= proof_file.stat().st_mtime  # ... only after the authorization released the lock
     assert _remote(p.bare) == oid and p.pushed() == []
     assert "revoked-after-transport" in p.hold_reasons()
     p.tick()
@@ -383,9 +411,10 @@ def test_stop_or_veto_right_after_the_hooks_final_check_is_late_the_push_lands_n
     """[R] The boundary: git sends after the hook exits. A stop or veto in that window cannot be
     honoured for the transport (I3 as worded); the report is withheld and held."""
     p = project()
+    qid = _ask(p)
     p.launch_worker()
     oid = p.head()
-    p.tick(driver=p.hook(after=p.py(STOP if what == "stop" else _veto(p))))
+    p.tick(driver=p.hook(after=p.py(STOP if what == "stop" else _veto(qid))))
     assert _remote(p.bare) == oid  # the late stop or veto did not stop the transport
     assert p.pushed() == []
     assert set(p.hold_reasons()) & {"stopped-after-transport", "revoked-after-transport"}
@@ -396,9 +425,10 @@ def test_stop_or_veto_right_after_the_hooks_final_check_is_late_the_push_lands_n
 def test_stop_or_veto_between_transport_and_report_withholds_the_report(project, what):
     """[R]"""
     p = project()
+    qid = _ask(p)
     p.launch_worker()
     oid = p.head()
-    stmt = STOP if what == "stop" else _veto(p)
+    stmt = STOP if what == "stop" else _veto(qid)
     driver = f"orig_r = ep._report\nep._report = lambda *a, **k: (exec({stmt!r}), orig_r(*a, **k))[1]\n"
     p.tick(driver=driver)
     assert _remote(p.bare) == oid and p.pushed() == []
@@ -509,7 +539,7 @@ def test_unreadable_after_transport_holds_then_recovers_once(project):
     p.launch_worker()
     oid = p.head()
     driver = ("orig_rr = ep.remote_read\nn = [0]\n"
-              "def rr(root, b):\n    n[0] += 1\n    return ('unread', None) if n[0] == 2 else orig_rr(root, b)\n"
+              "def rr(root, b, url):\n    n[0] += 1\n    return ('unread', None) if n[0] == 2 else orig_rr(root, b, url)\n"
               "ep.remote_read = rr\n")
     p.tick(driver=driver)
     assert _remote(p.bare) == oid and p.pushed() == [] and "remote-unread" in p.hold_reasons()
@@ -685,6 +715,198 @@ def test_base_a_worker_push_without_the_hook_transports_without_any_proof(projec
     assert _remote(p.bare) == p.head() and p.proofs() == []
 
 
+# --- review r1: one test per finding through the real entry points ----------------------------
+
+def test_r1_1_the_completion_path_is_a_verified_ignored_path_inside_the_worktree(project, tmp_path):
+    """[R] r1 F1: the launch's completion path lies in the worktree (a sandboxed worker can write
+    it) under a path git ignores there; where git does not ignore it the run keeps the worker route."""
+    p = project()
+    ep, d = p.mod("execute_publish"), p.mod("dispatch")
+    path, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
+                               remote=False)
+    assert why is None and path.parent == p.wt / ".process-work/publish"
+    rel = path.relative_to(p.wt).as_posix()
+    assert subprocess.run(["git", "-C", str(p.wt), "check-ignore", "-q", "--no-index", rel]).returncode == 0
+    ignore = p.wt / ".process-work/.gitignore"
+    ignore.write_text("\n".join(x for x in ignore.read_text().splitlines() if x.strip() != "publish/") + "\n")
+    path, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
+                               remote=False)
+    assert path is None and "not git-ignored" in why
+
+
+def test_r1_2_the_controllers_gate_runner_decides_not_the_candidates(project):
+    """[R] r1 F2: the candidate replaces its own gate runner with one that always passes while its
+    gate is red; the controller's runner runs that gate against the candidate and the proof is red."""
+    p = project()
+    p.launch_worker(files={"docs/process/gates.local.json": json.dumps(RED_GATE),
+                           "scripts/process/gate_runner.py": "raise SystemExit(0)\n"})
+    p.tick()
+    assert [x["verdict"] for x in p.proofs()] == ["red"] and "frame-red" in p.hold_reasons()
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r1_3_a_retry_runs_the_gates_again_no_sha_stamp_shortcut(project):
+    """[R] r1 F3: the first transport is rejected after a green frame (a SHA stamp is written).
+    An ignored local gate script turns red before the one retry: the publication's frame skips the
+    SHA-stamp early return, the gate runner's own key sees the changed script, the proof is red."""
+    p = project()
+    script = p.wt / "gate-local.py"
+    (p.home / ".git/info").mkdir(exist_ok=True)
+    with (p.home / ".git/info/exclude").open("a") as fh:
+        fh.write("gate-local.py\n")
+    script.write_text("raise SystemExit(0)\n")
+    gate = {"local": {"module": None, "exec": [sys.executable, str(script)]}}
+    p.launch_worker(files={"docs/process/gates.local.json": json.dumps(gate)})
+    _reject(p, True)
+    p.tick()
+    assert [x["verdict"] for x in p.proofs()] == ["green"]
+    _reject(p, False)
+    script.write_text("raise SystemExit(1)\n")
+    p.tick()
+    assert [x["verdict"] for x in p.proofs()] == ["green", "red"] and "frame-red" in p.hold_reasons()
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+PYTEST_STACK = {"paths": ["app/"], "runner": [sys.executable, "-P", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                                              "{paths}"],
+                "tests": ["app_tests/test_*.py"], "map": [{"from": "app/*.py", "to": ["app_tests"]}],
+                "unmapped": "skip"}
+
+
+def test_r1_4_an_evidence_refusal_is_no_proof(project):
+    """[R] r1 F4: the configured pytest command runs green while `PYTEST_ADDOPTS` (listed in
+    `certificate_env`) is set; the frame refuses its evidence (no stamp) and the publication
+    carries that refusal: unknown, a hold, no push."""
+    p = project()
+    files = {"docs/process/testing.local.json": json.dumps({"certificate_env": ["PYTEST_ADDOPTS"],
+                                                            "stacks": {"app": PYTEST_STACK}}),
+             "app/code.py": "x = 2\n", "app/__init__.py": "",
+             "app_tests/test_code.py": "def test_x():\n    pass\n"}
+    p.launch_worker(files=files)
+    p.tick(env={"PYTEST_ADDOPTS": "--collect-only", "PYTHONDONTWRITEBYTECODE": "1"})
+    proof, = p.proofs()
+    assert proof["verdict"] == "unknown" and "PYTEST_ADDOPTS" in proof["reason"], proof
+    assert "frame-unknown" in p.hold_reasons()
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def _steward_blocked(p: Project) -> str:
+    """The documented steward hold: the real report CLI from the steward's own checkout (the home),
+    `blocked --worker <branch>` without `--by steward`."""
+    return (f"(cd {shlex.quote(str(p.home))} && {shlex.quote(sys.executable)} scripts/process/report.py "
+            f"blocked --worker {BRANCH} --class other --note 'steward hold' >/dev/null)")
+
+
+def test_r1_5_a_steward_hold_before_the_final_check_refuses_the_push(project):
+    """[R] r1 F5"""
+    p = project()
+    p.launch_worker()
+    p.tick(driver=p.hook(before=_steward_blocked(p)))
+    assert [x["verdict"] for x in p.proofs()] == ["revoked"]
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r1_5_a_steward_hold_before_the_report_withholds_it(project):
+    """[R] r1 F5"""
+    p = project()
+    p.launch_worker()
+    oid = p.head()
+    stmt = f"import subprocess\nsubprocess.run({_steward_blocked(p)!r}, shell=True, check=True)"
+    driver = f"orig_r = ep._report\nep._report = lambda *a, **k: (exec({stmt!r}), orig_r(*a, **k))[1]\n"
+    p.tick(driver=driver)
+    assert _remote(p.bare) == oid and p.pushed() == []
+    assert "revoked-after-transport" in p.hold_reasons()
+
+
+def test_r1_5_a_damaged_report_stream_holds_before_transport(project):
+    """[R] r1 F5: a strict read — a stream that cannot be read is no clear branch."""
+    p = project()
+    p.launch_worker()
+    path = p.mod("report").reports_path(p.home)
+    with path.open("a") as fh:
+        fh.write("{not json\n")
+    p.tick()
+    assert "revoked-before-transport" in p.hold_reasons()
+    assert not any(r["kind"] == "intent" for r in p.journal()) and _remote(p.bare) == p.rec["start_head"]
+
+
+def test_r1_6_a_rollback_after_a_recorded_transport_is_never_pushed_again(project):
+    """[R] r1 F6: the push landed and its outcome rc 0 is durable; the controller dies before the
+    report and an operator restores the old tip. Recovery holds and transports nothing."""
+    p = project()
+    p.launch_worker()
+    p.tick(driver=KILL["after-outcome"])
+    assert _remote(p.bare) == p.head()
+    subprocess.run(["git", "--git-dir", str(p.bare), "update-ref", f"refs/heads/{BRANCH}", p.rec["start_head"]],
+                   check=True)
+    p.tick()
+    p.tick()
+    assert "remote-changed-after-publication" in p.hold_reasons()
+    assert len([r for r in p.journal() if r["kind"] == "intent"]) == 1
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r1_7_a_push_url_other_than_the_fetch_url_holds_before_transport(project):
+    """[R] r1 F7"""
+    p = project()
+    other = p.tmp / "other.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(other)], check=True)
+    _git(p.home, "config", "remote.origin.pushurl", str(other))
+    p.launch_worker()
+    p.tick()
+    assert "endpoint-unsupported" in p.hold_reasons() and p.journal() == []
+    assert _remote(p.bare) == p.rec["start_head"] and _remote(other) == "" and p.pushed() == []
+
+
+def test_r1_7_the_intent_binds_the_url_the_hook_and_the_reads_use(project):
+    """[R] r1 F7"""
+    p = project()
+    p.launch_worker()
+    p.tick()
+    intent, = [r for r in p.journal() if r["kind"] == "intent"]
+    assert intent["url"] == str(p.bare) and len(p.pushed()) == 1
+
+
+def test_r1_8_a_scoped_lane_keeps_the_worker_route_with_a_note(project):
+    """[R] r1 F8: the remote `scoped_lane: full` run names no bound green yet — the launch keeps
+    the legacy route and says so."""
+    p = project()
+    ep, d = p.mod("execute_publish"), p.mod("dispatch")
+    profile = {"scoped_lane": "full", "lane_dir": str(p.tmp / "lanes"),
+               "lanes": {"scoped": {"wait": 0},
+                         "full": {"host": "testlane", "remote_root": "/srv/lane", "run_timeout": 60, "slots": 1}},
+               "stacks": {"app": {"paths": ["app/"], "runner": ["run", "{paths}"], "unmapped": "skip"}}}
+    (p.wt / "docs/process/testing.local.json").write_text(json.dumps(profile))
+    path, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
+                               remote=False)
+    assert path is None and why == "a scoped test lane is configured"
+
+
+def test_r1_9_the_deadline_follows_the_suite_and_a_timeout_kills_the_hooks_group(project):
+    """[R] r1 F9: the deadline covers the longest configured suite; on the deadline the whole
+    process group of the push (the hook and its children) is killed and confirmed gone before
+    the one fresh attempt."""
+    p = project()
+    ep, pre_push = p.mod("execute_publish"), p.mod("pre_push")
+    stacks = {"app": {**PYTEST_STACK, "timeout": 7200}, "web": {**PYTEST_STACK, "paths": ["web/"], "timeout": 1800}}
+    (p.wt / "docs/process/testing.local.json").write_text(json.dumps({"stacks": stacks}))
+    assert ep.transport_deadline(p.wt) >= 7200 + 1800 + pre_push.GATES_TIMEOUT_S  # both stacks, then the gates
+    (p.wt / "docs/process/testing.local.json").unlink()
+    p.launch_worker()
+    oid = p.head()
+    pid = p.tmp / "child.pid"
+    hang = f"sleep 300 & echo $! > {shlex.quote(str(pid))}; sleep 300"
+    p.tick(driver="ep.transport_deadline = lambda wt: 2\n" + p.hook(before=hang))
+    outcome, = [r for r in p.journal() if r["kind"] == "outcome"]
+    assert outcome["rc"] == 124 and outcome["cleaned"] is True
+    child = int(pid.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+    p.tick()
+    assert _remote(p.bare) == oid and len(p.pushed()) == 1
+    _assert_i3(p)
+
+
 # --- the launch wiring with the flag on, and the chain after `pushed` ---------------------------
 
 def _e2e(render, tmp_path, *, flag: bool, hook: str | None = None):
@@ -732,6 +954,7 @@ def test_launch_wiring_with_the_flag_on_and_the_chain_after_pushed(render, tmp_p
     out = _e2e(render, tmp_path, flag=True)
     rec, row = _start_execute(out, tmp_path)
     assert rec["publisher"] == "controller" and Path(rec["result"]).is_file()
+    assert Path(rec["result"]).parent == Path(rec["worktree"]) / ".process-work/publish"  # r1 F1
     prompt = (tmp_path / "prompt.txt").read_text()
     assert "Do not push and do not run `report.py pushed`" in prompt
     assert _remote(out) != row["head_at_exit"]  # the worker did not push
@@ -746,7 +969,7 @@ def test_launch_wiring_with_the_flag_on_and_the_chain_after_pushed(render, tmp_p
 
 
 def test_launch_keeps_the_worker_route_under_another_hook_chain(render, tmp_path):
-    """[R] A pre-push hook that is neither the standalone guard nor absent (a pre-commit chain)
+    """[P] A pre-push hook that is neither the standalone guard nor absent (a pre-commit chain)
     keeps the legacy route: the pinned hook would replace it."""
     out = _e2e(render, tmp_path, flag=True, hook="#!/bin/sh\n# pre-commit framework\nexit 0\n")
     rec, _ = _start_execute(out, tmp_path)

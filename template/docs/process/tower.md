@@ -616,35 +616,50 @@ Single-plan work keeps its owner round-cap question.
 
 **Controller publication (`autopilot.execute_publish`, off by default).**
 Armed, a local supervised Codex execute (not quick, warm or remote) whose
-clone runs the standalone pre-push guard or no pre-push hook is published by
-the controller; any other hook chain keeps the worker route. The worker
-commits, writes `{"head": …}` to the launch's completion file
-(`$PROCESS_COMPLETION`, kept in the record's `result`) and exits without
-pushing. The tick step `execute_publish` (before the chain) checks the exit
-receipt, the completion digest, a clean exit head ahead of the start, and
-origin's exact tip; under the branch lock it rechecks stop, veto and a
-steward hold and appends an `intent` with a fresh nonce to `publish.jsonl` in
-the dispatch queue folder. It pushes exactly that commit through a pinned
-hook (`-c core.hooksPath=<tmp>`) that runs the controller checkout's
-`pre_push.py`, never the branch's own. After its checks the frame takes the
-branch lock once more (stop, veto, steward hold, newest intent) and writes
-the proof under `publish-proof/`: `green` only for a frame exit 0 on a
-named green route without a skip, exactly the one ref update, no owed lane,
-no heal, and — under `checks.receipt_binding` — a reusable receipt (a
-reused stamp or certificate without the binding is `unknown`). After git
-exits the controller appends `outcome`; a `pushed` report needs outcome 0, a
-green proof and an exact read of origin equal to the commit. It claims the
-report once per invocation in the journal (a `report` row) and then writes
-`pushed` carrying the invocation; for such a run the chain counts only that
-line. Anything else holds once (scope `publish:<branch>`): an unreadable
-origin, a ref already at the commit or moved, a red, unknown or revoked
-proof (never re-run), a transport that went unrecorded, a stop or veto after
+clone runs the standalone pre-push guard or no pre-push hook, and which has
+no scoped test lane configured, is published by the controller; otherwise
+the launch says why and keeps the worker route. The worker commits, writes
+`{"head": …}` to the launch's completion file (`$PROCESS_COMPLETION`, kept in
+the record's `result`, under the worktree's git-ignored
+`.process-work/publish/`) and exits without pushing. The tick step
+`execute_publish` (before the chain) checks the exit receipt, the completion
+digest and a clean exit head ahead of the start. It publishes only where
+origin pushes to the URL it fetches from (no `pushurl` or `pushInsteadOf`),
+binds that URL into the intent and reads origin's exact tip there. Under the
+branch lock it rechecks stop, veto and a steward hold (the report stream
+read strictly: a `blocked` line of the branch the worker did not write is a
+steward hold, an unreadable stream holds) and appends an `intent` with a
+fresh nonce to `publish.jsonl` in the dispatch queue folder. It pushes
+exactly that commit through a pinned hook (`-c core.hooksPath=<tmp>`) that
+runs the controller checkout's `pre_push.py` and the controller's gate
+runner over the branch (`gate_runner.py --root`), never the branch's own.
+The frame always runs its gates (no SHA-stamp shortcut); after its checks it
+takes the branch lock once more (stop, veto, steward hold, newest intent,
+the bound URL) and writes the proof under `publish-proof/`: `green` only for
+a frame exit 0 on a named green route without a skip, exactly the one ref
+update, no owed lane, no heal, no refused evidence (an environment override
+such as `PYTEST_ADDOPTS` in `certificate_env`, a dirty tree) and — under
+`checks.receipt_binding` — a reusable receipt (a reused stamp or certificate
+without the binding is `unknown`). The push may take the gate budget, the
+configured suites and a margin; on that deadline the push's whole process
+group is killed and must be gone before the one retry. After git exits the
+controller appends `outcome`; a `pushed` report needs outcome 0, a green
+proof and an exact read of origin equal to the commit. Once outcome 0 is
+recorded nothing is pushed again: any other remote state holds. It claims
+the report once per invocation in the journal (a `report` row) and then
+writes `pushed` carrying the invocation; for such a run the chain counts
+only that line. Anything else holds once (scope `publish:<branch>`): an
+unsupported or changed endpoint, an unreadable origin, a ref already at the
+commit or moved, a red, unknown or revoked proof (never re-run), a transport
+that went unrecorded or whose cleanup is unconfirmed, a stop or veto after
 the hook's final check (git still sends; the report is withheld), a rejected
 transport after its one fresh attempt against the unchanged old ref, and a
 claimed report the stream no longer shows. A busy lane waits without
 counting. The board lists the open holds; an open publication whose session
 was stopped keeps a `publication-without-session` hold from the journal.
-Rollback: unset the flag; a record launched armed then holds `flag-disarmed`.
+Known limit: the tick holds the chain lock while it pushes, so a long frame
+delays the other tick steps. Rollback: unset the flag; a record launched
+armed then holds `flag-disarmed`.
 
 ### Project step for systemd user timers
 
