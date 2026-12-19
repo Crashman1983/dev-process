@@ -137,6 +137,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import report as _report  # noqa: E402
 import check_review as _review  # noqa: E402
 import umbrella as _umbrella  # noqa: E402
+import _launchers  # noqa: E402
 import blocked as _blocked  # noqa: E402
 
 import process_git  # noqa: E402
@@ -307,6 +308,7 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
         for ph, cell in (row.items() if isinstance(row, dict) else ()):
             if ph in POLICY_CELLS:
                 _cell(cell, f"{where}.{ph}")
+    _check_launchers(data, name, harness, rows)
     track_refs = data.get("track_refs")
     if track_refs is not None:
         if not isinstance(track_refs, dict):
@@ -323,6 +325,105 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
             clean_track_refs[tname] = cleaned
         data["track_refs"] = clean_track_refs
     return data
+
+
+def _cell_word(policy: dict, cell_key: str, cell: Cell) -> str:
+    """The command word a cell's start runs (`claude`, `codex`, `agy`, …), '' when unreadable."""
+    try:
+        return os.path.basename(_command_word(shlex.split(command_of(policy, cell_key, cell))))
+    except ValueError:
+        return ""
+
+
+def _check_launchers(data: dict, name: str, harness: str | None, rows: list) -> None:
+    """R2 (#382): `launcher` on a cell or `phases.<p>`, `launchers` at the top level — refused
+    naming the key wherever it would reach a review, a remote phase, a harness variant, or would
+    contradict the command it replaces. Validation only: no key, no change."""
+    entries = data.get("launchers")
+    named = [(f"{where}.{ph}", ph, cell) for where, row in rows
+             for ph, cell in (row.items() if isinstance(row, dict) else ()) if ph in POLICY_CELLS]
+    phases = data.get("phases") or {}
+    if "launcher" in data:
+        raise SystemExit(f"dispatch: {name} `launcher` is not a top-level key — name a launcher on a cell "
+                         f"or on `phases.<phase>` (a top-level one would reach the reviews)")
+    if harness in _POLICY_FILES:
+        used = ["launchers"] if entries is not None else []
+        used += [f"phases.{ph}.launcher" for ph, row in phases.items() if isinstance(row, dict) and "launcher" in row]
+        used += [f"{where}.launcher" for where, _ph, cell in named if isinstance(cell, dict) and "launcher" in cell]
+        if used:
+            raise SystemExit(f"dispatch: {name} sets {', '.join(used)} — a launcher is named in the base policy "
+                             f"only, never in a harness variant")
+        return
+    if entries is not None and not isinstance(entries, dict):
+        raise SystemExit(f"dispatch: {name} `launchers` must map names to "
+                         f'{{"kind": "command", "path": "<file>", "env_keys": [...]}}')
+    for key, row in (entries or {}).items():
+        where = f"launchers.{key}"
+        if key in (*_launchers.BUILTINS, _launchers.OTHER):
+            raise SystemExit(f"dispatch: {name} `{where}` reuses a shipped name — "
+                             f"{', '.join(_launchers.BUILTINS)} and `{_launchers.OTHER}` are reserved")
+        if not isinstance(row, dict) or not set(row) <= set(_launchers.COMMAND_KEYS):
+            raise SystemExit(f"dispatch: {name} `{where}` takes only {', '.join(_launchers.COMMAND_KEYS)} "
+                             f"— no env values, args or secrets in the policy")
+        if row.get("kind") != "command":
+            raise SystemExit(f"dispatch: {name} `{where}.kind` must be \"command\", got {row.get('kind')!r}")
+        path = row.get("path")
+        if not (isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts):
+            raise SystemExit(f"dispatch: {name} `{where}.path` must be a repository-relative file without `..`, "
+                             f"got {path!r}")
+        keys = row.get("env_keys", [])
+        if not (isinstance(keys, list) and all(isinstance(k, str) and k for k in keys)):
+            raise SystemExit(f"dispatch: {name} `{where}.env_keys` must list variable names, got {keys!r}")
+        _check_env({k: "" for k in keys}, f"{where}.env_keys")
+    known = (*_launchers.BUILTINS, *(entries or {}))
+    for ph, row in phases.items():
+        if not isinstance(row, dict) or "launcher" not in row:
+            continue
+        launcher, where = row["launcher"], f"phases.{ph}.launcher"
+        if not _launchers.is_command(data, launcher):
+            raise SystemExit(f"dispatch: {name} `{where}` must name a `launchers` entry — "
+                             f"a shipped launcher ({', '.join(_launchers.BUILTINS)}) is named on a cell only, "
+                             f"got {launcher!r}")
+        if ph == "review":
+            raise SystemExit(f"dispatch: {name} `{where}`: a command launcher never starts a review")
+        if row.get("remote"):
+            raise SystemExit(f"dispatch: {name} `{where}`: a launcher never starts a remote phase")
+    for where, cell_key, raw in named:
+        cell = _cell(raw, where)
+        phase = base_phase(cell_key)
+        row = phases.get(phase) if isinstance(phases.get(phase), dict) else {}
+        if cell.command and row.get("launcher"):
+            raise SystemExit(f"dispatch: {name} `{where}.command` sits under `phases.{phase}.launcher` "
+                             f"({row['launcher']}) — the launcher replaces the command; drop one")
+        if not cell.launcher:
+            continue
+        where = f"{where}.launcher"
+        if cell.launcher not in known:
+            raise SystemExit(f"dispatch: {name} `{where}` names no launcher ({', '.join(known)}), "
+                             f"got {cell.launcher!r}")
+        if cell.harness:
+            raise SystemExit(f"dispatch: {name} `{where}` with `harness` — the harness variant names no launcher")
+        pp = phase_policy(data, phase)
+        if pp["remote"]:
+            raise SystemExit(f"dispatch: {name} `{where}`: a launcher never starts a remote phase")
+        if _launchers.is_command(data, cell.launcher):
+            if cell_key in (PLAN_REVIEW_CELL, "review"):
+                raise SystemExit(f"dispatch: {name} `{where}`: a command launcher never starts a review")
+            if cell.command:
+                raise SystemExit(f"dispatch: {name} `{where}` with the cell's own `command` — "
+                                 f"the launcher replaces it; drop one")
+            continue
+        word = _cell_word(data, cell_key, cell)
+        if cell.launcher == "codex":
+            if word != "codex":
+                raise SystemExit(f"dispatch: {name} `{where}` is `codex` but the cell's command word is "
+                                 f"`{word}` — the supervisor runs a `codex exec` command only")
+            if pp["runner"] != "detached":
+                raise SystemExit(f"dispatch: {name} `{where}` is `codex` on a `{pp['runner']}` phase — "
+                                 f"the supervisor runs detached phases only")
+        elif cell.launcher != word:
+            raise SystemExit(f"dispatch: {name} `{where}` is `{cell.launcher}` but the cell's command word is "
+                             f"`{word}` — it would not start what the launcher names")
 
 
 def _check_codex_variant(data: dict) -> None:
@@ -365,6 +466,7 @@ class Cell(NamedTuple):
     # signal for a harness that writes events but no commits (#270); relative to the worktree
     status_file: str | None = None
     harness: str | None = None  # the harness that runs this cell (`--harness` overrides it, #477)
+    launcher: str | None = None  # the launcher that starts it (`_launchers`, #382)
 
 
 def _cell(cell: object, where: str) -> Cell:
@@ -374,10 +476,12 @@ def _cell(cell: object, where: str) -> Cell:
     local overlay: the project's cells too)."""
     if isinstance(cell, str) and cell:
         return Cell(cell)
-    if (isinstance(cell, dict) and set(cell) <= {"model", "effort", "command", "status_file", "harness"}
+    if (isinstance(cell, dict) and set(cell) <= {"model", "effort", "command", "status_file", "harness", "launcher"}
             and isinstance(cell.get("model"), str) and cell["model"]):
         effort, command, status = cell.get("effort"), cell.get("command"), cell.get("status_file")
-        harness = cell.get("harness")
+        harness, launcher = cell.get("harness"), cell.get("launcher")
+        if launcher is not None and not (isinstance(launcher, str) and launcher):
+            raise SystemExit(f"dispatch: {POLICY} {where}.launcher must name a launcher, got {launcher!r}")
         if harness is not None and harness not in HARNESSES:
             raise SystemExit(f"dispatch: {POLICY} {where}.harness must be one of {', '.join(HARNESSES)}, "
                              f"got {harness!r}")
@@ -388,7 +492,7 @@ def _cell(cell: object, where: str) -> Cell:
             raise SystemExit(f"dispatch: {POLICY} {where}: effort {effort!r} is not one of {', '.join(EFFORTS)}")
         if command is not None and not (isinstance(command, str) and "{model}" in command and "{prompt}" in command):
             raise SystemExit(f"dispatch: {POLICY} {where}.command must be a string containing {{model}} and {{prompt}}")
-        return Cell(cell["model"], effort, command, status, harness)
+        return Cell(cell["model"], effort, command, status, harness, launcher)
     raise SystemExit(f"dispatch: {POLICY} {where} must be a model id or "
                      f'{{"model": "…", "effort": "{"|".join(EFFORTS)}", "command": "…"}}, got {cell!r}')
 
