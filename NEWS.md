@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.136.0 — Prove or remove: every mechanism shows its catch and its cost
+
+A new read-only report lists every gate, check, flag, required record and review rule of the process with what it caught, what it cost, and which writer is still missing where there is no data, so mechanisms can be kept or removed on numbers instead of memory. Four items from the previous release are now available, each switched on one at a time per project: a quarantine for known flaky tests on a branch push, a controller lease, a visible one-command cold start for an unanswered question, and an automatic repair after a blocked supervised review. Reviews can require a second model family for gate code and a minimum reviewer, and a blocker now names a red test or says why there is none.
+
+Known limits: the continuous worker, a local runner per phase, the Codex package lifecycle and the red-only train retry were moved to the next release by the owner; several smaller items were rolled under the cut rule and are listed in the CHANGELOG. The blocker field is enforced where the report is written, not later at attestation.
+
 ## v2.135.0 — Autopilot: every state has a next step, checks run once
 
 The dispatcher can now carry approved work further on its own: every state it reaches either moves on, waits on purpose, or shows a hold with a reason on the Tower board, so nothing ends silently. Each new step is opt-in and switched on one at a time per project: a dwell limit per state, an automatic repair after a red train drop, publication of a sandboxed execute by the controller, an adaptive train size, receipts that later stations read instead of re-running the same tests, and an umbrella that closes only after a fresh integration run. Plans and fixes are checked at the source: a fix that drops an acceptance criterion or an acceptance test that already passes on the base is flagged before review. No route reads more than before; review routes carry up to 32 extra words for the plan-quality notes.
