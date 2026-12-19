@@ -746,8 +746,10 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
         if result.retried:
             texts.append(f"# {label}\n{result.first_text}")
     if suppressed:  # records last: once every other step passed; the ledger is the visibility
-        if not flakes.record(root, pending):
-            print("test_select: red — the quarantine's ledger cannot be written", file=sys.stderr)
+        # the matched entries re-read under the store's lock right before the accept (r1 #2)
+        why = flakes.quarantine_accept(root, quarantine or {}, pending)
+        if why:
+            print(f"test_select: red — {why}", file=sys.stderr)
             return 1
         return flakes.RunResult("suppressed", "red only from quarantined tests", complete=complete,
                                 suppressed=tuple(suppressed))

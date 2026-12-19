@@ -1252,6 +1252,9 @@ def test_quarantine_add_refuses_incomplete_entries(tmp_path):
         (("add", Q_TID, "--issue", "#7", "--days", "0"), "at most 14 days"),
         (("add", "test_flaky", "--issue", "#7"), "names no file"),        # no file
         (("add", "tu/test_gone.py::test_x", "--issue", "#7"), "not a tracked file"),
+        (("add", "tu::test_x", "--issue", "#7"), "not a tracked file"),            # a directory prefix
+        (("add", "tu/test_*.py::test_x", "--issue", "#7"), "not a tracked file"),  # a pathspec glob
+        (("add", "tu/../tu/test_u.py::test_flaky", "--issue", "#7"), "not repository-relative"),
     ]
     for args, why in refusals:
         r = _q_cli(root, *args)
@@ -1398,3 +1401,53 @@ def test_quarantine_flag_off_reads_no_file(render, tmp_path, monkeypatch):
     assert "t suite" in (tmp_path / "probe").read_text()
     assert not [x for x in f.flaky_findings(out) if x["kind"].startswith("quarantine")]
     assert opened == [], opened
+
+
+def test_concurrent_quarantine_edits_preserve_add_and_drop(tmp_path, monkeypatch):
+    """Code review r1 #3: an `add` and a `drop` that read the same store both succeed; the
+    store lock spans each read, change and replace, so neither edit is lost."""
+    import argparse
+    import threading
+    import time as _time
+    root = _q_repo(tmp_path)
+    f = _flakes()
+    assert _q_cli(root, "add", Q_TID, "--issue", "#7").returncode == 0
+    real = f.quarantine_entries
+
+    def slow(r):
+        got = real(r)
+        _time.sleep(0.5)  # both edits have read before either writes, unless a lock orders them
+        return got
+    monkeypatch.setattr(f, "quarantine_entries", slow)
+    rcs = []
+    runs = [argparse.Namespace(action="add", id="tu/test_u.py::test_other", issue="#8", days=14),
+            argparse.Namespace(action="drop", id=Q_TID, issue=None, days=14)]
+    threads = [threading.Thread(target=lambda a=a: rcs.append(f.quarantine_main(root, a))) for a in runs]
+    for t in threads:
+        t.start()
+        _time.sleep(0.1)
+    for t in threads:
+        t.join()
+    assert rcs == [0, 0], rcs
+    assert [e["id"] for e in _q_entries(root)] == ["tu/test_u.py::test_other"], _q_entries(root)
+
+
+def test_suppressions_preserve_recent_heals_at_the_ledger_limit(tmp_path, monkeypatch):
+    """Code review r1 #5: suppression events have their own retention budget; however many
+    are written, a recent heal stays in the ledger (its history still governs retries)."""
+    root = _q_repo(tmp_path)
+    f = _flakes()
+    monkeypatch.setattr(f, "LEDGER_LINES", 10)
+    assert f.record(root, [{"event": "healed", "id": Q_TID, "unit": "u", "tree": "t", "run": "test_select"}])
+    for n in range(30):
+        assert f.record(root, [{"event": "suppressed", "id": f"{Q_TID}{n}", "unit": "u", "tree": "t",
+                                "run": "test_select", "issue": "#7", "until": "x"},
+                               {"event": "quarantine-replay", "unit": "u", "tree": "t", "run": "test_select",
+                                "seconds": 1.0, "outcome": "suppressed", "ids": 1}])
+    events = f.ledger(root)
+    assert [e["id"] for e in events if e["event"] == "healed"] == [Q_TID], events[:3]
+    assert len([e for e in events if e["event"] == "suppressed"]) >= 1
+    # the base budget still trims heals by itself (flags off: as on the base)
+    for n in range(20):
+        assert f.record(root, [{"event": "healed", "id": f"h{n}", "unit": "u", "tree": "t", "run": "test_select"}])
+    assert len([e for e in f.ledger(root) if e["event"] == "healed"]) == 10

@@ -44,6 +44,11 @@ LEDGER = "process-flakes.jsonl"  # in the git common dir: never dirties a tree
 LEDGER_LOCK = "process-flakes.lock"
 LEDGER_LINES = 2000
 LEDGER_BYTES = 1 << 20
+# v2.136 Q (code review r1 #5): the quarantine's own events (`suppressed`, `quarantine-replay`)
+# are kept apart, so they never evict a heal the retry rule still reads
+QUARANTINE_EVENTS = ("suppressed", "quarantine-replay")
+SUPPRESS_LINES = 500
+SUPPRESS_BYTES = 1 << 18
 FLAKY_HITS = 3
 FLAKY_DAYS = 14
 FLAKY_SAYS = "flaky — a defect: fix or quarantine today (testing.md, Suite discipline)"
@@ -259,13 +264,14 @@ def record(root: Path, entries: list[dict]) -> bool:
         except FileNotFoundError:
             old = []
         lines = [ln for ln in old if ln.strip()] + new
-        lines = lines[-LEDGER_LINES:]
-        size = sum(len(ln.encode()) + 1 for ln in lines)
-        drop = 0
-        while drop < len(lines) and size > LEDGER_BYTES:
-            size -= len(lines[drop].encode()) + 1
-            drop += 1
-        lines = lines[drop:]
+        quarantine = [i for i, ln in enumerate(lines) if _quarantine_event(ln)]
+        if quarantine:  # each budget trims its own lines; without them, as on the base
+            keep = set(_trimmed([i for i in range(len(lines)) if i not in set(quarantine)], lines,
+                                LEDGER_LINES, LEDGER_BYTES))
+            keep |= set(_trimmed(quarantine, lines, SUPPRESS_LINES, SUPPRESS_BYTES))
+            lines = [ln for i, ln in enumerate(lines) if i in keep]
+        else:
+            lines = [lines[i] for i in _trimmed(list(range(len(lines))), lines, LEDGER_LINES, LEDGER_BYTES)]
         tmp = path.with_name(f".{LEDGER}.{os.getpid()}.tmp")
         tmp.write_text("".join(ln + "\n" for ln in lines), encoding="utf-8")
         os.replace(tmp, path)
@@ -274,6 +280,27 @@ def record(root: Path, entries: list[dict]) -> bool:
     finally:
         os.close(lock)
     return True
+
+
+def _quarantine_event(line: str) -> bool:
+    if '"suppressed"' not in line and '"quarantine-replay"' not in line:
+        return False
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(e, dict) and e.get("event") in QUARANTINE_EVENTS
+
+
+def _trimmed(index: list[int], lines: list[str], most: int, limit: int) -> list[int]:
+    """The newest of `index` within `most` lines and `limit` bytes."""
+    index = index[-most:] if most > 0 else []
+    size = sum(len(lines[i].encode()) + 1 for i in index)
+    drop = 0
+    while drop < len(index) and size > limit:
+        size -= len(lines[index[drop]].encode()) + 1
+        drop += 1
+    return index[drop:]
 
 
 def ledger(root: Path) -> list[dict]:
@@ -456,6 +483,24 @@ def _git_line(root: Path, *args: str) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+QUARANTINE_LOCK = "process-quarantine.lock"
+
+
+def quarantine_lock(path: Path):
+    """The store's lock (code review r1 #3): held across each read, change and replace, and
+    by the hook's last re-check before it accepts a suppression."""
+    import process_git  # noqa: PLC0415
+    return process_git.FileLock(path.with_name(QUARANTINE_LOCK))
+
+
+def _one_tracked_file(root: Path, file: str) -> bool:
+    """Exactly one tracked regular file of that literal path (code review r1 #7): no
+    directory prefix, pathspec glob or link."""
+    listed = _git_line(root, "ls-files", "-s", "--", f":(literal){file}")
+    rows = (listed or "").splitlines()
+    return len(rows) == 1 and rows[0].startswith("100") and rows[0].split("\t", 1)[-1] == file
+
+
 def _write_quarantine(path: Path, entries: list) -> None:
     tmp = path.with_name(f".{QUARANTINE}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps({"entries": entries}, indent=1) + "\n", encoding="utf-8")
@@ -468,10 +513,14 @@ def quarantine_main(root: Path, a) -> int:
     if path is None:
         print("quarantine: not a git checkout", file=sys.stderr)
         return 1
+    if a.action != "list":
+        try:
+            with quarantine_lock(path):
+                return _quarantine_edit(root, path, a)
+        except OSError as exc:
+            print(f"quarantine: the store's lock cannot be taken ({exc})", file=sys.stderr)
+            return 1
     entries, why = quarantine_entries(root)
-    if why and a.action != "list":
-        print(f"quarantine: {why} — fix or remove it first", file=sys.stderr)
-        return 1
     if a.action == "list":
         if why:
             print(f"quarantine: {why} — nothing is suppressed")
@@ -484,6 +533,15 @@ def quarantine_main(root: Path, a) -> int:
             else:
                 print(f"an entry: invalid — {problem}")
         return 0
+    return 1
+
+
+def _quarantine_edit(root: Path, path: Path, a) -> int:
+    """`add` / `drop` under the store's lock: read, change, replace."""
+    entries, why = quarantine_entries(root)
+    if why:
+        print(f"quarantine: {why} — fix or remove it first", file=sys.stderr)
+        return 1
     if a.action == "drop":
         kept = [e for e in entries if _entry_name(e) != a.id]
         if len(kept) == len(entries):
@@ -503,7 +561,10 @@ def quarantine_main(root: Path, a) -> int:
         refuse = f"the expiry is at most {QUARANTINE_DAYS} days out (--days 1..{QUARANTINE_DAYS})"
     elif not sep or not file or not name:
         refuse = "the id names no file (path::name, repository-relative)"
-    elif _git_line(root, "ls-files", "--error-unmatch", "--", file) is None:
+    elif (shape := quarantine_problem({"file": file, "id": a.id, "issue": "-", "added": _iso(time.time()),
+                                        "until": _iso(time.time() + 60), "from": "-"}, time.time())):
+        refuse = shape
+    elif not _one_tracked_file(root, file):
         refuse = f"{file} is not a tracked file"
     elif branch is None or branch not in integration:
         refuse = (f"an entry is added only from the integration branch checkout "
@@ -1301,14 +1362,104 @@ def restore_markers(root: Path, src: Path, keep: str) -> bool:
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)*)?")
 
 
+_BINARY = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"MZ")
+_ENTRY = {"console_main", "_console_main", "main"}
+
+
 def direct_pytest(argv) -> bool:
-    """`pytest …`, `python -m pytest …` or `uv run pytest …`: no shell, make or wrapper."""
+    """`pytest …` or `python -m pytest …` by its name: no shell, make or wrapper. The
+    launcher's identity is `launcher_problem`'s."""
     if not argv:
         return False
     head = os.path.basename(str(argv[0]))
     words = [str(w) for w in argv[1:3]]
-    return head == "pytest" or (bool(_PYTHON.fullmatch(head)) and words == ["-m", "pytest"]) \
-        or (head == "uv" and words == ["run", "pytest"])
+    return head == "pytest" or (bool(_PYTHON.fullmatch(head)) and words == ["-m", "pytest"])
+
+
+def _resolve(word: str, env: dict, cwd: Path) -> Path | None:
+    if os.sep in word or (os.altsep and os.altsep in word):
+        p = Path(word) if os.path.isabs(word) else cwd / word
+        return p if p.is_file() else None
+    found = shutil.which(word, path=env.get("PATH", os.defpath))
+    return Path(found) if found else None
+
+
+def _is_binary(path: Path) -> bool:
+    try:
+        with open(os.path.realpath(path), "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    return any(head.startswith(m) for m in _BINARY)
+
+
+def _entry_script_problem(path: Path) -> str | None:
+    """None when `path` is a console script that only calls pytest's own entry point."""
+    import ast  # noqa: PLC0415
+    try:
+        raw = Path(os.path.realpath(path)).read_bytes()
+    except OSError:
+        return "cannot be read"
+    if len(raw) > 4096:
+        return "is too long for an entry point"
+    first, _, _rest = raw.partition(b"\n")
+    if not first.startswith(b"#!"):
+        return "has no interpreter line"
+    words = first[2:].decode("utf-8", "replace").split()
+    if len(words) != 1 or not _is_binary(Path(words[0])):
+        return "names no interpreter binary"
+    try:
+        tree = ast.parse(raw.decode("utf-8"))
+    except (SyntaxError, UnicodeDecodeError, ValueError):
+        return "is not Python"
+    entry: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import) and {a.name for a in node.names} <= {"sys", "re"} \
+                and all(a.asname is None for a in node.names):
+            continue
+        if isinstance(node, ast.ImportFrom) and node.module in ("pytest", "_pytest.config") and node.level == 0 \
+                and all(a.name in _ENTRY and a.asname is None for a in node.names):
+            entry |= {a.name for a in node.names}
+            continue
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'":
+            continue
+        return "does more than call pytest"
+    calls = {"sys.exit", "re.sub"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func)
+            if name not in calls and name not in entry and not name.endswith(".endswith"):
+                return f"calls {name}"
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(ast.unparse(t) != "sys.argv[0]" for t in targets):
+                return "assigns more than sys.argv[0]"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.With,
+                             ast.For, ast.While, ast.Try, ast.Global, ast.Delete, ast.NamedExpr)):
+            return "does more than call pytest"
+    exits = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "sys.exit"]
+    if not entry or len(exits) != 1 or len(exits[0].args) != 1 \
+            or ast.unparse(exits[0].args[0]) not in {f"{e}()" for e in entry}:
+        return "does not exit with pytest's own exit"
+    return None
+
+
+def launcher_problem(argv, env: dict, cwd: Path) -> str | None:
+    """Why the command's launcher is not pytest itself (code review r1 #1), or None: a
+    `pytest` console script that only calls pytest's entry point, or an interpreter binary
+    with `-m pytest` and no `pytest` module beside it. Anything else is ambiguous."""
+    word = str(argv[0])
+    path = _resolve(word, env, cwd)
+    if path is None:
+        return f"the launcher {word} cannot be found"
+    if os.path.basename(word) == "pytest":
+        why = _entry_script_problem(path)
+        return None if why is None else f"the launcher {word} is no pytest entry point ({why})"
+    if not _is_binary(path):
+        return f"the launcher {word} is no interpreter binary"
+    if any((cwd / name).exists() for name in ("pytest.py", "pytest", "_pytest")):
+        return f"a pytest module in {cwd} would shadow pytest"
+    return None
 
 
 def replay_problem(first: dict, replay: list, skip: list[str]) -> str | None:
@@ -1367,7 +1518,9 @@ def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path
     if (lane and lane in host_lanes) or first.lanes:
         return (), (), "a remote lane stays red"
     if not direct_pytest(argv):
-        return (), (), "the step is no direct pytest invocation (pytest, python -m pytest, uv run pytest)"
+        return (), (), "the step is no direct pytest invocation (pytest, python -m pytest)"
+    if (why := launcher_problem(argv, env, Path(cwd) if cwd else root)):
+        return (), (), why
     if (why := tree_problem()):
         return (), (), why
     sessions, why = read_sidecars(folder / "first", attempt, first.start)
@@ -1393,6 +1546,8 @@ def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path
         entry = entries.get(f"{path}::{i.partition('::')[2]}") if path is not None else None
         if entry is None or entry.get("file") != path:
             return (), (), f"{i} has no valid quarantine entry for its file"
+        if os.path.realpath(root / path) != os.path.join(os.path.realpath(root), *path.split("/")):
+            return (), (), f"{i} is reached through a link"  # its target may be what the change touches
         named.append((i, entry))
     hit, unknown = receipts.classify(failed, quarantine.get("touched"), root, {i: (rootkey,) for i in failed})
     if hit:
@@ -1408,24 +1563,62 @@ def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path
         return (), (), f"the replay's ids file cannot be written ({exc})"
     out(f"flakes: quarantine — {', '.join(e['id'] for _i, e in named)}: the command once more without them")
     extra = {**heal_env(env, folder, "quarantine", token), "PROCESS_HEAL_IDS": str(ids)}  # no NARROW
+    t0 = time.monotonic()
     again = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat), **extra}, out=out,
                      timeout=timeout, cwd=cwd)
+    # its cost (code review r1 #8): one event per replay, whatever it decides
+    cost = {"event": "quarantine-replay", "unit": unit[1], "run": "test_select",
+            "seconds": round(time.monotonic() - t0, 3), "ids": len(named)}
+
+    def refused(why: str):
+        record(root, [{**cost, "tree": certificate.evidence_tree(root), "outcome": "refused", "why": why}])
+        return (), (), why
     if again.cause:
-        return (), (), f"the replay aborted ({again.cause})"
+        return refused(f"the replay aborted ({again.cause})")
     if again.rc != 0:
-        return (), (), f"the replay is red (exit {again.rc})"
+        return refused(f"the replay is red (exit {again.rc})")
     replay, why = read_sidecars(folder / "quarantine", token, again.start)
     if why:
-        return (), (), why
+        return refused(why)
     problem = replay_problem(rec, replay, failed)
     if problem:
-        return (), (), problem
-    if (why := tree_problem()):
-        return (), (), why
+        return refused(problem)
+    if (why := tree_problem() or launcher_problem(argv, env, Path(cwd) if cwd else root)):
+        return refused(why)  # re-checked at the decision: the tree and the launcher as they are now
     tree = certificate.evidence_tree(root)
-    lines = tuple({"event": "suppressed", "id": e["id"], "unit": unit[1], "tree": tree, "run": "test_select",
-                   "issue": e["issue"], "until": e["until"]} for _i, e in named)
+    lines = ({**cost, "tree": tree, "outcome": "suppressed"},) + tuple(
+        {"event": "suppressed", "id": e["id"], "unit": unit[1], "tree": tree, "run": "test_select",
+         "issue": e["issue"], "until": e["until"]} for _i, e in named)
     return tuple(e["id"] for _i, e in named), lines, None
+
+
+def quarantine_accept(root: Path, quarantine: dict, pending: list) -> str | None:
+    """Records `pending` (the suppression's ledger lines, heals beside them) under the
+    store's lock once every suppressed id's entry is still the one the run matched and still
+    valid now (code review r1 #2); why not, or None. Nothing is recorded on a why."""
+    path = quarantine_path(root)
+    if path is None:
+        return "the git common dir cannot be read"
+    snap = {e.get("id"): e for e in quarantine.get("entries") or [] if isinstance(e, dict)}
+    try:
+        with quarantine_lock(path):
+            entries, why = quarantine_entries(root)
+            if why:
+                return f"{why} — nothing is suppressed"
+            now = {e.get("id"): e for e in entries if isinstance(e, dict)}
+            for line in pending:
+                if line.get("event") != "suppressed":
+                    continue
+                tid = line.get("id")
+                cur = now.get(tid)
+                if cur is None or cur != snap.get(tid) \
+                        or quarantine_problem(cur, time.time(), quarantine.get("pushing") or frozenset()):
+                    return f"the quarantine entry for {tid} changed during the run"
+            if not record(root, list(pending)):
+                return "the quarantine's ledger cannot be written"
+    except OSError as exc:
+        return f"the store's lock cannot be taken ({exc})"
+    return None
 
 
 def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict], run: str,

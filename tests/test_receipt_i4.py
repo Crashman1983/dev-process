@@ -988,7 +988,7 @@ def _q_store(out: Path, entries) -> Path:
     return path
 
 
-def _q_project(render, tmp_path, *, stacks=None, main_files=None, red=True):
+def _q_project(render, tmp_path, *, stacks=None, main_files=None, red=True, exe=()):
     """The rendered project with a bare origin and the installed hook, on `feature`.
     The quarantined test lives on main (untouched by the branch); RED_Q makes it red."""
     from test_pre_push import _make_project, _write
@@ -997,6 +997,8 @@ def _q_project(render, tmp_path, *, stacks=None, main_files=None, red=True):
     files = {"pytest.ini": "[pytest]\n", "app_tests/test_q.py": Q_TESTS, **(main_files or {})}
     for rel, text in files.items():
         _write(out, rel, text)
+    for rel in exe:
+        (out / rel).chmod(0o755)
     git("add", "-A")
     git("commit", "-qm", "quarantine fixtures")
     git("push", "-q", "--no-verify", "origin", "main")
@@ -1095,12 +1097,17 @@ def _q_gate_stamps(out) -> dict:
     return {p.name: p.read_bytes() for p in store.iterdir() if not p.name.startswith(".")} if store.is_dir() else {}
 
 
+Q_GATE = {"docs/process/gates.local.json": json.dumps({"probe": {"module": None, "command": ["tools/q_gate.py"]}}),
+          "tools/q_gate.py": "import os\nopen(os.environ['PROBE'], 'a').write('g\\n')\n"}
+
+
 def test_a_quarantined_red_pushes_and_leaves_no_reusable_green(render, tmp_path):
     """AC-5: a real branch push; the red comes only from a valid entry's untouched, opted-in
     (file, id), whose clean replay without it is green. It pushes, prints the ids and leaves
     nothing reusable; the gate stamp is untouched by the quarantine; a second push of the
-    same head runs the tests again."""
-    out, _bare, git, _state, cfg = _q_project(render, tmp_path)
+    same head reuses it (a cacheable `command` gate: a real cache hit) and runs the tests
+    again. The replay's duration is recorded once."""
+    out, _bare, git, _state, cfg = _q_project(render, tmp_path, main_files=Q_GATE)
     _q_store(out, [_q_entry()])
     _q_config(out, git, cfg)
     before = _q_stores(out)
@@ -1112,16 +1119,21 @@ def test_a_quarantined_red_pushes_and_leaves_no_reusable_green(render, tmp_path)
     r, said = _q_push(git, tmp_path, "origin", "feature")
     assert r.returncode == 0, said
     assert f"pre-push: no stamp — red only from quarantined tests: {Q_ID}" in said, said
-    assert _q_probe(tmp_path).count("t suite") == 2  # the first run and the replay
+    probe = _q_probe(tmp_path)
+    assert probe.count("t suite") == 2 and "g" in probe, probe  # the gate, the first run and the replay
     assert _q_stores(out) == before, set(_q_stores(out)) - set(before)
-    assert [(e["event"], e["id"], e["issue"]) for e in _q_ledger(out)] == [("suppressed", Q_ID, "#7")]
+    events = _q_ledger(out)
+    assert [(e["event"], e.get("id"), e.get("issue")) for e in events] == \
+        [("quarantine-replay", None, None), ("suppressed", Q_ID, "#7")], events
+    assert events[0]["outcome"] == "suppressed" and events[0]["ids"] == 1 and events[0]["seconds"] >= 0, events
     # the gate stamp proves gates only: the gate runner's own rule writes it (as for a green
     # push), the suppressed test red neither writes nor removes one
     after = _q_gate_stamps(out)
-    assert set(gates) <= set(after), (gates, after)
-    assert all(json.loads(after[k]).get("result") == "green" for k in set(after) - set(gates)), after
+    assert set(gates) < set(after), (gates, after)  # the armed head's gates were stamped
     r, said = _q_push(git, tmp_path, "origin", "HEAD:refs/heads/feature-again")
-    assert r.returncode == 0 and "t suite" in _q_probe(tmp_path), said  # no test stamp: the tests run again
+    probe = _q_probe(tmp_path)
+    assert r.returncode == 0 and "t suite" in probe, said  # no test stamp: the tests run again
+    assert "passed gates on this clean tree" in said and "g" not in probe, (probe, said)  # the gate cache hit
     assert "passed this push before" not in said and _q_stores(out) == before, said
 
 
@@ -1153,7 +1165,7 @@ print("wrapper check: " + ("FAIL" if red else "ok"))
 sys.exit(rc or (1 if red else 0))
 """
 _Q_WRAPPED = {**Q_STACK, "runner": [sys.executable, "tools/run_q.py", "{paths}"]}
-_Q_NOT_DIRECT = "the step is no direct pytest invocation (pytest, python -m pytest, uv run pytest)"
+_Q_NOT_DIRECT = "the step is no direct pytest invocation (pytest, python -m pytest)"
 
 
 def test_a_failing_wrapper_check_is_never_suppressed(render, tmp_path):
@@ -1210,6 +1222,8 @@ def test_an_incomplete_replay_suppresses_nothing(render, tmp_path, conftest, why
     out, _bare, git, _state, cfg = _q_project(render, tmp_path, main_files={"app_tests/conftest.py": conftest})
     said = _q_refused(out, git, tmp_path, cfg, why)
     assert "the command once more without them" in said, said  # the replay ran
+    replays = [e for e in _q_ledger(out) if e.get("event") == "quarantine-replay"]
+    assert [(e["outcome"], e["ids"]) for e in replays] == [("refused", 1)], replays  # its cost, once
 
 
 _Q_X_TESTS = """import os
@@ -1312,3 +1326,149 @@ def test_quarantine_is_ignored_outside_the_branch_push(render, tmp_path):
             and "flakes: quarantine" not in text and "suppress" not in text, (name, text[-3000:])
     assert not [e for e in _q_ledger(out) if e.get("event") == "suppressed"]
     assert _q_stores(out) == before, set(_q_stores(out)) - set(before)
+
+
+def test_a_wrapper_named_pytest_is_never_suppressed(render, tmp_path):
+    """Code review r1 #1: a project script named `pytest` runs one pytest session and a
+    check that fails on the first attempt only; both exit 1 and the replay passes. The
+    launcher is no pytest entry point: the base ladder decides, red."""
+    wrapper = f"#!{sys.executable}\n" + _Q_WRAPPER
+    stack = {**Q_STACK, "runner": ["tools/pytest", "{paths}"]}
+    out, _bare, git, state, cfg = _q_project(render, tmp_path, stacks={"app": stack},
+                                             main_files={"tools/pytest": wrapper}, exe=("tools/pytest",))
+    _q_store(out, [_q_entry()])
+    _q_config(out, git, cfg)
+    r, said = _q_push(git, tmp_path, "origin", "feature")  # the base control: red
+    assert r.returncode == 1 and "t suite" in _q_probe(tmp_path), said
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    before = _q_stores(out)
+    (state / "CHECK_ONCE").write_text("x")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 1 and "wrapper check: FAIL" in said and "t suite" in _q_probe(tmp_path), said
+    assert "flakes: the quarantine suppresses nothing — the launcher tools/pytest is no pytest entry point" \
+        in said, said
+    assert not [e for e in _q_ledger(out) if e.get("event") == "suppressed"]
+    assert _q_stores(out) == before
+
+
+_Q_REVOKE = """import json
+import os
+from pathlib import Path
+
+
+def test_revoke():
+    flag = Path(os.environ["HEAL_STATE"]) / "REVOKE"
+    if flag.exists():  # a steward drops the entry while the suite runs
+        flag.unlink()
+        (Path(__file__).resolve().parents[1] / ".git/process-quarantine.json").write_text(json.dumps({"entries": []}))
+"""
+
+
+def test_a_revoked_quarantine_cannot_finish_a_push(render, tmp_path):
+    """Code review r1 #2: the entry is dropped while the suite runs. The hook's snapshot is
+    stale; the store, re-read under its lock right before the accept, has no entry: red."""
+    out, _bare, git, state, cfg = _q_project(render, tmp_path, main_files={"app_tests/test_revoke.py": _Q_REVOKE})
+    _q_store(out, [_q_entry()])
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    before = _q_stores(out)
+    (state / "REVOKE").write_text("x")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 1 and "t suite" in _q_probe(tmp_path), said
+    assert "the quarantine entry for app_tests/test_q.py::test_q changed during the run" in said, said
+    assert "pre-push: no stamp — red only" not in said, said
+    assert "flakes: red only from quarantined tests" in said and not (state / "REVOKE").exists(), said  # replayed
+    assert not [e for e in _q_ledger(out) if e.get("event") == "suppressed"], _q_ledger(out)
+    assert _q_stores(out) == before
+
+
+def test_quarantine_refuses_a_touched_symlink_target(render, tmp_path):
+    """Code review r1 #4: pytest collects `app_tests/test_q.py`, a link to `q_body.py`; the
+    branch edits the link's target. An id reached through a link is never suppressed."""
+    out, _bare, git, _state, cfg = _q_project(render, tmp_path, main_files={"app_tests/q_body.py": Q_TESTS})
+    git("checkout", "-q", "main")
+    (out / "app_tests/test_q.py").unlink()
+    (out / "app_tests/test_q.py").symlink_to("q_body.py")
+    git("add", "-A")
+    git("commit", "-qm", "the link")
+    git("push", "-q", "--no-verify", "origin", "main")
+    git("checkout", "-q", "feature")
+    git("rebase", "-q", "main")
+    from test_pre_push import _write
+    _write(out, "app_tests/q_body.py", Q_TESTS + "\n# the branch edits the target\n")
+    _q_refused(out, git, tmp_path, cfg, "app_tests/test_q.py::test_q is reached through a link")
+
+
+Q_RED_TESTS = """import os
+
+
+def test_ok():
+    with open(os.environ.get("PROBE") or {probe!r}, "a") as fh:
+        fh.write("t suite\\n")
+
+
+def test_q():
+    assert 0, "quarantined red"
+"""
+
+
+def _q_marker_files(out, probe) -> str:
+    """The suite red only from `Q_ID`, armed; `t suite` in the probe marks that it ran."""
+    files = {"pytest.ini": "[pytest]\n", "app_tests/test_q.py": Q_RED_TESTS.format(probe=str(probe))}
+    for rel, text in files.items():
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        (out / rel).write_text(text)
+    suite = f"{sys.executable} -m pytest -q -p no:cacheprovider app_tests"
+    cfg = {"merge_suite": suite, "stacks": {"app": Q_STACK},
+           "red_ids": [{"stack": "app", "narrow": True}, {"stage": "unit", "narrow": True}]}
+    (out / "docs/process/testing.local.json").write_text(json.dumps({**cfg, **_q_arm_if_known()}))
+    return suite
+
+
+def _q_marker_repo(render, tmp_path, name):
+    """A rendered project (no hooks) on main, with a valid entry for `Q_ID`."""
+    out = render(tmp_path / name, {"project_name": "d", "modules": {}})
+    probe = tmp_path / "probe"
+    suite = _q_marker_files(out, probe)
+    _repo(out)
+    _q_store(out, [_q_entry(**{"from": "elsewhere"})])
+    return out, suite, probe
+
+
+def _q_ignored(text, out):
+    assert "red only from quarantined tests" not in text and "quarantine:" not in text \
+        and "flakes: quarantine" not in text and "suppress" not in text, text[-3000:]
+    assert not [e for e in _q_ledger(out) if e.get("event") in ("suppressed", "quarantine-replay")]
+
+
+def test_finish_ignores_the_quarantine(render, tmp_path):
+    """AC-7 [P] (code review r1 #6): armed, a valid entry for the only red: `finish --apply
+    --tests` reaches the merge suite (marker), stays red and writes no certificate."""
+    from test_finish import _repo_with_origin
+    out, _bare = _repo_with_origin(render, tmp_path)  # on `feature`, its plan active
+    probe = tmp_path / "probe"
+    _q_marker_files(out, probe)
+    for args in (["add", "-A"], ["commit", "-qm", "quarantine fixtures"], ["push", "-q", "--no-verify"]):
+        subprocess.run(["git", "-C", str(out), *args], check=True)
+    _q_store(out, [_q_entry(**{"from": "elsewhere"})])
+    before = _q_stores(out)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/finish.py"), "--apply", "--tests", "."],
+                       cwd=out, capture_output=True, text=True, env={**os.environ, **Q_ENV, "PROBE": str(probe)})
+    text = r.stdout + r.stderr
+    assert r.returncode != 0 and probe.exists() and "t suite" in probe.read_text(), text[-3000:]
+    _q_ignored(text, out)
+    assert _q_stores(out) == before
+
+
+def test_the_train_ignores_the_quarantine(render, tmp_path):
+    """AC-7 [P] (code review r1 #6): armed, a valid entry for the only red: the train runs
+    its suite (marker) and the integration branch is red; nothing is suppressed."""
+    out, suite, probe = _q_marker_repo(render, tmp_path, "train")
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    before = _q_stores(out)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/train.py"), "run", "--force", "--suite", suite],
+                       cwd=out, capture_output=True, text=True, env={**os.environ, **Q_ENV, "PROBE": str(probe)})
+    text = r.stdout + r.stderr
+    assert r.returncode == 1 and "t suite" in probe.read_text(), text[-3000:]
+    assert "integration branch itself is red" in r.stderr, text[-3000:]
+    _q_ignored(text, out)
+    assert _q_stores(out) == before

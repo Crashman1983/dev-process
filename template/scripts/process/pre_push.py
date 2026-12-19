@@ -833,7 +833,8 @@ def _quarantine(root: Path, cfg: dict, klass: str, updates: list, changed) -> di
         valid = []
     for entry, problem in invalid:
         _say(f"quarantine: {flakes._entry_name(entry)} skips nothing — {problem}")
-    return {"entries": valid, "touched": None if changed is None else frozenset(changed)}
+    return {"entries": valid, "touched": None if changed is None else frozenset(changed),
+            "pushing": frozenset(pushing)}  # the accept re-checks the entries against it
 
 
 ARMED_CONTEXT_ENV = merge_route.ARMED_CONTEXT_ENV
