@@ -108,7 +108,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import dataclasses
 import datetime as _dt
 import fnmatch
 import glob
@@ -3741,15 +3740,16 @@ _PRE_LAUNCH_ORDER = ("sync", "delta", "umbrella_cap", "grants", "probe", "record
 _SUPERVISED_ORDER = ("review_bundle", "publication")
 
 
-@dataclasses.dataclass
 class LaunchRefusal:
     """A pre-launch step refused the start: `_start` prints `message` and returns `rc`, or
     maps a refused provider probe (`provider_exc`) and an umbrella cap (`umbrella_exc`) the
-    way admission does — the provider re-route stays in `_start`."""
-    rc: int
-    message: str = ""
-    provider_exc: Exception | None = None
-    umbrella_exc: Exception | None = None
+    way admission does — the provider re-route stays in `_start`. (A plain class, as is
+    `LaunchSpec`: the module is also loaded under another name, where a dataclass with
+    postponed annotations cannot resolve its module.)"""
+
+    def __init__(self, rc: int, message: str = "", provider_exc: Exception | None = None,
+                 umbrella_exc: Exception | None = None):
+        self.rc, self.message, self.provider_exc, self.umbrella_exc = rc, message, provider_exc, umbrella_exc
 
 
 Hook = Callable[["LaunchSpec"], "LaunchSpec | LaunchRefusal"]
@@ -3759,39 +3759,68 @@ def _no_observation(checkout: Path, record: dict, *, head: str | None = None) ->
     return None
 
 
-@dataclasses.dataclass
 class LaunchSpec:
     """What one start hands to `launch()`, filled from `_start`'s locals with no new
     resolution. The hooks set or rewrite `worktree`, `argv`, `extra`, `rec` and `log`.
     `launcher` and `session_id` are None unless a launcher names them."""
-    phase: str
-    issue: int
-    branch: str
-    runner: str  # detached | tmux
-    remote: bool
-    supervised: bool
-    argv: list[str]
-    extra: dict[str, str]  # the worker environment
-    model: str
-    label: str
-    policy: dict  # the tmux session and the timeouts
-    hooks: tuple[tuple[str, Hook], ...] = ()
-    rec: dict | None = None
-    worktree: Path | None = None
-    log: Path | None = None
-    harness: str | None = None  # a supervised run's harness: codex | antigravity
-    claim: bool = False  # a first start publishes its claim
-    track: str | None = None
-    fallback: dict | None = None  # the fallback intent `_fallback_launch` rechecks
-    remote_head: str | None = None
-    observe: Callable[..., None] = _no_observation  # the review-start observation
-    review_path: str | None = None  # the supervisor's review-start path, when observed
-    prior_records: list[dict] = dataclasses.field(default_factory=list)
-    resume: bool = False  # an owner-answer resume keeps the prior window
-    probe: Callable[[Path], object] | None = None  # the provider probe, asked in the worktree
-    admission: Callable[[list[str]], str | None] = runnable  # checked by `_start` before the dry run
-    launcher: str | None = None
-    session_id: str | None = None
+
+    def __init__(self, *,
+                 phase: str,
+                 issue: int,
+                 branch: str,
+                 runner: str,
+                 remote: bool,
+                 supervised: bool,
+                 argv: list[str],
+                 extra: dict[str, str],
+                 model: str,
+                 label: str,
+                 policy: dict,
+                 hooks: tuple[tuple[str, Hook], ...] = (),
+                 rec: dict | None = None,
+                 worktree: Path | None = None,
+                 log: Path | None = None,
+                 harness: str | None = None,
+                 claim: bool = False,
+                 track: str | None = None,
+                 fallback: dict | None = None,
+                 remote_head: str | None = None,
+                 observe: Callable[..., None] = _no_observation,
+                 review_path: str | None = None,
+                 prior_records: list[dict] | None = None,
+                 resume: bool = False,
+                 probe: Callable[[Path], object] | None = None,
+                 admission: Callable[[list[str]], str | None] = runnable,
+                 launcher: str | None = None,
+                 session_id: str | None = None):
+        self.phase = phase
+        self.issue = issue
+        self.branch = branch
+        self.runner = runner  # detached | tmux
+        self.remote = remote
+        self.supervised = supervised
+        self.argv = argv
+        self.extra = extra  # the worker environment
+        self.model = model
+        self.label = label
+        self.policy = policy  # the tmux session and the timeouts
+        self.hooks = hooks
+        self.rec = rec
+        self.worktree = worktree
+        self.log = log
+        self.harness = harness  # a supervised run's harness: codex | antigravity
+        self.claim = claim  # a first start publishes its claim
+        self.track = track
+        self.fallback = fallback  # the fallback intent `_fallback_launch` rechecks
+        self.remote_head = remote_head
+        self.observe = observe  # the review-start observation
+        self.review_path = review_path  # the supervisor's review-start path, when observed
+        self.prior_records = prior_records if prior_records is not None else []
+        self.resume = resume  # an owner-answer resume keeps the prior window
+        self.probe = probe  # the provider probe, asked in the worktree
+        self.admission = admission  # checked by `_start` before the dry run
+        self.launcher = launcher
+        self.session_id = session_id
 
 
 def _probe_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
