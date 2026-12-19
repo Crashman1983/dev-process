@@ -637,7 +637,7 @@ def test_a_healed_owed_or_unnamed_green_is_no_proof_and_holds_without_rerun(proj
     replaced, in the hook's own process, by one that healed, owed a lane or named no route."""
     p = project()
     p.launch_worker()
-    patch = (f"def _run(root_, lines, env, ran_):\n    ran_.update({ran!r})\n    return 0\n"
+    patch = (f"def _run(root_, lines, env, ran_, url=None):\n    ran_.update({ran!r})\n    return 0\n"
              f"pre_push._run = _run\n")
     p.tick(driver=p.hook(patch=patch))
     p.tick()
