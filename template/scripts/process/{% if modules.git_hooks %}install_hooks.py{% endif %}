@@ -20,10 +20,18 @@ pre-commit then moves to `pre-push.legacy` itself — both orders end the same.
 
 `gate_invoke.hook_wiring_findings` reports a pre-commit pre-push hook without
 the guard as a hard finding, and pre-commit's `merge-route` hook refuses a
-push to main the guard did not see. Pure stdlib.
+push to main the guard did not see.
+
+Opt-in write-time lint (Claude harness): `--write-lint` also merges one
+PostToolUse entry for `scripts/process/write_lint.py` into the project's
+`.claude/settings.json`, keeping every other key; a second run changes
+nothing, `--no-write-lint` removes exactly that entry, and a file that is not
+a JSON object of the expected shape is refused untouched. A plain run never
+touches that file. Pure stdlib.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -104,9 +112,75 @@ def install(root: Path) -> tuple[int, str]:
     return 0, f"install_hooks: merge guard installed at {target} ({where})"
 
 
+WRITE_LINT_REL = "scripts/process/write_lint.py"
+WRITE_LINT_MATCHER = "Edit|Write|MultiEdit"
+WRITE_LINT_ENTRY = {
+    "matcher": WRITE_LINT_MATCHER,
+    "hooks": [{"type": "command",
+               "command": f'python3 "$CLAUDE_PROJECT_DIR/{WRITE_LINT_REL}"',
+               "timeout": 30}],
+}
+
+
+def _is_write_lint(group: object) -> bool:
+    return isinstance(group, dict) and any(
+        isinstance(h, dict) and WRITE_LINT_REL in str(h.get("command", ""))
+        for h in group.get("hooks", []) if isinstance(group.get("hooks"), list))
+
+
+def set_write_lint(root: Path, enable: bool) -> tuple[int, str]:
+    """Merge (enable) or remove the write-lint entry in `.claude/settings.json`."""
+    settings = root / ".claude" / "settings.json"
+    shown = ".claude/settings.json"
+    if enable and not (root / WRITE_LINT_REL).is_file():
+        return 1, (f"install_hooks: {WRITE_LINT_REL} is not in this project (it ships with "
+                   f"the git-hooks module and the Claude harness) - {shown} left unchanged")
+    data: object = {}
+    if settings.exists():
+        try:
+            data = json.loads(settings.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return 1, f"install_hooks: {shown} is not readable JSON ({exc}) - left unchanged"
+    hooks = data.get("hooks", {}) if isinstance(data, dict) else None
+    post = hooks.get("PostToolUse", []) if isinstance(hooks, dict) else None
+    if not isinstance(post, list):
+        return 1, (f"install_hooks: {shown} is not a settings object with a hooks.PostToolUse "
+                   f"list - left unchanged")
+    present = [g for g in post if _is_write_lint(g)]
+    if enable and present:
+        return 0, f"install_hooks: write-lint hook already in {shown} (unchanged)"
+    if not enable and not present:
+        return 0, f"install_hooks: no write-lint hook in {shown} (unchanged)"
+    if enable:
+        post.append(WRITE_LINT_ENTRY)
+        hooks["PostToolUse"] = post
+        data["hooks"] = hooks
+    else:
+        post[:] = [g for g in post if not _is_write_lint(g)]
+        if not post:
+            del hooks["PostToolUse"]
+        if not hooks:
+            del data["hooks"]
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if enable:
+        return 0, (f"install_hooks: wrote the write-lint hook to {shown} (PostToolUse "
+                   f"{WRITE_LINT_MATCHER} -> {WRITE_LINT_REL}; the push gate stays the guarantee)")
+    return 0, f"install_hooks: removed the write-lint hook from {shown}"
+
+
 def main(argv: list[str]) -> int:
-    root = Path(argv[0] if argv else ".").resolve()
+    flags = [a for a in argv if a in ("--write-lint", "--no-write-lint")]
+    rest = [a for a in argv if a not in flags]
+    if len(set(flags)) > 1 or len(rest) > 1 or any(a.startswith("-") for a in rest):
+        print("usage: install_hooks.py [--write-lint | --no-write-lint] [ROOT]", file=sys.stderr)
+        return 2
+    root = Path(rest[0] if rest else ".").resolve()
     code, message = install(root)
+    print(message, file=sys.stderr if code else sys.stdout)
+    if code or not flags:
+        return code
+    code, message = set_write_lint(root, flags[0] == "--write-lint")
     print(message, file=sys.stderr if code else sys.stdout)
     return code
 

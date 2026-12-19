@@ -1,6 +1,7 @@
 """git-hooks module: local enforcement delegated to the standard pre-commit
 framework (lean pass) — the module renders a .pre-commit-config.yaml instead
 of a custom installer/launcher pair."""
+import json
 import os
 import shlex
 import subprocess
@@ -111,3 +112,107 @@ def test_the_module_doc_names_the_guard_and_its_bypass(render, tmp_path):
     # the install line installs the guard too, after pre-commit
     assert ("pre-commit install --hook-type pre-commit --hook-type pre-push\n"
             "python3 scripts/process/install_hooks.py") in doc
+
+
+# --- opt-in write-time lint (Claude Code PostToolUse hook) ---
+
+def _install(out, *flags):
+    return subprocess.run([sys.executable, "scripts/process/install_hooks.py", *flags],
+                          cwd=out, capture_output=True, text=True)
+
+
+def _git_init(out):
+    subprocess.run(["git", "init", "-q", str(out)], check=True)
+
+
+FOREIGN = {
+    "permissions": {"allow": ["Bash(ls:*)"]},
+    "env": {"FOO": "1"},
+    "hooks": {
+        "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo pre"}]}],
+        "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo post"}]}],
+    },
+}
+
+
+def _write_lint_entries(settings):
+    return [(group, hook) for group in settings.get("hooks", {}).get("PostToolUse", [])
+            for hook in group.get("hooks", []) if "write_lint.py" in hook.get("command", "")]
+
+
+def test_write_lint_install_is_idempotent(render, tmp_path):
+    out = _render(render, tmp_path)
+    _git_init(out)
+    settings = out / ".claude/settings.json"
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text(json.dumps(FOREIGN, indent=2) + "\n", encoding="utf-8")
+
+    r = _install(out, "--write-lint")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert ".claude/settings.json" in r.stdout            # it prints what it wrote
+    first = settings.read_bytes()
+    data = json.loads(first)
+    entries = _write_lint_entries(data)
+    assert len(entries) == 1, data
+    group, hook = entries[0]
+    assert group["matcher"] == "Edit|Write|MultiEdit"
+    # every foreign key kept as it was
+    assert data["permissions"] == FOREIGN["permissions"] and data["env"] == FOREIGN["env"]
+    assert data["hooks"]["PreToolUse"] == FOREIGN["hooks"]["PreToolUse"]
+    assert FOREIGN["hooks"]["PostToolUse"][0] in data["hooks"]["PostToolUse"]
+    assert len(data["hooks"]["PostToolUse"]) == 2
+    # the guard install is unchanged by the flag
+    assert "merge guard installed" in r.stdout
+
+    # a second run changes nothing
+    r = _install(out, "--write-lint")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert settings.read_bytes() == first
+
+    # the installed command launches the hook (a Python file with a logging fake ruff)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "ruff"
+    fake.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                    "open(os.environ['FAKE_RUFF_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n",
+                    encoding="utf-8")
+    fake.chmod(0o755)
+    src = out / "x.py"
+    src.write_text("x = 1\n", encoding="utf-8")
+    log = tmp_path / "ruff.log"
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(out), FAKE_RUFF_LOG=str(log),
+               PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    payload = {"hook_event_name": "PostToolUse", "tool_name": "Edit", "cwd": str(out),
+               "tool_input": {"file_path": str(src)}}
+    ran = subprocess.run(hook["command"], shell=True, input=json.dumps(payload), env=env,
+                         cwd=out, capture_output=True, text=True, timeout=60)
+    assert ran.returncode == 0, ran.stderr
+    assert "x.py" in log.read_text(encoding="utf-8")
+
+    # --no-write-lint removes exactly that entry
+    r = _install(out, "--no-write-lint")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert json.loads(settings.read_text(encoding="utf-8")) == FOREIGN
+
+    # an unparseable file is refused and left untouched
+    broken = b'{"permissions": {"allow": [}\n'
+    settings.write_bytes(broken)
+    r = _install(out, "--write-lint")
+    assert r.returncode != 0
+    assert "settings.json" in r.stderr
+    assert settings.read_bytes() == broken
+
+
+def test_plain_install_writes_no_settings(render, tmp_path):
+    out = _render(render, tmp_path)
+    _git_init(out)
+    r = _install(out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (out / ".claude/settings.json").exists()
+
+
+def test_module_doc_names_the_write_lint_opt_in(render, tmp_path):
+    doc = (_render(render, tmp_path) / "docs/process/modules/git-hooks.md").read_text(encoding="utf-8")
+    flat = " ".join(doc.split("## Install (once per clone)", 1)[1].split("\n## ", 1)[0].split())
+    assert ("Optional (Claude): `install_hooks.py --write-lint` adds a non-blocking hook showing "
+            "ruff's findings per edited `*.py` file; `--no-write-lint` removes it.") in flat
