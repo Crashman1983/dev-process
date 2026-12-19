@@ -4514,7 +4514,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # None when origin could not be asked: for the worker the same "" as before, but a controller
     # publication must not bind an unread base as "not on origin" (v2.135 B3)
     base_read = None if bind_phase_base else _remote_head_or_none(root, branch)
-    extra = {**worker_vars, "PROCESS_PHASE_BASE": base_read or ""}
+    # the worker's base keeps its seam (`phase_base`, the same cached read): None reads as ""
+    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base or base_read is None
+             else phase_base(root, branch)}
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
