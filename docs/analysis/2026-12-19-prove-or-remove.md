@@ -57,6 +57,8 @@ DECISION 2026-12-19 owner: "4 gleichzeitig (Empfohlen)": up to four implementers
 | `model-policy*.json` | C | — |
 | `process_kpis.py` | M | other streams that need a number name it in M's registry |
 | FINDING grammar | M adds `via=` only | C does not change the grammar |
+| `via=` writers outside M | M edits the one-token lines in `refute.md`, `check_issues` keys, `risks.py` keys, the telemetry module doc and `_dispatch_codex.py` (one token at the review prompt); C adds the token in `make_review_bundle.py` | no other edits in those files |
+| `docs/process/mechanisms.json` | M creates it | each stream adds the entries for its own new keys in its last task, after M has merged; the completeness test names any missing one |
 | `testing.md` | B | D adds the content-scoped gate paragraph after B's sections |
 
 ## Integration
@@ -70,3 +72,5 @@ DECISION 2026-12-19 owner: "4 gleichzeitig (Empfohlen)": up to four implementers
 ## Decisions
 
 The decisions are listed in the scope section above. Lead decisions follow here as they are taken.
+
+DECISION 2026-12-19 lead: the unowned files that only need the `via=` token go to M, and the bundle lines go to C; every stream registers its own new keys in `mechanisms.json` after M merges (seams table).
