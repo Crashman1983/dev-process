@@ -5431,3 +5431,20 @@ def test_shadow_command_exits_0_and_counts_without_the_issue_checker(render, tmp
         "code_unchanged": 0, "code_changed": 0, "code_unmeasured": 1, "plan_late": 0}, table["changed_only_would_drop"]
     assert _kpis(out, "shadow").returncode == 0
     assert _kpis(out, "no-such-command").returncode == 2
+
+
+def test_blocker_field_feeds_the_unchanged_shadow_reader(render, tmp_path):
+    """C6: the unchanged `blocker_red_test` reader counts a `red:` blocker with a test and a
+    `no red test:` blocker without — unless its `at=` names a test elsewhere (an upper bound)."""
+    out = _render(render, tmp_path)  # telemetry on, github_issues off
+    reviews = out / ".process-work/reviews"
+    reviews.mkdir(parents=True)
+    (reviews / "9-r1.md").write_text(_old_report("#9", 1, (
+        "FINDING sev=blocker action=fix issue=- at=src/a.py:3 lost cursor — red: tests/test_a.py::test_cursor\n"
+        "FINDING sev=blocker action=fix issue=- at=src/a.py:9 a race — no red test: only a reader sees it\n")))
+    (reviews / "9-r2.md").write_text(_old_report("#9", 2, (
+        "FINDING sev=blocker action=fix issue=- at=tests/test_loader.py:12 stale fixture — no red test: "
+        "the loader is data\n")))
+    got = _kpis(out, "shadow", "--json")
+    assert got.returncode == 0, got.stderr
+    assert json.loads(got.stdout)["blocker_red_test"] == {"blockers": 3, "with_test": 2, "share": 0.67}

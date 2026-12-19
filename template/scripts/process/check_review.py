@@ -1716,6 +1716,14 @@ def _integration_base(root: Path, tip: str, *, lagging: bool = True) -> tuple[st
     return None
 
 
+def integration_candidates(root: Path) -> list[str]:
+    """Every integration ref the gate scans, in `forkless_refs` order: the configured and
+    legacy names, then each remote's `main`/`master`. Resolving is the caller's."""
+    listed = _git_base(root, "for-each-ref", "--format=%(refname:short)",
+                       "refs/remotes/*/main", "refs/remotes/*/master")
+    return list(dict.fromkeys([*integration_refs(root), *(listed or b"").decode(errors="replace").split()]))
+
+
 def forkless_refs(root: Path, tip: str = "HEAD") -> list[str]:
     """The integration refs that resolve when no fork point was found — empty when none
     does or one contains tip (on the integration ref: no range, a note). Otherwise each
@@ -1724,10 +1732,7 @@ def forkless_refs(root: Path, tip: str = "HEAD") -> list[str]:
     git that cannot run raises GitUnavailable (#430)."""
     if not repo_probe(root):
         return []
-    listed = _git_base(root, "for-each-ref", "--format=%(refname:short)",
-                       "refs/remotes/*/main", "refs/remotes/*/master")
-    candidates = dict.fromkeys([*integration_refs(root), *(listed or b"").decode(errors="replace").split()])
-    resolved = [ref for ref in candidates
+    resolved = [ref for ref in integration_candidates(root)
                 if _git_base(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") is not None]
     if any(_git_base(root, "merge-base", "--is-ancestor", tip, ref) is not None for ref in resolved):
         return []

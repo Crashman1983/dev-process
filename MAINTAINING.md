@@ -137,7 +137,9 @@ Der bestehende Weg, unverändert:
    `facts <plan> --base <Fork-Commit>` vor dem Plan-Review, `fix <plan> --blocked
    <geprüfter Commit> --report <Review-Bericht>` vor jeder Runde nach einem Block,
    `ac-base <plan> --base main` vor dem
-   Code-Review. Ein Befund hält die Runde. Projekte bekommen dieselben
+   Code-Review. Ein Befund hält die Runde. Jeder Blocker des Berichts endet
+   seinen Titel mit `— red: <pfad>::<test>` oder `— no red test: <ein Satz>`;
+   `fix` prüft das und zählt `blockers <n>, naming a test <m>`. Projekte bekommen dieselben
    Prüfungen im Schatten und schalten sie einzeln scharf (`plan_quality.*` in
    `plan-structure.local.json`).
 4. `uv run ruff check .` und `uv run pytest -n 4 --dist loadfile`.

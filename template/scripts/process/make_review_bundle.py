@@ -410,8 +410,14 @@ TEST_EVIDENCE_QUESTION = ("Would the named test fail if the behaviour were delet
                           "mocked-away call, state outside its temp dir?")
 
 
+# C6, armed only (`review_evidence.blocker_red_field`): unarmed, the grammar lines and
+# the route words stay as they are
+BLOCKER_NOTE = ("\n\nA `blocker` ends its title with `— red: <path>::<test>` (the test that goes red) "
+                "or `— no red test: <one sentence why none can>`.")
+
+
 def _grammar_section(plan_review: bool = False, review_round: int | None = None,
-                     lens: bool = False, *, work: str | None = None) -> str:
+                     lens: bool = False, *, work: str | None = None, blocker_field: bool = False) -> str:
     # One executable example per output route (structural rebuild T4): the commands, and
     # the judgment the evidence needs; what form.py and attest.py check is not restated.
     # The FINDING line's owner is check_issues.py (github-issues module — not importable
@@ -428,6 +434,7 @@ def _grammar_section(plan_review: bool = False, review_round: int | None = None,
             round_note += ("A second lens of a round that already blocked uses that round in the "
                            "report writer and passes `attest.py --round <that round>`.\n\n")
     work_arg = shlex.quote(_shown(work)) if work else '"<exact plan slug>"'
+    blocker_note = BLOCKER_NOTE if blocker_field else ""
     phase_arg = " --plan-review" if plan_review else ""
     round_arg = f" --round {review_round}" if review_round is not None else ""
     attest_cmd = (f'python scripts/process/attest.py --bundle "<this file>" --work {work_arg} '
@@ -460,7 +467,7 @@ from the implementer's, else `single-family`. `--model`: your own model id, verb
 
 One line per finding:
 
-    FINDING sev=<blocker|major|minor|nit> action=<fix|accept|follow-up> issue=<ref|-> gate=<judgement|possible|name> [origin=<draft|fix|late>] [kind=<knowledge-gap|requirement|implementation|test-gap|process|environment>] [by=<your family: claude|codex|…>] [class=<mechanical|testable|judgment>] [rule=<check-name>] [at=<path>:<line>|<path>:<first>-<last>|<path>|->] <title>
+    FINDING sev=<blocker|major|minor|nit> action=<fix|accept|follow-up> issue=<ref|-> gate=<judgement|possible|name> [origin=<draft|fix|late>] [kind=<knowledge-gap|requirement|implementation|test-gap|process|environment>] [by=<your family: claude|codex|…>] [class=<mechanical|testable|judgment>] [rule=<check-name>] [at=<path>:<line>|<path>:<first>-<last>|<path>|->] <title>{blocker_note}
 
 `gate`: the checklist's "could a check have found it?" — `judgement` (a reader), `possible`
 (no rule yet) or the rule's name. `origin`: `draft` as first reviewed, `fix` brought in by a
@@ -476,7 +483,7 @@ one token. `at`: the place at the reviewed head, or `-`; a space in a path is `%
 
 
 def _supervised_grammar(plan_review: bool = False, review_round: int | None = None,
-                     lens: bool = False, *, work: str | None = None) -> str:
+                     lens: bool = False, *, work: str | None = None, blocker_field: bool = False) -> str:
     """The Codex review's grammar: the previous release's text, word for word (Study A
     placement fix). Its reviewer read this section as evidence and
     answered the trusted prompt's JSON; the leaner `_grammar_section` serves bundle-only
@@ -496,6 +503,7 @@ def _supervised_grammar(plan_review: bool = False, review_round: int | None = No
             round_note += ("A second lens of a round that already blocked uses that round in the "
                            "report writer and passes `attest.py --round <that round>`.\n\n")
     work_arg = shlex.quote(_shown(work)) if work else '"<exact plan slug>"'
+    blocker_note = BLOCKER_NOTE if blocker_field else ""
     phase_arg = " --plan-review" if plan_review else ""
     round_arg = f" --round {review_round}" if review_round is not None else ""
     attest_cmd = (f'python scripts/process/attest.py --bundle "<this file>" --work {work_arg} '
@@ -549,7 +557,7 @@ Code committed after that head is unreviewed for the gate.
 
 For each finding, one line:
 
-    FINDING sev=<blocker|major|minor|nit> action=<fix|accept|follow-up> issue=<ref|-> gate=<judgement|possible|name> [origin=<draft|fix|late>] [kind=<knowledge-gap|requirement|implementation|test-gap|process|environment>] [by=<your family: claude|codex|…>] [class=<mechanical|testable|judgment>] [rule=<check-name>] [at=<path>:<line>|<path>:<first>-<last>|<path>|->] <title>
+    FINDING sev=<blocker|major|minor|nit> action=<fix|accept|follow-up> issue=<ref|-> gate=<judgement|possible|name> [origin=<draft|fix|late>] [kind=<knowledge-gap|requirement|implementation|test-gap|process|environment>] [by=<your family: claude|codex|…>] [class=<mechanical|testable|judgment>] [rule=<check-name>] [at=<path>:<line>|<path>:<first>-<last>|<path>|->] <title>{blocker_note}
 
 - `gate`: could a linter, type checker or gate rule have produced this finding?
   `judgement` = no, it needed a reader; `possible` = yes, but no rule exists
@@ -1710,8 +1718,16 @@ def _build(root: Path, base: str | None, plan_filter: str | None, since: str | N
     report_plan = prior_work or (_rel(root, plans[0]) if work is None and len(plans) == 1 else None)
     report_work = _review_gate.plan_stem(report_plan) if report_plan else None
     grammar = _supervised_grammar if supervised else _grammar_section
-    add(grammar(plan_review=plan_review, review_round=review_round, lens=lens, work=report_work) + "\n")
+    add(grammar(plan_review=plan_review, review_round=review_round, lens=lens, work=report_work,
+                blocker_field=_blocker_field_armed(root, artifact.base if artifact else None)) + "\n")
     return "\n".join(out), plans
+
+
+def _blocker_field_armed(root: Path, base: str | None) -> bool:
+    """C6 at the trusted refs (`attest_evidence.trusted_policy`); unreadable: unarmed — the
+    writer still refuses, the bundle only words its grammar."""
+    import attest_evidence  # noqa: PLC0415
+    return bool(attest_evidence.blocker_field_armed(attest_evidence.trusted_policy(root, base)))
 
 
 # Who judges the pixels of a judged pair (v2.118 T4, measured): "reviewer" — the

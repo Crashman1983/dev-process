@@ -2128,3 +2128,370 @@ def test_the_dry_run_names_a_verdict_severity_mismatch_and_allows_the_block(rend
                 "--with", str(rep.relative_to(out)))
     assert r.returncode == 0, r.stdout + r.stderr
     assert ("verdict block but the highest finding is" in r.stderr) is named, r.stderr
+
+
+# --- C2 (#267): the reviewer meets the policy's review cell, armed -------------------
+
+FLOOR = {"review_evidence": {"review_floor": {"armed": True}}}
+
+
+def _floor_repo(render, tmp_path, policy=FLOOR):
+    """The floor armed on the integration ref (main) before the fork."""
+    out, _base, _head = _repo(render, tmp_path)
+    if policy is not None:
+        _git(out, "checkout", "-q", "main")
+        (out / "docs/process/model-policy.local.json").write_text(json.dumps(policy))
+        _git(out, "add", "-A")
+        _git(out, "commit", "-q", "-m", "chore: policy")
+        _git(out, "checkout", "-q", "feature")
+        _git(out, "rebase", "-q", "main")
+    base = _git(out, "merge-base", "main", "HEAD").stdout.strip()
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    return out, base, head
+
+
+def _floor_attest(root, *extra, tier="1", model="claude-sonnet-5", rng=None,
+                  independence="bundle,non-implementing", env=None):
+    report = []
+    if tier != "1":
+        rep = root / ".process-work/reviews/evidence.md"
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        rep.write_text("# Review\n\n" + EVIDENCE)
+        report = ["--with", ".process-work/reviews/evidence.md"]
+    return subprocess.run([sys.executable, str(root / "scripts/process/attest.py"), "--work", "widget",
+                           "--tier", tier, "--model", model, "--independence", independence,
+                           "--verdict", "pass", *(["--base", rng[0], "--head", rng[1]] if rng else []),
+                           *report, "--dry-run", *extra, "."], cwd=root, capture_output=True, text=True,
+                          env=env)
+
+
+def test_review_floor_refuses_a_lower_class_at_tier1(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path)
+    r = _floor_attest(out, model="claude-haiku-5", rng=(base, head))
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+    r = _floor_attest(out, model="claude-sonnet-5", rng=(base, head))
+    assert r.returncode == 0, r.stderr
+
+
+def test_review_floor_omitted_range_does_not_bypass(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path)
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_no_fork_branch_disarm_is_refused(render, tmp_path):
+    """Unrelated history: no fork point, and the branch's own policy disarms the floor —
+    the integration tip arms it, read without a fork."""
+    out, _base, _head = _floor_repo(render, tmp_path)
+    _git(out, "checkout", "-q", "--orphan", "lonely")
+    (out / "docs/process/model-policy.local.json").write_text(
+        json.dumps({"review_evidence": {"review_floor": {"armed": False}}}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "root: disarmed")
+    root = _git(out, "rev-parse", "HEAD").stdout.strip()
+    (out / "widget.py").write_text("def widget():\n    return 42  # unrelated\n")
+    _git(out, "commit", "-qam", "feat: unrelated")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert subprocess.run(["git", "merge-base", "main", "HEAD"], cwd=out, capture_output=True).returncode != 0
+    for rng in ((root, head), None):
+        r = _floor_attest(out, model="claude-haiku-5", rng=rng)
+        assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_accepts_only_listed_other_family_ids(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path, {"review_evidence": {
+        "review_floor": {"armed": True, "accept": ["gpt-6.1-sol"]}}})
+    cross = "bundle,non-implementing,cross-model"
+    r = _floor_attest(out, tier="2", model="gpt-6-sol", rng=(base, head), independence=cross)
+    assert r.returncode == 1 and "tiers.2.review" in r.stderr, r.stdout + r.stderr
+    r = _floor_attest(out, tier="2", model="gpt-6.1-sol-high", rng=(base, head), independence=cross)
+    assert r.returncode == 0, r.stderr
+    r = _floor_attest(out, tier="2", model="claude-opus-5", rng=(base, head), independence=cross)
+    assert r.returncode == 0, r.stderr
+
+
+def test_review_floor_takes_every_candidate_cell(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path, {
+        **FLOOR, "classes": {"design": {"review": "claude-fable-5"}}})
+    r = _floor_attest(out, model="claude-sonnet-5", rng=(base, head))  # clears tiers.1.review
+    assert r.returncode == 1 and "classes.design.review" in r.stderr, r.stdout + r.stderr
+    assert "tiers.1.review" not in r.stderr, r.stderr
+    r = _floor_attest(out, model="claude-fable-5", rng=(base, head))
+    assert r.returncode == 0, r.stderr
+
+
+def _launch_record(out, **rec):
+    d = out / ".git/process-dispatch"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "feature.json").write_text(json.dumps({"branch": "feature", "tier": 1, "model": "claude-haiku-5",
+                                                "started": 1, **rec}))
+
+
+MECHANICAL_REVIEW = {**FLOOR, "classes": {"mechanical": {"review": "claude-haiku-5"}}}
+
+
+def test_review_floor_ignores_a_stale_launch_record(render, tmp_path):
+    """A weaker class's execute record on the branch does not lower the cell."""
+    out, base, head = _floor_repo(render, tmp_path, MECHANICAL_REVIEW)
+    _launch_record(out, phase="execute", cls="mechanical", issue=None)
+    r = _floor_attest(out, model="claude-haiku-5", rng=(base, head))
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_ignores_an_overwritten_slot(render, tmp_path):
+    """The branch's launch slot, overwritten by another work's mechanical review."""
+    out, base, head = _floor_repo(render, tmp_path, MECHANICAL_REVIEW)
+    _launch_record(out, phase="review", cls="mechanical", issue=99)
+    r = _floor_attest(out, model="claude-haiku-5", rng=(base, head))
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_without_a_cell_fails_closed(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path, {
+        **FLOOR, "tiers": {"1": {"review": None}}, "default": {"review": None}})
+    r = _floor_attest(out, model="claude-fable-5", rng=(base, head))
+    assert r.returncode == 1 and "names no review cell" in r.stderr and "tiers.1.review" in r.stderr, \
+        r.stdout + r.stderr
+
+
+def test_review_floor_unarmed_is_the_base(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path, None)
+    r = _floor_attest(out, model="claude-haiku-5", rng=(base, head))
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stderr
+    r = _floor_attest(out, tier="2", model="gpt-6-sol", rng=(base, head),
+                      independence="bundle,non-implementing,cross-model")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stderr
+
+
+def test_review_floor_unarmed_legacy_tier1_without_range_passes(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stderr
+
+
+
+def _main_commit(out, rel, text, msg="chore: main policy"):
+    """A commit on main after the fork: the integration tip only, never the branch."""
+    _git(out, "checkout", "-q", "main")
+    (out / rel).write_text(text)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", msg)
+    _git(out, "checkout", "-q", "feature")
+
+
+def test_unarmed_tier1_ignores_legacy_evidence_validation(render, tmp_path):
+    """All four flags off: a legacy `required_records` override or a policy that is no JSON
+    at the integration tip refuses no range-less Tier 1 pass — the base accepted it."""
+    out, _base, _head = _floor_repo(render, tmp_path, {"review_evidence": {"required_records": []}})
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
+    _main_commit(out, "docs/process/model-policy.local.json", "{ not json")
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
+
+
+def test_unarmed_tier1_ignores_dormant_accept_list(render, tmp_path):
+    """`armed: false` with an `accept` that is no list: nothing of the value is validated."""
+    out, _base, _head = _floor_repo(render, tmp_path, {"review_evidence": {
+        "review_floor": {"armed": False, "accept": None}}})
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_reads_integration_tip_with_ambiguous_fork(render, tmp_path):
+    """A criss-cross history (two merge bases): `integration_ref` cannot pick the fork, the
+    target is still main — its tip arms the floor."""
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    _git(out, "checkout", "-q", "main")
+    (out / "main.txt").write_text("x1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "x1")
+    x1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "feature")
+    (out / "feature.txt").write_text("y1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "y1")
+    y1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "merge", "-q", "--no-edit", x1)
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-edit", y1)
+    _git(out, "checkout", "-q", "feature")
+    _main_commit(out, "docs/process/model-policy.local.json", json.dumps(FLOOR))
+    bases = _git(out, "merge-base", "--all", "main", "feature").stdout.split()
+    assert len(bases) == 2, bases
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def _criss_cross(out):
+    """main and feature each merge the other's commit: two merge bases."""
+    _git(out, "checkout", "-q", "main")
+    (out / "main.txt").write_text("x1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "x1")
+    x1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "feature")
+    (out / "feature.txt").write_text("y1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "y1")
+    y1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "merge", "-q", "--no-edit", x1)
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-edit", y1)
+    _git(out, "checkout", "-q", "feature")
+
+
+def _skipped_and_intended(out, policy):
+    """`origin/main` holds HEAD (the gate skips it); `origin/master` is the intended target,
+    criss-crossed with the branch, `policy` at its tip."""
+    _criss_cross(out)
+    if policy is not None:
+        _main_commit(out, "docs/process/model-policy.local.json", json.dumps(policy))
+    _git(out, "update-ref", "refs/remotes/origin/master", "main")
+    _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(out, "branch", "-q", "-D", "main")
+    assert len(_git(out, "merge-base", "--all", "origin/master", "feature").stdout.split()) == 2
+
+
+def test_review_floor_uses_the_ambiguous_target_after_skipping_a_containing_ref(render, tmp_path):
+    """The gate skips `origin/main` (it holds HEAD) and cannot fork `origin/master`: every
+    candidate is read, and `origin/master` arms the floor."""
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    _skipped_and_intended(out, FLOOR)
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_criss_cross_preserves_flags_off_at_the_integration_target(render, tmp_path):
+    """The same ambiguous target with no candidate armed: the base's decision."""
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    _skipped_and_intended(out, None)
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
+
+
+def _git_failing_fork(tmp_path):
+    """A `git` on PATH whose `merge-base --all` (the fork lookup) fails."""
+    import os
+    import shutil
+    real = shutil.which("git")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "git"
+    wrapper.write_text("#!/bin/sh\n"
+                       "for x in \"$@\"; do [ \"$x\" = --all ] && seen=1; done\n"
+                       "for x in \"$@\"; do if [ \"$x\" = merge-base ] && [ -n \"$seen\" ]; then "
+                       "echo 'fatal: injected' >&2; exit 128; fi; done\n"
+                       f"exec {real} \"$@\"\n")
+    wrapper.chmod(0o755)
+    return {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+
+
+def test_range_less_tier1_refuses_when_integration_lookup_fails(render, tmp_path):
+    """The fork lookup errors: no target is "no target". A candidate that arms the floor
+    refuses; with none armed, the base's decision."""
+    env = _git_failing_fork(tmp_path)
+    for policy, refused in ((FLOOR, True), (None, False)):
+        out, _base, _head = _floor_repo(render, tmp_path / ("armed" if refused else "unarmed"), None)
+        if policy is not None:
+            _main_commit(out, "docs/process/model-policy.local.json", json.dumps(policy))
+        _git(out, "update-ref", "refs/remotes/origin/master", "main")
+        _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+        r = _floor_attest(out, model="claude-haiku-5", env=env)
+        if refused:
+            assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+        else:
+            assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_reads_upstream_main_without_remote_head(render, tmp_path):
+    """The gate's target (`check_review.integration_ref`): `upstream/main`, no remote
+    default symref and no local main."""
+    out, _base, _head = _floor_repo(render, tmp_path)
+    _git(out, "update-ref", "refs/remotes/upstream/main", "main")
+    _git(out, "branch", "-q", "-D", "main")
+    assert not _git(out, "for-each-ref", "refs/remotes/origin", "refs/heads/main", "refs/heads/master").stdout
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_refuses_unreadable_tracked_policy(render, tmp_path):
+    """The integration commit resolves, its tracked local policy's blob cannot be read: a
+    failed read, never an absent file."""
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    _main_commit(out, "docs/process/model-policy.local.json",
+                 json.dumps({"review_evidence": {"review_floor": {"armed": True, "accept": ["only-here"]}}}))
+    oid = _git(out, "rev-parse", "main:docs/process/model-policy.local.json").stdout.strip()
+    (out / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 1 and "review_floor" in r.stderr and "cannot be read" in r.stderr, \
+        r.stdout + r.stderr
+
+
+# --- C6: a blocker names its red test or says why there is none, armed -------------
+
+C6 = {"review_evidence": {"blocker_red_field": True}}
+BARE = "FINDING sev=blocker action=fix issue=- gate=judgement at=widget.py:2 the widget answers 41\n"
+
+
+def _c6_report(root, name, body):
+    rep = root / ".process-work/reviews" / name
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text("# Review\n\n" + body)
+    return str(rep.relative_to(root))
+
+
+def _c6_attest(root, verdict, *extra, round_="1"):
+    base = _git(root, "merge-base", "main", "HEAD").stdout.strip()
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    return subprocess.run([sys.executable, str(root / "scripts/process/attest.py"), "--work", "widget",
+                           "--tier", "2", "--model", "claude-opus-5", "--reviewer", "fresh",
+                           "--independence", "bundle,non-implementing,cross-model", "--verdict", verdict,
+                           "--round", round_, "--base", base, "--head", head, *extra, "."],
+                          cwd=root, capture_output=True, text=True)
+
+
+def _block_then_change(root, body=BARE):
+    rel = _c6_report(root, "round-1.md", body)
+    r = _c6_attest(root, "block", "--with", rel, "--commit")
+    assert r.returncode == 0, r.stdout + r.stderr
+    (root / "widget.py").write_text("def widget():\n    return 42  # fixed\n")
+    _git(root, "commit", "-qam", "fix: the answer")
+    return rel, r
+
+
+
+def test_blocker_field_keeps_the_block_and_never_holds(render, tmp_path):
+    """C6 is enforced where the report is written: armed, attest writes the block, names the
+    blocker without the field in a note, and the next round is not held over it."""
+    out, _base, _head = _floor_repo(render, tmp_path, C6)
+    rel, r = _block_then_change(out)
+    assert "names no red test" in r.stderr and "the widget answers 41" in r.stderr, r.stderr
+    shard = next((out / ".process-work/journal").rglob("*.md"))
+    committed = _git(out, "show", f"HEAD~1:{shard.relative_to(out).as_posix()}").stdout
+    assert "verdict=block" in committed, committed
+    ev = _c6_report(out, "round-2.md", EVIDENCE)
+    r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
+    assert r.returncode == 0 and "block round" not in r.stderr, r.stdout + r.stderr
+
+
+def test_blocker_field_notes_a_pass_when_armed(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path, C6)
+    rel = _c6_report(out, "evidence.md", EVIDENCE + BARE)
+    r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
+    assert r.returncode == 0 and "note" in r.stderr and "names no red test" in r.stderr, r.stdout + r.stderr
+    assert "blocker_red_field" in r.stderr, r.stderr
+    rel = _c6_report(out, "evidence.md", EVIDENCE + BARE.rstrip("\n") + " — red: tests/test_widget.py::test_widget\n")
+    r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
+    assert r.returncode == 0 and "red test" not in r.stderr, r.stderr
+
+
+def test_blocker_field_unarmed_is_the_base(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    rel = _c6_report(out, "evidence.md", EVIDENCE + BARE)
+    r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
+    assert r.returncode == 0 and "red test" not in r.stderr, r.stderr
+    _block_then_change(out)
+    ev = _c6_report(out, "round-2.md", EVIDENCE)
+    r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
+    assert r.returncode == 0 and "red test" not in r.stderr, r.stdout + r.stderr
