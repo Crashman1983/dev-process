@@ -13,7 +13,7 @@ joins data that already exists into one row per entry:
 
 It decides nothing: no verdict, no mode, no cap. The owner reads the table. The two class-3
 measures print beside the owner's recorded decisions, and `--decisions` prints a Markdown
-list of numbers only.
+list of numbers only. Attribution reads current plans, ignore rules and gate code; historical identity is best-effort and every row is a decision input, never a certificate.
 
 Core and stdlib only. The telemetry readers (`process_kpis.py`) are imported only when that
 module is rendered (`check_review.TELEMETRY_MODULE`); without it, gate, review, shadow,
@@ -112,6 +112,15 @@ def _source_problem(e: dict) -> str:
             return "of a gate needs `gate`: its name"
     if "review.blockers" in (e["catch"], e["cost"]) and src.get("phase") not in ("plan", "code"):
         return "of a review row needs `phase`: plan or code"
+    if e["kind"] == "flag" and ("family" not in src or "key" not in src):
+        return "of a flag needs `family` and `key`"
+    if e["kind"] == "required-record":
+        rec = src.get("record")
+        if not isinstance(rec, dict) or not isinstance(rec.get("kind"), str) or not rec["kind"] \
+                or not isinstance(rec.get("when"), dict):
+            return "of a required record needs `record`: {kind, when}"
+    if e["kind"] == "shadow-measure" and "shadow" not in src:
+        return "of a shadow measure needs `shadow`: its name"
     if "family" in src and (src["family"] not in _FAMILIES or not isinstance(src.get("key"), str) or not src["key"]):
         return f"family must be one of {', '.join(_FAMILIES)} with a `key`"
     if "shadow" in src and (not isinstance(src["shadow"], str) or not src["shadow"]):
@@ -424,7 +433,9 @@ def read_code_round_tokens(ctx: Ctx, entry: dict) -> dict:
     if isinstance(known, str):
         raise LookupError(known)
     tokens = sum(int(k["tokens"]) for k in known)
-    return {"facts": {"cost": {**ctx.num(tokens, "process_kpis.yield_table: code-round tokens", n=len(known)),
+    # an estimate (tokens attributed by recorded run order), never a direct reading: a proxy
+    return {"facts": {"cost": {**ctx.num(tokens, "process_kpis.yield_table: code-round tokens", n=len(known),
+                                         proxy=True),
                                "unit": "tokens", "quality": y.get("code_round_cost_quality"),
                                "rounds_without_cost": y.get("code_rounds_without_cost")}}}
 
@@ -436,14 +447,36 @@ def read_form(ctx: Ctx, entry: dict) -> dict:
     refused = int(by_entry.get("bundle", 0)) + int(by_entry.get("push", 0))
     src = "process_kpis.attest_table: armed eligible form refusals (bundle, push)"
     k = int(t.get("unattributed") or 0)
-    # attributed chains: the chains less every unattributed observation — a lower bound, never
-    # below zero (an observation without a work is no chain, yet counts as unattributed)
-    attributed = max(0, int(t["chains"]) - k)
+    # attributed chains come from the chain population: the chains less the chains without an
+    # issue. An observation without a work is no chain; it stays in the unattributed count only.
+    workless = ctx.once("workless", lambda: _workless_observations(ctx))
+    attributed = max(0, int(t["chains"]) - (k - workless))
     attribution = ({**_unattributed(Counter({"chain or observation without an issue": k})), "attributed": attributed}
                    if k else _status(attributed, Counter()))
     return {"facts": {"n": ctx.num(t["chains"], "process_kpis.attest_table: attest chains"),
                       "catches": ctx.num(refused, src, n=t["chains"])},
             "attribution": attribution}
+
+
+def _workless_observations(ctx: Ctx) -> int:
+    """Distinct observations without a work, keyed as attest_table keys them: (None, head)."""
+    import check_review as review
+    import observe_events
+
+    records, _coverage = observe_events.read(ctx.root, ctx.since, ctx.now)
+    heads = set()
+    for r in records:
+        kind, outcome = r.get("kind"), r.get("outcome")
+        upstream = (kind == "form" and outcome == "refused" and r.get("mode") == "armed"
+                    and r.get("eligible") is True and r.get("entry") in ("bundle", "push"))
+        if kind != "attest" and not upstream:
+            continue
+        work = r.get("work")
+        if isinstance(work, str) and work.strip():
+            continue
+        head = r.get("head") if outcome != "usage" else None
+        heads.add(head if isinstance(head, str) and review.GIT_SHA.fullmatch(head) else "unknown")
+    return len(heads)
 
 
 def attribute_cross_launches(ctx: Ctx, entry: dict) -> dict:
@@ -543,10 +576,11 @@ def _escapes(ctx: Ctx, entry: dict) -> tuple[dict | None, str | None]:
 
     def files(sha: str) -> list[str]:
         def _read() -> list[str]:
-            r = _git(ctx.root, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
+            # NUL-delimited: plain output quotes non-ASCII paths, which then miss every scope glob
+            r = _git(ctx.root, "diff-tree", "-z", "--no-commit-id", "--name-only", "-r", "--root", sha)
             if r.returncode:
                 raise LookupError(f"git diff-tree {sha[:12]} failed")
-            return r.stdout.decode("utf-8", errors="replace").splitlines()
+            return [f for f in r.stdout.decode("utf-8", errors="replace").split("\0") if f]
         return ctx.once(f"files.{sha}", _read)
 
     def in_scope(sha: str) -> bool:
@@ -760,12 +794,22 @@ def _cell(fact: dict | None) -> str:
     if fact is None:
         return "–"
     unit = f" {fact['unit']}" if fact.get("unit") else ""
-    return f"{fact['value']}{unit} ({fact['confidence']})"
+    return f"{fact['value']}{unit} ({fact['confidence']}{_coverage(fact)})"
+
+
+def _coverage(fact: dict) -> str:
+    """An estimate's quality and the rounds it could not price, for both views."""
+    parts = []
+    if fact.get("quality"):
+        parts.append(f"quality: {fact['quality']}")
+    if fact.get("rounds_without_cost") is not None:
+        parts.append(f"{fact['rounds_without_cost']} rounds without cost")
+    return "; " + "; ".join(parts) if parts else ""
 
 
 def _fact_line(name: str, fact: dict) -> str:
     unit = f" {fact['unit']}" if fact.get("unit") else ""
-    return f"    {name} {fact['value']}{unit} — source: {fact['source']} — {fact['confidence']}"
+    return f"    {name} {fact['value']}{unit} — source: {fact['source']} — {fact['confidence']}{_coverage(fact)}"
 
 
 def _class3_lines(c3: dict) -> list[str]:
@@ -852,7 +896,8 @@ def text(rep: dict) -> str:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="one row per process mechanism: catch, cost, or the writer it lacks "
-                                             "(read-only; it decides nothing)")
+                                             "(read-only; it decides nothing)",
+                                 epilog='Attribution reads current plans, ignore rules and gate code; historical identity is best-effort and every row is a decision input, never a certificate.')
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--decisions", action="store_true", help="the Markdown decision list, numbers only")
     ap.add_argument("--days", type=int, default=DAYS, help=f"the gate-event and refusal window (default {DAYS})")

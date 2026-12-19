@@ -165,7 +165,7 @@ it lacks. It reads gate events one at a time (clean head, gate identity at that 
 prints the two class-3 measures beside the owner's recorded decisions, and
 `--decisions` prints a Markdown list of numbers only. It decides nothing and writes
 nothing; without this module its gate, review, shadow, escape and follow-up fields read
-`missing: telemetry module off`.
+`missing: telemetry module off`. Attribution reads current plans, ignore rules and gate code; historical identity is best-effort and every row is a decision input, never a certificate.
 
 A KPI without a trigger does not exist — the cockpit only helps if something
 runs it. With GitHub CI the `process-kpis` workflow runs `report` monthly

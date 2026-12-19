@@ -281,8 +281,15 @@ def test_rows_separate_attribution_from_missing_fields(render_git, tmp_path):
     # finding 7: malformed registry input of any shape is the exit-2 diagnostic, never a traceback
     good = {"id": "x", "kind": "gate", "default_mode": "blocking", "source": {"gate": "kernel"},
             "catch": "gate.triaged", "cost": "gate.duration", "scope": []}
+    none_row = {**good, "catch": "none", "cost": "none", "missing": {"catch": "w", "cost": "w"}}
     for broken in ({"entries": []}, {"entries": [{**good, "catch": []}]}, {"entries": [{**good, "source": None}]},
-                   {"entries": [{**good, "kind": ["gate"]}]}, {"entries": [{**good, "missing": []}]}):
+                   {"entries": [{**good, "kind": ["gate"]}]}, {"entries": [{**good, "missing": []}]},
+                   {"entries": [{**none_row, "kind": "flag", "source": {"key": "dwell"}}]},
+                   {"entries": [{**none_row, "kind": "flag", "source": {"family": "autopilot"}}]},
+                   {"entries": [{**none_row, "kind": "required-record", "source": {"record": "refute"}}]},
+                   {"entries": [{**none_row, "kind": "required-record", "source": {"record": {"kind": "refute"}}}]},
+                   {"entries": [{**none_row, "kind": "shadow-measure", "source": {"doc": "x"}}]},
+                   {"entries": [{**none_row, "kind": "shadow-measure", "source": {"shadow": ""}}]}):
         registry.write_text(json.dumps(broken), encoding="utf-8")
         r = _run(out, "--json")
         assert r.returncode == 2 and r.stderr.startswith("mechanisms: ") and "Traceback" not in r.stderr, \
@@ -495,12 +502,19 @@ def test_unreadable_fix_history_is_not_zero_escapes(render_git, tmp_path):
     out = _repo(render_git, tmp_path, telemetry=True)
     assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
     _write(out, "src/a.py", "X = 1\nY = 2\n")
+    _write(out, "docs/überblick.md", "eins\nzwei\n")
     _commit(out, "feat: a")
     _git(out, "checkout", "-q", "-b", "7-fix")
     _write(out, "src/a.py", "X = 3\nY = 2\n")
     _commit(out, "fix: a reads 3 (#7)")
     _git(out, "checkout", "-q", "main")
     _git(out, "merge", "-q", "--no-ff", "-m", "train: merge 7-fix\n\nCloses #7", "7-fix")
+    # a fix to a path git quotes in its plain output (non-ASCII): matched by its real name
+    _git(out, "checkout", "-q", "-b", "8-docs")
+    _write(out, "docs/überblick.md", "drei\nzwei\n")
+    _commit(out, "fix: overview reads drei (#8)")
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-ff", "-m", "train: merge 8-docs\n\nCloses #8", "8-docs")
     fake = tmp_path / "bin"
     fake.mkdir()
     real = shutil.which("git")
@@ -510,8 +524,10 @@ def test_unreadable_fix_history_is_not_zero_escapes(render_git, tmp_path):
     r = subprocess.run([sys.executable, str(out / SCRIPT), "--json"], cwd=out, capture_output=True, text=True,
                        env=env)
     assert r.returncode == 0, r.stderr
-    escapes = _rows(json.loads(r.stdout))["rule.review.code"]["facts"]["escapes"]
-    assert isinstance(escapes["value"], str) and escapes["value"].startswith("unknown ("), escapes
+    blind = _rows(json.loads(r.stdout))
+    for rid in ("rule.review.code", "rule.review.plan"):
+        escapes = blind[rid]["facts"]["escapes"]
+        assert isinstance(escapes["value"], str) and escapes["value"].startswith("unknown ("), (rid, escapes)
     assert _rows(_report(out))["rule.review.code"]["facts"]["escapes"]["value"] == 0  # readable: zero
 
 
@@ -528,3 +544,39 @@ def test_form_row_counts_attributed_chains_only(render_git, tmp_path):
     form = _rows(_report(out))["rule.form"]
     assert form["attribution"]["status"] == "unattributed" and form["attribution"]["attributed"] == 0, form
     assert "| rule.form |" not in _run(out, "--decisions").stdout
+    # one bound chain beside the workless observation: the chain stays attributed, the observation not
+    bound = {**row, "work": "7", "outcome": "written"}
+    code = code.replace(json.dumps(json.dumps(row)), json.dumps(json.dumps(bound)))
+    r = subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    form = _rows(_report(out))["rule.form"]
+    assert form["facts"]["n"]["value"] == 1, form
+    assert form["attribution"]["attributed"] == 1 and form["attribution"]["k"] == 1, form
+    assert "| rule.form |" in _run(out, "--decisions").stdout
+
+
+def test_review_cost_views_label_estimate_and_missing_rounds(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    _write(out, ".process-work/plans/2026-10-14-widget.md", PLAN)
+    head = _commit(out, "docs: plan")
+    _review_report(out, "7-r1.md", f"review: widget\nwork: #7\nround: 1\nartifact: base={head} head={head}",
+                   "FINDING sev=blocker action=fix issue=- at=widget.py:1 the widget answers 41\n")
+    _commit(out, "review: report")
+    # enough estimated rounds that a direct reading would print high confidence
+    fake = {"code_round_tokens": [{"issue": 7, "round": i, "tokens": 10} for i in range(1, 26)],
+            "code_rounds_without_cost": 4, "code_round_cost_quality": "estimated by recorded run order"}
+    driver = ("import json, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, 'scripts/process')\n"
+              f"import process_kpis\nprocess_kpis.yield_table = lambda root: json.loads({json.dumps(json.dumps(fake))})\n"
+              "import mechanisms\nfrom pathlib import Path\nrep = mechanisms.report(Path('.').resolve())\n"
+              "print(json.dumps({'json': rep, 'text': mechanisms.text(rep), 'md': mechanisms.decisions(rep)},"
+              " default=mechanisms._plain))\n")
+    r = subprocess.run([sys.executable, "-c", driver], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    got = json.loads(r.stdout)
+    cost = _rows(got["json"])["rule.review.code"]["facts"]["cost"]
+    assert cost["value"] == 250 and cost["confidence"].startswith("confidence: low (proxy"), cost
+    for view in (got["text"], got["md"]):
+        line = next(ln for ln in view.splitlines() if "250 tokens" in ln)
+        assert "estimated by recorded run order" in line and "4 rounds without cost" in line, line
+        assert "confidence: low (proxy" in line, line
