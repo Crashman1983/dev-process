@@ -1400,7 +1400,7 @@ def _umbrella_closing(root: Path, target: str, tips: dict[str, str]) -> dict[str
     refuses a closing passenger; a range that touches a policy and cannot be told refuses."""
     if not tips:
         return {}
-    armed = _umbrella.integration_flag(root)
+    armed, unread = _umbrella.integration_state(root)
     if armed is False:
         return {}
     out: dict[str, str] = {}
@@ -1411,7 +1411,7 @@ def _umbrella_closing(root: Path, target: str, tips: dict[str, str]) -> dict[str
             out[branch] = f"umbrella close unknown — {exc}"
             continue
         if stems:
-            why = " (the model policy cannot be read: the flag fails closed)" if armed is None else ""
+            why = f" ({unread}: the flag fails closed)" if armed is None else ""
             out[branch] = (f"closes umbrella {', '.join(stems)}{why} — the closing landing runs the configured "
                            f"suite through `{_umbrella.INTEGRATE}`, not the train (authoritative integration)")
     return out

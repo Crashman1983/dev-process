@@ -684,41 +684,70 @@ INTEGRATE = "uv run scripts/process/finish.py --apply --tests"
 INTEGRATION_FLAG = "authoritative_integration"
 
 
-def policy_root(root: Path) -> Path:
+def policy_root(root: Path) -> Path | None:
     """The checkout whose model policy (with its local overlay) decides the U3.7 flag for every
-    worktree of the repository: the main worktree, which owns the common git dir. A bare
-    repository's linked worktree, or a repository whose worktrees git cannot list, reads its
-    own checkout (the base's source)."""
+    worktree of the repository: the main worktree, which owns the common git dir. None when it
+    cannot be established — git cannot list the worktrees, or the common repository is bare
+    (no checkout owns it) — and the flag is then unreadable (review r2 #3)."""
     try:
         out = _read(root, "worktree", "list", "--porcelain", "-z")
     except review.GitReadError:
-        return root
+        return None
     fields = out.decode("utf-8", errors="surrogateescape").split("\0")
     first = next((f for f in fields if f.startswith("worktree ")), None)
-    if first is None:
-        return root
-    if "bare" in fields[fields.index(first) + 1:fields.index(first) + 3]:
-        return root
+    if first is None or "bare" in fields[fields.index(first) + 1:fields.index(first) + 3]:
+        return None
     return Path(first.removeprefix("worktree "))
 
 
-def integration_flag(root: Path) -> bool | None:
+def guard_installed(root: Path) -> bool:
+    """The process pre-push guard is the effective hook: the standalone installer itself, or
+    the guard chained behind pre-commit (`pre-push.legacy`). The one direct-push enforcement
+    point of U3.7, so arming the flag needs it (review r2 #4)."""
+    import test_select  # noqa: PLC0415
+
+    if test_select.standalone_guard(root) is not None:
+        return True
+    try:
+        from install_hooks import GUARD  # noqa: PLC0415
+
+        raw = _read(root, "rev-parse", "--git-path", "hooks/pre-push.legacy").removesuffix(b"\n")
+        path = root / raw.decode("utf-8", errors="surrogateescape")
+        return path.is_file() and path.read_bytes() == GUARD.encode("utf-8")
+    except (ImportError, OSError, review.GitReadError):
+        return False
+
+
+def integration_state(root: Path) -> tuple[bool | None, str]:
     """`umbrella.authoritative_integration` of the model policy of `policy_root` — the same
-    source for every worktree: True, False (absent, or an `umbrella` value that is no mapping,
-    as the validator reads it: the base), or None when the policy cannot be read or the flag
-    is no boolean. Unlike `dispatch.umbrella_flag` this read fails closed: a caller treats None
-    as armed and refuses the closing landing."""
+    source for every worktree — with why it is unreadable: True, False (absent, or an
+    `umbrella` value that is no mapping, as the validator reads it: the base), or None when
+    the source cannot be established, the policy cannot be read, the flag is no boolean, or it
+    is armed without the pre-push guard. Unlike `dispatch.umbrella_flag` this read fails
+    closed: a caller treats None as armed and refuses the closing landing."""
     source = policy_root(root)
+    if source is None:
+        return None, ("the policy source cannot be established (git cannot list the worktrees, or the "
+                      "repository is bare)")
     try:
         import dispatch  # noqa: PLC0415 — the policy reader
 
         block = dispatch.load_policy(source).get("umbrella")
     except (SystemExit, Exception):  # any failed read is unreadable: fail closed
-        return None
+        return None, f"the model policy of {source} cannot be read"
     if not isinstance(block, dict):
-        return False  # `_check_umbrella_flags` judges only a mapping: anything else carries no flag
+        return False, ""  # `_check_umbrella_flags` judges only a mapping: anything else carries no flag
     value = block.get(INTEGRATION_FLAG, False)
-    return value if isinstance(value, bool) else None
+    if not isinstance(value, bool):
+        return None, f"`umbrella.{INTEGRATION_FLAG}` must be true or false"
+    if value and not guard_installed(root):
+        return None, (f"`umbrella.{INTEGRATION_FLAG}` is armed, but the process pre-push guard is not the "
+                      f"effective hook (python3 scripts/process/install_hooks.py)")
+    return value, ""
+
+
+def integration_flag(root: Path) -> bool | None:
+    return integration_state(root)[0]
 
 
 def close_check(root: Path, target: str | None, tip: str | None) -> list[str]:

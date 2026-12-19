@@ -11,7 +11,11 @@ Moved in from spike S4; the reuse cases flipped with the struck reuse clause.
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -193,6 +197,11 @@ def _git_shim(tmp_path):
     return {"PATH": f"{shim}{os.pathsep}{os.environ['PATH']}"}
 
 
+def merge_certificates(root):
+    store = root / ".git/process-certificates/merge"
+    return sorted(p.name for p in store.rglob("*") if p.is_file()) if store.is_dir() else []
+
+
 @pytest.mark.parametrize("at", ["after-suite", "before-push"])
 def test_i5_kill_between_green_run_and_archive(repo, tmp_path, at):
     """A kill after the green suite or at the leased push leaves origin unchanged; a later
@@ -209,9 +218,13 @@ def test_i5_kill_between_green_run_and_archive(repo, tmp_path, at):
         suite(tmp_path, "import signal\nos.kill(os.getppid(), signal.SIGKILL)\n")
     else:
         env = _git_shim(tmp_path)
+    certs = merge_certificates(root)
     killed = cli(repo, tmp_path, "finish", "--apply", "--tests", env=env)
     assert killed.returncode != 0 and not archived(repo) and runs(tmp_path) == before + 1, \
         killed.stdout + killed.stderr
+    # review r2 #1: the closing run wrote no reusable merge certificate a later merge of the
+    # same code tree (which omits `.process-work/`) could hit
+    assert merge_certificates(root) == certs and "merge certificate written" not in killed.stdout
     suite(tmp_path)
     direct = git("push", "-q", "origin", "HEAD:main", env=ROUTED, check=False)
     assert direct.returncode != 0 and not archived(repo), direct.stdout + direct.stderr
@@ -513,3 +526,139 @@ def test_i5_closing_drop_suite_sees_the_closing_commit(hooks_repo, tmp_path):
     head, policy = json.loads(new[0])
     assert head == _remote(origin, "main") and policy == DROPPED
     assert closing(repo, tmp_path) == {"umbrella-closed"}
+
+
+def _on_main(repo, files):
+    """Commit `files` straight onto origin's main (no hook): fixture state, not a landing."""
+    root, _, git = repo
+    here = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    git("checkout", "-q", "-B", "setup", "origin/main")
+    for rel, text in files.items():
+        write(root, rel, text)
+        git("add", "-f", rel)
+    git("commit", "-qm", "fixture")
+    git("push", "-q", "--no-verify", "origin", "HEAD:main")
+    git("fetch", "-q", "origin")
+    git("checkout", "-q", here)
+
+
+PAUSE = ("import os, pathlib, time\n"
+         "if os.environ.get('PROCESS_UMBRELLA_CLOSE_AUTH'):\n"
+         "    d, chain, pid = pathlib.Path({d!r}), [], os.getpid()\n"
+         "    while pid > 1 and len(chain) < 64:\n"
+         "        chain.append(pid)\n"
+         "        stat = pathlib.Path(f'/proc/{{pid}}/stat').read_text()\n"
+         "        pid = int(stat[stat.rindex(')') + 2:].split()[1])\n"
+         "    (d / 'ready.tmp').write_text(' '.join(map(str, chain)))\n"
+         "    os.replace(d / 'ready.tmp', d / 'ready')\n"
+         "    while not (d / 'go').exists():\n"
+         "        time.sleep(0.05)\n")
+
+
+def _wait(check, timeout=600):
+    end = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.1)
+
+
+def _alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split(") ")[1][0] != "Z"
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="the pause gate reads procfs")
+def test_i5_killed_finish_leaves_no_authorization_to_a_surviving_push(repo, tmp_path):
+    """Review r2 #2: finish's own leased push is paused inside the hook (a gate, before the
+    final check); finish is SIGKILLed and the surviving `git push` released. The authorization
+    names the dead invocation, so the hook's final check refuses: origin is not archived."""
+    root, _, _ = repo
+    register(repo, DROPPED, following="41-alpha")
+    land_a(repo, tmp_path, "--tests", CUSTOM)
+    arm(root)
+    hold = tmp_path / "hold"
+    hold.mkdir()
+    (tmp_path / "pause-gate.py").write_text(PAUSE.format(d=str(hold)))
+    _on_main(repo, {"docs/process/gates.local.json": json.dumps(
+        {"pause": {"module": None, "exec": [sys.executable, str(tmp_path / "pause-gate.py")]}})})
+    archive_branch(repo)
+    with open(tmp_path / "finish.out", "w") as out:
+        finish = subprocess.Popen([sys.executable, str(root / "scripts/process/finish.py"), "--apply", "--tests"],
+                                  cwd=root, env=_env(tmp_path), stdout=out, stderr=subprocess.STDOUT)
+        try:
+            _wait(lambda: (hold / "ready").exists() or finish.poll() is not None)
+            assert (hold / "ready").exists(), (tmp_path / "finish.out").read_text()
+            chain = [int(p) for p in (hold / "ready").read_text().split()]
+            assert finish.pid in chain  # the gate runs under finish's own push
+            finish.send_signal(signal.SIGKILL)
+            finish.wait()
+        finally:
+            (hold / "go").touch()
+    _wait(lambda: not any(_alive(p) for p in chain if p != finish.pid))
+    assert not archived(repo), (tmp_path / "finish.out").read_text()
+    assert closing(repo, tmp_path) == {"umbrella-integration-due"}
+
+
+def test_i5_bare_common_repository_reads_no_flag(repo, tmp_path):
+    """Review r2 #3: a linked worktree of a bare repository has no main checkout to own the
+    flag. Its own overlay says off, yet the source cannot be established: the closing push
+    is refused (fails closed), where the base read the worktree's own overlay and passed."""
+    _, origin, git = repo
+    register(repo, DROPPED, following="41-alpha")
+    land_a(repo, tmp_path, "--tests", CUSTOM)
+    common = tmp_path / "common.git"
+    git("clone", "-q", "--bare", str(origin), str(common))
+    cgit = lambda *a, **k: git(f"--git-dir={common}", *a, **k)  # noqa: E731
+    cgit("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    cgit("fetch", "-q", "origin")
+    wt = tmp_path / "bare-wt"
+    cgit("worktree", "add", "-q", "-b", "lead", str(wt), "origin/main")
+    wgit = lambda *a, **k: git("-C", str(wt), *a, **k)  # noqa: E731
+    r = run_py(wt / "scripts/process/install_hooks.py", cwd=wt, env=_env(tmp_path))
+    assert r.returncode == 0, r.stdout + r.stderr
+    arm(wt, False)
+    (wt / U / "archive").mkdir(exist_ok=True)
+    wgit("mv", POLICY, ARCHIVED)
+    wgit("commit", "-qm", "archive umbrella")
+    pushed = wgit("push", "-q", "origin", "HEAD:main", env=ROUTED, check=False)
+    assert pushed.returncode != 0 and not archived(repo), pushed.stdout + pushed.stderr
+    assert "cannot be established" in pushed.stderr, pushed.stderr
+
+
+def test_i5_arming_without_the_push_guard_is_refused(repo, tmp_path):
+    """Review r2 #4: the same render with no effective pre-push guard (the hook removed). Armed,
+    the flag is unreadable — nothing lands quietly through finish, `--tests` included, and the
+    tower reports the close due; the base landed the `--tests` form with no hook behind it."""
+    root, _, git = repo
+    register(repo, DROPPED, following="41-alpha")
+    land_a(repo, tmp_path, "--tests", CUSTOM)
+    hook = root / git("rev-parse", "--git-path", "hooks/pre-push").stdout.strip()
+    hook.unlink()
+    arm(root)
+    assert closing(repo, tmp_path) == {"umbrella-integration-due"}
+    archive_branch(repo)
+    before = runs(tmp_path)
+    for args in ((), ("--tests",)):
+        r = cli(repo, tmp_path, "finish", "--apply", *args)
+        assert r.returncode != 0 and not archived(repo) and runs(tmp_path) == before, r.stdout + r.stderr
+        assert "pre-push guard" in r.stdout, r.stdout
+
+
+def test_i5_closing_landing_needs_one_push_url(repo, tmp_path):
+    """Review r2 #5: origin with two push URLs — the closing landing is refused before its
+    suite runs; nothing reaches either URL."""
+    _, origin, git = repo
+    register(repo, DROPPED, following="41-alpha")
+    land_a(repo, tmp_path, "--tests", CUSTOM)
+    arm(repo[0])
+    mirror = tmp_path / "mirror.git"
+    git("clone", "-q", "--bare", str(origin), str(mirror))
+    git("remote", "set-url", "--add", "--push", "origin", str(origin))
+    git("remote", "set-url", "--add", "--push", "origin", str(mirror))
+    archive_branch(repo)
+    before, mirrored = runs(tmp_path), _remote(mirror, "main")
+    r = cli(repo, tmp_path, "finish", "--apply", "--tests")
+    assert r.returncode != 0 and not archived(repo) and runs(tmp_path) == before, r.stdout + r.stderr
+    assert "exactly one push URL" in r.stdout and _remote(mirror, "main") == mirrored, r.stdout

@@ -528,12 +528,15 @@ def check(root: Path, *, snapshot: umbrella.Snapshot | None = None,
     if check.last_umbrella and not _umbrella_current(check.last_umbrella):
         blockers.append("umbrella: the checkout or integration ref changed during the check")
     if check.last_closes:  # U3.7: the closing landing needs a readable flag and a configured suite
-        stems, armed = check.last_closes
+        stems, armed, why = check.last_closes
         suite, broken = _configured_merge_suite(root)
+        _url, url_problem = _closing_url()
         if armed is None:
-            blockers.append(f"umbrella: this landing closes {', '.join(stems)} and the model policy cannot "
-                            f"be read (`umbrella.authoritative_integration` fails closed) — repair "
-                            f"docs/process/model-policy.json / model-policy.local.json, then `{umbrella.INTEGRATE}`")
+            blockers.append(f"umbrella: this landing closes {', '.join(stems)} and {why} "
+                            f"(`umbrella.authoritative_integration` fails closed) — repair it, then "
+                            f"`{umbrella.INTEGRATE}`")
+        elif url_problem:
+            blockers.append(f"umbrella: this landing closes {', '.join(stems)} — {url_problem}")
         elif not suite:
             blockers.append(f"umbrella: this landing closes {', '.join(stems)} — authoritative integration "
                             f"needs a configured `merge_suite` ({broken or 'docs/process/testing.local.json'}), "
@@ -806,6 +809,7 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             print(refused)
             return 1
     closes = getattr(check, "last_closes", None) if landing else None
+    closes_url = _closing_url()[0] if closes else None  # pinned before the suite runs (review r2 #5)
     if landing:
         if (landing.branch != branch or landing.fork != landing.snapshot.target
                 or check.last_archive or landing.snapshot.default != default):
@@ -922,6 +926,13 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                 ok, why = False, "the green came on a repeated run (I4)"
             elif armed["receipt_binding"] and not bound:
                 ok, why = False, "a healed failure is touched or cannot be attributed (I4)"
+            elif closes:  # U3.7 / I5 (review r2 #1): only the commit-bound closing receipt, no reusable
+                # merge certificate — that one omits `.process-work/` and would outlive this policy
+                if landing and not _umbrella_current(landing):
+                    return _umbrella_moved()
+                ok, why = (False, problem) if (problem := certificate.env_problem(before[2])) else \
+                    certificate.write_close(root, landing.snapshot.tip, stems=closes[0], evidence=evidence,
+                                            tree=full_tree or "")
             else:
                 if landing and not _umbrella_current(landing):
                     return _umbrella_moved()
@@ -930,15 +941,14 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                                             retried=list(result.retried) or None, first_log=result.first_log,
                                             first_log_error=result.first_log_error,
                                             before_suffix=result.before_suffix, **bound)
-            print(f"finish: merge certificate {'written — the push runs no suite again' if ok else 'not written — ' + why}")
-            if closes:  # U3.7 / I5: only a green that certifies closes, recorded for this exact commit
-                if ok:
-                    ok, why = certificate.write_close(root, landing.snapshot.tip, stems=closes[0],
-                                                      evidence=evidence, tree=full_tree or "")
+            if closes:
                 if not ok:
                     print(f"finish: this landing closes {', '.join(closes[0])} — {why}; nothing merged")
                     return 1
-                print(f"finish: closing run recorded for {landing.snapshot.tip[:12]} ({', '.join(closes[0])})")
+                print(f"finish: closing run recorded for {landing.snapshot.tip[:12]} ({', '.join(closes[0])}); "
+                      "no reusable merge certificate")
+            else:
+                print(f"finish: merge certificate {'written — the push runs no suite again' if ok else 'not written — ' + why}")
     elif not tests_passed and not quiet_range:
         suite, _broken = _configured_merge_suite(root)
         certifies = "" if local_only else " and writes the merge certificate"
@@ -977,22 +987,29 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                 return _umbrella_moved()
             dest = f"refs/heads/{default}"
             nonce = None
-            if closes:  # U3.7 (review r1 #1): a one-shot authorization for exactly this push
-                url = _git("remote", "get-url", "--push", "origin")
-                nonce = url and certificate.authorize_close(root, url=url, ref=dest, old=checked.target,
-                                                            new=checked.tip)
+            remote = "origin"
+            if closes:  # U3.7 (review r1 #1, r2 #5): one authorization, for exactly this push to one URL
+                url, problem = _closing_url()
+                if url != closes_url:
+                    print(f"finish: {problem or 'the push URL of origin changed during the run'} — nothing merged",
+                          file=sys.stderr)
+                    return 1
+                nonce = certificate.authorize_close(root, url=url, ref=dest, old=checked.target, new=checked.tip)
                 if not nonce:
                     print("finish: cannot write the closing push authorization — nothing merged", file=sys.stderr)
                     return 1
+                remote = url
             try:
                 pushed = _sh(root, ["git", "push", "-q", f"--force-with-lease={dest}:{checked.target}",
-                                    "origin", f"{checked.tip}:{dest}"],
+                                    remote, f"{checked.tip}:{dest}"],
                              {**route, certificate.CLOSE_AUTH_ENV: nonce} if nonce else route)
             finally:
                 certificate.drop_close_auth(root, nonce)
             if not pushed:
                 print("finish: umbrella push refused — run a fresh finish check", file=sys.stderr)
                 return 1
+            if nonce:  # the push went to the URL: origin's tracking ref follows by hand
+                _sh(root, ["git", "update-ref", f"refs/remotes/origin/{default}", checked.tip, checked.target])
             published = published_sha = checked.tip
             previous = checked.target
         else:
@@ -1267,15 +1284,25 @@ def _quiet_range(root: Path, *, paths: set[str] | None = None, tip: str = "HEAD"
     return quiet.is_quiet(classes)
 
 
-def _closing(root: Path, snapshot: umbrella.Snapshot) -> tuple[list[str], bool | None] | None:
-    """U3.7: (the umbrellas this landing closes, the flag — None when unreadable), or None when
-    it closes none or `umbrella.authoritative_integration` is off. The flag is read first, so
-    flag off judges exactly the base."""
-    armed = umbrella.integration_flag(root)
+def _closing(root: Path, snapshot: umbrella.Snapshot) -> tuple[list[str], bool | None, str] | None:
+    """U3.7: (the umbrellas this landing closes, the flag — None when unreadable —, why), or
+    None when it closes none or `umbrella.authoritative_integration` is off. The flag is read
+    first, so flag off judges exactly the base."""
+    armed, why = umbrella.integration_state(root)
     if armed is False:
         return None
     stems = umbrella.closing(root, snapshot.target, snapshot.tip)
-    return (stems, armed) if stems else None
+    return (stems, armed, why) if stems else None
+
+
+def _closing_url() -> tuple[str | None, str | None]:
+    """U3.7 (review r2 #5): (the one effective push URL of `origin`, or why there is none).
+    The closing landing pushes to that pinned URL only, and its authorization names it."""
+    urls = (_git("remote", "get-url", "--push", "--all", "origin") or "").splitlines()
+    if len(urls) != 1 or not urls[0].strip():
+        return None, (f"the closing landing needs exactly one push URL for origin, found {len(urls)} "
+                      f"(`git remote get-url --push --all origin`)")
+    return urls[0].strip(), None
 
 
 def _closing_refusal(root: Path, tests: str | None, tests_passed: bool) -> str | None:
@@ -1286,6 +1313,9 @@ def _closing_refusal(root: Path, tests: str | None, tests_passed: bool) -> str |
     if not closes:
         return None
     suite, _ = _configured_merge_suite(root)
+    url, problem = _closing_url()
+    if problem:
+        return f"finish: this landing closes umbrella {', '.join(closes[0])} — {problem} (nothing applied)"
     if closes[1] and suite and not tests_passed and tests and tests.strip() == suite:
         return None
     return (f"finish: this landing closes umbrella {', '.join(closes[0])} — authoritative integration runs "

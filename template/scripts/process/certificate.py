@@ -772,9 +772,11 @@ def closed(root: Path, commit: str) -> dict | None:
 
 
 # The push authorization of one closing landing: `finish` writes it right before its leased
-# push and hands the nonce to that push alone (`CLOSE_AUTH_ENV`); the hook consumes it — one
-# shot, for the exact remote URL, ref, old and new SHA. A killed or refused finish leaves no
-# nonce anywhere a later push could name, so no later push of the same commit passes.
+# push and hands the nonce to that push alone (`CLOSE_AUTH_ENV`). It names the exact push URL,
+# ref, old and new SHA and the live finish invocation (pid and start time). The hook checks it
+# early (`close_auth_ok`) and consumes it at its final check (`consume_close_auth`, an atomic
+# rename): both demand that the finish invocation is alive and an ancestor of the hook — a
+# killed finish leaves no authorization a surviving `git push`, or any later push, can use.
 CLOSE_AUTH = "close-auth"
 CLOSE_AUTH_ENV = "PROCESS_UMBRELLA_CLOSE_AUTH"
 
@@ -786,39 +788,98 @@ def _auth_path(root: Path, nonce: str) -> Path | None:
     return common / STORE / CLOSE_AUTH / nonce
 
 
+def _proc(pid: int) -> tuple[int, str] | None:
+    """(parent pid, start time) of a live process; None when it is gone or cannot be read."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rest = raw[raw.rindex(")") + 2:].split()
+        if rest[0] == "Z":
+            return None
+        return int(rest[1]), rest[19]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:  # no procfs (macOS): ps names the parent and the start
+        out = subprocess.run(["ps", "-o", "ppid=", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=10)
+        ppid, _, start = out.stdout.strip().partition(" ")
+        return (int(ppid), " ".join(start.split())) if out.returncode == 0 and ppid else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _invocation_live(record: dict) -> bool:
+    """The authorizing finish (`pid`, `start`) is alive and an ancestor of this process."""
+    pid, start = record.get("pid"), record.get("start")
+    if not isinstance(pid, int) or not isinstance(start, str) or not start:
+        return False
+    here = os.getpid()
+    for _ in range(64):
+        info = _proc(here)
+        if info is None:
+            return False
+        if here == pid:
+            return info[1] == start
+        here = info[0]
+        if here <= 1:
+            return False
+    return False
+
+
 def authorize_close(root: Path, *, url: str, ref: str, old: str, new: str) -> str | None:
-    """A fresh nonce bound to (url, ref, old, new), or None when it cannot be written."""
+    """A fresh nonce bound to (url, ref, old, new) and this live invocation, or None."""
     import secrets  # noqa: PLC0415
 
     nonce = secrets.token_hex(16)
     path = _auth_path(root, nonce)
-    if path is None:
+    me = _proc(os.getpid())
+    if path is None or me is None:
         return None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{nonce}.tmp")
         tmp.write_text(json.dumps({"url": url, "ref": ref, "old": old, "new": new, "pid": os.getpid(),
-                                   "time": time.time()}), encoding="utf-8")
+                                   "start": me[1], "time": time.time()}), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
         return None
     return nonce
 
 
+def _auth_matches(record: object, *, url: str | None, ref: str, old: str, new: str) -> bool:
+    return (isinstance(record, dict) and url is not None
+            and (record.get("url"), record.get("ref"), record.get("old"), record.get("new")) == (url, ref, old, new)
+            and _invocation_live(record))
+
+
+def close_auth_ok(root: Path, nonce: str | None, *, url: str | None, ref: str, old: str, new: str) -> bool:
+    """The hook's early check: the authorization exists, matches, and its finish is live."""
+    path = _auth_path(root, nonce or "")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8")) if path else None
+    except (OSError, ValueError):
+        return False
+    return _auth_matches(record, url=url, ref=ref, old=old, new=new)
+
+
 def consume_close_auth(root: Path, nonce: str | None, *, url: str | None, ref: str, old: str, new: str) -> bool:
-    """True only for the exact authorization `nonce` names; it is removed on every read."""
+    """The hook's final check: take the authorization atomically (one taker wins the rename),
+    then match it against the push and the live invocation. Gone after every take."""
     path = _auth_path(root, nonce or "")
     if path is None:
         return False
+    taken = path.with_name(f".{path.name}.taken.{os.getpid()}")
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
+        os.rename(path, taken)
+    except OSError:
+        return False
+    try:
+        record = json.loads(taken.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     finally:
         with contextlib.suppress(OSError):
-            path.unlink()
-    return isinstance(record, dict) and url is not None and record == {
-        **record, "url": url, "ref": ref, "old": old, "new": new}
+            taken.unlink()
+    return _auth_matches(record, url=url, ref=ref, old=old, new=new)
 
 
 def drop_close_auth(root: Path, nonce: str | None) -> None:

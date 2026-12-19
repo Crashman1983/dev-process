@@ -2367,7 +2367,7 @@ def local_findings(root: Path) -> list[dict]:
 _UNREAD = object()
 
 
-def _umbrella_integration(root: Path, snapshot, stem: str, armed: bool | None) -> dict:
+def _umbrella_integration(root: Path, snapshot, stem: str, armed: bool | None, unread: str = "") -> dict:
     """U3.7: a closed umbrella under authoritative integration. `umbrella-closed` only once a
     closing landing with a green run is on the target; until then `umbrella-integration-due`
     with the command. The archive move is a closing landing too: it runs the suite again."""
@@ -2376,7 +2376,7 @@ def _umbrella_integration(root: Path, snapshot, stem: str, armed: bool | None) -
     if armed and _umbrella.closed_on_target(root, snapshot, stem):
         return {"kind": "umbrella-closed", "severity": "low", "what": stem,
                 "because": f"all parts are closed and the closing landing ran green; {command}"}
-    why = ("the model policy cannot be read (`umbrella.authoritative_integration` fails closed)"
+    why = (f"{unread} (`umbrella.authoritative_integration` fails closed)"
            if armed is None else "no closing landing with a green run of the configured suite is on the target")
     return {"kind": "umbrella-integration-due", "severity": "medium", "what": stem,
             "because": f"all parts are closed, but {why}; {command}"}
@@ -2398,7 +2398,7 @@ def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
         return [], [unreadable("umbrella policy", str(exc))]
 
     groups, findings = [], []
-    armed = _UNREAD
+    armed, unread = _UNREAD, ""
     for stem, policy in policies.items():
         rows = []
         for part in policy.parts.values():
@@ -2434,9 +2434,9 @@ def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
         groups.append({"stem": stem, "parts": rows})
         if all(p.state in ("landed", "dropped") for p in policy.parts.values()):
             if armed is _UNREAD:
-                armed = _umbrella.integration_flag(root)  # read once, only for a closed umbrella
+                armed, unread = _umbrella.integration_state(root)  # read once, only for a closed umbrella
             if armed is not False:  # U3.7 / I5 (`umbrella.authoritative_integration`; unreadable: armed)
-                findings.append(_umbrella_integration(root, snapshot, stem, armed))
+                findings.append(_umbrella_integration(root, snapshot, stem, armed, unread))
                 continue
             findings.append({"kind": "umbrella-closed", "severity": "low", "what": stem,
                              "because": "all parts are closed; commit the exact archive move on a lead "
