@@ -1094,6 +1094,21 @@ def _review_block_with_a_question(render, base):
     return w, w.d._owner_questions(), asked["qid"]
 
 
+def _lock_attempt(w, mp, suffix):
+    """An event set inside the lock acquire: a thread registered in `who` calls `__enter__` on a
+    lock file ending in `suffix` (the real attempt, before it blocks)."""
+    cls = w.d._FileLock
+    real = cls.__enter__
+    who, seen = set(), threading.Event()
+
+    def enter(self):
+        if threading.current_thread() in who and str(self.path).endswith(suffix):
+            seen.set()
+        return real(self)
+    mp.setattr(cls, "__enter__", enter)
+    return who, seen
+
+
 def _paused(w, name, act, mp):
     """At `name` (after it returns), run `act()` once — the deterministic pause."""
     real = getattr(w.d, name)
@@ -1140,24 +1155,76 @@ def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
         assert rcs == [0] and w.executes() == 0 and w.queued() == [] and w.repairs() == []
     finally:
         w.close()
-    # inside the locked handoff: a stop started after `consumed` waits for the locks, then cancels
+    # inside the locked handoff: a stop started after `consumed` reaches the queue lock the
+    # handoff holds (seen at its real acquire), waits, then cancels the queued fix
     w = _review_block(render, tmp_path / "locked")
     try:
         step, rcs, threads = pytest.MonkeyPatch(), [], []
+        who, seen = _lock_attempt(w, step, "queue.lock")
 
         def race():
             t = threading.Thread(target=lambda: rcs.append(w.stop()))
+            who.add(t)
             t.start()
             threads.append(t)
-            time.sleep(1.0)  # the stop is now waiting on the queue lock this handoff holds
+            assert seen.wait(60), "the stop never tried the queue lock"
+            assert t.is_alive() and rcs == []  # it waits on the lock this handoff holds
         fired = _paused(w, "_repairs_append", race, step)
         w.tick(drain=False)
-        step.undo()
         threads[0].join(60)
+        step.undo()
         assert fired and rcs == [0] and len(w.repairs()) == 1
         w.tick()
         w.tick()
         assert w.executes() == 0 and w.queued() == []
+    finally:
+        w.close()
+    # before the tick: the real veto writer — the veto's own row comes first, no repair
+    w, oq, qid = _review_block_with_a_question(render, tmp_path / "before-veto")
+    try:
+        assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+        w.tick()
+        w.tick()
+        assert w.executes() == 0 and w.repairs() == [] and not [e for e in w.queued() if e.get("fix")]
+    finally:
+        w.close()
+    # between the judgement and the handoff: the veto lands, the handoff's pin no longer holds
+    w, oq, qid = _review_block_with_a_question(render, tmp_path / "judged-veto")
+    try:
+        step, res = pytest.MonkeyPatch(), []
+        real = w.d.review_block_fix
+
+        def veto_first(ctx):
+            res.append(oq.veto(w.out, qid, b"no, by name", now=VETOED))
+            return real(ctx)
+        step.setattr(w.d, "review_block_fix", veto_first)
+        w.tick()
+        step.undo()
+        w.tick()
+        assert res == [0] and w.executes() == 0, w.reasons()
+    finally:
+        w.close()
+    # inside the locked handoff: the veto writer reaches the branch lock the handoff holds (seen
+    # at its real acquire), commits after it; the drain then reads the veto
+    w, oq, qid = _review_block_with_a_question(render, tmp_path / "locked-veto")
+    try:
+        step, res, threads = pytest.MonkeyPatch(), [], []
+        who, seen = _lock_attempt(w, step, ".review.lock")
+
+        def race():
+            t = threading.Thread(target=lambda: res.append(oq.veto(w.out, qid, b"no, by name", now=VETOED)))
+            who.add(t)
+            t.start()
+            threads.append(t)
+            assert seen.wait(60), "the veto never tried the branch lock"
+            assert t.is_alive() and res == []
+        fired = _paused(w, "_repairs_append", race, step)
+        w.tick(drain=False)
+        threads[0].join(60)
+        step.undo()
+        assert fired and res == [0]
+        w.tick()
+        assert w.executes() == 0 and w.holds("owner-veto-held"), w.reasons()
     finally:
         w.close()
     # between the handoff and the drain: the real veto writer
@@ -1198,7 +1265,9 @@ def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
         w.tick(drain=False)
         time.sleep(1.1)
         w.d._report.write_report(w.out, "blocked", issue=7, note="the re-review blocks again", worker=w.rec["branch"],
-                                 blocked_class="red")
+                                 blocked_class="red", extra={"phase": "review"})
+        assert [r for r in w.d._report.read_reports(w.out) if r.get("note") == "the re-review blocks again"][-1][
+            "phase"] == "review"  # the same phase as the source's own `blocked`
         w.tick()
         assert w.executes() == 0 and w.holds("launch-held"), w.reasons()
     finally:

@@ -4854,7 +4854,7 @@ def _fallback_launch(root: Path, rec: dict, intent: dict | None):
             if not isinstance(current, dict) or current.get("invocation") != intent["invocation"]:
                 drop_grant_file(rec)
                 raise ValueError("the fallback invocation was stopped or replaced before launch")
-        if check is not None and (why := check()):
+        if check is not None and (why := check(rec)):  # the record as selected: its harness and route
             drop_grant_file(rec)
             raise _LaunchVetoed(why)
         yield
@@ -6310,7 +6310,7 @@ def _hold_conflicting_intents(entries: list[dict]) -> bool:
 
 
 def _attempt_intent(root: Path, entries: list[dict], entry: dict,
-                    check: Callable[[], str | None] | None = None) -> bool:
+                    check: Callable[[dict | None], str | None] | None = None) -> bool:
     import io  # noqa: PLC0415
 
     intent = entry["intent"]
@@ -6618,7 +6618,8 @@ class _LaunchVetoed(ValueError):
 
 # U1.3: the drain's launch-time recheck that `_start` runs under the branch lock right before
 # its runner spawns (None: no recheck — every start that is not a bound successor).
-_LAUNCH_CHECK: ContextVar[Callable[[], str | None] | None] = ContextVar("dispatch_launch_check", default=None)
+_LAUNCH_CHECK: ContextVar[Callable[[dict | None], str | None] | None] = ContextVar("dispatch_launch_check",
+                                                                                   default=None)
 
 
 def _unbound_veto(root: Path, e: dict) -> str | None:
@@ -6653,8 +6654,8 @@ def _unbound_veto(root: Path, e: dict) -> str | None:
     return state if isinstance(state, str) and state else "the veto cannot be read"
 
 
-def _unbound_check(root: Path, e: dict) -> Callable[[], str | None]:
-    return lambda: _unbound_veto(root, e)
+def _unbound_check(root: Path, e: dict) -> Callable[[dict | None], str | None]:
+    return lambda _rec=None: _unbound_veto(root, e)
 
 
 def _veto_hold(root: Path, e: dict, why: str) -> None:
@@ -6666,8 +6667,11 @@ def _veto_hold(root: Path, e: dict, why: str) -> None:
     print(f"dispatch: queued #{start_['issue']} {start_['phase']} held — {why}", file=sys.stderr)
 
 
-def _veto_check(root: Path, e: dict) -> Callable[[], str | None]:
-    def check() -> str | None:
+def _veto_check(root: Path, e: dict) -> Callable[[dict | None], str | None]:
+    def check(rec: dict | None = None) -> str | None:
+        if e.get("repair_flag") == "repair_review" and not (isinstance(rec, dict) and rec.get("remote") is not True):
+            # the route `start` selected (harness and cell included), right before the runner
+            return "repair-remote: the selected route is remote or unknown — no enforced checkout pin"
         verdict = _launch_verdict(root, e)
         return None if verdict is None else verdict[1]
     return check
@@ -6762,7 +6766,7 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
             rep = session_report({"branch": branch, "started": src.get("started")}, seen)
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
-        if flag == "repair_review" and (why := _review_repair_remote(root)):
+        if flag == "repair_review" and (why := _review_repair_remote(root, e)):
             return ("repair-remote", why, None)
         if flag == "repair_review" and rep is not None and rep.get("state") == "blocked":
             # R1: only the source's own `blocked` is read past; any later one holds, a red one too
@@ -9245,7 +9249,8 @@ def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
             snapshot = records(root)
         if getattr(snapshot, "scan_error", None):
             raise ValueError(snapshot.scan_error)
-        reports = _report.read_reports(root, strict=True)
+        # the strict local and published view (a steward hold another host published wins)
+        reports = _report.read_reports(root, remote=True, strict=True)
     except (SystemExit, OSError, ValueError, _report.ReportReadError) as exc:
         hold("repo:cold-start", "cold-start-held", {"why": f"the records, reports or policy cannot be read ({exc})"},
              ["unreadable", str(exc)])
@@ -9278,6 +9283,8 @@ def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
         if why is not None:
             hold(scope, "cold-start-held", {**base, "why": why}, stamp)
             continue
+        # bound to its inputs: another report, question or argv replaces the command
+        stamp = [*stamp, report_identity(rep), question, list(command)]
         brief = (_queue_dir(root) / COLD_START_DIR / "(dry run)") if dry_run else \
             _cold_start_brief(root, rec, rep, question)
         hold(scope, "cold-start-due", {**base, "question": question, "note": str(rep.get("note") or "")[:400],
@@ -10970,11 +10977,19 @@ def review_block_due(root: Path, rec: dict, rep: dict | None) -> bool:
                 and isinstance(rec.get("invocation"), str) and rep.get("invocation") == rec["invocation"])
 
 
-def _review_repair_remote(root: Path) -> str | None:
+def _review_repair_remote(root: Path, fix: dict | None = None) -> str | None:
     """A remote execute session gets no enforced checkout pin: every review repair holds
-    (an unreadable policy too). Verifying the pin on the remote host is a later release's."""
+    (an unreadable policy too). The route is the one `start` selects for the fix: `--harness`,
+    else the fix cell's harness, with that harness's own `phases.execute`. Verifying the pin on
+    the remote host is a later release's."""
+    fix = fix or {}
     try:
-        remote = phase_policy(load_policy(root), "execute").get("remote")
+        harness = fix.get("harness")
+        policy = load_policy(root, harness=harness) if harness else load_policy(root)
+        cell = cell_for(policy, fix.get("tier"), "fix", fix.get("cls"))
+        if not harness and cell.harness and cell.harness != runtime_harness(policy, "execute"):
+            policy = load_policy(root, harness=cell.harness)
+        remote = phase_policy(policy, "execute").get("remote")
     except (SystemExit, Exception) as exc:  # noqa: BLE001 — unknown is remote (fail closed)
         return f"the execute route cannot be read ({type(exc).__name__}) — no review repair"
     return ("`phases.execute.remote` is set: a remote fix session gets no enforced checkout pin — "
@@ -11004,6 +11019,15 @@ def _review_block_proof(root: Path, rec: dict) -> tuple[str, str, dict | str]:
     if not isinstance(receipt, dict):
         return "block-unproven", f"the review's handoff receipt is not an object ({type(receipt).__name__})", ""
     attest, reviewed = receipt.get("attest_commit"), receipt.get("reviewed_head")
+    # first: the exact commit the committed intent recorded (written by the handoff right after
+    # attest made it) — a receipt naming any other commit proves nothing
+    try:
+        intent = codex_run._read_intent(rec)
+    except (OSError, ValueError, KeyError, TypeError):
+        intent = None
+    if not (isinstance(intent, dict) and intent.get("state") == "committed" and isinstance(attest, str)
+            and intent.get("attest_commit") == attest):
+        return "block-unproven", "the receipt's attest commit is not the one the committed intent recorded", ""
     binding = rec.get("binding") if isinstance(rec.get("binding"), dict) else {}
     if not (receipt.get("invocation") == rec.get("invocation")
             and receipt.get("state") == "attested" and receipt.get("verdict") == "block"
@@ -11050,7 +11074,11 @@ def judge_review_blocked(ctx: ChainContext) -> Hold | Advance:
 
     if rec.get("quick"):
         return held("repair-quick", "a quick run's review block: no fix route for /quick")
-    if why := _review_repair_remote(root):
+    try:
+        tier = rec.get("tier") if rec.get("tier") is not None else plan_tier_on_origin(root, branch)
+    except Exception as exc:  # noqa: BLE001 — the fix's route is unknown: remote (fail closed)
+        return held("repair-remote", f"the fix's tier cannot be read ({type(exc).__name__})")
+    if why := _review_repair_remote(root, {"tier": tier, "cls": rec.get("cls")}):
         return held("repair-remote", why)
     if rec.get("lens"):
         return held("block-unproven", "a second lens's block: the steward decides")

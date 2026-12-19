@@ -1710,10 +1710,15 @@ def test_review_block_hold_conditions(render, tmp_path):
         receipt.unlink()
         held("block-unproven")
         receipt.write_text(saved)
-        # unreadable lineage: the receipt's attest commit is not an object here
+        # unreadable lineage: the attest commit the receipt and its committed intent both name is
+        # not an object here
+        intent = receipt.parent / w.codex.INTENT
+        intent_saved = intent.read_text()
         receipt.write_text(json.dumps({**json.loads(saved), "attest_commit": "f" * 40}))
+        intent.write_text(json.dumps({**json.loads(intent_saved), "attest_commit": "f" * 40}))
         held("lineage-unreadable")
         receipt.write_text(saved)
+        intent.write_text(intent_saved)
         # ambiguous: equally ranked blocks disagree
         real = d._standing_review
         w.mp.setattr(d, "_standing_review", lambda *a, **k: (real(*a, **k)[0], True))
@@ -1845,5 +1850,68 @@ def test_review_repair_retries_after_queue_conflict_is_removed(render, tmp_path)
         w.d._queue_save(w.out, [e for e in w.d.queue_load(w.out) if e.get("branch") != RB])
         w.tick()
         assert w.executes() == 1 and len(w.repairs()) == 1
+    finally:
+        w.close()
+
+
+def _remote_codex_fix(w):
+    """The fix cell pinned to the Codex harness, whose own variant runs `execute` remotely; the
+    base policy's execute route stays local."""
+    local = w.out / "docs/process/model-policy.local.json"
+    data = json.loads(local.read_text())
+    cell = {"model": "gpt-6-sol", "harness": "codex"}
+    data["default"] = {"fix": cell}
+    data["tiers"] = {t: {"fix": cell} for t in ("0", "1", "2", "3")}
+    local.write_text(json.dumps(data))
+    (w.out / w.d.CODEX_LOCAL_POLICY).write_text(json.dumps({"phases": {"execute": {"remote": True}}}))
+    _exclude = _common(w.out) / "info" / "exclude"
+    with open(_exclude, "a", encoding="utf-8") as fh:
+        fh.write(w.d.CODEX_LOCAL_POLICY + "\n")
+
+
+def _no_fix_record(w) -> bool:
+    found = w.d._load_record(w.out, RB)
+    return found is None or found[1].get("phase") != "execute"
+
+
+def test_review_repair_holds_when_the_selected_harness_is_remote(render, tmp_path):
+    """The route `start` would select (the fix cell's harness and that harness's own
+    `phases.execute`) decides: remote holds `repair-remote` — at the row, and for a fix staged
+    before the switch — and no runner is called."""
+    w = review_block_world(render, tmp_path / "row")
+    try:
+        _remote_codex_fix(w)
+        assert not w.d.phase_policy(w.d.load_policy(w.out), "execute")["remote"]  # the base stays local
+        w.tick()
+        assert w.holds("repair-remote") and w.queued() == [] and w.repairs() == [] and _no_fix_record(w), w.reasons()
+    finally:
+        w.close()
+    w = review_block_world(render, tmp_path / "staged")
+    try:
+        w.tick(drain=False)
+        assert len(w.queued()) == 1
+        _remote_codex_fix(w)
+        w.tick()
+        assert w.holds("repair-remote") and len(w.queued()) == 1 and _no_fix_record(w), w.reasons()
+    finally:
+        w.close()
+
+
+def test_review_repair_requires_the_attest_commit_recorded_in_intent(render, tmp_path):
+    """A commit with the same parent and the same attestation content, but not the one the
+    committed intent recorded, is no proof — even when the receipt, origin and the checkout all
+    name it."""
+    w = review_block_world(render, tmp_path)
+    try:
+        receipt = json.loads(w.receipt_path().read_text())
+        attest = receipt["attest_commit"]
+        _git(w.out, "-c", "user.name=o", "-c", "user.email=o@o", "commit", "-q", "--amend", "-m", "attest: twin")
+        twin = _git(w.out, "rev-parse", "HEAD").stdout.strip()
+        assert twin != attest and _git(w.out, "rev-parse", f"{twin}^").stdout == _git(w.out, "rev-parse",
+                                                                                       f"{attest}^").stdout
+        _git(w.out, "push", "-q", "-f", "origin", f"{twin}:refs/heads/{RB}")
+        w.receipt_path().write_text(json.dumps({**receipt, "attest_commit": twin}))
+        w.tick()
+        assert w.executes() == 0 and w.repairs() == [] and w.holds("block-unproven"), w.reasons()
     finally:
         w.close()

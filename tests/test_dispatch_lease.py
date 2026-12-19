@@ -443,3 +443,45 @@ def test_hold_ack_refuses_expiry_while_waiting_for_holds_lock(lw, monkeypatch):
     monkeypatch.setattr(w.d, "_ack_validated", expire)
     assert _ack(w, hold["id"], cred) == 3
     assert [r for r in _rows(w, "ack") if r.get("id") == hold["id"]] == []
+
+
+def test_cold_start_replaces_the_command_when_its_inputs_change(lw):
+    """The hold is bound to its report, question and argv: a later eligible decision report of
+    the same invocation, or another configured argv, replaces the command on the board."""
+    w = lw
+    launches, wt5 = _cold_b5(w)
+    try:
+        w.d.autopilot(w.out)
+        [first] = _cold(w, "cold-start-due")
+        local = w.out / "docs/process/model-policy.local.json"
+        local.write_text(json.dumps({"autopilot": {k: v for k, v in {"cold_start_command": ["tower-start", "--x"]}
+                                                   .items() if k in _known(w.d)}}))
+        w.d.autopilot(w.out)
+        [second] = _cold(w, "cold-start-due")
+        assert second["id"] != first["id"] and second["detail"]["command"].startswith("tower-start --x ")
+        time.sleep(1.1)
+        _report_from(w, wt5, "blocked", 5, "--class", "decision", "--note", "still the layout, a second note")
+        w.d.autopilot(w.out)
+        [third] = _cold(w, "cold-start-due")
+        assert third["id"] != second["id"] and "a second note" in third["detail"]["note"]
+    finally:
+        _kill_launches(launches)
+
+
+def test_cold_start_withdraws_on_a_published_steward_hold(lw):
+    """A newer steward `blocked` another host published (a fetched report ref) wins over the
+    local decision report: the command is withdrawn."""
+    w = lw
+    launches, _wt5 = _cold_b5(w)
+    try:
+        w.d.autopilot(w.out)
+        assert [h["reason"] for h in _cold(w)] == ["cold-start-due"]
+        row = {"worker": "b5", "state": "blocked", "epoch": int(time.time()) + 1, "by": "steward",
+               "note": "hold: the steward takes it", "branch": "main", "phase": ""}
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=w.out, input=json.dumps(row) + "\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        _git(w.out, "update-ref", "refs/process/reports/otherhost", blob)
+        w.d.autopilot(w.out)
+        assert _cold(w, "cold-start-due") == []
+    finally:
+        _kill_launches(launches)
