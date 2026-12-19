@@ -804,8 +804,14 @@ def _edit_report(args, root: Path) -> str:
         raw = "".join(lines)
         if note := verdict_mismatch(raw, args.verdict):
             print(f"form: note — verdict mismatch: {note}", file=sys.stderr)
-        # C6: always a note here; attest refuses only where a trusted policy arms it
-        for problem in ev.blocker_field_problems(raw):
+        # C6 is enforced where the report is written: armed at a trusted ref (the integration
+        # target), a blocker without its field refuses the verdict; unarmed, a note
+        problems = ev.blocker_field_problems(raw)
+        if problems and ev.blocker_field_armed(ev.trusted_policy(root, None)) is True:
+            raise Findings(Finding("form.report.blocker-field", rel, "; ".join(problems),
+                                   "end each blocker's title with `— red: <path>::<test>` or "
+                                   "`— no red test: <one sentence>` (review_evidence.blocker_red_field)"))
+        for problem in problems:
             print(f"form: note — {problem}", file=sys.stderr)
     _publish(root, rel, raw.encode("utf-8"), old)
     return rel

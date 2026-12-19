@@ -2289,6 +2289,39 @@ def test_unarmed_tier1_ignores_legacy_evidence_validation(render, tmp_path):
     assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
 
 
+def test_unarmed_tier1_ignores_dormant_accept_list(render, tmp_path):
+    """`armed: false` with an `accept` that is no list: nothing of the value is validated."""
+    out, _base, _head = _floor_repo(render, tmp_path, {"review_evidence": {
+        "review_floor": {"armed": False, "accept": None}}})
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_reads_integration_tip_with_ambiguous_fork(render, tmp_path):
+    """A criss-cross history (two merge bases): `integration_ref` cannot pick the fork, the
+    target is still main — its tip arms the floor."""
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    _git(out, "checkout", "-q", "main")
+    (out / "main.txt").write_text("x1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "x1")
+    x1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "feature")
+    (out / "feature.txt").write_text("y1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "y1")
+    y1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "merge", "-q", "--no-edit", x1)
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-edit", y1)
+    _git(out, "checkout", "-q", "feature")
+    _main_commit(out, "docs/process/model-policy.local.json", json.dumps(FLOOR))
+    bases = _git(out, "merge-base", "--all", "main", "feature").stdout.split()
+    assert len(bases) == 2, bases
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
 def test_review_floor_reads_upstream_main_without_remote_head(render, tmp_path):
     """The gate's target (`check_review.integration_ref`): `upstream/main`, no remote
     default symref and no local main."""
@@ -2345,7 +2378,10 @@ def _block_then_change(root, body=BARE):
     return rel, r
 
 
-def test_blocker_field_keeps_the_block_and_holds_the_next_round(render, tmp_path):
+
+def test_blocker_field_keeps_the_block_and_never_holds(render, tmp_path):
+    """C6 is enforced where the report is written: armed, attest writes the block, names the
+    blocker without the field in a note, and the next round is not held over it."""
     out, _base, _head = _floor_repo(render, tmp_path, C6)
     rel, r = _block_then_change(out)
     assert "names no red test" in r.stderr and "the widget answers 41" in r.stderr, r.stderr
@@ -2354,35 +2390,18 @@ def test_blocker_field_keeps_the_block_and_holds_the_next_round(render, tmp_path
     assert "verdict=block" in committed, committed
     ev = _c6_report(out, "round-2.md", EVIDENCE)
     r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
-    assert r.returncode == 1 and "block round 1" in r.stderr and rel in r.stderr, r.stdout + r.stderr
-    (out / rel).write_text("# Review\n\n" + BARE.rstrip("\n") + " — no red test: only a reader sees the answer\n")
-    _git(out, "commit", "-qam", "docs: the blocker's field")
-    r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
-    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.returncode == 0 and "block round" not in r.stderr, r.stdout + r.stderr
 
 
-def test_blocker_field_refuses_a_pass_when_armed(render, tmp_path):
+def test_blocker_field_notes_a_pass_when_armed(render, tmp_path):
     out, _base, _head = _floor_repo(render, tmp_path, C6)
     rel = _c6_report(out, "evidence.md", EVIDENCE + BARE)
     r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
-    assert r.returncode == 1 and "names no red test" in r.stderr and "blocker_red_field" in r.stderr, r.stderr
+    assert r.returncode == 0 and "note" in r.stderr and "names no red test" in r.stderr, r.stdout + r.stderr
+    assert "blocker_red_field" in r.stderr, r.stderr
     rel = _c6_report(out, "evidence.md", EVIDENCE + BARE.rstrip("\n") + " — red: tests/test_widget.py::test_widget\n")
     r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
-    assert r.returncode == 0, r.stderr
-
-
-def test_blocker_field_rejects_empty_and_test_naming_reasons(render, tmp_path):
-    out, _base, _head = _floor_repo(render, tmp_path, C6)
-    title = BARE.rstrip("\n")
-    for clause, says in ((" — no red test:", "gives no reason"), (" — no red test: <reason>", "gives no reason"),
-                         (" — no red test: see tests/test_widget.py", "names a test"),
-                         (" — red: the widget test", "cites no `<path>::<test>`")):
-        rel = _c6_report(out, "evidence.md", EVIDENCE + title + clause + "\n")
-        r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
-        assert r.returncode == 1 and says in r.stderr, (clause, r.stderr)
-    rel = _c6_report(out, "evidence.md", EVIDENCE + title + " — no red test: only a reader sees the answer\n")
-    r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
-    assert r.returncode == 0, r.stderr
+    assert r.returncode == 0 and "red test" not in r.stderr, r.stderr
 
 
 def test_blocker_field_unarmed_is_the_base(render, tmp_path):
@@ -2394,55 +2413,3 @@ def test_blocker_field_unarmed_is_the_base(render, tmp_path):
     ev = _c6_report(out, "round-2.md", EVIDENCE)
     r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
     assert r.returncode == 0 and "red test" not in r.stderr, r.stdout + r.stderr
-
-
-def test_blocker_field_holds_when_original_finding_is_erased(render, tmp_path):
-    """The amended report is compared with the blockers the blocking commit recorded: one
-    erased is no clause."""
-    out, _base, _head = _floor_repo(render, tmp_path, C6)
-    rel, _r = _block_then_change(out)
-    (out / rel).write_text("# Review\n\n## Findings\n")
-    _git(out, "commit", "-qam", "docs: the report rewritten")
-    ev = _c6_report(out, "round-2.md", EVIDENCE)
-    r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
-    assert r.returncode == 1 and "block round 1" in r.stderr and "the widget answers 41" in r.stderr, \
-        r.stdout + r.stderr
-
-
-def _form(root, *args):
-    run = subprocess.run([sys.executable, "scripts/process/form.py", *args], cwd=root,
-                         capture_output=True, text=True)
-    assert run.returncode == 0, run.stdout + run.stderr
-    return run
-
-
-def _form_report(root, out, round_, body, verdict):
-    base = _git(root, "merge-base", "main", "HEAD").stdout.strip()
-    head = _git(root, "rev-parse", "HEAD").stdout.strip()
-    _form(root, "report", "new", "--work", "widget", "--reviewer", "fresh", "--model", "claude-opus-5",
-          "--base", base, "--head", head, "--round", round_, "--out", out)
-    path = root / out
-    path.write_text(path.read_text().replace("## Acceptance", body + "\n## Acceptance"))
-    _form(root, "report", "verdict", "--report", out, verdict)
-    return out
-
-
-def test_blocker_field_amendment_rides_with_the_next_round(render, tmp_path):
-    """The hold's remedy: the amended round 1 report, generated by form.py, rides with the
-    round 2 report; it keeps its round 1 header and binds no range of round 2."""
-    out, _base, _head = _floor_repo(render, tmp_path, C6)
-    rel = _form_report(out, ".process-work/reviews/round-1.md", "1", BARE, "block")
-    r = _c6_attest(out, "block", "--with", rel, "--commit")
-    assert r.returncode == 0, r.stdout + r.stderr
-    (out / "widget.py").write_text("def widget():\n    return 42  # fixed\n")
-    _git(out, "commit", "-qam", "fix: the answer")
-    ev = _form_report(out, ".process-work/reviews/round-2.md", "2", "", "pass")
-    _form(out, "evidence", "add", "--report", ev, "--ac", "1", "--test", "tests/test_widget.py::test_widget")
-    r = _c6_attest(out, "pass", "--with", ev, "--with", rel, "--dry-run", round_="2")
-    assert r.returncode == 1 and "block round 1" in r.stderr and "different ranges" not in r.stderr, \
-        r.stdout + r.stderr
-    path = out / rel
-    path.write_text(path.read_text().replace(BARE.rstrip("\n"), BARE.rstrip("\n")
-                                             + " — no red test: only a reader sees the answer"))
-    r = _c6_attest(out, "pass", "--with", ev, "--with", rel, "--dry-run", round_="2")
-    assert r.returncode == 0, r.stdout + r.stderr

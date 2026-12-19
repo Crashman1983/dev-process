@@ -80,7 +80,6 @@ a hook that refuses leaves the line written and staged, HEAD unmoved.
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import hashlib
 from collections import Counter
 import datetime as dt
@@ -103,8 +102,6 @@ from attest_evidence import (  # noqa: E402  (one file-set owner)
     family_line,
     blocker_field_armed,
     blocker_field_problems,
-    blocker_hold_problems,
-    amendment_rels,
     report_carries,
     review_floor_problems,
     trusted_policy,
@@ -1090,52 +1087,22 @@ def review_delta_fork(root: Path, base: str, head: str, *, tier: int | None, ver
     return integration[1] if integration and integration[1] != base else None
 
 
-def _without(snap, rels: set[str]):
-    """The snapshot without the files `rels` names (its trees and records unchanged)."""
-    return dataclasses.replace(snap, files=tuple(f for f in snap.files if f.rel not in rels)) if rels else snap
-
-
-def _amendments(args, root: Path, journal_dir: Path, snap, rng, head: str) -> set[str]:
-    """C6, armed at the integration target: the riding reports that amend the standing
-    block's report (`amendment_rels`). Unarmed, or no code round: none — the base."""
-    if args.plan_review or snap.records_T0 is None:
-        return set()
-    if blocker_field_armed(trusted_policy(root, None, head or None)) is not True:
-        return set()
-    records = snap.records_T0
-    return amendment_rels(
-        root, carried=snap.carried, keys={work_key(w) for w in round_ids(args, root, records)},
-        blocks=block_lines(args, root, journal_dir, records), head=head or _commit_id(root, "HEAD") or None,
-        base=_full_or_none(root, rng[0]), jrel=snap.jrel, old=snap.old)
-
-
-def _blocker_field(args, root: Path, journal_dir: Path, records, snap, record: dict, rng, trusted,
-                   counted: int, amend: set[str] = frozenset()) -> list[str]:
-    """C6, armed at a trusted ref: a block is written and its blockers without the field are
-    named; a pass whose riding report has one is refused; a later round is held while the
-    standing block's report lacks it."""
+def _blocker_field(snap, trusted) -> None:
+    """C6, armed at a trusted ref: each blocker of a riding review report without the field
+    is named in a note. attest never refuses or holds over it — a block counts either way;
+    the field is enforced where the report is written (`form.py report verdict`,
+    `plan_quality fix --report`)."""
     armed = blocker_field_armed(trusted)
     if armed is None:
         print(f"attest: note — blocker field: {trusted.problem}", file=sys.stderr)
-        return []
+        return
     if not armed:
-        return []
-    out: list[str] = []
+        return
     for rel, data in snap.carried:
-        if data is None or not rel.endswith(".md") or not riding_report_path(rel) or rel in amend:
-            continue  # a review report of this round only, never a plan, a shard or an amendment
+        if data is None or not rel.endswith(".md") or not riding_report_path(rel):
+            continue  # a review report only, never a plan or a shard
         for problem in blocker_field_problems(data.decode("utf-8", "replace")):
-            if args.verdict == "pass":
-                out.append(f"{rel}: {problem} (review_evidence.blocker_red_field)")
-            else:
-                print(f"attest: note — {rel}: {problem}", file=sys.stderr)
-    out += blocker_hold_problems(
-        root, keys={work_key(w) for w in round_ids(args, root, records)},
-        blocks=block_lines(args, root, journal_dir, records), round_=counted,
-        head=record.get("head") or _full_or_none(root, rng[1]) or _commit_id(root, "HEAD") or None,
-        base=record.get("base") or _full_or_none(root, rng[0]), carried=snap.carried, jrel=snap.jrel,
-        old=snap.old)
-    return out
+            print(f"attest: note — {rel}: {problem} (review_evidence.blocker_red_field)", file=sys.stderr)
 
 
 _OBS: dict | None = None
@@ -1196,13 +1163,9 @@ def _main() -> int:
         _OBS["head"] = head
     with_files = [root / rel for rel in args.with_ or []]
     snap = snapshot(root, target, with_files, journal_dir, head=head or None)
-    # C6 armed: an amended report of the standing block rides for the hold alone — the
-    # current round's range, rounds, bundle and evidence read `cur`, the rest `snap`
-    amend = _amendments(args, root, journal_dir, snap, rng, head)
-    cur = _without(snap, amend)
     # T1: the range bound to what the reviewer saw — the report's range from the snapshot's
     # checked bytes, then E rebuilt at the resolved head from the same files
-    base_r, head_r, range_problems, range_notes = resolve_range(root, args, rng, cur)
+    base_r, head_r, range_problems, range_notes = resolve_range(root, args, rng, snap)
     rng = (base_r, head_r, range_problems)
     for note in range_notes:
         print(f"attest: note — {note}", file=sys.stderr)
@@ -1211,7 +1174,6 @@ def _main() -> int:
         _OBS["head"] = resolved_head
     if resolved_head and resolved_head != snap.head:
         snap = with_head(root, snap, resolved_head)
-        cur = _without(snap, amend)
     records = snap.records_T0
     if records is None or snap.records_E is None:
         # unknown is no "no records" (design §7): a symlink or submodule as a record or
@@ -1233,7 +1195,7 @@ def _main() -> int:
         if suffix_note:
             print(f"attest: note — {suffix_note}", file=sys.stderr)
     counted, round_notes, round_issues = round_problems(
-        args, root, journal_dir, records, snapshot=cur)
+        args, root, journal_dir, records, snapshot=snap)
     round_issues += work_problems(args, root, records)  # an owner exception overrides it too
     round_issues += [suffix_refusal] if suffix_refusal else []
     if args.plan_review and not suffix_refusal:
@@ -1266,9 +1228,9 @@ def _main() -> int:
             carried_problems += form_findings(rel, data)
             # the pre-submit check: a mismatch is named, never refused (a block always stands)
             if (rel.endswith(".md") and record_kind(rel) is None  # a review report, never a plan or shard
-                    and rel not in amend and (note := verdict_mismatch(data.decode("utf-8", "replace"), args.verdict))):
+                    and (note := verdict_mismatch(data.decode("utf-8", "replace"), args.verdict))):
                 print(f"attest: note — verdict mismatch in {rel}: {note}", file=sys.stderr)
-    origin_problems, origin_notes = _report_origin_findings(root, args, cur.carried, resolved_head or None)
+    origin_problems, origin_notes = _report_origin_findings(root, args, carried, resolved_head or None)
     carried_problems += origin_problems
     for note in origin_notes:
         print(f"attest: note — {note}", file=sys.stderr)
@@ -1286,7 +1248,7 @@ def _main() -> int:
         reports=[],  # the snapshot's files under the reports' home (gather, lexical)
         # a plan review asks no code round's records
         blocks=None if args.plan_review else block_lines(args, root, journal_dir, records),
-        journal_dir=journal_dir, snapshot=cur, round_=counted, family=family,
+        journal_dir=journal_dir, snapshot=snap, round_=counted, family=family,
         exception=bool(args.exception), delta_fork=delta_fork)
     # #267: every pass at tier 1+, a range or none — beside the evidence, never inside it;
     # the policy at the reviewed base and the integration tip (C2's trusted lookup)
@@ -1300,7 +1262,7 @@ def _main() -> int:
     evidence += floor
     for note in floor_notes:
         print(f"attest: note — {note}", file=sys.stderr)
-    evidence += _blocker_field(args, root, journal_dir, records, snap, record, rng, trusted, counted, amend)
+    _blocker_field(snap, trusted)
     if family.get("rewrite") and not args.exception:
         # T7: a same-family lens beside a recorded cross-model lens of this tree — attest
         # writes what was measured, not what was declared; no skip line is owed

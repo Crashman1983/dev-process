@@ -1057,6 +1057,34 @@ def test_report_verdict_notes_a_blocker_without_the_field(repo):
     assert "red test" not in run.stderr, run.stderr
 
 
+def test_report_verdict_refuses_a_blocker_without_the_field_when_armed(repo):
+    """C6 is enforced where the report is written: armed at the integration target, `report
+    verdict` refuses a blocker without the field, an empty or placeholder reason, and a
+    `no red test:` reason that names a test; it writes no verdict then."""
+    git(repo, "checkout", "-q", "main")
+    (repo / "docs/process/model-policy.local.json").write_text(
+        json.dumps({"review_evidence": {"blocker_red_field": True}}))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "chore: arm the blocker field")
+    git(repo, "checkout", "-q", "7-widget")
+    git(repo, "rebase", "-q", "main")
+    ok(repo, *new_report(repo, "--out", REPORT))
+    path = repo / REPORT
+    raw = path.read_text()
+    title = "FINDING sev=blocker action=fix by=codex the summary is lost"
+    for clause, says in (("", "names no red test"), (" — no red test:", "gives no reason"),
+                         (" — no red test: <reason>", "gives no reason"),
+                         (" — no red test: see tests/test_widget.py", "names a test"),
+                         (" — red: the widget test", "cites no `<path>::<test>`")):
+        path.write_text(raw.replace("## Acceptance", title + clause + "\n\n## Acceptance"))
+        run = form(repo, "report", "verdict", "--report", REPORT, "block")
+        assert run.returncode != 0 and says in run.stderr, (clause, run.stderr)
+        assert "verdict:" not in path.read_text(), clause
+    path.write_text(raw.replace("## Acceptance", title + " — no red test: only a reader sees it\n\n## Acceptance"))
+    ok(repo, "report", "verdict", "--report", REPORT, "block")
+    assert "verdict: block" in path.read_text()
+
+
 def test_skip_to_journal_armed_only(repo):
     """#538: `skip --journal` writes the bound cross-model line to today's shard only where
     the integration ref arms `review_evidence.journal_cross_model_skip`; `--plan` stays."""

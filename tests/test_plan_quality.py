@@ -47,7 +47,8 @@ def test_fix_requires_the_blocker_field(tmp_path):
     report = tmp_path / "review.md"
     for body in (TITLE + "\n", "1. **BLOCKER — the cursor is lost.** Save drops it.\n",
                  "1. **BLOCKER**: Cursor position is lost.\n",
-                 "1. **BLOCKER** · [src/editor.py:1](src/editor.py) the cursor is lost.\n"):
+                 "1. **BLOCKER** · [src/editor.py:1](src/editor.py) the cursor is lost.\n",
+                 "1. **BLOCKER** [src/editor.py:1](src/editor.py) Cursor position is lost.\n"):
         report.write_text("# Review\n\n" + body)
         r = _fix(root, blocked, report)
         assert r.returncode == 1 and "names no red test" in r.stdout, r.stdout + r.stderr
