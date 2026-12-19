@@ -596,7 +596,8 @@ def test_i5_killed_finish_leaves_no_authorization_to_a_surviving_push(repo, tmp_
             finish.wait()
         finally:
             (hold / "go").touch()
-    _wait(lambda: not any(_alive(p) for p in chain if p != finish.pid))
+    below = chain[:chain.index(finish.pid)]  # the surviving push, its hook and the gate
+    _wait(lambda: not any(_alive(p) for p in below))
     assert not archived(repo), (tmp_path / "finish.out").read_text()
     assert closing(repo, tmp_path) == {"umbrella-integration-due"}
 
@@ -618,7 +619,11 @@ def test_i5_bare_common_repository_reads_no_flag(repo, tmp_path):
     wgit = lambda *a, **k: git("-C", str(wt), *a, **k)  # noqa: E731
     r = run_py(wt / "scripts/process/install_hooks.py", cwd=wt, env=_env(tmp_path))
     assert r.returncode == 0, r.stdout + r.stderr
-    arm(wt, False)
+    (common / "info").mkdir(exist_ok=True)
+    with open(common / "info/exclude", "a", encoding="utf-8") as f:
+        f.write("docs/process/model-policy.local.json\n")
+    write(wt, "docs/process/model-policy.local.json",
+          json.dumps({"umbrella": {"authoritative_integration": False}}))
     (wt / U / "archive").mkdir(exist_ok=True)
     wgit("mv", POLICY, ARCHIVED)
     wgit("commit", "-qm", "archive umbrella")
