@@ -662,3 +662,22 @@ def test_testing_md_names_the_quarantine_mechanism(render_ro):
         assert token in section, token
     assert "whose issue is closed" not in section and "the template ships none" not in section
     assert len(section.split()) <= 134, len(section.split())  # the base's bullet: 134 words
+
+
+# refute.md's whitespace word count at the base of the bundle alternative; the
+# alternative replaces a sentence, so the route document does not grow
+REFUTE_WORDS_AT_BASE = 2202
+
+
+def test_follow_ups_bundle_is_an_allowed_alternative(render_ro):
+    out = render_ro({"project_name": "demo"})
+    text = _read(out, "docs/process/refute.md")
+    findings = " ".join(text.split("## What happens with the findings", 1)[1].split())
+    # the default routing is worded as before
+    assert "Follow-up issues are grouped by cause: one issue per cause" in findings
+    # the bundle is an allowed alternative, no longer a pending proposal
+    # with the exceptions that keep their own issue
+    assert ("Allowed alternative: one bundle issue per work, one checklist item per cause, "
+            "except another owner, surface or tier, or an urgent lead item.") in findings
+    assert "separate proposal" not in findings
+    assert len(text.split()) <= REFUTE_WORDS_AT_BASE

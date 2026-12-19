@@ -49,8 +49,7 @@ not confirm #N" for exactly that ref, even though `gh` then exits 1. A transport
 or parse error, or a repository GitHub does not show, leaves that batch "not
 checked" — a note, like every existence finding.
 
-The rule "a `done` story needs an issue" is gone (v2.92): the template retired
-`status`, so it fired in no configuration. A project that keeps a story status
+The rule "a `done` story needs an issue" is gone (v2.92). A project that keeps a story status
 says which status needs a ref in the registry configuration
 (`issues.required_for`), and the registry gate enforces it.
 
@@ -75,9 +74,10 @@ where the project has chosen to run its backlog on GitHub Issues.
 
 ## Templates
 
-Three templates: `.github/ISSUE_TEMPLATE/feature.md`,
-`.github/ISSUE_TEMPLATE/bug.md` and `.github/ISSUE_TEMPLATE/finding.md` (a
-review/audit finding that needs work — see the report binding below). The
+Four templates: `.github/ISSUE_TEMPLATE/feature.md`,
+`.github/ISSUE_TEMPLATE/bug.md`, `.github/ISSUE_TEMPLATE/finding.md` (a
+review/audit finding that needs work — see the report binding below) and
+`finding-bundle.md` beside it. The
 GitHub UI offers them on "New issue"; from the command line,
 `gh issue create --template <template name>` starts from one, or pass the
 file's body with `--body-file` after filling it in.
@@ -269,12 +269,13 @@ templates (`finding.md` / `bug.md`), with a user story
 where one applies and gradeable EARS acceptance criteria. A prose dump titled
 "fix stuff from review" is not a tracked follow-up. Follow-ups are grouped
 by cause, one issue per cause — `refute.md` ("What happens with the
-findings") owns that rule.
+findings") owns that rule and its allowed alternative, one bundle issue per
+work (`finding-bundle.md`).
 
 Both templates carry an **Origin** section: the report or issue that surfaced
 the item (`Discovered during: #N`). When an origin issue exists, **comment on
 it** referencing the new issue, so the trail runs both ways — from the origin
-to the follow-up and back. Like the claim workflow, the linking and the
+to the follow-up and back. The linking and the
 comment are convention, not gated (a CI gate cannot see issue bodies or
 comments); the *templates* provide the form, and the report gate already
 enforces that a `follow-up` finding carries *some* issue ref.
