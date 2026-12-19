@@ -3529,3 +3529,34 @@ def test_r1_the_supervised_bundle_runs_admission_and_keeps_its_bytes(render, tmp
     else:
         assert r.returncode == 0 and "AC-BASE NOTE (shadow):" in r.stderr, r.stderr
         assert "AC-BASE" not in r.stdout and "CONSUMERS" not in r.stdout
+
+
+# --- C6: armed, the grammar lines state the blocker field ---------------------------
+
+def _blocker_field_repo(out: Path, armed: bool) -> None:
+    init_repo(out)
+    if armed:
+        (out / "docs/process/model-policy.local.json").write_text(
+            json.dumps({"review_evidence": {"blocker_red_field": True}}))
+        _git(out, "add", "-A", check=True)
+        _git(out, "commit", "-q", "-m", "chore: policy", check=True)
+    _git(out, "checkout", "-q", "-b", "feat")
+    plans = out / ".process-work/plans"
+    plans.mkdir(parents=True, exist_ok=True)
+    (plans / "2026-07-09-widget.md").write_text("# Plan\n\ntier: 2\nissue: #9\n\nBuild the widget.\n")
+    (out / "widget.py").write_text("def widget():\n    return 42\n")
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-q", "-m", "feat: widget", check=True)
+
+
+def test_armed_bundle_states_the_blocker_field(render, tmp_path):
+    clause = "— no red test: <one sentence why none can>"
+    for armed in (True, False):
+        out = render(tmp_path / str(armed), {"project_name": "d", "modules": {}})
+        _blocker_field_repo(out, armed)
+        for args in ((), ("--supervised",), ("--plan", "widget", "--plan-review"),
+                     ("--plan", "widget", "--plan-review", "--supervised")):
+            r = _run(out, "--base", "main", "--skip-preflight", *args)
+            assert r.returncode == 0, r.stderr
+            grammar = r.stdout.split("## Required output grammar", 1)[1]
+            assert (clause in grammar and "— red: <path>::<test>" in grammar) is armed, (armed, args)

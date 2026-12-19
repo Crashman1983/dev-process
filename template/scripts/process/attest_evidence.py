@@ -86,6 +86,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     _plan_work_ids,
     _unfenced,
     fenced_lines,
+    integration_ref,
     integration_refs,
     independence_problems,
     is_gate_path,
@@ -117,6 +118,18 @@ DEFAULTS = {
     # from this tier on only a pass of the ranked (own) family clears a plan and proves
     # its code current — check_review; 4: never (#241)
     "own_family_from_tier": 4,
+    # #268: armed, a range that touches gate code (or cannot be listed) owes the second
+    # family at every tier the duty reads (2+), also below `cross_model_from_tier`
+    "gate_code_cross_model": False,
+    # #267: armed, a pass's reviewer clears every candidate review cell of its tier
+    # (`review_floor_problems`); `accept`: model-id prefixes of other families it takes
+    "review_floor": {"armed": False, "accept": []},
+    # C6: armed, a blocker finding names its red test or says why there is none
+    # (`blocker_field_problems`); read through the trusted lookup
+    "blocker_red_field": False,
+    # #538: armed at the reviewed base, a branch-own `skipped cross-model` journal line lifts
+    # the Tier 2 cross-model duty as the plan's line does (never Tier 3, never gate code)
+    "journal_cross_model_skip": False,
     "ranks": {"claude-haiku": 0, "claude-sonnet": 1, "claude-opus": 2, "claude-fable": 3},
     "families": ["gpt-", "gemini-", "deepseek-"],  # gpt-/gemini-/deepseek-: cross-model families
     # pytest's own defaults; a project with other `python_files`/`python_classes` names them
@@ -181,6 +194,9 @@ class Evidence:
     head_ok: bool = True
     policy_problem: str = ""
     cross_model_from: int = 2  # DEFAULTS["cross_model_from_tier"] (T8)
+    gate_code_cross_model: bool = False  # #268, armed at the reviewed base
+    # #538 armed: the branch-own journal `skipped cross-model` line that lifts the Tier 2 duty
+    journal_cross_model: str = ""
     ranks: dict = field(default_factory=dict)
     families: tuple = ()
     gate_code: bool | None = False  # None: git could not list base..head
@@ -390,6 +406,9 @@ def review_policy(root: Path, ref: str) -> tuple[dict, str]:
     got["ranks"] = {k: v for k, v in ranks.items()
                     if not any(k.startswith(f) for f in fams)
                     or (isinstance(rules.get("ranks"), dict) and k in rules["ranks"])}
+    for key in ("gate_code_cross_model", "journal_cross_model_skip"):
+        if not isinstance(got.get(key), bool):
+            return {}, f"{POLICY_KEY}.{key} must be true or false"
     for key in ("python_files", "python_classes", "test_files"):
         if not (isinstance(got.get(key), list) and all(isinstance(g, str) and g for g in got[key])):
             return {}, f"{POLICY_KEY}.{key} must be a list of patterns"
@@ -407,6 +426,285 @@ def model_class(model: str, ranks: dict, families) -> tuple[str, int | None] | N
     if best is None:
         return None
     return best, ranks.get(best) if best in ranks else None
+
+
+# --- the trusted policy (C2 #267, C6, C3 #538) -----------------------------------
+# A flag a branch must not disarm is read where the branch does not write: the reviewed
+# base (when the call names a range) and the integration target the gate takes
+# (`check_review.integration_ref`). Either arms it; checkout HEAD is never read. The
+# policy is read raw: arming is decided before any of the evidence rules are validated,
+# so with every flag off the decision is the base's.
+
+def integration_targets(root: Path, head: str | None = None) -> tuple[tuple[str, ...], bool]:
+    """(the integration refs to read the policy at, ambiguous). The gate's target
+    (`integration_ref`); without a fork point the first ref `forkless_refs` names; on a
+    head an integration ref already holds, that ref. When `integration_ref` raises (an
+    ambiguous fork) or the lookup errors, the target cannot be told: every gate candidate
+    (`integration_candidates`) that resolves, ambiguous — the floor then applies if any of
+    them arms it (fail closed). () when none resolves: the base's decision."""
+    from check_review import forkless_refs, integration_candidates  # noqa: PLC0415
+    from process_git import GitUnavailable  # noqa: PLC0415
+    tip = head or "HEAD"
+    try:
+        found = integration_ref(root, tip)
+        if not found:
+            forkless = forkless_refs(root, tip)
+            found = forkless[0] if forkless else None
+        if not found:
+            found = next((ref for ref in integration_candidates(root)
+                          if _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
+                          and _git(root, "merge-base", "--is-ancestor", tip, ref).returncode == 0), None)
+        return ((found,) if found else ()), False
+    except (GitReadError, GitUnavailable):
+        pass  # checked before "no target": an error never reads as an absent target
+    try:
+        candidates = integration_candidates(root)
+    except GitUnavailable:
+        return (), True
+    return tuple(ref for ref in candidates
+                 if _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0), True
+
+
+@dataclass(frozen=True)
+class Trusted:
+    """The whole policy (both files, no harness variant) at the trusted refs, read raw."""
+    refs: tuple[str, ...] = ()  # (ref, …): the reviewed base first, then the integration target
+    layers: tuple[dict, ...] = ()  # the merged policy at each ref, in `refs` order
+    problem: str = ""  # git failed to read a tracked policy file at a trusted ref
+    notes: tuple[str, ...] = ()  # a policy file that is no JSON object: it arms nothing
+    ambiguous: bool = False  # the target cannot be told: the refs after the base are every candidate
+
+    @property
+    def cells(self) -> dict:
+        """The policy the cells come from: the reviewed base, else the integration target."""
+        return self.layers[0] if self.layers else {}
+
+    def rules(self, i: int) -> dict:
+        rules = self.layers[i].get(POLICY_KEY, {})
+        return rules if isinstance(rules, dict) else {}
+
+    def flag(self, key: str):
+        """Each ref's value of `review_evidence.<key>` over the template's default."""
+        return [self.rules(i).get(key, DEFAULTS.get(key)) for i in range(len(self.layers))]
+
+
+def _raw_layer(root: Path, ref: str, rel: str) -> tuple[dict | None, str, str]:
+    """(layer, read problem, note) of one policy file at `ref`: an absent path is no layer;
+    a tracked file git cannot read is a problem; content that is no JSON object a note."""
+    listing = _git(root, "--literal-pathspecs", "ls-tree", "-z", ref, "--", rel)
+    if listing.returncode:
+        return None, f"{rel} at {ref[:12]} cannot be read (git ls-tree failed)", ""
+    entry = _entries(listing.stdout).get(rel)
+    if entry is None:
+        return None, "", ""
+    mode, oid = entry
+    if mode not in ("100644", "100755"):
+        return None, "", f"{rel} at {ref[:12]} is no regular file — it arms nothing"
+    blob = _git(root, "cat-file", "blob", oid)
+    if blob.returncode:
+        return None, f"{rel} at {ref[:12]} cannot be read (git cat-file failed)", ""
+    try:
+        layer = json.loads(blob.stdout)
+    except ValueError:
+        return None, "", f"{rel} at {ref[:12]} is not valid JSON — it arms nothing"
+    if not isinstance(layer, dict):
+        return None, "", f"{rel} at {ref[:12]} is no JSON object — it arms nothing"
+    return layer, "", ""
+
+
+def trusted_policy(root: Path, base: str | None, head: str | None = None) -> Trusted:
+    from dispatch import _merged  # late: dispatch is large
+    # no target at all: the base ref alone (the base's decision)
+    targets, ambiguous = integration_targets(root, head)
+    refs = list(dict.fromkeys(r for r in (base if base and _resolvable(root, base) else None, *targets) if r))
+    layers, notes = [], []
+    for ref in refs:
+        data: dict = {}
+        for rel in (POLICY, LOCAL_POLICY):
+            layer, problem, note = _raw_layer(root, ref, rel)
+            if problem:
+                return Trusted(tuple(refs), (), problem, (), ambiguous)
+            if note:
+                notes.append(note)
+            if layer is not None:
+                data = _merged(data, layer)
+        layers.append(data)
+    return Trusted(tuple(refs), tuple(layers), "", tuple(notes), ambiguous)
+
+
+def _floor_value(value) -> tuple[bool, list[str]] | None:
+    """(armed, accept) of a `review_floor` value; None: malformed."""
+    if not isinstance(value, dict):
+        return None
+    armed, accept = value.get("armed", False), value.get("accept", [])
+    if not isinstance(armed, bool) or not (isinstance(accept, list)
+                                           and all(isinstance(a, str) and a for a in accept)):
+        return None
+    return armed, accept
+
+
+def _cell_label(policy: dict, tier: int, phase: str, cls: str | None) -> str:
+    """Where `dispatch.cell_for`'s cell of (tier, phase, cls) comes from, as a policy path."""
+    rows = [(f"classes.{cls}", ((policy.get("classes") or {}).get(cls) or {}) if cls else {}),
+            (f"tiers.{tier}", (policy.get("tiers") or {}).get(str(tier)) or {}),
+            ("default", policy.get("default") or {})]
+    phases = (phase, "review") if phase == "plan_review" else (phase,)  # cell_for's order
+    for where, row in rows:
+        for p in phases:
+            if row.get(p):
+                return f"{where}.{p}"
+    return f"tiers.{tier}.{phase}"
+
+
+def _clears(model: str, cell: str, ranks: dict, families, accept: list[str]) -> bool:
+    mine, theirs = model_class(model, ranks, families), model_class(cell, ranks, families)
+    if mine and theirs and mine[1] is not None and theirs[1] is not None and mine[1] >= theirs[1]:
+        return True
+    return (bool(cell) and model.startswith(cell)) or any(model.startswith(a) for a in accept)
+
+
+def review_floor_problems(root: Path, *, tier: int, verdict: str, model: str, base: str | None,
+                          plan_review: bool, trusted: Trusted | None = None) -> tuple[list[str], list[str]]:
+    """(refusals, notes) — #267: armed at a trusted ref, a pass's reviewer clears the policy's
+    review cell of its tier and of every task class (`dispatch.cell_for`; no launch record is
+    read: none binds a class to the reviewed work). It clears a cell by a ranked class of at
+    least the cell's rank, the cell's model id as prefix, or a prefix in `accept`. Unarmed:
+    nothing."""
+    if verdict != "pass" or tier < 1:
+        return [], []
+    trusted = trusted if trusted is not None else trusted_policy(root, base)
+    if trusted.problem:  # first: a failed read never falls through to "no ref"
+        return [f"review_floor: {trusted.problem} — whether the review floor is armed cannot be told"], []
+    if not trusted.refs:
+        return [], ["review_floor: neither a reviewed range nor an integration ref to read the "
+                    "policy at — the review floor is not checked"]
+    # armed first: a ref arms the floor only with `armed: true`; unarmed, nothing of the
+    # value (its `accept` list included) is validated — the base's decision
+    armed_at = [i for i, v in enumerate(trusted.flag("review_floor"))
+                if isinstance(v, dict) and v.get("armed") is True]
+    if not armed_at:
+        return [], list(trusted.notes)
+    values = [_floor_value(trusted.flag("review_floor")[i]) for i in armed_at]
+    if any(v is None for v in values):
+        return [f"{POLICY_KEY}.review_floor must be {{\"armed\": true|false, \"accept\": [<model-id "
+                f"prefix>, …]}}"], []
+    from dispatch import cell_for  # late: dispatch is large
+    classes, problem = review_policy(root, trusted.refs[0])  # validated ranks and families
+    if problem:
+        return [f"review_floor: {problem}"], []
+    ranks, families = classes["ranks"], classes["families"]
+    # the cells of the reviewed base (else the target); on an ambiguous target also those of
+    # every candidate that arms it, each with its own `accept` — the strictest applies
+    checks = [(trusted.cells, values[0][1])]
+    if trusted.ambiguous:
+        checks += [(trusted.layers[i], value[1]) for i, value in zip(armed_at, values)]
+    phase = "plan_review" if plan_review else "review"
+    out: list[str] = []
+    for policy, accept in checks:
+        out += _floor_refusals(policy, tier=tier, phase=phase, model=model, ranks=ranks,
+                               families=families, accept=accept, cell_for=cell_for)
+    return list(dict.fromkeys(out)), list(trusted.notes)
+
+
+def _floor_refusals(policy: dict, *, tier: int, phase: str, model: str, ranks: dict, families,
+                    accept: list[str], cell_for) -> list[str]:
+    """The cells of `policy` (tier and every class) the reviewer does not clear."""
+    out: list[str] = []
+    for cls in [None, *sorted(policy.get("classes") or {})]:
+        label = _cell_label(policy, tier, phase, cls)
+        try:
+            cell = cell_for(policy, tier, phase, cls).model
+        except SystemExit:
+            out.append(f"review_floor: the policy names no {phase} cell for tier {tier}"
+                       + (f" and class {cls}" if cls else "") + f" ({label}) — no reviewer can be "
+                       "compared with it; name the cell in model-policy.json")
+            continue
+        if not _clears(model, cell, ranks, families, accept):
+            out.append(f"review_floor: the reviewer {model!r} does not meet {label} = {cell} — review "
+                       f"with a model of at least that class, or list an accepted other-family id "
+                       f"under {POLICY_KEY}.review_floor.accept")
+    return out
+
+
+# --- C6: a blocker names its red test, or says why there is none ----------------
+# A blocker is a `sev=blocker` FINDING line or a `**BLOCKER…` item (a maintainer report).
+# Its title carries `— red: <path>::<test>` or `— no red test: <one sentence>`: title
+# text, so the FINDING grammar and its readers stay as they are.
+_BLOCKER_FINDING = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?[*_]*FINDING[ \t]+(?P<body>\S+=.*)$", re.MULTILINE)
+_FINDING_KEYS = {"sev", "action", "issue", "gate", "origin", "kind", "by", "class", "rule", "at"}
+# an item, not the rubric's prose (`**BLOCKER** is a regression`, `- **BLOCKER** is …`): a
+# title in the bold (`**BLOCKER — …**`), or a list item whose bold label stands alone and is
+# followed by a separator (`1. **BLOCKER**: …`, `1. **BLOCKER** · …`)
+_BLOCKER_ITEM = re.compile(
+    r"^[ \t]*(?:(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*BLOCKER(?!\*)(?P<body>.*)"
+    r"|(?:[-*+]|\d+[.)])[ \t]+\*\*BLOCKER\*\*[ \t]*(?::|·|—|–|\||-(?=\s)|(?=\[))(?P<label>.*))$", re.MULTILINE)
+# the last clause marker of the title; its text runs to the line's end (a dash in a reason stays)
+_BLOCKER_CLAUSE = re.compile(r"(?:—|–|--)[ \t]*(?P<kind>red|no red test)[ \t]*:", re.IGNORECASE)
+_TEST_PATH = re.compile(r"(?:\btests?/|[\w./-]+\.\w+::\w|\btest_\w+\.\w+)")
+
+
+def blockers(text: str) -> list[str]:
+    """The titles of the blocker findings of a review report, as rendered (fences and
+    comments removed)."""
+    shown = readable(text)
+    out = []
+    for m in _BLOCKER_FINDING.finditer(shown):
+        tokens = m.group("body").split()
+        fields: dict[str, str] = {}
+        i = len(tokens)
+        for j, token in enumerate(tokens):
+            name, eq, value = token.partition("=")
+            if not eq or name not in _FINDING_KEYS or not value or name in fields:
+                i = j
+                break
+            fields[name] = value
+        if fields.get("sev", "").lower() == "blocker":
+            out.append(" ".join(tokens[i:]))
+    out += [(m.group("body") if m.group("body") is not None else m.group("label")).strip()
+            for m in _BLOCKER_ITEM.finditer(shown)]
+    return out
+
+
+def blocker_clause(title: str) -> tuple[str, str] | None:
+    """(`red` | `no red test`, its text) of a blocker title; None: no clause."""
+    m = None
+    for m in _BLOCKER_CLAUSE.finditer(title):
+        pass
+    return (m.group("kind").lower(), title[m.end():].strip().rstrip("*").strip()) if m else None
+
+
+def blocker_field_problems(text: str) -> list[str]:
+    """Each blocker of a report without the field: no clause, a `red:` naming no
+    `<path>::<test>`, an empty or placeholder reason, or a reason that names a test."""
+    out = []
+    for title in blockers(text):
+        short = title if len(title) <= 80 else title[:77] + "…"
+        clause = blocker_clause(title)
+        if clause is None:
+            out.append(f"blocker `{short}` names no red test — end its title with "
+                       f"`— red: <path>::<test>` or `— no red test: <one sentence>`")
+        elif clause[0] == "red" and not _NAMES_A_TEST.search(clause[1]):
+            out.append(f"blocker `{short}`: its `red:` clause cites no `<path>::<test>`")
+        elif clause[0] == "no red test" and not re.match(PLACEHOLDER + r"\S", clause[1]):
+            out.append(f"blocker `{short}`: `no red test:` gives no reason — one sentence why "
+                       f"no test can go red")
+        elif clause[0] == "no red test" and _TEST_PATH.search(clause[1]):
+            out.append(f"blocker `{short}`: the `no red test:` reason names a test — use "
+                       f"`— red: <path>::<test>`")
+    return out
+
+
+def blocker_counts(text: str) -> tuple[int, int]:
+    """(blockers, those whose clause is `red:`) — the maintainer count, exact on `red:`."""
+    titles = blockers(text)
+    return len(titles), sum(1 for t in titles if (c := blocker_clause(t)) and c[0] == "red")
+
+
+def blocker_field_armed(trusted: Trusted) -> bool | None:
+    """Whether a trusted ref arms C6; None: a trusted policy cannot be read."""
+    if trusted.problem:
+        return None
+    return any(v is True for v in trusted.flag("blocker_red_field"))
 
 
 # --- the measured families (T7, #478) ---------------------------------------------
@@ -1202,6 +1500,33 @@ def _branch_records(root: Path, head: str, blocks: list[tuple[int, str]] | None,
     new_keys = seen - fork_keys
     new = [line for line in rendered if _evidence_keys(line, plan_ids, skip_ids) & new_keys]
     return rounds, "\n".join(new), frozenset(fork_keys | seen)
+
+
+def journal_cross_model_skip(root: Path, head: str, journal_dir: Path | None, skip_ids: set,
+                             snapshot: Snapshot | None) -> str:
+    """#538 armed (Tier 2 only, `gather`): the first `skipped cross-model work=<id>: …` line
+    of the branch's journal at E (committed or carried — never the worktree alone) bound by
+    the phase ids, absent at the fork point and absent from the journal at the integration
+    ref's tip. "" when none, or when the fork, the integration ref or either journal cannot
+    be read: the lift is withheld. `JOURNAL_SKIPS` and `_evidence_keys` stay as they are."""
+    def keys(texts: list[str]) -> set:
+        return {(m.group("work"), m.group("reason").strip()) for text in texts
+                for line in readable(text).splitlines() for m in SKIP_LINE.finditer(line)
+                if _skip_kind(m) == "cross-model" and _binds(m.group("work"), skip_ids)}
+    fork = _fork(root, head)
+    target = integration_ref(root, head) if fork else None
+    jrel = snapshot.jrel if snapshot is not None else None
+    old = _at_fork(root, fork, journal_dir, jrel=jrel) if fork else None
+    there = _at_fork(root, target, journal_dir, jrel=jrel) if target else None
+    journal = _journal_records(root, head, journal_dir, snapshot)
+    if old is None or there is None or journal is None:
+        return ""
+    held = keys(old[1]) | keys(there[1])
+    for text in journal:
+        for line in readable(text).splitlines():
+            if keys([line]) - held:
+                return line.strip()
+    return ""
 
 
 def _foreign_shard_problems(root: Path, head: str, journal_dir: Path | None, plan_ids: set,
@@ -3160,9 +3485,14 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         proved = light_report and _merge_certificate(root, head, tree)
     examples = (_example_notes(root, head, rel, plan_text, policy)
                 if not plan_review and verdict == "pass" and tier >= 2 and state == "ok" else ())
+    # #538: read only where it could lift — armed, a Tier 2 code pass, a listed diff without gate code
+    journal_skip = (journal_cross_model_skip(root, head, journal_dir, phase_ids, snapshot)
+                    if policy["journal_cross_model_skip"] and tier == 2 and not plan_review
+                    and verdict == "pass" and gate_code is False else "")
     return Evidence(
         work=work, tier=tier, verdict=verdict, plan_review=plan_review, model=model,
         cross_model_from=policy["cross_model_from_tier"], ranks=dict(policy["ranks"]),
+        gate_code_cross_model=policy["gate_code_cross_model"], journal_cross_model=journal_skip,
         families=tuple(policy["families"]),
         gate_code=gate_code,
         cross_model="cross-model" in tokens, single_family="single-family" in tokens,
@@ -3481,10 +3811,23 @@ def _unproven(bodies: list[str]) -> bool:
     return any(re.search(r"\bunproven\b", _ITEM_ANY.sub(" ", b), re.IGNORECASE) for b in bodies)
 
 
+def journal_lift(ev: Evidence) -> bool:
+    """#538: a single-family Tier 2 pass without gate code whose cross-model duty the
+    branch's own journal line lifts (`journal_cross_model_skip`, read armed only)."""
+    return bool(ev.tier == 2 and ev.gate_code is False and ev.journal_cross_model and ev.single_family
+                and not ev.plan_review)
+
+
 def _decide_code(ev: Evidence) -> list[str]:
     out: list[str] = list(ev.evidence_problems) + list(ev.carry_problems)
     if ev.tier >= ev.cross_model_from:
-        out += _cross_model(ev, f"a pass at tier {ev.tier}")
+        out += [] if journal_lift(ev) else _cross_model(ev, f"a pass at tier {ev.tier}")
+    elif ev.gate_code_cross_model and ev.gate_code is not False:
+        # #268: the fact the REFUTE row reads; an unlisted diff is no exemption
+        why = "touches gate code" if ev.gate_code else "cannot be listed (gate code unknown)"
+        out += [f"{p} — the reviewed diff {why}, below cross_model_from_tier {ev.cross_model_from} "
+                f"(review_evidence.gate_code_cross_model)"
+                for p in _cross_model(ev, f"a pass at tier {ev.tier}")]
     out += _owed_records(ev)
     out += list(ev.usability)  # before the ac-trace return: that skip waives no verdict (v2.119)
     out += [f"AC-{n}: the report includes another plan's screens and `{other}` also declares AC-{n} — "
@@ -3705,6 +4048,9 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
         print(f"attest: note — {note}", file=sys.stderr)
     for note in ev.example_notes:
         print(f"attest: note — {note}", file=sys.stderr)
+    if ev.head_ok and not ev.policy_problem and journal_lift(ev) and "cross-model" not in ev.skips:
+        print(f"attest: note — the cross-model duty is lifted by the branch's journal line "
+              f"`{ev.journal_cross_model}` (review_evidence.journal_cross_model_skip)", file=sys.stderr)
     if ev.plan_state == "ok" and ev.plan_rel and _plan_differs(root, ev.plan_rel, ev.plan_text):
         ev = replace(ev, plan_state="differs")
     if _provenance_wanted(ev):

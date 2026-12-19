@@ -120,6 +120,18 @@ def test_compact_keeps_cost_lines(render, tmp_path):
     assert "REVIEW/SIZE/COST/GRADE" in archive
 
 
+
+def test_compaction_keeps_a_journal_cross_model_skip(render, tmp_path):
+    # #538: the journal's `skipped cross-model` line is a skip record like the plan's
+    out = render(tmp_path, {"project_name": "d"})
+    old = (dt.date.today() - dt.timedelta(weeks=20)).isoformat()
+    skip = "skipped cross-model work=7: the second family is unavailable on this host"
+    _shard(out, f"issue-7/{old}.md", "# Day", "reasoning " * 20, skip)
+    r = _py(out, "compact_journal.py", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    archive = (out / JOURNAL / "archive" / f"{old[:7]}.md").read_text(encoding="utf-8")
+    assert skip in archive and "reasoning" not in archive
+
 def test_compact_leaves_undated_and_recent_shards(render, tmp_path):
     out = render(tmp_path, {"project_name": "d"})
     _shard(out, "notes.md", "undated")
