@@ -701,48 +701,70 @@ def policy_root(root: Path) -> Path | None:
 
 
 def guard_installed(root: Path) -> bool:
-    """The process pre-push guard is the effective hook: the standalone installer itself, or
-    the guard chained behind pre-commit (`pre-push.legacy`). The one direct-push enforcement
-    point of U3.7, so arming the flag needs it (review r2 #4)."""
+    """The standalone process pre-push guard is the effective, executable `pre-push` hook,
+    byte for byte as `install_hooks.py` writes it — the one direct-push enforcement point of
+    U3.7, so arming the flag needs it (review r2 #4). The pre-commit chain (`pre-push.legacy`
+    behind pre-commit's hook) counts as no guard while armed (B5 code cap decision)."""
     import test_select  # noqa: PLC0415
 
-    if test_select.standalone_guard(root) is not None:
-        return True
-    try:
-        from install_hooks import GUARD  # noqa: PLC0415
+    return test_select.standalone_guard(root) is not None
 
-        raw = _read(root, "rev-parse", "--git-path", "hooks/pre-push.legacy").removesuffix(b"\n")
-        path = root / raw.decode("utf-8", errors="surrogateescape")
-        return path.is_file() and path.read_bytes() == GUARD.encode("utf-8")
-    except (ImportError, OSError, review.GitReadError):
-        return False
+
+POLICY_FILES = ("docs/process/model-policy.json", "docs/process/model-policy.local.json")
+_UNREAD = object()
+
+
+def _raw_flag(source: Path) -> tuple[object, str]:
+    """The flag as the two policy files say it, the local file laid over the base one —
+    read from the raw JSON, independent of the dispatch validation (review r3 #6): an
+    invalid dispatch-only setting does not hide an explicit `false`. (value, why unread);
+    the value is `_UNREAD` when the flag cannot be established."""
+    import json  # noqa: PLC0415
+
+    block: object = None
+    for name in POLICY_FILES:
+        path = source / name
+        try:
+            if not path.exists():
+                if name == POLICY_FILES[0]:
+                    return _UNREAD, f"the model policy of {source} is missing ({name})"
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            return _UNREAD, f"the model policy of {source} cannot be read ({name})"
+        if not isinstance(data, dict):
+            return _UNREAD, f"the model policy of {source} cannot be read ({name} is no object)"
+        if "umbrella" in data:
+            over = data["umbrella"]
+            # mappings merge key by key (`dispatch._merged`), anything else replaces whole
+            block = {**block, **over} if isinstance(over, dict) and isinstance(block, dict) else over
+    if not isinstance(block, dict):
+        return False, ""  # `_check_umbrella_flags` judges only a mapping: anything else carries no flag
+    return block.get(INTEGRATION_FLAG, False), ""
+
 
 
 def integration_state(root: Path) -> tuple[bool | None, str]:
     """`umbrella.authoritative_integration` of the model policy of `policy_root` — the same
     source for every worktree — with why it is unreadable: True, False (absent, or an
     `umbrella` value that is no mapping, as the validator reads it: the base), or None when
-    the source cannot be established, the policy cannot be read, the flag is no boolean, or it
-    is armed without the pre-push guard. Unlike `dispatch.umbrella_flag` this read fails
-    closed: a caller treats None as armed and refuses the closing landing."""
+    the source cannot be established, a policy file cannot be read, the flag is no boolean,
+    or it is armed without the standalone pre-push guard. Only this flag is judged; unlike
+    `dispatch.umbrella_flag` the read fails closed: a caller treats None as armed and
+    refuses the closing landing."""
     source = policy_root(root)
     if source is None:
         return None, ("the policy source cannot be established (git cannot list the worktrees, or the "
                       "repository is bare)")
-    try:
-        import dispatch  # noqa: PLC0415 — the policy reader
-
-        block = dispatch.load_policy(source).get("umbrella")
-    except (SystemExit, Exception):  # any failed read is unreadable: fail closed
-        return None, f"the model policy of {source} cannot be read"
-    if not isinstance(block, dict):
-        return False, ""  # `_check_umbrella_flags` judges only a mapping: anything else carries no flag
-    value = block.get(INTEGRATION_FLAG, False)
+    value, why = _raw_flag(source)
+    if value is _UNREAD:
+        return None, why
     if not isinstance(value, bool):
         return None, f"`umbrella.{INTEGRATION_FLAG}` must be true or false"
     if value and not guard_installed(root):
-        return None, (f"`umbrella.{INTEGRATION_FLAG}` is armed, but the process pre-push guard is not the "
-                      f"effective hook (python3 scripts/process/install_hooks.py)")
+        return None, (f"`umbrella.{INTEGRATION_FLAG}` is armed, but the standalone process pre-push guard is "
+                      f"not the effective hook (python3 scripts/process/install_hooks.py; the pre-commit "
+                      f"chain is not supported while armed)")
     return value, ""
 
 
@@ -750,15 +772,17 @@ def integration_flag(root: Path) -> bool | None:
     return integration_state(root)[0]
 
 
-def close_check(root: Path, target: str | None, tip: str | None) -> list[str]:
+def close_check(root: Path, target: str | None, tip: str | None, *, direct: bool = False) -> list[str]:
     """`closing`, failing closed (U3.7 review r1 #4): when the closing status cannot be read,
     the range may continue only if it provably touches no umbrella policy file; otherwise
-    `PolicyError` (the caller refuses or holds)."""
+    `PolicyError` (the caller refuses or holds). `direct` (a publication) compares the
+    advertised old tree with the pushed tree, the fallback's diff too (review r3 #4)."""
     try:
-        return closing(root, target, tip)
+        return closing(root, target, tip, direct=direct)
     except (review.GitReadError, PolicyError) as exc:
+        span = (target or "", tip or "") if direct else (f"{target}...{tip}",)
         try:
-            touched = _read(root, "diff", "--name-only", "-z", "--no-renames", f"{target}...{tip}", "--", DIRECTORY)
+            touched = _read(root, "diff", "--name-only", "-z", "--no-renames", *span, "--", DIRECTORY)
         except review.GitReadError:
             touched = b"?"
         if touched.strip(b"\0"):
@@ -770,17 +794,20 @@ def _open(policy: Policy) -> bool:
     return any(part.state != "landed" and part.state != "dropped" for part in policy.parts.values())
 
 
-def closing(root: Path, target: str | None, tip: str | None) -> list[str]:
+def closing(root: Path, target: str | None, tip: str | None, *, direct: bool = False) -> list[str]:
     """U3.7: the umbrellas the range from `target` to `tip` closes — an active policy on
     `target` the range removes from the active directory (its archive move), or edits so that
     no part is open at `tip` while one was open on `target` (the drop of its last open part).
-    A part's own landing edits no policy and closes nothing here. Raises
+    A part's own landing edits no policy and closes nothing here. A passenger preview judges
+    from the fork (a policy the target registered after it is no removal of the range's);
+    `direct`, for a publication that replaces `target` by `tip` (the hook, a non-fast-forward
+    included), compares the two trees themselves (review r3 #4). Raises
     `review.GitReadError` / `PolicyError` when the policies cannot be read: callers refuse."""
     before = _direct_markdown(root, target)
     if not before or not tip or tip == target:
         return []
     try:
-        fork = fork_point(root, target, tip)
+        fork = target if direct else fork_point(root, target, tip)
     except (GitUnavailable, ValueError) as exc:
         raise review.GitReadError(str(exc)) from exc
     base = before if fork == target else _direct_markdown(root, fork)

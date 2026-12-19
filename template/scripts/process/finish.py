@@ -810,6 +810,8 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             return 1
     closes = getattr(check, "last_closes", None) if landing else None
     closes_url = _closing_url()[0] if closes else None  # pinned before the suite runs (review r2 #5)
+    # ... and the suite configuration the run uses (review r3 #5): a change during the run refuses
+    closes_suite = certificate.suite_digest(root) if closes else None
     if landing:
         if (landing.branch != branch or landing.fork != landing.snapshot.target
                 or check.last_archive or landing.snapshot.default != default):
@@ -930,7 +932,10 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                 # merge certificate — that one omits `.process-work/` and would outlive this policy
                 if landing and not _umbrella_current(landing):
                     return _umbrella_moved()
-                ok, why = (False, problem) if (problem := certificate.env_problem(before[2])) else \
+                if (problem := certificate.env_problem(before[2])) is None and (
+                        not closes_suite or certificate.suite_digest(root) != closes_suite):
+                    problem = "the testing configuration changed during the closing run"
+                ok, why = (False, problem) if problem else \
                     certificate.write_close(root, landing.snapshot.tip, stems=closes[0], evidence=evidence,
                                             tree=full_tree or "")
             else:
@@ -994,7 +999,12 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                     print(f"finish: {problem or 'the push URL of origin changed during the run'} — nothing merged",
                           file=sys.stderr)
                     return 1
-                nonce = certificate.authorize_close(root, url=url, ref=dest, old=checked.target, new=checked.tip)
+                if not closes_suite or certificate.suite_digest(root) != closes_suite:
+                    print("finish: the testing configuration changed during the closing run — nothing merged",
+                          file=sys.stderr)
+                    return 1
+                nonce = certificate.authorize_close(root, url=url, ref=dest, old=checked.target, new=checked.tip,
+                                                    suite=closes_suite)
                 if not nonce:
                     print("finish: cannot write the closing push authorization — nothing merged", file=sys.stderr)
                     return 1

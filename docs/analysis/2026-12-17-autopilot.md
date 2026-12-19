@@ -604,6 +604,7 @@ DECISION 2026-12-18 owner (A1 and A2 at the code cap): "Fixen + Nachprüfung (Em
 DECISION 2026-12-18 owner (A3 at the code cap): "Ausnahme nach v2.136, Rest fixen (Empfohlen)" — U1.8 #538 rolled to the next release; `skipped cross-model` stays the path. **Roadmap deviation.**
 DECISION 2026-12-18 owner (A4 at the code cap): "Fixen + Nachprüfung, Halt reicht (Empfohlen)" — the umbrella cap roll is hold-only; the controller raises a cap-roll hold with the drop line and the lead-route command and does not land the policy edit.
 DECISION 2026-12-18 B4 code cap — lead (owner autonomy mandate): fix + verify-only re-check; env binding cut, rolls to the next release (deviation).
+DECISION 2026-12-19 B5 code cap — lead (owner autonomy mandate): fix + verify-only re-check; armed closing integration supports only the standalone pre-push guard (the pre-commit chain is refused while armed).
 
 - Lead 2026-12-17: train drops keep not counting toward the round cap (verified: only REVIEW block lines count). The target picture's "zählt zur Runde" is corrected; a change of round counting would be an owner decision and is not proposed.
 - Lead 2026-12-17: activation one mechanism at a time (Activation order); new capabilities opt-in until proven in more than one deployment (MAINTAINING.md, Grenzen).

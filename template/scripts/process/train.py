@@ -7147,6 +7147,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     conflicted.append(d)
             if not merged and subset:
                 return "red", merged, br  # everybody conflicted: nothing to judge
+            # U3.7 (review r3 #1): a staged tree that closes an umbrella runs no gate or suite
+            # and leaves no memo or certificate — checked before judge reads or writes either
+            if merged and (closed := _umbrella_closing(root, base, {"the staged train": _out(wt, "rev-parse", "HEAD")})):
+                _report_dropped(conflicts=False)
+                raise EnvironmentRed(f"the staged train ({', '.join(merged)}) {closed['the staged train']}")
             return judge(wt, kind=kind, bare_base=not subset, memo=memo, fresh=fresh,
                          board=bool(subset) and list(subset) == list(aboard)), merged, br
 

@@ -632,15 +632,26 @@ def test_i5_bare_common_repository_reads_no_flag(repo, tmp_path):
     assert "cannot be established" in pushed.stderr, pushed.stderr
 
 
-def test_i5_arming_without_the_push_guard_is_refused(repo, tmp_path):
-    """Review r2 #4: the same render with no effective pre-push guard (the hook removed). Armed,
-    the flag is unreadable — nothing lands quietly through finish, `--tests` included, and the
-    tower reports the close due; the base landed the `--tests` form with no hook behind it."""
+CHAIN = '#!/bin/sh\nexec "$(dirname "$0")/pre-push.legacy" "$@"\n'  # pre-commit's chain, in short
+
+
+@pytest.mark.parametrize("hook", ["removed", "orphaned-legacy", "pre-commit-chain"])
+def test_i5_arming_without_the_push_guard_is_refused(repo, tmp_path, hook):
+    """Review r2 #4, r3 #2/#3: armed, only the standalone guard as the effective, executable
+    `pre-push` counts (B5 code cap decision). No hook, a guard left behind as
+    `pre-push.legacy`, or the pre-commit chain that runs it: the flag is unreadable, nothing
+    lands through finish (`--tests` included), the tower reports the close due."""
     root, _, git = repo
     register(repo, DROPPED, following="41-alpha")
     land_a(repo, tmp_path, "--tests", CUSTOM)
-    hook = root / git("rev-parse", "--git-path", "hooks/pre-push").stdout.strip()
-    hook.unlink()
+    hook_path = root / git("rev-parse", "--git-path", "hooks/pre-push").stdout.strip()
+    if hook == "removed":
+        hook_path.unlink()
+    else:
+        hook_path.rename(hook_path.with_name("pre-push.legacy"))
+        if hook == "pre-commit-chain":
+            hook_path.write_text(CHAIN)
+            hook_path.chmod(0o755)
     arm(root)
     assert closing(repo, tmp_path) == {"umbrella-integration-due"}
     archive_branch(repo)
@@ -648,7 +659,7 @@ def test_i5_arming_without_the_push_guard_is_refused(repo, tmp_path):
     for args in ((), ("--tests",)):
         r = cli(repo, tmp_path, "finish", "--apply", *args)
         assert r.returncode != 0 and not archived(repo) and runs(tmp_path) == before, r.stdout + r.stderr
-        assert "pre-push guard" in r.stdout, r.stdout
+        assert "standalone process pre-push guard" in r.stdout, r.stdout
 
 
 def test_i5_closing_landing_needs_one_push_url(repo, tmp_path):
@@ -667,3 +678,86 @@ def test_i5_closing_landing_needs_one_push_url(repo, tmp_path):
     r = cli(repo, tmp_path, "finish", "--apply", "--tests")
     assert r.returncode != 0 and not archived(repo) and runs(tmp_path) == before, r.stdout + r.stderr
     assert "exactly one push URL" in r.stdout and _remote(mirror, "main") == mirrored, r.stdout
+
+
+def test_i5_hook_refuses_a_non_fast_forward_removal(repo, tmp_path):
+    """Review r3 #4: the owner's non-fast-forward route replaces a main that registered the
+    umbrella after the pushed history forked: the hook compares the advertised remote tree
+    with the pushed one, so the removal is a closing push and is refused without its run."""
+    root, origin, git = repo
+    fork = _remote(origin, "main")
+    register(repo, DROPPED, following="41-alpha")
+    arm(root)
+    git("checkout", "-q", "-B", "rewrite", fork)
+    write(root, "other/z.py", "z = 1\n")
+    commit(git, "rewrite")
+    pushed = git("push", "-q", "--force", "origin", "HEAD:main", env=OVERRIDE, check=False)
+    assert pushed.returncode != 0, pushed.stdout + pushed.stderr
+    assert git("show", f"{_remote(origin, 'main')}:{POLICY}", check=False).stdout == DROPPED
+
+
+def test_i5_suite_configuration_changed_during_the_run_refuses(repo, tmp_path):
+    """Review r3 #5: the ignored `testing.local.json` changes while the closing suite runs
+    (another `merge_suite` is configured): that green authorizes nothing, nothing lands."""
+    root, _, git = repo
+    register(repo, DROPPED, following="41-alpha")
+    land_a(repo, tmp_path, "--tests", CUSTOM)
+    arm(root)
+    config = "docs/process/testing.local.json"
+    git("checkout", "-q", "-B", "untrack", "origin/main")
+    with open(root / ".git/info/exclude", "a", encoding="utf-8") as f:
+        f.write(config + "\n")
+    git("rm", "-q", "--cached", config)
+    commit(git, "the testing configuration is local")
+    git("push", "-q", "--no-verify", "origin", "HEAD:main")
+    git("fetch", "-q", "origin")
+    archive_branch(repo)
+    assert (root / config).is_file()
+    suite(tmp_path, "import json\n"
+                    f"cfg = json.load(open({str(root / config)!r}))\n"
+                    "cfg['merge_suite'] += ' --b'\n"
+                    f"open({str(root / config)!r}, 'w').write(json.dumps(cfg))\n")
+    before = runs(tmp_path)
+    r = cli(repo, tmp_path, "finish", "--apply", "--tests")
+    assert r.returncode != 0 and not archived(repo) and runs(tmp_path) == before + 1, r.stdout + r.stderr
+    assert "testing configuration changed" in r.stdout + r.stderr
+
+
+def test_i5_flag_off_ignores_unrelated_policy_errors(repo, tmp_path):
+    """Review r3 #6: an explicit `false` next to an invalid dispatch-only setting is off —
+    only the flag is judged: the quiet archive lands bare, as on the base."""
+    root, _, _ = repo
+    register(repo, DROPPED, following="41-alpha")
+    land_a(repo, tmp_path, "--tests", CUSTOM)
+    with open(root / ".git/info/exclude", "a", encoding="utf-8") as f:
+        f.write("docs/process/model-policy.local.json\n")
+    write(root, "docs/process/model-policy.local.json",
+          json.dumps({"umbrella": {"authoritative_integration": False}, "effort_defaults": "invalid"}))
+    archive_branch(repo)
+    before = runs(tmp_path)
+    bare = cli(repo, tmp_path, "finish", "--apply")
+    assert bare.returncode == 0 and archived(repo) and runs(tmp_path) == before, bare.stdout + bare.stderr
+
+
+def test_i5_train_closing_combination_leaves_no_green(render, tmp_path):
+    """Review r3 #1: two drop passengers close the umbrella together and a code passenger
+    rides with them. The staged tree is checked before any gate or suite: nothing lands and
+    no suite memo or merge certificate of that code tree is left for a later train."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    test_train._repo(out)
+    with open(out / ".git/info/exclude", "a", encoding="utf-8") as f:
+        f.write("docs/process/model-policy.local.json\n")
+    write(out, "docs/process/model-policy.local.json", json.dumps({"umbrella": {"authoritative_integration": True}}))
+    test_train._main_commit(out, dict([TWO_POLICY]), "umbrella, a and b open")
+    path, text = TWO_POLICY
+    head, tail = text.split("Prose one.")
+    test_train._branch(out, "drop-a", {path: head + "umbrella-drop: a — x\n\nProse one." + tail})
+    test_train._branch(out, "drop-b", {path: text + "umbrella-drop: b — y\n"})
+    test_train._branch(out, "code", {"src/c.py": "c = 1\n"})
+    before = test_train._git(out, "rev-parse", "main").stdout
+    r = test_train._train(out, "run", "--force", "--suite", "true")
+    assert test_train._git(out, "rev-parse", "main").stdout == before, r.stdout + r.stderr
+    assert "closes umbrella" in r.stdout + r.stderr, r.stdout + r.stderr
+    memo = out / ".git/process-train/green-suites"
+    assert not memo.exists() or not memo.read_text().strip(), memo.read_text()
+    assert merge_certificates(out) == []

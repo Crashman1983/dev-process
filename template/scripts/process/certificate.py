@@ -825,19 +825,33 @@ def _invocation_live(record: dict) -> bool:
     return False
 
 
-def authorize_close(root: Path, *, url: str, ref: str, old: str, new: str) -> str | None:
-    """A fresh nonce bound to (url, ref, old, new) and this live invocation, or None."""
+def suite_digest(root: Path) -> str | None:
+    """The suite configuration a closing run used: the bytes of `testing.local.json` (the
+    `merge_suite` command and everything that shapes its run). None when unreadable."""
+    import testing_config  # noqa: PLC0415
+
+    try:
+        path = root / testing_config.CONFIG
+        raw = path.read_bytes() if path.exists() else b"\0none"
+    except OSError:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def authorize_close(root: Path, *, url: str, ref: str, old: str, new: str, suite: str) -> str | None:
+    """A fresh nonce bound to (url, ref, old, new), the suite configuration digest of the
+    run (review r3 #5) and this live invocation, or None."""
     import secrets  # noqa: PLC0415
 
     nonce = secrets.token_hex(16)
     path = _auth_path(root, nonce)
     me = _proc(os.getpid())
-    if path is None or me is None:
+    if path is None or me is None or not suite:
         return None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".{nonce}.tmp")
-        tmp.write_text(json.dumps({"url": url, "ref": ref, "old": old, "new": new, "pid": os.getpid(),
+        tmp.write_text(json.dumps({"url": url, "ref": ref, "old": old, "new": new, "suite": suite, "pid": os.getpid(),
                                    "start": me[1], "time": time.time()}), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
@@ -845,9 +859,11 @@ def authorize_close(root: Path, *, url: str, ref: str, old: str, new: str) -> st
     return nonce
 
 
-def _auth_matches(record: object, *, url: str | None, ref: str, old: str, new: str) -> bool:
+def _auth_matches(root: Path, record: object, *, url: str | None, ref: str, old: str, new: str) -> bool:
+    """The push, the live invocation, and the suite configuration still the one that ran."""
     return (isinstance(record, dict) and url is not None
             and (record.get("url"), record.get("ref"), record.get("old"), record.get("new")) == (url, ref, old, new)
+            and isinstance(record.get("suite"), str) and record["suite"] == suite_digest(root)
             and _invocation_live(record))
 
 
@@ -858,7 +874,7 @@ def close_auth_ok(root: Path, nonce: str | None, *, url: str | None, ref: str, o
         record = json.loads(path.read_text(encoding="utf-8")) if path else None
     except (OSError, ValueError):
         return False
-    return _auth_matches(record, url=url, ref=ref, old=old, new=new)
+    return _auth_matches(root, record, url=url, ref=ref, old=old, new=new)
 
 
 def consume_close_auth(root: Path, nonce: str | None, *, url: str | None, ref: str, old: str, new: str) -> bool:
@@ -879,7 +895,7 @@ def consume_close_auth(root: Path, nonce: str | None, *, url: str | None, ref: s
     finally:
         with contextlib.suppress(OSError):
             taken.unlink()
-    return _auth_matches(record, url=url, ref=ref, old=old, new=new)
+    return _auth_matches(root, record, url=url, ref=ref, old=old, new=new)
 
 
 def drop_close_auth(root: Path, nonce: str | None) -> None:

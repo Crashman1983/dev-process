@@ -615,19 +615,23 @@ A part the owner holds (an open or unknown veto window, a
 trigger clears; an unreadable origin keeps it as it is and raises none.
 Single-plan work keeps its owner round-cap question.
 `umbrella.authoritative_integration` (`true`, needs a configured `merge_suite`,
-the installed process pre-push guard and exactly one push URL for origin):
+the standalone process pre-push guard as the effective hook — the pre-commit
+chain is refused while armed — and exactly one push URL for origin):
 no umbrella closes without a green integration run on its closing commit. The
 landing that closes it — the exact archive move, or the drop of its last open
 part — is never quiet and reuses no certificate: `finish.py --apply --tests`
 runs the configured suite fresh, records the green for that commit only (no
 reusable merge certificate), then lands on the leased target at origin's one
 push URL with a one-shot authorization for exactly that push, valid only while
-that finish runs. A
+that finish runs and the testing configuration is the one the run used. The hook
+compares the advertised remote tree with the pushed one, so a non-fast-forward
+removal of an umbrella is a closing landing too. A
 bare `--apply`, `--tests-passed` or another command is refused, as are a
 closing push past finish (the pre-push hook, whatever `PROCESS_SKIP` says), a
-closing train passenger or staged train, and — the read fails closed — any
-closing landing while the flag cannot be read — the policy is unreadable, the
-guard is not installed, or no main worktree owns the repository (a bare one).
+closing train passenger or staged train (checked before any gate, suite memo or
+certificate), and — the read fails closed — any
+closing landing while the flag cannot be read — a policy file is unreadable
+(only the flag is judged), the standalone guard is not installed, or no main worktree owns the repository (a bare one).
 The flag is read from the main worktree's policy and its local overlay, for
 every worktree. Until a closing landing with a green run is on the
 target the tower shows `umbrella-integration-due` instead of `umbrella-closed`.

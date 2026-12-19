@@ -505,7 +505,7 @@ def _closing_refusal(root: Path, lines: list, env: dict[str, str], url: str | No
     for line in lines:
         old = line.remote_sha if line.remote_sha.strip("0") else None
         try:
-            stems = umbrella.close_check(root, old, line.local_sha) if old else []
+            stems = umbrella.close_check(root, old, line.local_sha, direct=True) if old else []
         except (GitReadError, umbrella.PolicyError) as exc:
             return f"umbrella: {exc} — refused; land a closing change with `{umbrella.INTEGRATE}`"
         if not stems:
