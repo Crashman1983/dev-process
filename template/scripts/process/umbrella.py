@@ -688,11 +688,11 @@ def integration_flag(root: Path) -> bool | None:
     """`umbrella.authoritative_integration` of the model policy: True, False (absent: the
     base), or None when the policy cannot be read — unlike `dispatch.umbrella_flag` this
     read fails closed: a caller treats None as armed and refuses the closing landing."""
-    import dispatch  # noqa: PLC0415 — the policy reader, only once a landing closes
-
     try:
+        import dispatch  # noqa: PLC0415 — the policy reader
+
         block = dispatch.load_policy(root).get("umbrella")
-    except SystemExit:
+    except (SystemExit, Exception):  # any failed read is unreadable: fail closed
         return None
     if block is not None and not isinstance(block, dict):
         return None

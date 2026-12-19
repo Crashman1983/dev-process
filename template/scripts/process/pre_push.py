@@ -832,7 +832,7 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
     if ref not in set(integration_targets(root)):
         _say("armed push: the target is not the integration branch — refused")
         return 1
-    if refusal := _closing_refusal(root, lines):
+    if refusal := _closing_refusal(Path(home), lines):  # the train home carries the policy overlay
         _say(f"armed push: {refusal}")
         return 1
     if problem := pushed_commit_problem(root, new) or _frontend_checkout_problem(root, new):

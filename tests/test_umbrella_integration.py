@@ -328,3 +328,26 @@ def test_i5_train_refuses_a_closing_passenger(render, tmp_path, armed):
     assert r.returncode == 0, r.stdout + r.stderr
     log = test_train._git(out, "log", "--oneline", "main").stdout
     assert "train: merge other" in log and ("train: merge lead" in log) is not armed
+
+
+def test_i5_closing_landing_needs_a_configured_suite(repo, tmp_path):
+    """No configured `merge_suite`: the closing landing is refused bare and with another
+    command, naming the missing suite; nothing runs, nothing lands."""
+    root, _, git = repo
+    register(repo, DROPPED, following="41-alpha")
+    land_a(repo, tmp_path, "--tests", CUSTOM)
+    arm(root)
+    git("checkout", "-q", "-B", "unconfigure", "origin/main")
+    config = root / "docs/process/testing.local.json"
+    testing = json.loads(config.read_text())
+    testing.pop("merge_suite")
+    config.write_text(json.dumps(testing))
+    commit(git, "no merge suite")
+    git("push", "-q", "--no-verify", "origin", "HEAD:main")
+    git("fetch", "-q", "origin")
+    archive_branch(repo)
+    before = runs(tmp_path)
+    for args in ((), ("--tests", CUSTOM)):
+        r = cli(repo, tmp_path, "finish", "--apply", *args)
+        assert r.returncode != 0 and not archived(repo), r.stdout + r.stderr
+        assert "merge_suite" in r.stdout and runs(tmp_path) == before, r.stdout
