@@ -28,13 +28,17 @@ One tick step per record (`tick`), rows in `<queue_dir>/publish.jsonl`:
   4. `outcome {rc, cleaned}` after git exits — the only record of a transport;
   5. outcome rc 0, a green proof and an exact remote read equal to the OID, revocation
      checked before and after that read under the branch lock → the `report` row carrying the
-     whole `pushed` line (verified branch and OID), then that line in the report stream.
+     whole `pushed` line (verified branch and OID), then that line in the report stream, then
+     `reported` once the stream shows it (until then the publication stays open).
+
+A proof never reuses evidence: the frame reads no stamp and looks up no certificate. The
+final authorization refreshes the published reports and rechecks the launch's hook chain.
 
 Recovery reads the journal, the proof and the remote tip again; a state it cannot
 positively establish holds (`deliver_hold`, source `publish`). One fresh attempt follows
 only a recorded failed transport whose process group is gone; a timeout or a dead tick
 without an outcome holds. A claimed line the stream no longer shows is appended again from
-the journal, once per invocation.
+the journal, once per invocation, after the same checks as the first append.
 """
 from __future__ import annotations
 
@@ -189,13 +193,13 @@ def read_proof(d, root: Path, intent: dict) -> dict | None:
 
 def steward_held(root: Path, rec: dict) -> str | None:
     """Why the branch is held, or None. The branch's reports since this run started (local and
-    published, read strictly — a damaged stream holds). A `blocked` line the worker did not
-    positively write (`owner_questions.worker_wrote`: a steward's `blocked --worker <branch>`
-    from its own checkout, or `--by steward`) is a steward hold; only a later line attributable
-    to the steward that is not `blocked` (from another checkout or `--by steward`, never the
-    controller's own `pushed`, never a worker's line) releases it — strictly later on the same
-    host, else the order is ambiguous and the hold stays. The worker's own newest `blocked`
-    holds too."""
+    published — the caller refreshed the published refs — read strictly: a damaged stream
+    holds). A `blocked` line the worker did not positively write (`owner_questions.worker_wrote`:
+    a steward's `blocked --worker <branch>` from its own checkout, or `--by steward`) is a
+    steward hold, judged per source host: each host's newest steward block must be followed by
+    a strictly later steward-side line of that host that is not `blocked` (never the controller's
+    own `pushed`, never a worker's line); a block without an epoch holds. The worker's own
+    newest `blocked` holds too."""
     import owner_questions as oq  # noqa: PLC0415
     import report  # noqa: PLC0415
     started = int(rec.get("started") or 0)
@@ -203,16 +207,17 @@ def steward_held(root: Path, rec: dict) -> str | None:
         rows = report.read_reports(root, remote=True, strict=True)
     except report.ReportReadError as exc:
         return f"the reports cannot be read ({exc})"
-    mine = [r for r in rows if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started]
+    mine = [r for r in rows if r.get("worker") == rec.get("branch")
+            and (not r.get("epoch") or int(r["epoch"]) >= started)]
     steward = [r for r in mine if not oq.worker_wrote(rec, r) and r.get("publisher") != "controller"]
-    blocks = [r for r in steward if r.get("state") == "blocked"]
-    if blocks:
-        last = max(blocks, key=lambda r: int(r.get("epoch") or 0))
-        released = any(r.get("state") != "blocked" and r.get("host") == last.get("host")
-                       and int(r.get("epoch") or 0) > int(last.get("epoch") or 0)
-                       for r in steward)
-        if not released:
-            return "a steward hold is open"
+    for host in {r.get("host") for r in steward if r.get("state") == "blocked"}:
+        lines = [r for r in steward if r.get("host") == host]
+        blocks = [r for r in lines if r.get("state") == "blocked"]
+        if any(not r.get("epoch") for r in blocks):
+            return f"a steward hold is open (host {host}, no epoch)"
+        last = max(int(r["epoch"]) for r in blocks)
+        if not any(r.get("state") != "blocked" and int(r.get("epoch") or 0) > last for r in lines):
+            return f"a steward hold is open (host {host})"
     own = [r for r in mine if oq.worker_wrote(rec, r)]
     if own and max(own, key=lambda r: int(r.get("epoch") or 0)).get("state") == "blocked":
         return "the worker reported blocked"
@@ -227,14 +232,12 @@ def _stopped(root: Path, rec: dict, oid: str, d) -> str | None:
 
 # --- the hook side (runs inside `pre_push.run` of the controller's home) -----------------------
 
-def proof_verdict(root: Path, ctx: dict, lines: list, rc: int, skips: set, ran: dict,
-                  proven: bool = False) -> tuple[str, str | None]:
-    """The frame's verdict before the final authorization. Green is one of I4's reusable
-    greens: a frame exit 0 on a route the frame named, no skip, exactly the context's one ref
-    line, no owed lane, no heal (`test_select.Outcome.healed`), and — where the receipt
-    binding applies (`receipts.bound`) — a record that passes `receipts.reusable`. `proven`:
-    an earlier attempt of this invocation proved the same commit green on a fresh route, so
-    the one fresh attempt may reuse that run's own stamp."""
+def proof_verdict(root: Path, ctx: dict, lines: list, rc: int, skips: set, ran: dict) -> tuple[str, str | None]:
+    """The frame's verdict before the final authorization. A publication proof never reuses
+    evidence (no stamp, no certificate, no earlier proof): green only for a frame exit 0 on a
+    fresh route this frame ran (`run`, or `no-tests` where nothing is testable), no skip,
+    exactly the context's one ref line, no owed lane, no heal (`test_select.Outcome.healed`)
+    and no refused evidence."""
     exact = [(ln.remote_ref, ln.remote_sha, ln.local_sha) for ln in lines] == [(ctx["ref"], ctx["old"], ctx["new"])]
     if rc == BUSY:
         return "busy", "the test lane is busy"
@@ -245,32 +248,19 @@ def proof_verdict(root: Path, ctx: dict, lines: list, rc: int, skips: set, ran: 
     if not exact:
         return "red", "the ref lines are not the attempt's one exact update"
     route = ran.get("green")
-    if route not in REUSE_ROUTES + FRESH_ROUTES:
-        return "unknown", f"the frame named no green route ({route or 'none'})"
+    if route in REUSE_ROUTES:
+        return "unknown", f"a publication proof never reuses evidence ({route})"
+    if route not in FRESH_ROUTES:
+        return "unknown", f"the frame named no fresh green route ({route or 'none'})"
     if ran.get("owed"):
         return "unknown", f"owed on the gate host: {', '.join(ran['owed'])}"
     if ran.get("healed"):
         return "red", "the tests were green only through a heal"
     if ran.get("refusal"):  # the frame would write no stamp for this run: no proof either
         return "unknown", f"the frame refused its evidence: {ran['refusal']}"
-    if "merge-select" in (ran.get("hits") or ()):
-        return "unknown", "a selection certificate is no full pass"
-    import receipts  # noqa: PLC0415
-    old = None if ctx["old"] == ZERO else ctx["old"]
-    paths = receipts.touched(root, old, ctx["new"])
-    # the frame's own configuration decided the binding (`ran["binding"]`); `bound` adds the
-    # root's flag, so an unreadable configuration binds
-    reader = receipts.reader_of(paths) if ran.get("binding") else None
-    if not receipts.bound(root, reader):
-        # without the binding a reused green may stem from a heal nobody attributed
-        if route in REUSE_ROUTES and not proven:
-            return "unknown", f"a reused green ({route}) needs checks.receipt_binding"
-        return "green", None
-    if route in REUSE_ROUTES:
-        return "green", None  # bound: the stamp keys carry `hp=`, a certificate passed `reusable` in `find`
-    record = {"attribution": receipts.attribution(paths, (), base=old)}
-    ok, why = receipts.reusable(record, reader)
-    return ("green", None) if ok else ("unknown", why)
+    if ran.get("hits"):
+        return "unknown", f"a certificate spared the run ({', '.join(ran['hits'])})"
+    return "green", None
 
 
 def hook_verdict(raw: str, root: Path, lines: list, rc: int, skips: set, ran: dict,
@@ -295,15 +285,15 @@ def hook_verdict(raw: str, root: Path, lines: list, rc: int, skips: set, ran: di
         print("publish: autopilot.execute_publish is not armed — refused", file=sys.stderr)
         return 1
     try:
-        earlier = [read_proof(d, home, r) or {} for r in journal(d, home, inv)
-                   if r.get("kind") == "intent" and r.get("nonce") != nonce]
-        proven = any(x.get("verdict") == "green" and x.get("route") in FRESH_ROUTES
-                     and x.get("new") == ctx["new"] for x in earlier)
-        verdict, reason = proof_verdict(root, ctx, lines, rc, skips, ran, proven)
+        verdict, reason = proof_verdict(root, ctx, lines, rc, skips, ran)
         if verdict == "green" and (not url or url != ctx.get("url")):
             verdict, reason = "red", "the hook's remote URL is not the intent's bound endpoint"
     except Exception as exc:  # noqa: BLE001 — an unjudgeable green is no green
         verdict, reason = "unknown", f"{type(exc).__name__}: {exc}"
+    if verdict == "green":
+        import report  # noqa: PLC0415
+        if not report.fetch_reports(home, ctx["url"]):  # a steward hold published elsewhere counts
+            verdict, reason = "revoked", "the published reports cannot be refreshed"
     with d._review_slot_lock(home, branch):
         if verdict == "green":
             found = d._load_record(home, branch)
@@ -312,6 +302,8 @@ def hook_verdict(raw: str, root: Path, lines: list, rc: int, skips: set, ran: di
                 reason = "the session was stopped or replaced"
             elif not last or last[-1].get("nonce") != nonce:
                 reason = "this attempt is not the invocation's newest intent"
+            elif hook_state(root) != found[1].get("publish_hook"):
+                reason = "the clone's pre-push hook chain is not the one the launch approved"
             else:
                 reason = _stopped(home, found[1], ctx["new"], d)
             if reason:
@@ -434,6 +426,15 @@ def _claimed(rows: list[dict]) -> bool:
     return any(r.get("kind") == "report" for r in rows)
 
 
+def _reported(rows: list[dict]) -> bool:
+    """The claimed line was seen in the report stream (`reported` row): the publication is closed."""
+    return any(r.get("kind") == "reported" for r in rows)
+
+
+def _ancestor(root: Path, a: str, b: str) -> bool:
+    return _git(root, "merge-base", "--is-ancestor", a, b).returncode == 0
+
+
 def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -> str:
     """One tick's disposition for one controller-published execute record."""
     branch, inv = rec["branch"], rec.get("invocation")
@@ -456,8 +457,6 @@ def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -
     if oid is None:
         return hold("no-completion-result", row.get("head_at_exit"))  # U2.4 holds it too
     rows = journal(d, root, inv)
-    if _claimed(rows):
-        return _confirm_report(root, rec, rows, d, hold, dry_run=dry_run)
     ref = f"refs/heads/{branch}"
     intents = [r for r in rows if r.get("kind") == "intent"]
     wt = Path(rec["worktree"])
@@ -466,6 +465,8 @@ def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -
         return hold("endpoint-unsupported", why)  # before any transport
     if any(r.get("url") != url for r in intents):
         return hold("endpoint-changed", url)
+    if _claimed(rows):
+        return _confirm_report(root, rec, rows, d, hold, url, dry_run=dry_run)
     state, tip = remote_read(root, branch, url)
     if state != "ok":
         return hold("remote-unread")
@@ -512,18 +513,29 @@ def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -
         return hold("already-current")
     if tip is not None and _git(root, "merge-base", "--is-ancestor", tip, oid).returncode != 0:
         return hold("remote-diverged", tip)
-    start = rec.get("start_head")
-    if not start or start == oid or _git(root, "merge-base", "--is-ancestor", start, oid).returncode != 0:
-        return hold("not-ahead-of-start", start)
+    # the bound execute base (origin's branch commit when the phase started, `""` when it was
+    # not there): the commit must lie strictly ahead of it — not of the launch HEAD, so a
+    # restarted execute whose work was already committed still publishes — and keep the
+    # launch HEAD (no commits dropped)
+    base, start = rec.get("publish_base"), rec.get("start_head")
+    if not isinstance(base, str) or (base and (base == oid or not _ancestor(root, base, oid))):
+        return hold("not-ahead-of-base", base)
+    if not start or not _ancestor(root, start, oid):
+        return hold("launch-head-dropped", start)
     if dry_run:
         return "would-publish"
     nonce = uuid.uuid4().hex
     intent = {"kind": "intent", "invocation": inv, "nonce": nonce, "branch": branch, "ref": ref,
               "old": tip or ZERO, "new": oid, "url": url, "at": int(time.time())}
+    import report  # noqa: PLC0415
+    if not report.fetch_reports(root, url):
+        return hold("reports-unrefreshed")
     with d._review_slot_lock(root, branch):
         found = d._load_record(root, branch)
         if found is None or found[1].get("invocation") != inv:
             return "stopped"
+        if hook_state(wt) != found[1].get("publish_hook"):
+            return hold("hook-changed", hook_state(wt))  # the pinned hook would replace another chain
         reason = _stopped(root, found[1], oid, d)
         if reason:
             return hold("revoked-before-transport", reason)
@@ -549,24 +561,56 @@ def publish_one(root: Path, rec: dict, d, codex_run, *, dry_run: bool = False) -
     return _report(root, rec, oid, intent, d, hold, url, dry_run=dry_run)
 
 
+def _verified(root: Path, rec: dict, oid: str, intent: dict, d, hold, url: str) -> str | None:
+    """Under the branch lock: the checks every append of the `pushed` line runs (the first and
+    any replay) — the same invocation, a recorded outcome rc 0 and a green proof for this
+    attempt, origin exactly at the commit (read, then revocation checked again). None: append;
+    else the hold's disposition."""
+    branch, inv = rec["branch"], rec["invocation"]
+    found = d._load_record(root, branch)
+    if found is None or found[1].get("invocation") != inv:
+        return hold("stopped-after-transport", intent["nonce"])
+    rows = journal(d, root, inv)
+    if not any(r.get("kind") == "outcome" and r.get("nonce") == intent["nonce"] and r.get("rc") == 0 for r in rows):
+        return hold("report-without-transport", intent["nonce"])
+    proof = read_proof(d, root, intent) or {}
+    if proof.get("verdict") != "green" or proof.get("new") != oid or intent.get("new") != oid:
+        return hold("report-without-proof", intent["nonce"])
+    reason = _stopped(root, found[1], oid, d)
+    if reason:
+        return hold("revoked-after-transport", reason)
+    state, tip = remote_read(root, branch, url)
+    if state != "ok" or tip != oid:
+        return hold("remote-changed-before-report", tip)
+    reason = _stopped(root, found[1], oid, d)  # again: nothing changed during the read
+    if reason:
+        return hold("revoked-after-transport", reason)
+    return None
+
+
+def _close(root: Path, rec: dict, nonce: str, d, *, dry_run: bool) -> str:
+    """The line is visible: the journal closes the publication and the hold settles."""
+    if not dry_run:
+        if not _reported(journal(d, root, rec["invocation"])):
+            _append(d, root, {"kind": "reported", "invocation": rec["invocation"], "nonce": nonce})
+    d.settle(root, "publish", f"publish:{rec['branch']}", "completed", dry_run=dry_run)
+    return "reported"
+
+
+def _visible(root: Path, inv: str) -> bool:
+    import report  # noqa: PLC0415
+    return any(r.get("state") == "pushed" and r.get("invocation") == inv for r in report.read_reports(root))
+
+
 def _report(root: Path, rec: dict, oid: str, intent: dict, d, hold, url: str, *, dry_run: bool) -> str:
     import report  # noqa: PLC0415
     branch, inv = rec["branch"], rec["invocation"]
     if dry_run:
         return "would-report"
     with d._review_slot_lock(root, branch):
-        found = d._load_record(root, branch)
-        if found is None or found[1].get("invocation") != inv:
-            return hold("stopped-after-transport", intent["nonce"])
-        reason = _stopped(root, found[1], oid, d)
-        if reason:
-            return hold("revoked-after-transport", reason)
-        state, tip = remote_read(root, branch, url)
-        if state != "ok" or tip != oid:
-            return hold("remote-changed-before-report", tip)
-        reason = _stopped(root, found[1], oid, d)  # again: nothing changed during the read
-        if reason:
-            return hold("revoked-after-transport", reason)
+        held = _verified(root, rec, oid, intent, d, hold, url)
+        if held:
+            return held
         if _claimed(journal(d, root, inv)):
             return "reported"
         # the verified identity (branch, oid), never the worktree's live HEAD
@@ -576,42 +620,48 @@ def _report(root: Path, rec: dict, oid: str, intent: dict, d, hold, url: str, *,
                                   extra={"invocation": inv, "nonce": intent["nonce"], "phase": "execute",
                                          "publisher": "controller", "branch": branch, "head": oid})
         # the once-only key and the durable source of the line: claimed in the journal with the
-        # whole line before the stream has it; a crash after the claim or a trimmed stream is
-        # recovered by re-appending that same line (`_confirm_report`), never a second one
+        # whole line before the stream has it; the claim stays pending (on the board) until the
+        # line is seen, and a replay runs these same checks (`_confirm_report`)
         _append(d, root, {"kind": "report", "invocation": inv, "nonce": intent["nonce"], "head": oid,
                           "line": line})
         report.append_report(Path(rec["worktree"]), line)
-    d.settle(root, "publish", f"publish:{branch}", "completed")
-    return "reported"
+    if not _visible(root, inv):
+        return hold("report-claimed-not-visible", intent["nonce"])
+    return _close(root, rec, intent["nonce"], d, dry_run=dry_run)
 
 
-def _confirm_report(root: Path, rec: dict, rows: list[dict], d, hold, *, dry_run: bool) -> str:
-    """A claimed report: the line is in the report stream (done), or it is not — a crash
-    between the claim and the line, or the stream was trimmed: the journal's own line is
-    appended again (idempotent by invocation). A claim without its line holds."""
+def _confirm_report(root: Path, rec: dict, rows: list[dict], d, hold, url: str, *, dry_run: bool) -> str:
+    """A claimed report: the line is in the report stream (closed), or it is not — a crash
+    between the claim and the line, or a trimmed stream: the journal's own line is appended
+    again (idempotent by invocation) only after the same checks as the first append; any
+    mismatch holds. A claim without its line holds."""
     import report  # noqa: PLC0415
-    inv, branch = rec.get("invocation"), rec["branch"]
+    inv = rec.get("invocation")
     claim = next(r for r in rows if r.get("kind") == "report")
+    if _visible(root, inv):
+        return _close(root, rec, claim.get("nonce"), d, dry_run=dry_run)
     line = claim.get("line")
-
-    def visible() -> bool:
-        return any(r.get("state") == "pushed" and r.get("invocation") == inv for r in report.read_reports(root))
-
-    if not visible():
-        if not isinstance(line, dict) or line.get("invocation") != inv or line.get("state") != "pushed":
-            return hold("report-claimed-not-visible", claim.get("nonce"))
-        if dry_run:
-            return "would-report"
-        with d._review_slot_lock(root, branch):
-            if not visible():
-                report.append_report(Path(rec["worktree"]), line)
-    d.settle(root, "publish", f"publish:{branch}", "completed", dry_run=dry_run)
-    return "reported"
+    intent = next((r for r in rows if r.get("kind") == "intent" and r.get("nonce") == claim.get("nonce")), None)
+    if (not isinstance(line, dict) or intent is None or line.get("invocation") != inv
+            or line.get("state") != "pushed" or line.get("head") != claim.get("head")):
+        return hold("report-claimed-not-visible", claim.get("nonce"))
+    if dry_run:
+        return "would-report"
+    with d._review_slot_lock(root, rec["branch"]):
+        held = _verified(root, rec, claim["head"], intent, d, hold, url)
+        if held:
+            return held
+        if not _visible(root, inv):
+            report.append_report(Path(rec["worktree"]), line)
+    if not _visible(root, inv):
+        return hold("report-claimed-not-visible", claim.get("nonce"))
+    return _close(root, rec, claim.get("nonce"), d, dry_run=dry_run)
 
 
 def open_publications(root: Path, d) -> list[dict]:
-    """The newest invocation per branch in the journal that has an intent but no report claim:
-    an open publication, whatever its record became. No journal: none (flags off)."""
+    """The newest invocation per branch in the journal that has an intent and whose report line
+    was not yet seen (`reported`): an open publication, whatever its record became — a pending
+    claim included. No journal: none (flags off)."""
     p = _journal_path(d, root)
     if not p.exists():
         return []
@@ -625,7 +675,7 @@ def open_publications(root: Path, d) -> list[dict]:
     out = []
     for branch, inv in newest.items():
         rows = by_inv[inv]
-        if _claimed(rows):
+        if _reported(rows):  # a claim stays open until its line was seen in the stream
             continue
         last = rows[-1]
         out.append({"branch": branch, "invocation": inv, "last": last.get("kind"),
@@ -694,10 +744,13 @@ def completion_path(wt: Path) -> Path | None:
 
 
 def launch_plan(root: Path, d, wt: Path, *, harness: str | None, phase: str, quick: bool, warm: bool,
-                remote: bool) -> tuple[Path | None, str | None]:
-    """At launch: (the completion path, None) when the controller publishes this run, else
-    (None, why) — why is None when the flag is off or the run is no candidate (the base),
-    and names the reason when the flag is armed but this run keeps the worker route.
+                remote: bool, base: str = "") -> tuple[dict | None, str | None]:
+    """At launch: (the record's fields, None) when the controller publishes this run — the
+    publisher, the completion path (`result`), the approved hook chain (`publish_hook`,
+    rechecked before transport and at the final authorization) and the bound execute base
+    (`publish_base`: `base`, origin's branch commit at the phase start) — else (None, why):
+    why is None when the flag is off or the run is no candidate (the base), and names the
+    reason when the flag is armed but this run keeps the worker route.
     `publisher=controller` needs: the flag armed, a local supervised Codex execute (not quick,
     warm or remote), the controller home's frame, a clone whose effective pre-push hook is the
     standalone guard or none (the pinned hook would replace any other chain), no scoped test
@@ -719,5 +772,5 @@ def launch_plan(root: Path, d, wt: Path, *, harness: str | None, phase: str, qui
         return None, "a scoped test lane is configured"
     path = completion_path(wt)
     if path is None:
-        return None, f"{COMPLETION_DIR}/ is not git-ignored in the worktree"
-    return path, None
+        return None, f"{COMPLETION_DIR}/ completion files are not git-ignored in the worktree"
+    return {"publisher": "controller", "result": str(path), "publish_hook": state, "publish_base": base}, None

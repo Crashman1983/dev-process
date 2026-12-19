@@ -105,8 +105,13 @@ class Project:
                 pathlib.Path({str(completion_path)!r}).write_text(json.dumps({{'head': head}}))
         """)
         start = self.head()
+        try:  # what `launch_plan` binds: the approved hook chain (the base has no such module)
+            hook = self.mod("execute_publish").hook_state(self.wt)
+        except ImportError:
+            hook = "guard"
         meta = {"branch": BRANCH, "issue": 7, "phase": "execute", "tier": 2, "model": "m", "worktree": str(self.wt),
                 "harness": "codex", "publisher": "controller", "result": str(completion_path),
+                "publish_hook": hook, "publish_base": _remote(self.bare),
                 "started": int(time.time()) - 1, "start_head": start, "plan_review": False}
         rec = codex.launch(d._records_dir(self.home) / "codex", [sys.executable, "-c", script], self.wt,
                            _env(), meta, deadline_s=60)
@@ -254,8 +259,9 @@ KILL = {
     "after-intent": "ep._transport = lambda *a, **k: os._exit(137)\n",
     "after-transport": _exit_on_append("outcome", after=False),
     "after-outcome": _exit_on_append("outcome", after=True),
-    "after-report": ("import report\norig_w = report.write_report\n"
-                     "report.write_report = lambda *a, **k: (orig_w(*a, **k), os._exit(137))\n"),
+    # r3 F6: the live append the publication calls (`report.append_report`)
+    "after-report": ("import report\norig_w = report.append_report\n"
+                     "report.append_report = lambda *a, **k: (orig_w(*a, **k), os._exit(137))\n"),
 }
 
 
@@ -272,11 +278,11 @@ def test_happy_path_publishes_once_with_proof_and_exact_read(project):
     assert [x["state"] for x in p.pushed()] == ["pushed"] and p.pushed()[0]["invocation"] == p.rec["invocation"]
     assert p.pushed()[0]["phase"] == "execute" and p.pushed()[0]["publisher"] == "controller"
     assert (p.pushed()[0]["branch"], p.pushed()[0]["head"]) == (BRANCH, oid)  # r2 F5: the verified identity
-    assert [x["kind"] for x in p.journal()] == ["intent", "outcome", "report"]
+    assert [x["kind"] for x in p.journal()] == ["intent", "outcome", "report", "reported"]
     assert p.holds() == []  # no publish hold and no U2.4 exit hold
     _assert_i3(p)
     p.tick()
-    assert len(p.pushed()) == 1 and [x["kind"] for x in p.journal()] == ["intent", "outcome", "report"]
+    assert len(p.pushed()) == 1 and [x["kind"] for x in p.journal()] == ["intent", "outcome", "report", "reported"]
 
 
 @pytest.mark.parametrize("fault, first, then", [
@@ -292,7 +298,8 @@ def test_kill_after_each_write(project, fault, first, then):
     p.launch_worker()
     oid = p.head()
     driver = p.hook(after="exit 137") if fault == "after-proof" else KILL[fault]
-    p.tick(driver=driver)
+    r = p.tick(driver=driver)
+    assert fault == "after-proof" or r.returncode == 137, (r.returncode, r.stderr)  # the injected kill ran
     assert _remote(p.bare) == (oid if first == "oid" else p.rec["start_head"])
     p.tick()
     if then == "reported":
@@ -311,8 +318,8 @@ def test_kill_after_the_report_claim_recovers_the_journals_line_once(project):
     p = project()
     p.launch_worker()
     oid = p.head()
-    p.tick(driver=_exit_on_append("report", after=True))
-    assert p.pushed() == []
+    r = p.tick(driver=_exit_on_append("report", after=True))
+    assert r.returncode == 137 and p.pushed() == []
     p.tick()
     p.tick()
     pushed, = p.pushed()
@@ -327,7 +334,8 @@ def test_a_crash_after_the_report_then_a_trimmed_stream_re_appends_the_same_line
     trimmed while the session is still open gets the journal's own line again, never a second."""
     p = project()
     p.launch_worker()
-    p.tick(driver=KILL["after-report"])
+    r = p.tick(driver=KILL["after-report"])
+    assert r.returncode == 137  # killed right after the live append, before the journal closed it
     first, = p.pushed()
     report = p.mod("report")
     path = report.reports_path(p.home)
@@ -488,7 +496,7 @@ def test_a_foreign_push_after_our_intent_holds(project):
     p = project()
     p.launch_worker()
     oid = p.head()
-    p.tick(driver=KILL["after-intent"])
+    assert p.tick(driver=KILL["after-intent"]).returncode == 137
     _git(p.wt, "push", "-q", "--no-verify", "origin", f"{oid}:refs/heads/{BRANCH}")
     p.tick()
     assert p.pushed() == [] and "remote-equals-oid-without-green-proof" in p.hold_reasons()
@@ -640,18 +648,18 @@ def test_a_healed_owed_or_unnamed_green_is_no_proof_and_holds_without_rerun(proj
     assert f"frame-{verdict}" in p.hold_reasons()
 
 
-def test_a_reused_green_without_the_receipt_binding_is_unknown(project):
-    """[R] I4: without `checks.receipt_binding` a reused stamp may stem from an unattributed heal;
-    with the binding armed the same reuse is green (`receipts.bound` first)."""
+def test_a_reused_green_is_never_a_publication_proof(project):
+    """[R] r3 F2: a publication proof never accepts reused evidence — bound or not — and a
+    fresh run is green."""
     p = project()
     ep = p.mod("execute_publish")
     line = type("L", (), {"remote_ref": "refs/heads/x", "remote_sha": "a" * 40, "local_sha": "b" * 40})
     ctx = {"ref": "refs/heads/x", "old": "a" * 40, "new": "b" * 40}
-    assert ep.proof_verdict(p.home, ctx, [line], 0, set(), {"green": "tree-stamp", "binding": False})[0] == "unknown"
     (p.home / "docs/process/testing.local.json").write_text(json.dumps({"checks": {"receipt_binding": True}}))
-    assert ep.proof_verdict(p.home, ctx, [line], 0, set(), {"green": "tree-stamp", "binding": True})[0] == "green"
-    assert ep.proof_verdict(p.home, ctx, [line], 0, set(), {"green": "run", "binding": True,
-                                                            "healed": True})[0] == "red"
+    for route in ("sha-stamp", "tree-stamp", "delta-stamp", "certificate"):
+        assert ep.proof_verdict(p.home, ctx, [line], 0, set(), {"green": route, "binding": True})[0] == "unknown"
+    assert ep.proof_verdict(p.home, ctx, [line], 0, set(), {"green": "run", "binding": True})[0] == "green"
+    assert ep.proof_verdict(p.home, ctx, [line], 0, set(), {"green": "run", "healed": True})[0] == "red"
 
 
 def test_an_exit_without_a_completion_result_publishes_nothing(project):
@@ -669,7 +677,7 @@ def test_an_open_publication_stays_on_the_board_after_its_session_is_stopped(pro
     """[R] Recovery reads `publish.jsonl`, not only the records."""
     p = project()
     p.launch_worker()
-    p.tick(driver=KILL["after-transport"])
+    assert p.tick(driver=KILL["after-transport"]).returncode == 137
     d = p.mod("dispatch")
     assert d.stop(p.home, BRANCH, force=True) == 0
     p.tick()
@@ -682,7 +690,7 @@ def test_the_unstubbed_tick_keeps_a_held_publication_and_launches_nothing(projec
     """[R] The whole tick (chain included) on a held publication: the record stays, no new run."""
     p = project()
     p.launch_worker()
-    p.tick(driver=KILL["after-transport"])
+    assert p.tick(driver=KILL["after-transport"]).returncode == 137
     p.tick(full=True)
     assert p.mod("dispatch")._load_record(p.home, BRANCH) is not None
     assert p.pushed() == [] and "transport-unrecorded" in p.hold_reasons()
@@ -761,16 +769,18 @@ def test_r1_1_the_completion_path_is_a_verified_ignored_path_inside_the_worktree
     it) under a path git ignores there; where git does not ignore it the run keeps the worker route."""
     p = project()
     ep, d = p.mod("execute_publish"), p.mod("dispatch")
-    path, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
-                               remote=False)
+    chosen, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
+                                 remote=False, base="b" * 40)
+    path = Path(chosen["result"])
     assert why is None and path.parent == p.wt / ".process-work/publish"
+    assert (chosen["publisher"], chosen["publish_hook"], chosen["publish_base"]) == ("controller", "guard", "b" * 40)
     rel = path.relative_to(p.wt).as_posix()
     assert subprocess.run(["git", "-C", str(p.wt), "check-ignore", "-q", "--no-index", rel]).returncode == 0
     ignore = p.wt / ".process-work/.gitignore"
-    ignore.write_text("\n".join(x for x in ignore.read_text().splitlines() if x.strip() != "publish/") + "\n")
-    path, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
-                               remote=False)
-    assert path is None and "not git-ignored" in why
+    ignore.write_text("\n".join(x for x in ignore.read_text().splitlines() if "publish/" not in x) + "\n")
+    chosen, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
+                                 remote=False)
+    assert chosen is None and "not git-ignored" in why
 
 
 def test_r1_2_the_controllers_gate_runner_decides_not_the_candidates(project):
@@ -874,7 +884,7 @@ def test_r1_6_a_rollback_after_a_recorded_transport_is_never_pushed_again(projec
     report and an operator restores the old tip. Recovery holds and transports nothing."""
     p = project()
     p.launch_worker()
-    p.tick(driver=KILL["after-outcome"])
+    assert p.tick(driver=KILL["after-outcome"]).returncode == 137
     assert _remote(p.bare) == p.head()
     subprocess.run(["git", "--git-dir", str(p.bare), "update-ref", f"refs/heads/{BRANCH}", p.rec["start_head"]],
                    check=True)
@@ -916,9 +926,9 @@ def test_r1_8_a_scoped_lane_keeps_the_worker_route_with_a_note(project):
                          "full": {"host": "testlane", "remote_root": "/srv/lane", "run_timeout": 60, "slots": 1}},
                "stacks": {"app": {"paths": ["app/"], "runner": ["run", "{paths}"], "unmapped": "skip"}}}
     (p.wt / "docs/process/testing.local.json").write_text(json.dumps(profile))
-    path, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
-                               remote=False)
-    assert path is None and why == "a scoped test lane is configured"
+    chosen, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
+                                 remote=False)
+    assert chosen is None and why == "a scoped test lane is configured"
 
 
 def test_r1_9_the_deadline_follows_the_suite_and_a_timeout_kills_the_hooks_group(project):
@@ -1051,6 +1061,153 @@ def test_r2_5_a_commit_during_the_reports_remote_read_withholds_the_report(proje
     p.tick(driver=driver)
     assert _remote(p.bare) == oid and p.pushed() == []
     assert "revoked-after-transport" in p.hold_reasons()
+
+
+# --- review r3 (cap): one test per finding through the real entry points ----------------------
+
+def test_r3_1_a_pending_claim_replays_only_after_the_same_checks(project):
+    """[R] r3 F1: the tick dies after the claim, before the line; origin is rolled back before
+    the next tick. The replay runs the first append's checks: it holds, appends nothing, and the
+    claim stays open on the publication board."""
+    p = project()
+    p.launch_worker()
+    r = p.tick(driver=_exit_on_append("report", after=True))
+    assert r.returncode == 137 and p.pushed() == []
+    subprocess.run(["git", "--git-dir", str(p.bare), "update-ref", f"refs/heads/{BRANCH}", p.rec["start_head"]],
+                   check=True)
+    p.tick()
+    assert p.pushed() == [] and "remote-changed-before-report" in p.hold_reasons()
+    ep, d = p.mod("execute_publish"), p.mod("dispatch")
+    assert [o["invocation"] for o in ep.open_publications(p.home, d)] == [p.rec["invocation"]]
+
+
+def test_r3_1_a_stop_after_the_claim_keeps_the_publication_on_the_board(project):
+    """[R] r3 F1"""
+    p = project()
+    p.launch_worker()
+    assert p.tick(driver=_exit_on_append("report", after=True)).returncode == 137
+    assert p.mod("dispatch").stop(p.home, BRANCH, force=True) == 0
+    p.tick()
+    assert p.pushed() == [] and "publication-without-session" in p.hold_reasons()
+    board = p.mod("tower").board(p.home)
+    assert any(h.get("source") == "publish" and h.get("scope") == f"publish:{BRANCH}" for h in board)
+
+
+def test_r3_2_a_retry_runs_its_tests_fresh(project):
+    """[R] r3 F2: the first transport is rejected after a fresh green; the one retry never reuses
+    that attempt's stamps or proof — its frame runs the tests again (route `run`) and publishes."""
+    p = project()
+    p.launch_worker(files={"docs/process/testing.local.json": json.dumps({"stacks": {"app": PYTEST_STACK}}),
+                           "app/code.py": "x = 2\n", "app/__init__.py": "",
+                           "app_tests/test_code.py": "def test_x():\n    pass\n"})
+    env = {"PYTHONDONTWRITEBYTECODE": "1"}
+    _reject(p, True)
+    p.tick(env=env)
+    _reject(p, False)
+    p.tick(env=env)
+    assert [(x["verdict"], x["route"]) for x in p.proofs()] == [("green", "run"), ("green", "run")]
+    assert len(p.pushed()) == 1
+    _assert_i3(p)
+
+
+def _steward_line(state: str) -> dict:
+    return {"worker": BRANCH, "state": state, "epoch": int(time.time()), "note": "steward", "model": "m",
+            "branch": "main", "phase": ""}
+
+
+def _publish_report_sh(p: Project, host: str, state: str) -> str:
+    """A shell line: another host's steward publishes `state` (epoch now) to origin only."""
+    return p.py(f"import json, subprocess, time\n"
+                f"line = json.dumps({{**{_steward_line(state)!r}, 'epoch': int(time.time())}}) + '\\n'\n"
+                f"blob = subprocess.run(['git', '--git-dir', {str(p.bare)!r}, 'hash-object', '-w', '--stdin'], "
+                f"input=line, capture_output=True, text=True, check=True).stdout.strip()\n"
+                f"subprocess.run(['git', '--git-dir', {str(p.bare)!r}, 'update-ref', "
+                f"'refs/process/reports/{host}', blob], check=True)")
+
+
+def test_r3_3_a_steward_hold_published_from_another_host_refuses_the_push(project):
+    """[R] r3 F3: a steward on another host publishes `blocked` before the final check; the
+    final authorization refreshes the published reports and sees it."""
+    p = project()
+    p.launch_worker()
+    p.tick(driver=p.hook(before=_publish_report_sh(p, "stewardhost", "blocked")))
+    assert [x["verdict"] for x in p.proofs()] == ["revoked"]
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r3_3_another_hosts_open_hold_survives_a_local_release(project):
+    """[R] r3 F3: holds are judged per source host — a later local block and release do not
+    release the other host's older open block."""
+    p = project()
+    p.launch_worker()
+    before = (_publish_report_sh(p, "stewardhost", "blocked") + "; sleep 1.1; "
+              + _report_cli(p.home, "blocked", extra="--class other") + "; sleep 1.1; " + _report_cli(p.home, "idle"))
+    p.tick(driver=p.hook(before=before))
+    assert [x["verdict"] for x in p.proofs()] == ["revoked"]
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r3_3_an_unrefreshable_report_stream_refuses_the_push(project):
+    """[R] r3 F3: the refresh before the final authorization fails: no green proof."""
+    p = project()
+    p.launch_worker()
+    p.tick(driver=p.hook(patch="import report\nreport.fetch_reports = lambda *a, **k: False\n"))
+    proof, = p.proofs()
+    assert proof["verdict"] == "revoked" and "refreshed" in proof["reason"]
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+OTHER_HOOK = "#!/bin/sh\n# a project's own pre-push chain\nexit 0\n"
+
+
+def test_r3_4_a_hook_chain_installed_after_launch_holds_before_transport(project):
+    """[R] r3 F4"""
+    p = project()
+    p.launch_worker()
+    (p.home / ".git/hooks/pre-push").write_text(OTHER_HOOK)
+    p.tick()
+    assert "hook-changed" in p.hold_reasons() and p.journal() == []
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r3_4_a_hook_chain_installed_during_the_frame_refuses_the_push(project):
+    """[R] r3 F4: rechecked at the final authorization too."""
+    p = project()
+    p.launch_worker()
+    install = f"printf '%s' {shlex.quote(OTHER_HOOK)} > {shlex.quote(str(p.home / '.git/hooks/pre-push'))}"
+    p.tick(driver=p.hook(before=install))
+    proof, = p.proofs()
+    assert proof["verdict"] == "revoked" and "hook chain" in proof["reason"]
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r3_5_a_restarted_execute_with_no_new_commit_publishes(project):
+    """[R] r3 F5: the work was committed by an earlier run of the phase and never pushed; the
+    restarted execute exits clean at its launch HEAD. It lies ahead of the bound execute base
+    (origin's branch commit at the phase start), so it publishes."""
+    p = project()
+    (p.wt / "code.py").write_text("x = 3\n")
+    _git(p.wt, "add", "-A")
+    _git(p.wt, "commit", "-qm", "feat: the work, from the earlier run")
+    p.launch_worker(commit=False)
+    oid = p.head()
+    assert oid == p.rec["start_head"] and p.rec["publish_base"] != oid
+    p.tick()
+    assert _remote(p.bare) == oid and len(p.pushed()) == 1
+    _assert_i3(p)
+
+
+def test_r3_7_the_ignore_rule_hides_only_the_completion_files_flags_off(project):
+    """[R] r3 F7, flags off: the rule names the generated completion files only — a project's
+    own `publish/` folder elsewhere under `.process-work/` stays visible."""
+    p = project(flag=False)
+    own = ".process-work/reviews/publish/notes.md"
+    (p.wt / own).parent.mkdir(parents=True, exist_ok=True)
+    (p.wt / own).write_text("mine\n")
+    ignored = lambda rel: subprocess.run(["git", "-C", str(p.wt), "check-ignore", "-q", "--no-index", rel]  # noqa: E731
+                                         ).returncode == 0
+    assert not ignored(own) and not ignored(".process-work/publish/notes.md")
+    assert ignored(".process-work/publish/completion-0123abcd.json")
 
 
 # --- the launch wiring with the flag on, and the chain after `pushed` ---------------------------

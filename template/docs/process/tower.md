@@ -620,10 +620,15 @@ clone runs the standalone pre-push guard or no pre-push hook, and which has
 no scoped test lane configured, is published by the controller; otherwise
 the launch says why and keeps the worker route. The worker commits, writes
 `{"head": …}` to the launch's completion file (`$PROCESS_COMPLETION`, kept in
-the record's `result`, under the worktree's git-ignored
-`.process-work/publish/`) and exits without pushing. The tick step
+the record's `result`, `.process-work/publish/completion-*.json`, ignored by
+that exact rule) and exits without pushing. The launch also binds the
+approved hook chain and the execute base (origin's branch commit at the
+phase start). The tick step
 `execute_publish` (before the chain) checks the exit receipt, the completion
-digest and a clean exit head ahead of the start. It publishes only to one
+digest and a clean exit head strictly ahead of the execute base (a restarted
+execute with nothing new to commit still publishes) that keeps the launch
+HEAD. A changed hook chain holds, before the push and again at the frame's
+final check. It publishes only to one
 absolute remote origin URL (`ssh://`, `git://`, `http(s)://` or
 `host:path`), the same for fetch and push in both checkouts; a local,
 relative or `file://` URL, a `pushurl` or a `pushInsteadOf` holds before
@@ -632,27 +637,31 @@ read of origin uses it. Under the branch lock the step rechecks stop, veto
 and a steward hold and appends an `intent` with a fresh nonce to
 `publish.jsonl` in the dispatch queue folder. A steward hold is a `blocked`
 line of the branch the worker did not write (the report stream read
-strictly: an unreadable stream holds); only a later line from the steward's
-side on the same host releases it, never a worker's line. The step pushes
+strictly: an unreadable stream holds). Holds are judged per source host:
+each host's newest steward block needs a later steward-side line of that
+host that is not `blocked`; a worker's line never releases one. The step pushes
 exactly that commit through a pinned hook (`-c core.hooksPath=<tmp>`) that
 runs the controller checkout's `pre_push.py` and the controller's gate
 runner over the branch (`gate_runner.py --root … --no-cache`), never the
-branch's own. The frame always runs its gates (no SHA-stamp shortcut, no
-cached gate green), and a run that is green only through a heal writes no
-stamp. After its checks it takes the branch lock once more (stop, veto,
-steward hold, newest intent, the bound URL) and writes the proof under
-`publish-proof/`: `green` only for a frame exit 0 on a named green route
-without a skip, exactly the one ref update, no owed lane, no heal, no
-refused evidence (an environment override such as `PYTEST_ADDOPTS` in
-`certificate_env`, a dirty tree) and — under `checks.receipt_binding` — a
-reusable receipt (a reused stamp or certificate without the binding is
-`unknown`). After git exits the controller appends `outcome`. A `pushed`
+branch's own. A publication never reuses evidence: the frame reads no stamp
+and looks up no certificate, so its tests run fresh, and its gates run
+uncached; a run that is green only through a heal writes no stamp. After its
+checks the frame refreshes the published reports from the bound URL (a
+failed fetch refuses), takes the branch lock once more (stop, veto, steward
+hold, newest intent, the bound URL, the hook chain) and writes the proof
+under `publish-proof/`: `green` only for a frame exit 0 on a fresh route
+(`run`, or `no-tests` where nothing is testable) without a skip, exactly
+the one ref update, no owed lane, no heal and no refused evidence (an
+environment override such as `PYTEST_ADDOPTS` in `certificate_env`, a dirty
+tree). After git exits the controller appends `outcome`. A `pushed`
 report needs outcome 0, a green proof and an exact read of origin equal to
 the commit, with stop, veto and steward hold checked again after that read;
 it names the verified branch and commit, never the worktree's live HEAD.
-The journal's `report` row holds the whole line before the stream gets it;
-a crash in between, or a trimmed stream while the session is open, gets
-that same line again, once per invocation. Once outcome 0 is recorded
+The journal's `report` row holds the whole line before the stream gets it,
+and the publication stays open on the board until the line is seen there
+(a `reported` row). A crash in between, or a trimmed stream while the
+session is open, gets that same line again once per invocation, after the
+same checks as the first append; any mismatch holds. Once outcome 0 is recorded
 nothing is pushed again: any other remote state holds. Recovery is simple:
 one fresh attempt only after a recorded failed transport (a rejecting
 remote, a hook that died) against the unchanged old ref whose process group

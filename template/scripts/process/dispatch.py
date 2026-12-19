@@ -4580,14 +4580,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                             rec["phase_base"] = published
             if phase == "execute":  # v2.135 U2: one publisher per invocation, chosen at launch
                 import execute_publish  # noqa: PLC0415
-                completion, why = execute_publish.launch_plan(root, _this(), wt, harness=rec["harness"],
-                                                              phase=phase, quick=quick, warm=warm,
-                                                              remote=bool(remote))
+                chosen, why = execute_publish.launch_plan(root, _this(), wt, harness=rec["harness"],
+                                                          phase=phase, quick=quick, warm=warm, remote=bool(remote),
+                                                          base=extra.get("PROCESS_PHASE_BASE", ""))
                 if why:
                     print(f"dispatch: controller publication not chosen — {why}; the worker pushes")
-                if completion is not None:
-                    rec.update(publisher="controller", result=str(completion))
-                    extra[execute_publish.COMPLETION_ENV] = str(completion)
+                if chosen is not None:
+                    rec.update(chosen)
+                    extra[execute_publish.COMPLETION_ENV] = chosen["result"]
                     argv = [*argv[:-1], argv[-1] + execute_publish.PROMPT]
             with _fallback_launch(root, rec, _fallback):
                 _spawn_mark()  # the supervisor may own a worker even when the launch then fails

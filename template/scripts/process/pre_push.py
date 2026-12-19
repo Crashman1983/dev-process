@@ -627,9 +627,11 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     if klass == "branch" and changed is not None and head:
         code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
         reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths) + hp)
-    stamps = _stamps(root) if not skips and suffix is not None and cacheable_base else set()
     publish_home = ran.get("publish_home")  # v2.135 U2: a controller publication's pinned frame
-    if head and sha_key in stamps and not publish_home:  # a publication always runs its gates
+    # a publication never reuses evidence: no stamp is read (SHA, tree, delta) and no
+    # certificate is looked up below — its tests run fresh
+    stamps = _stamps(root) if not skips and suffix is not None and cacheable_base and not publish_home else set()
+    if head and sha_key in stamps:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
         ran.update(green="sha-stamp", binding=binding)  # what a publish proof reads (U2, I4)
@@ -678,7 +680,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             route["push_range"] = (line.remote_sha, line.local_sha)
         try:
             rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree,
-                                 hits=hits, touched_range=changed, **route)
+                                 hits=hits, touched_range=changed, lookup=not publish_home, **route)
         except test_select.Unjudgeable as exc:
             _say(f"cannot select tests: {exc}")
             return 2
