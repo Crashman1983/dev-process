@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_dispatch import Q_BLOCK, Q_PLAN_TEXT, _fake_command, _load_dispatch, _repo
+from test_dispatch_launch_seam import lab as lab  # noqa: F401  (AC-12 of the continue stream)
 
 
 class Kill(BaseException):
@@ -1343,3 +1344,22 @@ def test_a_staged_repair_successor_needs_its_flag_at_launch(render, tmp_path):
         assert w.executes() == 0 and w.queued() == []
     finally:
         w.close()
+
+
+# --- continue (#558): a continued launch keeps the veto recheck -------------------------------
+
+def test_continued_launch_keeps_veto_recheck(lab, capsys, tmp_path, monkeypatch):
+    """AC-12 (extends I1): armed `autopilot.continue`, a drained execute entry carrying a valid
+    `continue_of` meets a recorded owner veto: the veto holds it and nothing spawns."""
+    from test_dispatch_continue import BRANCH, Ready
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    r = Ready(lab, capsys)
+    r.d.queue_add(r.out, issue=7, phase="execute", tier=3, branch=BRANCH, continue_of=r.cont)
+    [entry] = [e for e in r.d.queue_load(r.out) if e.get("branch") == BRANCH]
+    assert entry["continue_of"] == r.cont
+    oq = r.d._owner_questions()
+    monkeypatch.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("execute", (), False, True))
+    r.d.drain(r.out)
+    assert r.spawned() == [] and r.d._record_path(r.out, BRANCH).exists() is False
+    assert [h for h in r.d.open_holds(r.out) if h.get("reason") == "owner-veto"]

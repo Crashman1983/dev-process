@@ -4362,7 +4362,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           refs: list[str] | tuple[str, ...] = (),
           net: ReportNetwork | None = None, lens: dict | None = None,
           umbrella: str | None = None, part: str | None = None,
-          _queued_intent: bool = False, _resume: dict | None = None, _launch_id: str | None = None) -> int:
+          _queued_intent: bool = False, _resume: dict | None = None, _launch_id: str | None = None,
+          author_session: dict | None = None, continue_of: dict | None = None) -> int:
     """Serialize real starts through worker record publication.
 
     The first-start WIP network prefetch remains outside the lock.
@@ -4382,6 +4383,10 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
         kw["_resume"] = _resume
     if _launch_id is not None:
         kw["_launch_id"] = _launch_id
+    if author_session is not None:  # continue (#558): only through the chain's queue entry
+        kw["author_session"] = author_session
+    if continue_of is not None:
+        kw["continue_of"] = continue_of
     lock = (_FileLock(_records_dir(root) / START_LOCK)
             if not dry_run or needs_wip else contextlib.nullcontext())
     observations: list[Callable[[], None]] = []
@@ -4405,7 +4410,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            umbrella: str | None = None, part: str | None = None,
            _queued_intent: bool = False, _resume: dict | None = None,
            observations: list[Callable[[], None]], _fallback: dict | None = None,
-           _launch_id: str | None = None) -> int:
+           _launch_id: str | None = None, author_session: dict | None = None,
+           continue_of: dict | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -4945,6 +4951,37 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             grant_path = None
             print("dispatch: the agy command passes its own --settings — the run's grants are NOT applied "
                   "(put {settings} into the command and the extra grants into allow_extra)")
+    # continue (#558, `autopilot.continue`): a plan session chooses its id; the execute after a
+    # cleared plan review resumes it, or starts fresh with the visible reason
+    session_id: str | None = None
+    continuing: dict | None = None
+    if continue_armed(root):
+        if phase == "plan" and not remote and not supervised and runner == "detached" and cell_word == "claude":
+            chosen = str(uuid.uuid4())
+            with_id = continue_session_argv(argv, "--session-id", chosen)
+            if with_id is None:
+                print("dispatch: continue — the plan command brings its own session flags "
+                      "(own-session-flags); no session id chosen")
+            else:
+                argv, session_id = with_id, chosen
+        elif phase == "execute":
+            continuing = continue_admission(
+                root, continue_of, issue=issue, branch=branch, argv=argv,
+                harness="codex" if codex or cell_word == "codex" else cell_word,
+                remote=remote, runner=runner,
+                plain=not (quick or warm or fix_round or _resume is not None),
+                records_now=all_records)
+            if continuing["cohort"] == "refused":
+                if not dry_run:
+                    _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
+                print(f"dispatch: not starting — continue: {continuing['why']}; a continued execute runs only "
+                      "on a cleared plan", file=sys.stderr)
+                return 3
+            if continuing["cohort"] == "continued":
+                argv = continue_session_argv(argv, "--resume", continuing["session"]) or argv
+                print(f"dispatch: continue → resuming the plan author's session {continuing['session']}")
+            elif continue_of is not None:
+                print(f"dispatch: continue → fresh ({continuing['reason']})")
     why = override_refusal(root, phase, model, argv, branch, remote)
     if not why and warm and phase == "execute":
         why = override_refusal(root, "plan", model, argv, branch, remote)
@@ -5013,7 +5050,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             if reroute:
                 # the routed provider refused at launch: one more pass of the route without it
                 print(f"dispatch: {harness} refused ({exc}) — routing on")
-                return _start(root, **{**again, "_launch_id": _launch_id},
+                # a re-routed review drops its plan author (continue, #558): another reviewer's pass
+                return _start(root, **{**again, "_launch_id": _launch_id, "author_session": None},
                               route_exclude=(*route_exclude, str(harness)),
                               route_skips=(*route_skips, f"unavailable:{harness}#{row}"))
             work = review_work(root, head or "", branch, issue, plan_paths) if phase == "review" else None
@@ -5106,6 +5144,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
                **({"track": track} if track else {}),
                **({"launch_id": _launch_id} if _launch_id is not None else {})}
+        if continuing is not None:  # a remote execute never resumes (no checkout pin)
+            _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
         return refused(launch(root, LaunchSpec(
             phase=phase, issue=issue, branch=branch, runner=runner, remote=True, supervised=supervised, argv=argv,
             extra=extra, model=model, label=label, policy=policy, rec=rec, claim=claim, track=track,
@@ -5205,6 +5245,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             rec["launch_id"] = _launch_id
         if _fallback:
             rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
+        if plan_review and (author := _valid_author(author_session)) and continue_armed(root):
+            rec["author_session"] = author  # continue (#558): the plan author rides along, never resumed
+        if continuing is not None and continuing["cohort"] == "continued":
+            rec["continue_of"] = continuing["cont"]
         # Q: the commit the session starts on — the rework session of an owner veto is the one
         # whose own plans already held the open rework line here (owner_questions.veto_state)
         start_head = _out(wt, "rev-parse", "HEAD")
@@ -5242,7 +5286,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             spec.extra[_launchers.UNSET_ENV] = " ".join(missing)
         return spec
 
-    def resume_recheck_step(spec: LaunchSpec) -> LaunchSpec:
+    def resume_recheck_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
         if _resume is not None:
             rec, wt = spec.rec, spec.worktree
             oq = _owner_questions()
@@ -5258,6 +5302,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             if why:
                 drop_grant_file(rec)
                 raise _AnswerResumeChanged(why)
+        if continuing is not None:  # continue (#558): the stop rule again, on the synced HEAD
+            if continuing["cohort"] == "continued" and (why := continue_recheck(root, continuing, spec.worktree,
+                                                                                  branch)):
+                _continue_launch_row(root, {**continuing, "cohort": "refused", "reason": "tip-not-cleared"},
+                                     issue=issue, branch=branch, launch_id=_launch_id)
+                return LaunchRefusal(3, f"dispatch: not starting — continue: {why}; nothing resumed")
+            _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
         return spec
 
     def review_bundle_step(spec: LaunchSpec) -> LaunchSpec:
@@ -5321,7 +5372,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         harness=("codex" if codex else "antigravity") if supervised else None, claim=claim, track=track,
         fallback=_fallback, observe=remember_review_start, review_path=review_path if observe_review else None,
         prior_records=all_records, resume=_resume is not None, probe=probe, admission=admission,
-        launcher=launcher)))
+        launcher=launcher, session_id=session_id)))
 
 
 def policy_details(root: Path, policy: dict, cell_key: str, cell: Cell, *, tier: int | None, cls: str | None,
@@ -6693,6 +6744,12 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
                          **{k: lens[k] for k in ("work", "tip") if isinstance(lens.get(k), str) and lens[k]}}
     if not _handoff_fields(e, entry):
         return None
+    # continue (#558): the plan author on a plan review, `continue_of` on an execute; a malformed
+    # one is dropped (the start runs fresh, as the base), never trusted — admission re-validates
+    if entry.get("plan_review") and (author := _valid_author(e.get("author_session"))):
+        entry["author_session"] = author
+    if phase == "execute" and (cont := _valid_continue_of(e.get("continue_of"))):
+        entry["continue_of"] = cont
     if "resume" in e:
         if not _valid_resume(e["resume"], entry):
             return None
@@ -6953,7 +7010,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               resume: dict | None = None, resume_check=None,
               launch_id: str | None = None, source: dict | None = None, train_fix: dict | None = None,
               drop_report: dict | None = None, repair_flag: str | None = None, _locked: bool = False,
-              _before_save: Callable[[], None] | None = None) -> bool:
+              _before_save: Callable[[], None] | None = None,
+              author_session: dict | None = None, continue_of: dict | None = None) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -7010,6 +7068,10 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
             entry["lens"] = lens
             if _valid_entry(entry, root=root) is None:
                 raise SystemExit(f"dispatch: not queued — an invalid plan-review lens {lens!r}")
+        if author_session is not None:  # continue (#558): the chain's carry, never a CLI flag
+            entry["author_session"] = author_session
+        if continue_of is not None:
+            entry["continue_of"] = continue_of
         if resume is not None:
             if resume_check is None or not _valid_resume(resume, entry):
                 raise SystemExit("dispatch: not queued — invalid owner-answer resume")
@@ -7229,7 +7291,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
             if e.get("lens") and e.get("branch") and lens_changed(root, e["branch"], e["lens"]):
                 # the plan moved since the first lens passed: this lens would read another plan —
                 # replaced, in this same save, by a plain plan review of the new text
-                fresh = {k: v for k, v in e.items() if k not in ("lens", "harness")}  # routed anew
+                # routed anew; the plan author is dropped too (continue: another plan text)
+                fresh = {k: v for k, v in e.items() if k not in ("lens", "harness", "author_session")}
                 at = entries.index(e)
                 entries[at:at + 1] = [] if any("intent" not in x and _same_line(fresh, x) for x in entries) else [fresh]
                 _queue_save(root, entries)
@@ -7252,7 +7315,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
                                warm=bool(e.get("warm")), fix=bool(e.get("fix")),
                                brief=e.get("brief"), refs=e.get("refs") or (), net=net,
                                lens=e.get("lens"), **({"_resume": e["resume"]} if "resume" in e else {}),
-                               **({"_launch_id": e["launch_id"]} if bound else {}))
+                               **({"_launch_id": e["launch_id"]} if bound else {}),
+                               **{k: e[k] for k in ("author_session", "continue_of") if k in e})
             except _AnswerResumeChanged as exc:
                 if bound and spawned:  # a runner was invoked: the launch evidence stays, held
                     sys.stderr.write(said.getvalue())
@@ -9346,7 +9410,9 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # one-runner release, stream K3: every supervised Codex phase runs with an explicit
                    # effort (`isolated_effort_defaults` of the Codex policy) and `--ignore-user-config`
                    # (the codex launcher adds it; the provider probe never carries it)
-                   "codex_isolation")
+                   "codex_isolation",
+                   # the one-runner release, stream W: continue the plan author's session (#558)
+                   "continue")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
@@ -9389,6 +9455,9 @@ def _check_autopilot(block: object, name: str) -> None:
         else:
             raise SystemExit(f"dispatch: {name} `autopilot.{key}` is not a known key "
                              f"({'|'.join((*AUTOPILOT_FLAGS, *AUTOPILOT_SETTINGS))})")
+    if block.get("continue") is True and block.get("repair") is not True:
+        # a resumed launch runs only under the drain's pre-spawn veto check (`autopilot.repair`)
+        raise SystemExit(f"dispatch: {name} `autopilot.continue` requires `autopilot.repair`")
 
 
 UMBRELLA_FLAGS = ("cap_roll", "authoritative_integration")  # v2.135 U3.6, off by default
@@ -9424,6 +9493,261 @@ def autopilot_settings(root: Path) -> dict:
 
 def autopilot_flag(root: Path, name: str) -> bool:
     return autopilot_settings(root).get(name) is True
+
+
+# --- continue (`autopilot.continue`, #558): the execute after a cleared plan review resumes the
+# plan author's own session. Off (absent): no argv flag, field, ledger row, check or refusal.
+CONTINUE_FILE = "continue.jsonl"  # in the records folder: `session` and `launch` rows, append-only
+CONTINUE_HARNESSES = ("claude", "codex")
+CONTINUE_COHORTS = ("continued", "fresh-ineligible", "refused", "resume-failed")
+_OWN_SESSION_FLAGS = ("--session-id", "--resume", "-r", "-c", "--continue")
+_SESSION_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{7,79}")
+
+
+def continue_armed(root: Path) -> bool:
+    """`autopilot.continue`, which the policy load allows only beside `autopilot.repair` (so
+    every resumed launch runs under the drain's pre-spawn veto check). Unreadable: off."""
+    try:
+        block = autopilot_settings(root)
+    except (Exception, SystemExit):  # noqa: BLE001
+        return False
+    return block.get("continue") is True and block.get("repair") is True
+
+
+def continue_rows(root: Path) -> list[dict]:
+    """The continue ledger's rows; a torn line costs its own row only."""
+    try:
+        data = (common_dir(root) / DISPATCH_DIR / CONTINUE_FILE).read_bytes()
+    except OSError:
+        return []
+    rows = []
+    for line in data.split(b"\n"):
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("kind") in ("session", "launch"):
+            rows.append(row)
+    return rows
+
+
+def _continue_append(root: Path, row: dict) -> None:
+    path = _records_dir(root) / CONTINUE_FILE
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({**row, "ts": time.time()}, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _binary_word(argv: list[str], word: str) -> int | None:
+    """The index of the CLI's own word in argv (`claude`, also behind `env X=1` or `npx`)."""
+    return next((i for i, a in enumerate(argv) if Path(a).name == word), None)
+
+
+def own_session_flags(argv: list[str]) -> bool:
+    """The command template already chooses or resumes a session: the dispatcher adds none."""
+    return any(a in _OWN_SESSION_FLAGS or a.split("=", 1)[0] in ("--session-id", "--resume") for a in argv)
+
+
+def continue_session_argv(argv: list[str], flag: str, session: str) -> list[str] | None:
+    """`claude … ` with `--session-id <id>` (a plan session) or `--resume <id>` (its execute)
+    after the binary word; None when the argv has no claude word or brings its own session flags."""
+    at = _binary_word(argv, "claude")
+    if at is None or own_session_flags(argv):
+        return None
+    return [*argv[:at + 1], flag, session, *argv[at + 1:]]
+
+
+def _valid_author(value: object) -> dict | None:
+    """An `author_session` as the queue carries it: the ledger row's session id and the plan blobs
+    the author wrote; anything else is no author (a fresh start)."""
+    if not (isinstance(value, dict) and isinstance(value.get("session"), str)
+            and _SESSION_ID.fullmatch(value["session"]) and isinstance(value.get("plan_blobs"), dict)
+            and value["plan_blobs"] and all(isinstance(k, str) and k and isinstance(v, str)
+                                            and _review.GIT_SHA.fullmatch(v) for k, v in value["plan_blobs"].items())):
+        return None
+    return {"session": value["session"], "plan_blobs": dict(value["plan_blobs"])}
+
+
+def _valid_continue_of(value: object) -> dict | None:
+    author = _valid_author(value)
+    if author is None or not (isinstance(value.get("tip"), str) and _review.GIT_SHA.fullmatch(value["tip"])):
+        return None
+    return {**author, "tip": value["tip"]}
+
+
+def _continue_session_row(root: Path, rec: dict) -> dict | None:
+    """W1: the ledger's `session` row of a plan record that chose a session id, written when the
+    chain hands the plan to its review — from the record and the worktree, never the queue. Its
+    `author_session` (the id and the plan blobs at the session's end head), None when either
+    cannot be read. The same row is not written twice (a redone handoff)."""
+    session, wt = rec.get("session_id"), rec.get("worktree")
+    if not (isinstance(session, str) and _SESSION_ID.fullmatch(session) and isinstance(wt, str) and wt):
+        return None
+    branch = str(rec.get("branch") or "")
+    end_head = _out(Path(wt), "rev-parse", "HEAD")
+    if not (branch and _review.GIT_SHA.fullmatch(end_head)):
+        return None
+    try:
+        paths = uncleared_plans(root, end_head, branch)
+    except Exception:  # noqa: BLE001 — unreadable evidence: no row, the execute starts fresh
+        return None
+    blobs = plan_blobs(root, end_head, paths) if paths else {}
+    if not blobs or not all(blobs.values()):
+        return None
+    row = {"kind": "session", "session": session, "issue": rec.get("issue"), "branch": branch, "worktree": wt,
+           "harness": "codex" if rec.get("harness") == "codex" else "claude", "launcher": rec.get("launcher"),
+           "model": rec.get("model"), "start_head": rec.get("start_head"), "end_head": end_head,
+           "plan_blobs": blobs, "launch_id": rec.get("launch_id")}
+    same = ("session", "end_head", "plan_blobs", "branch")
+    if not any(r.get("kind") == "session" and all(r.get(k) == row[k] for k in same) for r in continue_rows(root)):
+        _continue_append(root, row)
+    return {"session": session, "plan_blobs": blobs}
+
+
+def continue_carry(root: Path, rec: dict, successor: dict | None) -> dict:
+    """W2: the continue fields the chain's successor carries across a plan review (armed only).
+
+    - the plan review queued from a plan session: `author_session` (its ledger row is written here);
+    - a first lens's second lens: the same `author_session`;
+    - the execute after the final lens: `continue_of` = the author plus `tip`, the reviewer
+      worktree's HEAD — only while the plan blobs there are exactly the author's (any appended
+      record, a DECISION too, drops the author: the execute starts fresh).
+    Anything else, or the flag off: nothing."""
+    if not successor or not continue_armed(root):
+        return {}
+    phase, plan_review = successor.get("phase"), bool(successor.get("plan_review"))
+    if rec.get("phase") == "plan" and phase == "review" and plan_review and not successor.get("lens"):
+        author = _continue_session_row(root, rec)
+        return {"author_session": author} if author else {}
+    author = _valid_author(rec.get("author_session"))
+    if author is None or rec.get("phase") != "review" or not rec.get("plan_review"):
+        return {}
+    if phase == "review" and plan_review and successor.get("lens"):
+        return {"author_session": author}
+    if phase != "execute":
+        return {}
+    wt = rec.get("worktree")
+    tip = _out(Path(wt), "rev-parse", "HEAD") if isinstance(wt, str) and wt else ""
+    if not _review.GIT_SHA.fullmatch(tip):
+        return {}
+    if plan_blobs(root, tip, list(author["plan_blobs"])) != author["plan_blobs"]:
+        print(f"dispatch: {rec.get('branch')} — continue: the reviewed plan is not the author's text "
+              "(plan-changed); the execute starts fresh")
+        return {}
+    return {"continue_of": {**author, "tip": tip}}
+
+
+def _continue_cleared(root: Path, head: str, branch: str) -> str | None:
+    """The stop rule: why a continued execute may not run on `head`, None when its committed plan
+    is cleared. No plan, an uncleared Tier 2+ plan and a read that raises all refuse."""
+    try:
+        tier, cleared = plan_review_state_at(root, head, branch)
+    except Exception as exc:  # noqa: BLE001 — an unreadable plan state refuses
+        return f"the plan review state at {head[:12]} cannot be read ({exc})"
+    if tier is None:
+        return f"no committed plan at {head[:12]}"
+    if not cleared:
+        return f"the Tier {tier} plan at {head[:12]} is not cleared by a plan review"
+    return None
+
+
+def _continue_transcript(row: dict) -> bool:
+    """The author's transcript is on this host: claude's under its project directory (the
+    worktree's slug), codex's rollout named by its thread id."""
+    session = str(row.get("session") or "")
+    if row.get("harness") == "claude":
+        return any(glob.glob(os.path.expanduser(f"~/.claude/projects/{slug}/{glob.escape(session)}.jsonl"))
+                   for slug in _slug_globs(str(row.get("worktree") or "")))
+    return bool(glob.glob(os.path.expanduser(f"~/.codex/sessions/**/rollout-*-{glob.escape(session)}.jsonl"),
+                          recursive=True))
+
+
+def continue_admission(root: Path, cont: object, *, issue: int, branch: str, argv: list[str], harness: str,
+                       remote: bool, runner: str, plain: bool, records_now: list[dict]) -> dict:
+    """W3 (armed, execute): the cohort of this start. `refused` (rc 3, nothing spawned): a
+    `continue_of` whose committed plan is not cleared at its tip. A re-validation miss is
+    `fresh-ineligible` with its reason, the base's fresh start; every check reads state the
+    queue entry cannot forge. `continued` carries the session and the ledger row."""
+    out = {"cohort": "fresh-ineligible", "reason": "no-session-id", "session": None, "cont": None, "row": None}
+    if cont is None:
+        return out
+    cont = _valid_continue_of(cont)
+    if cont is None:
+        return {**out, "reason": "invalid-continue-of"}
+    out.update(session=cont["session"])
+    why = _continue_cleared(root, cont["tip"], branch)
+    if why:
+        return {**out, "cohort": "refused", "reason": "plan-not-cleared", "why": why}
+
+    def miss(reason: str) -> dict:
+        return {**out, "reason": reason}
+    rows = [r for r in continue_rows(root) if r.get("kind") == "session" and r.get("session") == cont["session"]]
+    if not rows:
+        return miss("no-ledger-row")
+    row = rows[-1]
+    if row.get("issue") != issue or row.get("branch") != branch:
+        return miss("issue-or-branch")
+    if row.get("harness") not in CONTINUE_HARNESSES:
+        return miss("harness-unsupported")
+    if remote or runner != "detached" or not plain:
+        return miss("not-local-headless")
+    wt = _worktrees(root).get(branch)
+    if wt is None or str(wt) != row.get("worktree"):
+        return miss("worktree")
+    if (row.get("plan_blobs") != cont["plan_blobs"]
+            or plan_blobs(root, cont["tip"], list(cont["plan_blobs"])) != cont["plan_blobs"]):
+        return miss("plan-changed")
+    end = row.get("end_head")
+    if not (isinstance(end, str) and _review.GIT_SHA.fullmatch(end)
+            and _git(root, "merge-base", "--is-ancestor", end, cont["tip"]).returncode == 0):
+        return miss("head-moved")
+    # the launcher stays null until the launcher registry names one (stream R's `resolve`)
+    if harness != row.get("harness") or row.get("launcher") is not None:
+        return miss("harness-changed")
+    if any(r.get("alive") and r.get("session_id") == cont["session"] for r in records_now):
+        return miss("session-live")
+    if harness == "codex":  # the codex resume shape lands with the supervisor's resume slot
+        return miss("harness-unsupported")
+    if own_session_flags(argv):
+        return miss("own-session-flags")
+    if not _continue_transcript(row):
+        return miss("transcript-missing")
+    return {**out, "cohort": "continued", "reason": None, "cont": cont, "row": row}
+
+
+def continue_failed(root: Path, rec: dict) -> str | None:
+    """Armed: why the run of `rec` cannot advance — its continue ledger says `resume-failed`
+    (the resumed worker's effects in the checkout are unknown). None otherwise."""
+    lid = rec.get("launch_id")
+    if not lid or not continue_armed(root):
+        return None
+    if any(r.get("kind") == "launch" and r.get("launch_id") == lid and "resume-failed" in (r.get("cohort"), r.get("reason"))
+           for r in continue_rows(root)):
+        return f"its resumed session failed (resume-failed, launch {lid[:12]})"
+    return None
+
+
+def _continue_launch_row(root: Path, state: dict, *, issue: int, branch: str, launch_id: str | None) -> None:
+    _continue_append(root, {"kind": "launch", "cohort": state["cohort"], "reason": state.get("reason"),
+                            "session": state.get("session"), "issue": issue, "branch": branch,
+                            "launch_id": launch_id})
+
+
+def continue_recheck(root: Path, state: dict, worktree: Path, branch: str) -> str | None:
+    """The stop rule again, after the worktree sync, on the HEAD the worktree actually has: it
+    must be the admitted tip, carry the author's plan blobs exactly with no edit in the worktree,
+    and its committed plan must be cleared. Why not, else None."""
+    cont = state["cont"]
+    head = _out(worktree, "rev-parse", "HEAD")
+    if head != cont["tip"]:
+        return f"the worktree's HEAD {head[:12] or '(none)'} is not the admitted tip {cont['tip'][:12]}"
+    paths = list(cont["plan_blobs"])
+    if _out(worktree, "status", "--porcelain", "--untracked-files=all", "--", *paths):
+        return f"a plan file differs from HEAD in the worktree ({', '.join(paths)})"
+    if plan_blobs(worktree, "HEAD", paths) != cont["plan_blobs"]:
+        return "the plan text at HEAD is not the author's"
+    return _continue_cleared(root, head, branch)
 
 
 class _TickLog:
@@ -11201,6 +11525,9 @@ def judge_pushed(ctx: ChainContext) -> Hold | Advance:
     root, branch = ctx.root, ctx.record["branch"]
     if dry_run(ctx):
         return Hold(f"dispatch: would check {branch} on origin (tasks done, code beyond the attestation)")
+    if (why := continue_failed(root, ctx.record)) is not None:
+        return Hold(f"dispatch: {branch} reported pushed, but {why}; not queuing a review — the steward decides",
+                    "stderr", reason="resume-failed")
     done, code = work_complete_on_origin(root, branch), new_code_on_origin(root, branch)
     if code is None or done is None:
         return Hold(f"dispatch: {branch} reported pushed — cannot read its plan or code on origin; "
@@ -12014,6 +12341,7 @@ def _chain_handoff(state: ChainProgress) -> ChainProgress | None:
                      "harness": carried if lens is None else
                      (None if lens["harness"] == runtime_harness(load_policy(root), "review") else lens["harness"]),
                      "cls": rec.get("cls"), "lens": lens}
+        successor.update(continue_carry(root, rec, successor))
     try:
         handoff_step(root, rec, successor, offer_tip=adv.offer_tip if successor is None else None)
     except HandoffRefused as exc:
@@ -12036,10 +12364,11 @@ def _chain_queue(state: ChainProgress) -> ChainProgress:
         # Only a steward-selected harness travels with the work, and it
         # never crosses a code review. The task class travels with the work.
         carried = carried_harness(rec, nxt)
+        carry = continue_carry(root, rec, {"phase": nxt, "plan_review": plan_review, "lens": lens})
         queue_add(root, issue=issue, phase=nxt, tier=tier, branch=branch, plan_review=plan_review,
                   harness=carried if lens is None else
                   (None if lens["harness"] == runtime_harness(load_policy(root), "review")
-                   else lens["harness"]), cls=rec.get("cls"), lens=lens)
+                   else lens["harness"]), cls=rec.get("cls"), lens=lens, **carry)
     except (OSError, SystemExit) as exc:
         command = (f"dispatch.py queue add --issue {issue} --phase {nxt}"
                    + (" --plan-review" if plan_review else "")
