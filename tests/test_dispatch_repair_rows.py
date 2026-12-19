@@ -49,11 +49,11 @@ def _to_review_pass(w, *, tick=True, tip=TIP):
     assert w.reviews() == 1
     w.kill_workers()
     w.d._report.write_report(w.out, "review-pass", issue=5, note="", worker="b5")
-    w.mp.setattr(w.d, "_attested_origin_tip", lambda *_a, **_k: tip)
+    w.mp.setattr(w.d, "_attested_origin_tip", lambda *_a, **_k: tip, raising=False)
     w.mp.setattr(w.d, "_train_offer_hold", lambda *_a, **_k: None)
     w.mp.setattr(w.d, "_tip_passed", lambda *_a, **_k: True)  # the tip's own pass (offer-unproven aside)
     w.mp.setattr(w.d, "_same_chain_session", lambda *_a, **_k: True)
-    w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None)  # the world has no origin: TIP is synthetic
+    w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None, raising=False)  # the world has no origin: TIP is synthetic
     if tick:
         w.tick()
 
@@ -331,11 +331,11 @@ def test_other_causes_never_repair(world, cause, hold):
 def _seed_offer(w, oid, *, consumed_sig=None, quick=False):
     """An open offer of b5 at `oid` (optionally consumed once with signature `consumed_sig`)."""
     o = w.d.offer_id("b5", oid)
-    w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None)
+    w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None, raising=False)
     w.d._offer_append(w.out, {"kind": "offered", "offer_id": o, "branch": "b5", "oid": oid, "issue": 5,
                               "tier": 2, "source": {"started": 1, "phase": "review"},
                               **({"quick": True} if quick else {})})
-    w.d._offer_append(w.out, {"kind": "open", "offer_id": o})
+    w.d._offer_append(w.out, {"kind": "open", "offer_id": o, **w.d._drops_at(w.out)})
     if consumed_sig:
         w.d._offer_append(w.out, {"kind": "consumed", "offer_id": o, "receipt": "r-" + oid[:6],
                                   "launch_id": w.d._train_fix_launch_id(o), "branch": "b5",
@@ -521,6 +521,21 @@ def test_a_torn_offer_file_never_blocks_a_stop(render, tmp_path, armed):
     assert d.main(["--root", str(out), "stop", "other"]) in (0, 2)  # 2: nothing ran on it — the base word
 
 
+def test_a_regular_file_at_the_queue_path_stops_as_the_base(render, tmp_path):
+    """r3 #8: flags off, never armed, a regular file where the queue directory would be: `dispatch
+    stop` takes the base path (branch lock only) — the offer probe is read-only and creates
+    nothing."""
+    out = render(tmp_path / "repo", {"project_name": "h", "modules": {}})
+    _repo(out)
+    d = _load_dispatch(out)
+    queue = d._records_dir(out) / "queue"
+    queue.parent.mkdir(parents=True, exist_ok=True)
+    queue.write_text("not a directory\n")
+    _git(out, "branch", "other")
+    assert d.main(["--root", str(out), "stop", "other"]) == 2  # nothing ran on it — the base word
+    assert queue.is_file() and queue.read_text() == "not a directory\n"
+
+
 def test_an_unproven_tip_holds_and_keeps_the_source(world):
     """Armed, the review-pass at a tip without its own qualifying pass stages nothing: the
     source stands on a visible hold. Flag off the base retires it as before."""
@@ -561,6 +576,95 @@ def test_an_open_offer_has_a_dwell_clock_that_closes_on_consumption(world):
     w.tick()
     w.d._autopilot_dwell(w.out)
     assert not [h for h in w.holds("dwell") if (h.get("detail") or {}).get("state") == "offered"]
+
+
+def test_a_veto_return_over_an_open_offer_holds_after_a_stop(world):
+    """r3 #2: veto → stop → return. The source retired into an open train offer; the veto
+    commits, the owner's stop runs before its return is queued: the return snapshot names the
+    offer, so nothing is queued blind — a visible `owner-veto-held`. Flag off: the base."""
+    from test_dispatch_handoff_invariants import VETOED, _ask_in_b5
+    w = world
+    _armed_only(w)
+    oq, _wt, qid = _ask_in_b5(w)
+    _to_review_pass(w)
+    assert _kinds(w) == ["offered", "open"] and not w.d.records(w.out)
+    real = oq._enqueue_return
+
+    def stop_first(*a, **kw):
+        assert w.owner_stop() == 0  # stops the open offer
+        return real(*a, **kw)
+    w.mp.setattr(oq, "_enqueue_return", stop_first)
+    assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+    assert _queued(w) == [] and w.holds("owner-veto-held") and _kinds(w)[-1] == "stopped"
+    w.tick()
+    assert _executes(w) == 1
+
+
+@pytest.mark.parametrize("stop_gen", ["none", "after", "before"])
+def test_a_branch_stop_is_ordered_by_generation_not_clock(world, stop_gen):
+    """r3 #3: a branch-scoped stop row against an open offer. No generation, or a later one
+    (written at a wall clock that ran backwards, ts 0) — the offer counts as stopped; an earlier
+    generation predates the offer — it repairs."""
+    w = world
+    _armed_only(w)
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    _seed_offer(w, "1" * 40)
+    staged = _offers(w)[0]["gen"]
+    row = {"kind": "branch-stop", "branch": "b5", "ts": 0.0,
+           **({"gen": staged + 5} if stop_gen == "after" else {"gen": staged - 1} if stop_gen == "before" else {})}
+    with open(w.d._queue_dir(w.out) / "offer-stops.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    time.sleep(0.05)
+    _drop(w, oid="1" * 40)
+    w.tick()
+    if stop_gen == "before":
+        assert len(_fixes(w)) == 1 and not w.holds("drop-stopped")
+    else:
+        assert _fixes(w) == [] and w.holds("drop-stopped")
+
+
+def test_a_receipt_written_before_the_offer_opened_holds(world):
+    """r3 #5: the receipt is newer than `offered` but the drops file held it before the `open`
+    row — the source still stood: `repair-early`, never a launch."""
+    w = world
+    _armed_only(w)
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None, raising=False)
+    o = w.d.offer_id("b5", "1" * 40)
+    w.d._offer_append(w.out, {"kind": "offered", "offer_id": o, "branch": "b5", "oid": "1" * 40, "issue": 5,
+                              "tier": 2, "source": {"started": 1, "phase": "review"}})
+    time.sleep(0.05)
+    _drop(w, oid="1" * 40)
+    w.d._offer_append(w.out, {"kind": "open", "offer_id": o, **w.d._drops_at(w.out)})
+    w.tick()
+    assert _fixes(w) == [] and w.holds("repair-early") and _kinds(w)[-1] == "disposed"
+
+
+def test_an_open_offer_clock_closes_when_its_tip_landed(world):
+    """r3 #10: an open offer's dwell clock closes on positive evidence that the offered tip is
+    in the integration branch; while that cannot be read the clock stays."""
+    w = world
+    _armed_only(w)
+    w.set_autopilot({"repair": True, "dwell": True, "dwell_hours": {"review-pass": 0.0001}})
+    _git(w.out, "checkout", "-q", "-b", "side")
+    (w.out / "side.txt").write_text("side\n")
+    _git(w.out, "add", "side.txt")
+    _git(w.out, "commit", "-q", "-m", "side")
+    tip = _git(w.out, "rev-parse", "HEAD").stdout.strip()
+    _git(w.out, "checkout", "-q", "main")
+    _to_review_pass(w, tip=tip)
+    time.sleep(1.0)
+
+    def offered():
+        w.d._autopilot_dwell(w.out)
+        return [h for h in w.holds("dwell") if (h.get("detail") or {}).get("state") == "offered"]
+    assert len(offered()) == 1
+    _git(w.out, "merge", "-q", "--ff-only", "side")
+    real = w.d._review.integration_refs
+    w.mp.setattr(w.d._review, "integration_refs", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable")))
+    assert len(offered()) == 1  # not told: the clock stays
+    w.mp.setattr(w.d._review, "integration_refs", real)
+    assert offered() == []
 
 
 def test_a_repeated_tick_adds_no_hold(world):
@@ -661,7 +765,8 @@ def test_ac4_the_explicit_stop_variant_does_not_repair(armed_world):
 
 
 def test_ac4_repair_allowance_bounds_changing_signatures(armed_world):
-    """Three train-fixes with three signatures: the default limit holds the fourth [R]."""
+    """Three train-fixes with three signatures: the default limit holds the fourth [no-base: the
+    allowance counts consumed offer rows, a store the base never had — seeded here]."""
     w = armed_world
     w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
     for n in "123":
@@ -674,6 +779,8 @@ def test_ac4_repair_allowance_bounds_changing_signatures(armed_world):
 
 
 def test_ac4_the_same_signature_holds_early(armed_world):
+    """[no-base: the signature is read from consumed offer rows, a store the base never had —
+    seeded here]."""
     w = armed_world
     w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
     _seed_offer(w, "1" * 40, consumed_sig=_sig(w, "red", ["tests/test_a.py"]))
@@ -780,7 +887,7 @@ def test_preboard_receipts_wait_for_the_end_of_the_batch(render, tmp_path, monke
     o = d.offer_id("bad", sha)
     d._offer_append(out, {"kind": "offered", "offer_id": o, "branch": "bad", "oid": sha, "issue": 1, "tier": 2,
                           "source": {"started": int(time.time()) - 60, "phase": "review"}})
-    d._offer_append(out, {"kind": "open", "offer_id": o})
+    d._offer_append(out, {"kind": "open", "offer_id": o, **d._drops_at(out)})
     d.drain = lambda *_a, **_k: 0  # the consumption is the subject, not the launch
 
     def consumed():
@@ -826,19 +933,21 @@ def _train_drop_world(render, tmp_path):
     o = d.offer_id("alpha", oid)
     d._offer_append(out, {"kind": "offered", "offer_id": o, "branch": "alpha", "oid": oid, "issue": 1, "tier": 2,
                           "source": {"started": int(time.time()) - 60, "phase": "review", "worktree": str(wt)}})
-    d._offer_append(out, {"kind": "open", "offer_id": o})
+    d._offer_append(out, {"kind": "open", "offer_id": o, **d._drops_at(out)})
     suite = "test ! -e src/BROKEN"
     _run_in_process(_load_train(out), out, push=True, suite=suite, retry=suite)
     assert [(r["branch"], r["cause"], r["oid"]) for r in _receipts(out)] == [("alpha", "red", oid)]
     return d, out, launches, oid
 
 
-@pytest.mark.parametrize("armed", [False, True])
-def test_ac4_a_published_pass_dropped_red_repairs_once(render, tmp_path, armed):
-    """AC-4 end to end, nothing seeded: a review session passes (its pass published at the tip),
-    `chain` offers it, the real `train.run` drops it red, `chain` → drain launches exactly one
-    train-fix execute. Flag off: the review retires and nothing repairs."""
-    from test_train import _branch, _load_train, _run_in_process, _with_origin
+PASS_LINE = ("REVIEW work=1 tier=2 reviewer=fresh model=cross independence=bundle,non-implementing "
+             "verdict=pass round=1\n")
+
+
+def _alpha_review(render, tmp_path, armed, journal):
+    """A real review session of alpha (issue #1) whose tip adds `journal` to the review journal;
+    beta rides along. Returns (d, out, launches) with the review launched and killed."""
+    from test_train import _branch, _with_origin
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
     if armed:
@@ -849,22 +958,30 @@ def test_ac4_a_published_pass_dropped_red_repairs_once(render, tmp_path, armed):
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "fake worker")
     _branch(out, "alpha", {"src/BROKEN": "x\n"})
-    _git(out, "checkout", "-q", "alpha")  # the review's own pass for issue #1, added at the tip
-    (out / ".process-work/journal/review.md").write_text(
-        "REVIEW work=1 tier=2 reviewer=fresh model=cross independence=bundle,non-implementing "
-        "verdict=pass round=1\n")
+    _git(out, "checkout", "-q", "alpha")  # the review's own record for issue #1, added at the tip
+    (out / ".process-work/journal/review.md").write_text(journal)
     _git(out, "add", "-A")
-    _git(out, "commit", "-q", "-m", "review: 1 pass")
+    _git(out, "commit", "-q", "-m", "review: 1")
     _git(out, "checkout", "-q", "main")
     _branch(out, "beta", {"src/b.py": "b\n"})
     for b in ("main", "alpha", "beta"):
         _git(out, "push", "-q", "origin", b)
     d = _load_dispatch(out)
+    assert d.start(out, issue=1, phase="review", tier=2, branch="alpha", title=None, dry_run=False) == 0
+    time.sleep(1.5)
+    _kill_all(launches)
+    d._report.write_report(out, "review-pass", issue=1, note="", worker="alpha", model="claude-opus-5")
+    return d, out, launches
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_ac4_a_published_pass_dropped_red_repairs_once(render, tmp_path, armed):
+    """AC-4 end to end, nothing seeded: a review session passes (its pass published at the tip),
+    `chain` offers it, the real `train.run` drops it red, `chain` → drain launches exactly one
+    train-fix execute. Flag off: the review retires and nothing repairs [R]."""
+    from test_train import _load_train, _run_in_process
+    d, out, launches = _alpha_review(render, tmp_path, armed, PASS_LINE)
     try:
-        assert d.start(out, issue=1, phase="review", tier=2, branch="alpha", title=None, dry_run=False) == 0
-        time.sleep(1.5)
-        _kill_all(launches)
-        d._report.write_report(out, "review-pass", issue=1, note="", worker="alpha", model="claude-opus-5")
         real_drain, d.drain = d.drain, lambda *_a, **_k: 0  # the offer tick launches nothing
         assert d.chain(out) == 0
         assert not d.records(out)  # the review retired on both revisions
@@ -875,6 +992,25 @@ def test_ac4_a_published_pass_dropped_red_repairs_once(render, tmp_path, armed):
         time.sleep(1.5)
         assert _launched(launches) == (["review", "execute"] if armed else ["review"])
         assert [r["phase"] for r in d.records(out)] == (["execute"] if armed else [])
+    finally:
+        _kill_all(launches)
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_a_quoted_pass_in_a_fenced_block_proves_no_offer(render, tmp_path, armed):
+    """r3 #6: the tip adds a `REVIEW … verdict=pass` only inside a fenced quotation — the
+    standing-review lookup reads no record there. Armed: `offer-unproven`, the review stands;
+    flag off: the base retires it."""
+    d, out, launches = _alpha_review(render, tmp_path, armed, "Quoted from the brief:\n\n```\n" + PASS_LINE + "```\n")
+    try:
+        d.drain = lambda *_a, **_k: 0
+        assert d.chain(out) == 0
+        held = [h for h in d.open_holds(out) if h.get("reason") == "offer-unproven"]
+        if armed:
+            assert [r["phase"] for r in d.records(out)] == ["review"] and held
+            assert not (d._queue_dir(out) / "offers.jsonl").exists()
+        else:
+            assert not d.records(out) and not held
     finally:
         _kill_all(launches)
 
@@ -938,6 +1074,67 @@ def test_a_train_fix_holds_when_the_branch_moved_before_consumption(render, tmp_
         time.sleep(1.0)
         assert _launched(launches) == [] and not [e for e in d.queue_load(out) if e.get("fix")]
         assert [h for h in d.open_holds(out) if h.get("reason") == "repair-moved"]
+    finally:
+        _kill_all(launches)
+
+
+def test_a_train_fix_holds_when_the_checkout_is_ahead_unpublished(render, tmp_path):
+    """r3 #1: origin still stands at the boarded OID, but the source checkout carries an
+    unpublished commit — the final pre-spawn check reads its HEAD: `repair-moved`, no spawn."""
+    d, out, launches, oid = _train_drop_world(render, tmp_path)
+    try:
+        wt = out.parent / "wt-alpha"
+        (wt / "src/local.py").write_text("local\n")
+        _git(wt, "add", "-A")
+        _git(wt, "commit", "-q", "-m", "local only")
+        assert d.chain(out) == 0
+        time.sleep(1.0)
+        assert _launched(launches) == []
+        assert [h for h in d.open_holds(out) if h.get("reason") == "repair-moved"]
+    finally:
+        _kill_all(launches)
+
+
+def test_a_steward_block_then_started_still_holds_the_train_fix(render, tmp_path):
+    """r3 #4: the standing-hold release rules run once the train's own report is set aside: the
+    steward's `blocked` is not released by a later `started` — the train-fix holds."""
+    d, out, launches, _oid = _train_drop_world(render, tmp_path)
+    try:
+        time.sleep(1.1)
+        d._report.write_report(out, "blocked", issue=1, note="hold: the owner asked to wait", worker="alpha",
+                               by="steward")
+        time.sleep(1.1)
+        d._report.write_report(out, "started", issue=1, note="", worker="alpha")
+        assert d.chain(out) == 0
+        time.sleep(1.0)
+        assert _launched(launches) == []
+        assert [h for h in d.open_holds(out) if h.get("reason") == "launch-held"]
+    finally:
+        _kill_all(launches)
+
+
+def test_a_veto_replacing_a_queued_train_fix_keeps_the_drop_report(render, tmp_path, monkeypatch):
+    """r3 #9: an owner veto replaces the queued train-fix with its rework; the rework keeps
+    the train's drop-report exemption (not the OID pin), so the second drain launches it past
+    the train's own `blocked`."""
+    d, out, launches, _oid = _train_drop_world(render, tmp_path)
+    try:
+        real_drain = d.drain
+        monkeypatch.setattr(d, "drain", lambda *_a, **_k: 0)
+        assert d.chain(out) == 0
+        [fix] = [e for e in d.queue_load(out) if e.get("fix")]
+        assert fix["drop_report"] and fix["train_fix"]["oid"] == _oid
+        oq = d._owner_questions()
+        veto = oq.Veto("q1", ".process-work/plans/p.md", "execute", "A", "Which way?", "not A", "2026-12-19")
+        monkeypatch.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("execute", (veto,), False, True))
+        monkeypatch.setattr(d, "drain", real_drain)
+        assert d.chain(out) == 0  # first drain: the train-fix is replaced by the veto's rework
+        [rework] = d.queue_load(out)
+        assert rework["drop_report"] == fix["drop_report"] and "train_fix" not in rework
+        assert _launched(launches) == []
+        assert d.chain(out) == 0  # second drain: the rework launches past the train's own report
+        time.sleep(1.5)
+        assert _launched(launches) == ["execute"] and d.queue_load(out) == []
     finally:
         _kill_all(launches)
 
@@ -1094,7 +1291,7 @@ def rebuild_review(render, tmp_path):
     by the real `start` and passed at the tip (round 2). `chain` then judges that review."""
     made = []
 
-    def make(armed: bool, done: bool, *, speckit: bool = False):
+    def make(armed: bool, done: bool, *, speckit: bool = False, unpushed: bool = False):
         top = tmp_path / f"r{len(made)}"
         top.mkdir()
         out = render(top / "repo", {"project_name": "d", "modules": {"speckit": True} if speckit else {}})
@@ -1142,6 +1339,10 @@ def rebuild_review(render, tmp_path):
         wt = d._worktrees(out)[BR]
         _plan_pass(wt, base, _git(wt, "rev-parse", "HEAD").stdout.strip(), 2)
         _commit_push(wt, "review: 55-plan rebuild pass")
+        if unpushed:  # the final lens's own artifact (the local tip) is not what origin carries
+            (wt / "later.py").write_text("y = 2\n")
+            _git(wt, "add", "-A")
+            _git(wt, "commit", "-q", "-m", "later, not pushed")
         d.plan_gates = lambda *_a, **_k: None  # the project's plan gates are not this route's subject
         d._report.write_report(out, "review-pass", issue=55, note="", worker=BR, model="claude-opus-5")
         assert d.chain(out) == 0
@@ -1173,3 +1374,9 @@ def test_after_the_rebuild_review_open_tasks_go_to_execute(rebuild_review):
 def test_a_spec_kit_rebuild_holds_armed(rebuild_review):
     """Spec Kit: the `REPLAN … rebuild` line in `specs/<feature>/plan.md` is seen — held too."""
     assert rebuild_review(True, True, speckit=True) == ([], [("review", True)], True)
+
+
+def test_a_rebuild_whose_local_tip_differs_from_origin_holds_armed(rebuild_review):
+    """r3 #7: the rebuild check reads the artifact the final lens cleared (the local worktree
+    tip); local and origin differ — `rebuild-held`, nothing launched, even with a task open."""
+    assert rebuild_review(True, False, unpushed=True) == ([], [("review", True)], True)

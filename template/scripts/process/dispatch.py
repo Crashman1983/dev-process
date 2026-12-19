@@ -5960,12 +5960,15 @@ def _handoff_fields(e: dict, entry: dict) -> bool:
         entry["attempt"] = e["attempt"]
     if "train_fix" in e:
         pin = e["train_fix"]
-        if not (isinstance(pin, dict) and {"offer_id", "oid"} <= set(pin) <= {"offer_id", "oid", "report"}
-                and "launch_id" in entry and ("report" not in pin or _report_identity(pin["report"]) == pin["report"])
+        if not (isinstance(pin, dict) and set(pin) == {"offer_id", "oid"} and "launch_id" in entry
                 and isinstance(pin["offer_id"], str) and re.fullmatch(r"[0-9a-f]{32}", pin["offer_id"])
                 and isinstance(pin["oid"], str) and re.fullmatch(r"[0-9a-f]{40,64}", pin["oid"])):
             return False
         entry["train_fix"] = dict(pin)
+    if "drop_report" in e:
+        if "launch_id" not in entry or _report_identity(e["drop_report"]) != e["drop_report"]:
+            return False
+        entry["drop_report"] = dict(e["drop_report"])
     return True
 
 
@@ -6177,7 +6180,7 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               refs: list[str] | tuple[str, ...] = (), lens: dict | None = None,
               resume: dict | None = None, resume_check=None,
               launch_id: str | None = None, source: dict | None = None, train_fix: dict | None = None,
-              _locked: bool = False) -> bool:
+              drop_report: dict | None = None, _locked: bool = False) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -6208,6 +6211,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
             entry.update(launch_id=launch_id, source=source)
             if train_fix is not None:  # U1.4: the drop's offer and the exact boarded OID it repairs
                 entry["train_fix"] = dict(train_fix)
+            if drop_report is not None:  # U1.4: the train's own `blocked` line, read past at launch
+                entry["drop_report"] = dict(drop_report)
         if harness is not None:
             entry["harness"] = harness
         if plan_review:
@@ -6686,17 +6691,24 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
                 None)
     oq = _owner_questions()
     pin = e.get("train_fix")
-    if isinstance(pin, dict) and (moved := _train_fix_pin(root, branch, pin.get("oid"))):
-        return ("repair-moved", moved, pin.get("oid"))
+    if isinstance(pin, dict):
+        if moved := _train_fix_pin(root, branch, pin.get("oid"), checkout=Path(wt)):
+            return ("repair-moved", moved, pin.get("oid"))
+    drop = e.get("drop_report")
     if not e.get("resume"):
         try:
             # the strict local and published view: a hold another host published counts
             reports = _report.read_reports(root, remote=True, strict=True)
             seen = reports
-            if isinstance(pin, dict) and isinstance(pin.get("report"), dict):
+            if isinstance(drop, dict):
                 # U1.4: the drop's own `blocked`, the exact line its receipt names, is this repair's
-                # trigger, not a hold; any other report — a steward's, a decision, infra — still holds
-                seen = [r for r in reports if not _the_train_drop(r, pin["report"], branch)]
+                # trigger, not a hold; any other report — a steward's, a decision, infra — still holds,
+                # and so does a standing hold by the train's own release rules (`tower.train_holds`)
+                seen = [r for r in reports if not _the_train_drop(r, drop, branch)]
+                import tower  # noqa: PLC0415
+                if (held := tower.train_holds(root, rows=seen).get(branch)) is not None:
+                    return ("launch-held", f"{branch} stands blocked ({_report.blocked_class(held)}): "
+                                           f"{str(held.get('note') or '')[:120]}", held.get("epoch"))
             rep = session_report({"branch": branch, "started": src.get("started")}, seen)
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
@@ -6799,7 +6811,10 @@ def _launch_gate(root: Path, entries: list[dict], e: dict) -> bool:
         fresh = {"issue": e["issue"], "phase": state.target, "tier": e.get("tier"), "branch": branch,
                  **({"cls": e["cls"]} if e.get("cls") else {}),
                  **({"track": e["track"]} if e.get("track") else {}),
-                 "brief": oq.return_brief(state.vetoes), "launch_id": uuid.uuid4().hex, "source": dict(src)}
+                 "brief": oq.return_brief(state.vetoes), "launch_id": uuid.uuid4().hex, "source": dict(src),
+                 # U1.4: the train's drop report stays read past for the veto's rework (the OID pin
+                 # was the repair's: the rework is the owner's word on this branch, not a train-fix)
+                 **({"drop_report": dict(e["drop_report"])} if isinstance(e.get("drop_report"), dict) else {})}
         twin = [x for x in entries if x is not e and "intent" not in x and x.get("source") == src
                 and x["phase"] == fresh["phase"] and x.get("brief") == fresh["brief"]]
         if twin:  # the veto's rework is already staged for this source: this row only goes
@@ -6941,6 +6956,7 @@ def _stop_cancelling(root: Path, branch: str, *, force: bool) -> int:
 # `<common>/process-drops.jsonl`, written by the train with the exact boarded OID.
 OFFERS_FILE = "offers.jsonl"
 OFFER_STOPS_FILE = "offer-stops.jsonl"  # branch-scoped stops, written without reading the offers
+OFFER_GEN_FILE = "offers.gen"  # the generation counter rows carry (under the queue lock)
 DROPS_FILE = "process-drops.jsonl"
 REPAIR_MAX_ATTEMPTS = 3  # train-fix repairs per work item (branch), `autopilot.repair_max_attempts`
 REPAIR_CAUSES = ("red", "preboard-red")  # the passenger's own red: one train-fix
@@ -7002,10 +7018,25 @@ def _offers_load(root: Path) -> list[dict]:
     return _jsonl_strict(_queue_dir(root) / OFFERS_FILE, _valid_offer_row)
 
 
+def _offer_gen(root: Path) -> int | None:
+    """The next offer generation, written under the queue lock (never a wall clock): offers and
+    branch stops are ordered by it. None: it cannot be told (the reader then counts a stop)."""
+    path = _queue_dir(root) / OFFER_GEN_FILE
+    try:
+        n = int(path.read_text(encoding="utf-8")) if path.exists() else 0
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(str(n + 1), encoding="utf-8")
+        os.replace(tmp, path)
+        return n + 1
+    except (OSError, ValueError):
+        return None
+
+
 def _offer_append(root: Path, row: dict) -> None:
     path = _queue_dir(root) / OFFERS_FILE
+    gen = _offer_gen(root)
     with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({**row, "ts": time.time()}, sort_keys=True) + "\n")
+        fh.write(json.dumps({**row, "ts": time.time(), **({"gen": gen} if gen else {})}, sort_keys=True) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
 
@@ -7020,7 +7051,7 @@ def _offer_states(rows: list[dict]) -> dict[str, dict]:
             out[o] = {"offered": r, "state": "offered"}
         elif o in out and out[o]["state"] != "stopped":
             if r["kind"] == "open" and out[o]["state"] == "offered":
-                out[o]["state"] = "open"
+                out[o].update(state="open", open=r)
             elif r["kind"] == "stopped" and out[o]["state"] != "consumed":
                 out[o]["state"] = "stopped"
             elif r["kind"] == "consumed":
@@ -7028,8 +7059,23 @@ def _offer_states(rows: list[dict]) -> dict[str, dict]:
     return out
 
 
+def _offer_snapshot(root: Path, branch: str) -> list[list[str]]:
+    """The branch's offers as [id, state] (and its branch stops), read-only; raises when unreadable."""
+    if not (_records_dir(root) / "queue" / OFFERS_FILE).is_file():
+        return []
+    states = _offer_states(_offers_load(root))
+    stops = (_records_dir(root) / "queue" / OFFER_STOPS_FILE)
+    n = sum(1 for ln in stops.read_text(encoding="utf-8").splitlines() if f'"branch": {json.dumps(branch)}' in ln) \
+        if stops.is_file() else 0
+    return [[o, v["state"]] for o, v in sorted(states.items()) if v["offered"].get("branch") == branch] + (
+        [["branch-stop", str(n)]] if n else [])
+
+
 def _offers_peek(root: Path, branch: str) -> bool:
-    """A staged or open offer of the branch, or an unreadable store (it may hold one)."""
+    """A staged or open offer of the branch, or an unreadable store (it may hold one). Read-only:
+    no offer history (no regular offers file) is the base — a damaged queue path included."""
+    if not (_records_dir(root) / "queue" / OFFERS_FILE).is_file():
+        return False
     try:
         states = _offer_states(_offers_load(root))
     except (_QueueReadError, OSError):
@@ -7069,8 +7115,10 @@ def _offer_stop_all(root: Path, branch: str) -> list[str]:
         states = _offer_states(_offers_load(root))
     except _QueueReadError as exc:
         path = _queue_dir(root) / OFFER_STOPS_FILE
+        gen = _offer_gen(root)
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"kind": "branch-stop", "branch": branch, "ts": time.time()}, sort_keys=True) + "\n")
+            fh.write(json.dumps({"kind": "branch-stop", "branch": branch, "ts": time.time(),
+                                 **({"gen": gen} if gen else {})}, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
         print(f"dispatch: {_queue_dir(root) / OFFERS_FILE} is damaged ({exc}) — every train offer of {branch} "
@@ -7107,6 +7155,16 @@ def write_drop_receipt(root: Path, *, branch: str, oid: str, cause: str, round_:
         os.fsync(fh.fileno())
 
 
+def _drops_at(root: Path) -> dict:
+    """The drops file's length when an offer opens: receipts before it predate the opening."""
+    try:
+        return {"drops_at": (common_dir(root) / DROPS_FILE).stat().st_size}
+    except FileNotFoundError:
+        return {"drops_at": 0}
+    except OSError:
+        return {}
+
+
 def _repair_signature(rc: dict) -> str:
     """The normalised failure signature of a drop: its cause and the red tests' files (or the
     preboard command). An unknown signature is one signature, never a fresh one each time."""
@@ -7115,12 +7173,15 @@ def _repair_signature(rc: dict) -> str:
     return hashlib.sha256(json.dumps([rc.get("cause"), sig]).encode()).hexdigest()[:16]
 
 
-def _train_fix_pin(root: Path, branch: str, oid: object) -> str | None:
+def _train_fix_pin(root: Path, branch: str, oid: object, *, checkout: Path | None = None) -> str | None:
     """None while origin's `branch`, read fresh (never a tick's cached head), stands at the exact
-    OID the train boarded and dropped; else why not (moved, deleted, unreadable, no origin) — a
+    OID the train boarded and dropped — and the `checkout` the repair would run in, when given,
+    too; else why not (moved, deleted, unreadable, no origin, an unpublished commit ahead) — a
     repair never runs on newer work than the drop judged."""
     if not (isinstance(oid, str) and _review.GIT_SHA.fullmatch(oid)):
         return "the repair carries no boarded OID"
+    if checkout is not None and (head := _out(checkout, "rev-parse", "HEAD")) != oid:
+        return f"the checkout of {branch} is at {head[:12] or 'an unreadable HEAD'}, not the dropped {oid[:12]}"
     r = _git(root, "ls-remote", "origin", f"refs/heads/{branch}")
     if r.returncode != 0:
         return f"origin's {branch} cannot be read"
@@ -7145,7 +7206,11 @@ def repair_train_drops(root: Path) -> None:
     Never raises into the tick: an unusable store is a visible hold."""
     try:
         receipts = _jsonl_strict(common_dir(root) / DROPS_FILE, _valid_drop_row)
-    except (_QueueReadError, OSError) as exc:
+        at = 0
+        for rc, ln in zip(receipts, (common_dir(root) / DROPS_FILE).read_bytes().splitlines(keepends=True)
+                          if receipts else (), strict=True):
+            rc["_at"], at = at, at + len(ln)  # each receipt's place in the file (not persisted)
+    except (_QueueReadError, OSError, ValueError) as exc:
         deliver_hold(root, "repo:drops", "drops-unreadable", {"why": str(exc)}, stamp=[str(exc)],
                      source="repair", subject={"repo": "drops"})
         return
@@ -7204,8 +7269,10 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
     if st is None:
         hold("drop-unmatched", "a drop receipt without a matching offer (another tip, or never offered)")
         return dispose("unmatched")
-    if st["state"] in ("offered", "open") and any(
-            s_["branch"] == branch and s_["ts"] >= st["offered"].get("ts", 0) for s_ in stops):
+    staged = st["offered"].get("gen")
+    if st["state"] in ("offered", "open") and any(  # an order that cannot be told counts as stopped
+            s_["branch"] == branch and not (isinstance(s_.get("gen"), int) and isinstance(staged, int)
+                                            and s_["gen"] < staged) for s_ in stops):
         hold("drop-stopped", "the branch was stopped while its offer history was damaged — never repaired")
         return dispose("stopped")
     if st["state"] == "offered":
@@ -7232,6 +7299,12 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
     if cause not in REPAIR_CAUSES:  # a conflict: no rebase row in the minimal form
         hold(f"drop-{cause}", "no repair route for this cause; the worker or the lead acts")
         return dispose("held")
+    opened = (st.get("open") or {}).get("drops_at")
+    if not (isinstance(opened, int) and isinstance(rc.get("_at"), int) and rc["_at"] >= opened):
+        # bound to the `open` transition: a receipt the drops file held before the offer opened (or
+        # one whose place cannot be told) was written while the source still stood
+        hold("repair-early", "the drop receipt predates the offer's opening — the source still stood")
+        return dispose("early")
     sig = _repair_signature(rc)
     used = [r for r in rows if r["kind"] == "consumed" and r.get("branch") == branch]
     if any(r.get("signature") == sig for r in used):
@@ -7255,8 +7328,8 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
     st.update(state="consumed", consumed=consumed)
     try:
         ok = queue_add(root, issue=off["issue"], phase="execute", tier=off.get("tier"), branch=branch, fix=True,
-                       launch_id=lid, source=off["source"], _locked=True,
-                       train_fix={"offer_id": o, "oid": oid, **({"report": rc["report"]} if rc.get("report") else {})})
+                       launch_id=lid, source=off["source"], _locked=True, train_fix={"offer_id": o, "oid": oid},
+                       drop_report=rc.get("report"))
         why = "an equal entry is queued by another route"
     except (OSError, SystemExit, TypeError) as exc:
         ok, why = False, str(exc)
@@ -9038,11 +9111,12 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
     opened = {r["offer_id"]: r["ts"] for r in offer_rows if r["kind"] == "open" and isinstance(r.get("ts"), (int, float))}
     for o, st in _offer_states(offer_rows).items():
         scope, key = f"offered:{o}", hold_id("offer", o, "open")
-        if st["state"] == "open" and o in opened:
+        landed = st["state"] == "open" and _landed(root, st["offered"].get("oid"))  # unreadable: not landed
+        if st["state"] == "open" and o in opened and not landed:
             branch = st["offered"].get("branch")
             clock(scope, key, opened[o], "review-pass", None, {"branch": branch, "state": "offered",
                                                                "tip": st["offered"].get("oid")})
-        elif key in clocks:  # consumed or stopped: the clock closes
+        elif key in clocks:  # consumed, stopped, or its tip landed: the clock closes
             clocks.pop(key)
             settle(root, "dwell", scope, "idle", dry_run=dry_run)
     if not dry_run:
@@ -9847,21 +9921,22 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
     lens, why = second_lens(root, rec, branch, plan_review_state(root, wt_rec, branch)[0])
     if why and why.endswith(NO_EXECUTE):
         return Hold(f"dispatch: {branch} — {why}")
-    if not lens and _repair_armed_quiet(root) and _rebuild_reviewed(root, branch) \
-            and work_complete_on_origin(root, branch) is not False:
-        # U1.4 rebuild route (all tasks done → code review), cut (DECISION 2026-12-19 B2b code r2)
-        return Hold(f"dispatch: {branch} passed its rebuild plan review with every task done (or unreadable); "
-                    "the rebuild route is not in this release — nothing launched, the steward decides",
-                    "stderr", reason="rebuild-held")
+    if not lens and _repair_armed_quiet(root):
+        # U1.4 rebuild route (all tasks done → code review), cut (DECISION 2026-12-19 B2b code r2): read on
+        # the artifact the final lens cleared (the worktree's tip); one that differs from origin's, or a
+        # state that cannot be read, holds too
+        local, origin = _out(wt_rec, "rev-parse", "HEAD"), _tip_on_origin(root, branch, fetch=False)
+        if any(_rebuild_reviewed(root, branch, t) for t in {local, origin} if t) and (
+                not local or local != origin or work_complete_on_origin(root, branch) is not False):
+            return Hold(f"dispatch: {branch} passed its rebuild plan review with every task done, an unpublished "
+                        "or unreadable tip; the rebuild route is not in this release — nothing launched, the "
+                        "steward decides", "stderr", reason="rebuild-held")
     return Advance("review" if lens else "execute", bool(lens), lens,
                    note=f"dispatch: {branch} — {why}" if why else None)
 
 
-def _rebuild_reviewed(root: Path, branch: str) -> bool:
-    """U1.4: origin's tip of the branch carries a `REPLAN … rebuild` line in its own plans."""
-    tip = _tip_on_origin(root, branch, fetch=False)
-    if not tip:
-        return False
+def _rebuild_reviewed(root: Path, branch: str, tip: str) -> bool:
+    """U1.4: the branch's own plans at `tip` carry a `REPLAN … rebuild` line."""
     for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
         if rel.endswith("/tasks.md"):
             rel = rel[: -len("tasks.md")] + "plan.md"
@@ -10214,14 +10289,36 @@ def _chain_offer(state: ChainProgress) -> ChainProgress | None:
     return state
 
 
+def _journal_records(root: Path, rev: str) -> list[dict]:
+    """Every REVIEW record of the journal at `rev`, read file by file as the standing-review
+    lookup reads it (fenced quotations are no records)."""
+    out: list[dict] = []
+    for n in _out(root, "ls-tree", "-r", "--name-only", rev, "--", _review.JOURNAL_DIR).splitlines():
+        if n.endswith(".md") and (text := _out(root, "show", f"{rev}:{n}")):
+            out.extend(fields for _ln, fields in _review.parse_review_lines(text)[0])
+    return out
+
+
 def _tip_passed(root: Path, branch: str, issue: int, tip: str) -> bool:
-    """The offered tip added a code or quick-review `pass` for this issue and no block stands at it."""
-    added = "\n".join(ln[1:] for ln in _out(root, "show", "--format=", tip, "--", JOURNAL).splitlines()
-                      if ln.startswith("+") and not ln.startswith("+++"))
-    records, _errors = _review.parse_review_lines(added)
+    """The offered tip added a code or quick-review `pass` for this issue — a record of the full
+    journal at the tip (the standing-review lookup's own reading) that its parent lacks, the
+    standing verdict of its work, bound to this artifact (its `head`, when it names one, is the
+    tip or behind it) — and no block stands at it."""
     own = _own_review_keys(root, branch, issue, tip)
+    at_tip = _journal_records(root, tip)
+    before = Counter(json.dumps(f, sort_keys=True) for f in _journal_records(root, f"{tip}^"))
+    standing = _review.latest_verdicts(at_tip, canonical=True)
+    added = []
+    for f in at_tip:
+        key = json.dumps(f, sort_keys=True)
+        if before[key] > 0:
+            before[key] -= 1
+        else:
+            added.append(f)
     if not any(f.get("verdict") == "pass" and not f.get("work", "").endswith("-plan")
-               and _review._verdict_key(f.get("work", "")) in own for _ln, f in records):
+               and (k := _review._verdict_key(f.get("work", ""))) in own and standing.get(k) == f
+               and (not f.get("head") or _git(root, "merge-base", "--is-ancestor", f["head"], tip).returncode == 0)
+               for f in added):
         return False
     return _standing_review(root, branch, issue, tip=tip) == (None, False)
 
@@ -10340,7 +10437,7 @@ def _handoff_locked(root: Path, rec: dict, successor: dict | None, *, retire: bo
                 # a staged offer stays `offered`: its source stands, the next tick redoes the handoff
                 raise HandoffRefused(f"{branch} could not be stopped (exit {rc}); nothing queued")
             if staged is not None:  # U1.4: the offer opens only on the positive commit evidence
-                _offer_append(root, {"kind": "open", "offer_id": staged})
+                _offer_append(root, {"kind": "open", "offer_id": staged, **_drops_at(root)})
     return added
 
 
