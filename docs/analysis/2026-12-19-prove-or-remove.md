@@ -79,4 +79,5 @@ The decisions are listed in the scope section above. Lead decisions follow here 
 
 DECISION 2026-12-19 lead: the unowned files that only need the `via=` token go to M, and the bundle lines go to C; every stream registers its own new keys in `mechanisms.json` after M merges (seams table).
 DECISION 2026-12-19 lead: D may change the one stamp-hit print in `gate_runner.py` (a skipped gate reads as skipped); B keeps the stamp functions. D's tests go in D's own test file, not in `tests/test_receipt_i4.py`.
+DECISION 2026-12-19 lead: C6 (blocker red-test field) may edit `tools/plan_quality.py` and one sentence in `MAINTAINING.md`; both are maintainer files without a stream owner.
 DECISION 2026-12-19 lead: #275 tier floor rolled to the next release at stream C's plan review round 1 (cut rule; three of six blockers sat in it).
