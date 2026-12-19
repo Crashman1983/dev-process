@@ -30,6 +30,9 @@ DECISION 2026-12-17 owner: "v2.135 = Autopilot (Empfohlen)": prove-or-remove mov
 DECISION 2026-12-17 owner: class 3, "Blocker mit rotem Test" and "Code-Cap 3 → 2". Both are measured in shadow from the previous release and decided in this one.
 DECISION 2026-12-19 owner: "Fokussieren (Empfohlen)": this release covers the measurement tool, the rolled items and the small items. #382, #284 and #558 move to the next release. This is a roadmap deviation and is named in the release notes.
 DECISION 2026-12-19 owner: "4 gleichzeitig (Empfohlen)": up to four implementers build at once, one per stream. The lead throttles to two if the host or the disk quota gets tight.
+DECISION 2026-12-19 owner: class 3 "Code-Cap 3 → 2" → "Bei 3 bleiben (Empfohlen)" — the shadow measure, computed read-only on a downstream checkout, showed that a cap of 2 would have stopped about one work in seven, two thirds of which passed in round 3. The cap stays 3; the measure keeps running.
+DECISION 2026-12-19 owner: class 3 "Blocker mit rotem Test" → "Erst als Pflichtfeld (Empfohlen)" — only about one blocker in ten names a test today. A BLOCKER finding must name a red test or give a one-sentence reason why there is none; it still counts either way. The share is measured, and the hard rule is decided in the next release. Stream C builds it: active on this repository's maintainer route, opt-in in rendered projects.
+DECISION 2026-12-19 owner: #378 "Nicht jetzt, weiter messen (Empfohlen)" — rolled to the next release; stream B measures red trains and search time only.
 
 ## Non-goals
 
@@ -59,6 +62,7 @@ DECISION 2026-12-19 owner: "4 gleichzeitig (Empfohlen)": up to four implementers
 | FINDING grammar | M adds `via=` only | C does not change the grammar |
 | `via=` writers outside M | M edits the one-token lines in `refute.md`, `check_issues` keys, `risks.py` keys, the telemetry module doc and `_dispatch_codex.py` (one token at the review prompt); C adds the token in `make_review_bundle.py` | no other edits in those files |
 | `docs/process/mechanisms.json` | M creates it | each stream adds the entries for its own new keys in its last task, after M has merged; the completeness test names any missing one |
+| `testing_config.py` parse and `checks`/`train` keys | B | D adds its own key block (`finish`, `d8`, `gates`) after B's |
 | `testing.md` | B | D adds the content-scoped gate paragraph after B's sections |
 
 ## Integration
