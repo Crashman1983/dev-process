@@ -259,39 +259,47 @@ def _refute_data(ctx: Ctx) -> dict:
             bound_cache[work] = True if state == "ok" else None if state == "unreadable" else False
         return bound_cache[work]
 
-    counted: set[tuple[str, int]] = set()
-    reasons: Counter = Counter()
-    catches = 0
-    for rnd, rel in refute_rated.reports(root, "HEAD", lambda _w: True):
+    def scenarios_of(rel: str) -> tuple[list[dict] | None, str]:
         name = Path(rel).name
-        m = refute_rated.NAME.match(name)
-        work = m.group("work")
-        if (work, rnd) in counted:
-            continue  # a dated and an undated name of one round count once
+        work = refute_rated.NAME.match(name).group("work")
         dated = name[:11] if name[:4].isdigit() and name[10:11] == "-" else ""
         verdicts = [binds(w) for w in dict.fromkeys([work, *([dated + work] if dated else [])])]
         if True not in verdicts:
-            reasons["binding unreadable" if None in verdicts else "unbound work"] += 1
-            continue
+            return None, "binding unreadable" if None in verdicts else "unbound work"
         raw = _show(root, "HEAD", rel)
-        scenarios = None
         rated = _show(root, "HEAD", refute_rated.rated_path(rel))
-        if rated is not None and raw is not None:
+        if rated is not None and raw is not None:  # the rated file, when it parses and binds
             hit = refute_rated.RATED_FROM.search(rated)
             digests = {hashlib.sha256(x.encode("utf-8")).hexdigest() for x in (raw, raw.replace("\r\n", "\n"))}
             if hit and hit.group("source") == rel and hit.group("digest") in digests:
                 got, problems = refute_line.parse_report(rated)
-                scenarios = None if problems else got
-        if scenarios is None and raw is not None:
+                if not problems:
+                    return got, ""
+        if raw is not None:  # else the raw report, in the counted grammar
             got, problems = refute_line.parse_report(raw)
-            scenarios = None if problems else got
+            if not problems:
+                return got, ""
+        return None, "malformed report"
+
+    # one (work, round) is one report, however many names it has (dated, undated)
+    rounds: dict[tuple[str, int], list[str]] = {}
+    for rnd, rel in refute_rated.reports(root, "HEAD", lambda _w: True):
+        rounds.setdefault((refute_rated.NAME.match(Path(rel).name).group("work"), rnd), []).append(rel)
+    reasons: Counter = Counter()
+    n = catches = 0
+    for rels in rounds.values():
+        why = ""
+        for rel in rels:
+            scenarios, why = scenarios_of(rel)
+            if scenarios is not None:
+                break
         if scenarios is None:
-            reasons["malformed report"] += 1
+            reasons[why] += 1
             continue
-        counted.add((work, rnd))
+        n += 1
         catches += sum(1 for s in scenarios if not s["held"] and s["severity"] in ("BLOCKER", "MAJOR")
                        and s["origin"] == "NEW")
-    return {"n": len(counted), "catches": catches, "reasons": reasons}
+    return {"n": n, "catches": catches, "reasons": reasons}
 
 
 def _refute_facts(ctx: Ctx, d: dict) -> dict:
