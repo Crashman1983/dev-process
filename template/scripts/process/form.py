@@ -993,7 +993,39 @@ def _checked_test(root: Path, rel: str, raw: str, value: str) -> str:
 
 
 def _write_skip(args, root: Path) -> str:
+    if args.journal:
+        return write_journal_skip(root, args.work, args.kind, args.reason)
     rel = write_skip(root, args.plan, args.work, args.kind, args.reason)
+    print(f"attest with --with {shlex.quote(rel)}")
+    return rel
+
+
+def write_journal_skip(root: Path, work: str, kind: str, reason: str) -> str:
+    """#538, armed only (`review_evidence.journal_cross_model_skip` at the integration ref's
+    tip): append `skipped cross-model work=<id>: <reason>` to today's journal shard — the
+    one attest appends. attest counts it at Tier 2 only, read from the committed or
+    carried shard; the plan's skip (`--plan`) stays the path everywhere else."""
+    rule = "form.journal.skip"
+    if kind != "cross-model":
+        raise Findings(Finding(rule, "-", f"a {kind} skip goes to the plan", "use --plan"))
+    trusted = ev.trusted_policy(root, None)
+    if trusted.problem or not any(v is True for v in trusted.flag("journal_cross_model_skip")):
+        raise Findings(Finding(rule, "-", "the journal skip is not armed (review_evidence."
+                               "journal_cross_model_skip at the integration ref)",
+                               "commit the skip to the plan with --plan"))
+    line = f"skipped {kind} work={_line(work, 'work')}: {_line(reason, 'reason')}"
+    if not review.SKIP_LINE.fullmatch(line):
+        raise Findings(Finding(rule, "-", "the skip line does not parse", "name a plain work id and a reason"))
+    rel, data, ident = ev._repo_file(root, attest._journal_target(root, root / review.JOURNAL_DIR),
+                                     may_be_missing=True)
+    if rel is None:
+        raise OSError(data)
+    head = b"" if data else f"# {dt.date.today().isoformat()}\n\n".encode()
+    if data and line in review.readable(data.decode("utf-8", "replace")).splitlines():
+        raise Findings(Finding(rule, rel, "this skip is already in today's shard", "carry it with --with"))
+    why = ev.append_checked(root, rel, ident, head + (line + "\n").encode(), separate=b"\n")
+    if why:
+        raise OSError(why)
     print(f"attest with --with {shlex.quote(rel)}")
     return rel
 
@@ -1076,7 +1108,11 @@ def _parser() -> argparse.ArgumentParser:
         proof.add_argument("--struck", action="store_true")
         proof.add_argument("--unproven", action="store_true")
     skip = commands.add_parser("skip")
-    skip.add_argument("--plan", required=True)
+    where = skip.add_mutually_exclusive_group(required=True)
+    where.add_argument("--plan")
+    where.add_argument("--journal", action="store_true",
+                       help="today's journal shard, a cross-model skip only (armed: "
+                            "review_evidence.journal_cross_model_skip)")
     skip.add_argument("--kind", choices=review.SKIP_KINDS, required=True)
     skip.add_argument("--work", required=True)
     skip.add_argument("--reason", required=True)

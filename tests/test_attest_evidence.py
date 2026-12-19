@@ -5031,3 +5031,85 @@ def test_gate_code_cross_model_unset_keeps_the_threshold(repo):
     _refuted_gate_change(repo)
     r = _attest(repo, "--with", _report(repo), independence=OWN_FAMILY)
     assert r.returncode == 0, r.stderr
+
+
+# --- C3 (#538): an unavailable reviewer recorded in the journal, Tier 2, armed --------
+
+JOURNAL_SKIP = "skipped cross-model work=widget: reviewer unavailable"
+SINGLE = "bundle,non-implementing,single-family"
+LIFT_ARM = {"journal_cross_model_skip": True}
+
+
+def _main_journal(repo, rel, *lines):
+    """Lines the integration target gains after the fork — the branch is not rebased."""
+    _git(repo, "checkout", "-q", "main")
+    _append(repo, rel, *lines, commit="docs: on main")
+    _git(repo, "checkout", "-q", "7-widget")
+
+
+def test_journal_cross_model_skip_lifts_tier2_when_armed(repo):
+    _main_policy(repo, LIFT_ARM)
+    _append(repo, OLDER_SHARD, JOURNAL_SKIP)  # only in the worktree: never lifts
+    r = _attest(repo, "--with", _report(repo), independence=SINGLE)
+    assert r.returncode == 1 and "without a reason" in r.stderr, r.stderr
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "docs: reviewer unavailable")
+    r = _attest(repo, "--with", _report(repo), independence=SINGLE)
+    assert r.returncode == 0, r.stderr
+    assert JOURNAL_SKIP in r.stderr and "journal_cross_model_skip" in r.stderr, r.stderr
+
+
+def test_journal_skip_on_the_advanced_target_does_not_lift(repo):
+    _main_policy(repo, LIFT_ARM)
+    _append(repo, OLDER_SHARD, JOURNAL_SKIP, commit="docs: reviewer unavailable")
+    twin = repo.parent / "twin"
+    shutil.copytree(repo, twin, symlinks=True)
+    _main_journal(twin, ".process-work/journal/2026-10-01.md", JOURNAL_SKIP)  # the target advanced
+    r = _attest(repo, "--with", _report(repo), independence=SINGLE)
+    assert r.returncode == 0, r.stderr
+    r = _attest(twin, "--with", _report(twin), independence=SINGLE)
+    assert r.returncode == 1 and "without a reason" in r.stderr, r.stderr
+
+
+def test_journal_skip_unreadable_target_withholds_the_lift(repo):
+    _main_policy(repo, LIFT_ARM)
+    _append(repo, OLDER_SHARD, JOURNAL_SKIP, commit="docs: reviewer unavailable")
+    twin = repo.parent / "twin"
+    shutil.copytree(repo, twin, symlinks=True)
+    _git(twin, "checkout", "-q", "main")  # a journal the record reader refuses: a symlinked shard
+    os.symlink("../../README.md", twin / ".process-work/journal/2026-10-02.md")
+    _git(twin, "add", "-A")
+    _git(twin, "commit", "-q", "-m", "docs: a linked shard")
+    _git(twin, "checkout", "-q", "7-widget")
+    r = _attest(repo, "--with", _report(repo), independence=SINGLE)
+    assert r.returncode == 0, r.stderr
+    r = _attest(twin, "--with", _report(twin), independence=SINGLE)
+    assert r.returncode == 1 and "without a reason" in r.stderr, r.stderr
+
+
+def test_journal_cross_model_skip_holds_elsewhere(repo):
+    tier3, other, gate, off = (repo.parent / n for n in ("tier3", "other", "gate", "off"))
+    for twin in (tier3, other, gate, off):
+        shutil.copytree(repo, twin, symlinks=True)
+    for twin in (tier3, other):
+        _main_policy(twin, LIFT_ARM)
+    _main_policy(gate, {**LIFT_ARM, "gate_code_cross_model": True, "cross_model_from_tier": 3})
+    for twin in (tier3, gate, off):
+        _append(twin, OLDER_SHARD, JOURNAL_SKIP, commit="docs: reviewer unavailable")
+    _append(other, OLDER_SHARD, JOURNAL_SKIP.replace("work=widget", "work=other"), commit="docs: another work")
+    (tier3 / PLAN_FILE).write_text((tier3 / PLAN_FILE).read_text().replace("tier: 2", "tier: 3"))
+    _append(tier3, PLAN_FILE, "REFUTE work=widget round=1: survives: none", commit="docs: tier 3")
+    _refuted_gate_change(gate)
+    for twin, tier in ((tier3, "3"), (other, "2"), (gate, "2"), (off, "2")):
+        r = _attest(twin, "--with", _report(twin), tier=tier, independence=SINGLE)
+        assert r.returncode == 1 and "without a reason" in r.stderr, (twin.name, r.stderr)
+
+
+def test_worktree_only_cross_model_skip_flags_off_is_the_base(repo):
+    """Flags off: a worktree-only journal cross-model skip beside a cross-model pass — the
+    base's decision, and no foreign-shard refusal (the kind counts from the plan alone)."""
+    _append(repo, OLDER_SHARD, JOURNAL_SKIP)
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 0 and "neither at" not in r.stderr, r.stderr
+    r = _attest(repo, "--with", _report(repo), independence=SINGLE)
+    assert r.returncode == 1 and "without a reason" in r.stderr and "neither at" not in r.stderr, r.stderr

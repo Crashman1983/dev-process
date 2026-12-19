@@ -86,6 +86,7 @@ from check_review import (  # noqa: E402  (sibling import; the guard above keeps
     _plan_work_ids,
     _unfenced,
     fenced_lines,
+    integration_ref,
     integration_refs,
     independence_problems,
     is_gate_path,
@@ -126,6 +127,9 @@ DEFAULTS = {
     # C6: armed, a blocker finding names its red test or says why there is none
     # (`blocker_field_problems`); read through the trusted lookup
     "blocker_red_field": False,
+    # #538: armed at the reviewed base, a branch-own `skipped cross-model` journal line lifts
+    # the Tier 2 cross-model duty as the plan's line does (never Tier 3, never gate code)
+    "journal_cross_model_skip": False,
     "ranks": {"claude-haiku": 0, "claude-sonnet": 1, "claude-opus": 2, "claude-fable": 3},
     "families": ["gpt-", "gemini-", "deepseek-"],  # gpt-/gemini-/deepseek-: cross-model families
     # pytest's own defaults; a project with other `python_files`/`python_classes` names them
@@ -191,6 +195,8 @@ class Evidence:
     policy_problem: str = ""
     cross_model_from: int = 2  # DEFAULTS["cross_model_from_tier"] (T8)
     gate_code_cross_model: bool = False  # #268, armed at the reviewed base
+    # #538 armed: the branch-own journal `skipped cross-model` line that lifts the Tier 2 duty
+    journal_cross_model: str = ""
     ranks: dict = field(default_factory=dict)
     families: tuple = ()
     gate_code: bool | None = False  # None: git could not list base..head
@@ -400,8 +406,9 @@ def review_policy(root: Path, ref: str) -> tuple[dict, str]:
     got["ranks"] = {k: v for k, v in ranks.items()
                     if not any(k.startswith(f) for f in fams)
                     or (isinstance(rules.get("ranks"), dict) and k in rules["ranks"])}
-    if not isinstance(got.get("gate_code_cross_model"), bool):
-        return {}, f"{POLICY_KEY}.gate_code_cross_model must be true or false"
+    for key in ("gate_code_cross_model", "journal_cross_model_skip"):
+        if not isinstance(got.get(key), bool):
+            return {}, f"{POLICY_KEY}.{key} must be true or false"
     for key in ("python_files", "python_classes", "test_files"):
         if not (isinstance(got.get(key), list) and all(isinstance(g, str) and g for g in got[key])):
             return {}, f"{POLICY_KEY}.{key} must be a list of patterns"
@@ -1451,6 +1458,33 @@ def _branch_records(root: Path, head: str, blocks: list[tuple[int, str]] | None,
     new_keys = seen - fork_keys
     new = [line for line in rendered if _evidence_keys(line, plan_ids, skip_ids) & new_keys]
     return rounds, "\n".join(new), frozenset(fork_keys | seen)
+
+
+def journal_cross_model_skip(root: Path, head: str, journal_dir: Path | None, skip_ids: set,
+                             snapshot: Snapshot | None) -> str:
+    """#538 armed (Tier 2 only, `gather`): the first `skipped cross-model work=<id>: …` line
+    of the branch's journal at E (committed or carried — never the worktree alone) bound by
+    the phase ids, absent at the fork point and absent from the journal at the integration
+    ref's tip. "" when none, or when the fork, the integration ref or either journal cannot
+    be read: the lift is withheld. `JOURNAL_SKIPS` and `_evidence_keys` stay as they are."""
+    def keys(texts: list[str]) -> set:
+        return {(m.group("work"), m.group("reason").strip()) for text in texts
+                for line in readable(text).splitlines() for m in SKIP_LINE.finditer(line)
+                if _skip_kind(m) == "cross-model" and _binds(m.group("work"), skip_ids)}
+    fork = _fork(root, head)
+    target = integration_ref(root, head) if fork else None
+    jrel = snapshot.jrel if snapshot is not None else None
+    old = _at_fork(root, fork, journal_dir, jrel=jrel) if fork else None
+    there = _at_fork(root, target, journal_dir, jrel=jrel) if target else None
+    journal = _journal_records(root, head, journal_dir, snapshot)
+    if old is None or there is None or journal is None:
+        return ""
+    held = keys(old[1]) | keys(there[1])
+    for text in journal:
+        for line in readable(text).splitlines():
+            if keys([line]) - held:
+                return line.strip()
+    return ""
 
 
 def _foreign_shard_problems(root: Path, head: str, journal_dir: Path | None, plan_ids: set,
@@ -3409,10 +3443,14 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
         proved = light_report and _merge_certificate(root, head, tree)
     examples = (_example_notes(root, head, rel, plan_text, policy)
                 if not plan_review and verdict == "pass" and tier >= 2 and state == "ok" else ())
+    # #538: read only where it could lift — armed, a Tier 2 code pass, a listed diff without gate code
+    journal_skip = (journal_cross_model_skip(root, head, journal_dir, phase_ids, snapshot)
+                    if policy["journal_cross_model_skip"] and tier == 2 and not plan_review
+                    and verdict == "pass" and gate_code is False else "")
     return Evidence(
         work=work, tier=tier, verdict=verdict, plan_review=plan_review, model=model,
         cross_model_from=policy["cross_model_from_tier"], ranks=dict(policy["ranks"]),
-        gate_code_cross_model=policy["gate_code_cross_model"],
+        gate_code_cross_model=policy["gate_code_cross_model"], journal_cross_model=journal_skip,
         families=tuple(policy["families"]),
         gate_code=gate_code,
         cross_model="cross-model" in tokens, single_family="single-family" in tokens,
@@ -3731,10 +3769,17 @@ def _unproven(bodies: list[str]) -> bool:
     return any(re.search(r"\bunproven\b", _ITEM_ANY.sub(" ", b), re.IGNORECASE) for b in bodies)
 
 
+def journal_lift(ev: Evidence) -> bool:
+    """#538: a single-family Tier 2 pass without gate code whose cross-model duty the
+    branch's own journal line lifts (`journal_cross_model_skip`, read armed only)."""
+    return bool(ev.tier == 2 and ev.gate_code is False and ev.journal_cross_model and ev.single_family
+                and not ev.plan_review)
+
+
 def _decide_code(ev: Evidence) -> list[str]:
     out: list[str] = list(ev.evidence_problems) + list(ev.carry_problems)
     if ev.tier >= ev.cross_model_from:
-        out += _cross_model(ev, f"a pass at tier {ev.tier}")
+        out += [] if journal_lift(ev) else _cross_model(ev, f"a pass at tier {ev.tier}")
     elif ev.gate_code_cross_model and ev.gate_code is not False:
         # #268: the fact the REFUTE row reads; an unlisted diff is no exemption
         why = "touches gate code" if ev.gate_code else "cannot be listed (gate code unknown)"
@@ -3961,6 +4006,9 @@ def evidence_problems(root: Path, *, work: str, ids: set[str], tier: int, verdic
         print(f"attest: note — {note}", file=sys.stderr)
     for note in ev.example_notes:
         print(f"attest: note — {note}", file=sys.stderr)
+    if ev.head_ok and not ev.policy_problem and journal_lift(ev) and "cross-model" not in ev.skips:
+        print(f"attest: note — the cross-model duty is lifted by the branch's journal line "
+              f"`{ev.journal_cross_model}` (review_evidence.journal_cross_model_skip)", file=sys.stderr)
     if ev.plan_state == "ok" and ev.plan_rel and _plan_differs(root, ev.plan_rel, ev.plan_text):
         ev = replace(ev, plan_state="differs")
     if _provenance_wanted(ev):

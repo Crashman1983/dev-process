@@ -1056,3 +1056,24 @@ def test_report_verdict_notes_a_blocker_without_the_field(repo):
     run = ok(repo, "report", "verdict", "--report", REPORT, "block")
     assert "red test" not in run.stderr, run.stderr
 
+
+def test_skip_to_journal_armed_only(repo):
+    """#538: `skip --journal` writes the bound cross-model line to today's shard only where
+    the integration ref arms `review_evidence.journal_cross_model_skip`; `--plan` stays."""
+    args = ("skip", "--journal", "--kind", "cross-model", "--work", "widget", "--reason",
+            "the second family is unavailable on this host")
+    shard = repo / f".process-work/journal/issue-7/{datetime.now().date().isoformat()}.md"
+    run = form(repo, *args)
+    assert run.returncode == 1 and "not armed" in run.stderr, run.stderr
+    assert not shard.exists()
+    git(repo, "checkout", "-q", "main")
+    (repo / "docs/process/model-policy.local.json").write_text(
+        json.dumps({"review_evidence": {"journal_cross_model_skip": True}}))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "chore: arm the journal skip")
+    git(repo, "checkout", "-q", "7-widget")
+    run = form(repo, "skip", "--journal", "--kind", "refute", "--work", "widget", "--reason", "no gate")
+    assert run.returncode == 1 and "goes to the plan" in run.stderr, run.stderr
+    run = ok(repo, *args)
+    assert "skipped cross-model work=widget: the second family is unavailable on this host" in shard.read_text()
+    assert shard.relative_to(repo).as_posix() in run.stdout
