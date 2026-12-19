@@ -1546,3 +1546,50 @@ def test_revocation_preserves_the_base_heal(render, tmp_path):
     assert [e["id"] for e in events if e.get("event") == "healed"] == [Q_ID], events
     assert not [e for e in events if e.get("event") == "suppressed"], events
     assert "red only from quarantined tests: app_tests" not in said.split("changed during the run")[-1], said
+
+
+def test_revocation_preserves_the_base_heal_across_stacks(render, tmp_path):
+    """Code review r3 #2: stack `a`'s quarantined test fails once and its entry is dropped
+    while the suite runs; stack `b` runs after it (and clears the run folder's heal folders).
+    The accept refuses the suppression, and `a`'s base retry ladder still finds its
+    first-attempt evidence: the narrowed re-run heals it, exit 0 — as with the flag off."""
+    stacks = {name: {"paths": [f"{name}/"], "tests": [f"{name}/tests/test_*.py"],
+                     "runner": [*Q_STACK["runner"][:-1], "{paths}"],
+                     "map": [{"from": f"{name}/*.py", "to": [f"{name}/tests"]}], "unmapped": "skip"}
+              for name in ("a", "b")}
+    flaky = _Q_FLAKY.replace("def test_q", "def test_one")
+    files = {"a/pytest.ini": "[pytest]\n", "b/pytest.ini": "[pytest]\n", "a/tests/test_x.py": flaky,
+             "a/tests/test_revoke.py": _Q_REVOKE.replace("parents[1]", "parents[2]"),
+             "b/tests/test_ok.py": Q_TESTS.split("\n\n\ndef test_q")[0] + "\n"}
+    out, _bare, git, state, cfg = _q_project(render, tmp_path, stacks=stacks, main_files=files, red=False)
+    from test_pre_push import _write
+    for n in ("a", "b"):
+        _write(out, f"{n}/code.py", "x = 2\n")
+    git("add", "-A")
+    git("commit", "-qm", "both stacks change")
+    tid = "a/tests/test_x.py::test_one"
+    _q_store(out, [_q_entry(tid)])
+    _q_config(out, git, cfg)  # the base control: flags off, a's red heals, the push goes on
+    (state / "RED_ONCE").write_text("x")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 0 and not (state / "RED_ONCE").exists(), said
+    healed = "tests/test_x.py::test_one"  # the ledger keeps the session's own id
+    assert [e["id"] for e in _q_ledger(out) if e.get("event") == "healed"] == [healed], said
+    (out / ".git/process-flakes.jsonl").unlink()  # a recent heal would make the next one run whole
+    _q_store(out, [_q_entry(tid)])
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    (state / "RED_ONCE").write_text("x")
+    (state / "REVOKE").write_text("x")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert not (state / "RED_ONCE").exists() and not (state / "REVOKE").exists(), said
+    assert f"the quarantine entry for {tid} changed during the run" in said, said
+    assert "the base retry ladder decides" in said, said
+    assert r.returncode == 0, said  # a's own ladder healed it after b's step
+    assert [e["id"] for e in _q_ledger(out) if e.get("event") == "healed"] == [healed], said
+    assert not [e for e in _q_ledger(out) if e.get("event") == "suppressed"]
+    assert not (out / ".git" / flakes_held()).exists() or not any((out / ".git" / flakes_held()).iterdir())
+
+
+def flakes_held() -> str:
+    import flakes
+    return getattr(flakes, "QUARANTINE_HELD", "process-quarantine-held")

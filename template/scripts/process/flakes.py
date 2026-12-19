@@ -889,6 +889,7 @@ class RunResult(NamedTuple):
     repeated: bool = False  # v2.135 I4 (B4-r3 #4): an earlier attempt was repeated — its failures not all known
     suppressed: tuple = ()  # v2.136 Q: state "suppressed" — red only from these quarantined ids (never green)
     resume: object = None  # with "suppressed": the base retry ladder on the first attempt's evidence (r2 #2)
+    held: object = None  # with "suppressed": where that evidence is kept until the accept (r3 #2)
 
 
 def _workers_env(workers: int | None, halved: bool) -> dict:
@@ -1613,6 +1614,31 @@ def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path
     return tuple(e["id"] for _i, e in named), lines, None
 
 
+QUARANTINE_HELD = "process-quarantine-held"  # in the git common dir, outside the run folder
+
+
+def hold_evidence(root: Path, folder: Path) -> Path | None:
+    """Moves a suppressed step's heal folder (its first attempt's sidecars) out of the run
+    folder, where a later step's `clear_run` would delete it, until the accept has either
+    taken the suppression or run that step's base ladder (code review r3 #2). None: it
+    cannot be held — the step takes its base ladder at once."""
+    common = _common(root)
+    if common is None:
+        return None
+    dest = common / QUARANTINE_HELD / folder.name
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(folder, dest)
+    except OSError:
+        return None
+    return dest
+
+
+def release_held(held) -> None:
+    if held is not None:
+        shutil.rmtree(held, ignore_errors=True)
+
+
 def quarantine_accept(root: Path, quarantine: dict, lines: list, pending: list = ()) -> str | None:
     """Records the suppression's `lines` (and the heals `pending` beside them) under the
     store's lock once the exact entry each line matched is still in the store, once, and
@@ -1703,8 +1729,11 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
                 f"environment: the run aborted ({(first.abort or ('exit 75',))[0]})"
             return RunResult("aborted", why, complete=False)
         break
+    box = [folder]  # where the first attempt's evidence lives: held outside the run folder once suppressed
+
     def ladder() -> RunResult:
         """The base retry ladder on the first attempt's evidence (`folder`, `first`)."""
+        folder = box[0]
         if folder is None:
             return RunResult("red", f"exit {first.rc}", complete=complete)
         plan = plan_narrow(root, red_ids, folder=folder, attempt=attempt, start=first.start, before_tree=before_tree,
@@ -1790,10 +1819,20 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
                 host_lanes=host_lanes, quarantine=quarantine, before_tree=before_tree, complete=complete,
                 repeated=repeated, env=env, workers=workers, memory_repeat=memory_repeat, timeout=timeout,
                 cwd=cwd, out=out)
-            if ids:
+            held = hold_evidence(root, folder) if ids else None
+            if ids and held is None:
+                why = "the first attempt's evidence cannot be held for the base ladder"
+            elif ids:
+                box[0] = held
+
+                def resume() -> RunResult:
+                    try:
+                        return ladder()
+                    finally:
+                        release_held(held)
                 out(f"flakes: red only from quarantined tests: {', '.join(ids)} — suppressed, never green")
                 return RunResult("suppressed", f"exit {first.rc}; red only from quarantined tests",
-                                 complete=complete, pending=lines, suppressed=ids, resume=ladder)
+                                 complete=complete, pending=lines, suppressed=ids, resume=resume, held=held)
         out(f"flakes: the quarantine suppresses nothing — {why}")
     return ladder()
 

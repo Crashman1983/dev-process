@@ -720,64 +720,70 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
         if result.retried:
             texts.append(f"# {label}\n{result.first_text}")
         return None
-    for argv, cwd, timeout, label, stack in work:
-        print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
-        env = git_environment()
-        env.pop(flakes.SELECT_ENV, None)
-        timed_out = False
+    try:
+        for argv, cwd, timeout, label, stack in work:
+            print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
+            env = git_environment()
+            env.pop(flakes.SELECT_ENV, None)
+            timed_out = False
 
-        def output(message, **kwargs):
-            nonlocal timed_out
-            if message == f"flakes: `{' '.join(argv)}` did not finish in {timeout:g} s — killed, red":
-                timed_out = True
-            print(message, **kwargs)
+            def output(message, **kwargs):
+                nonlocal timed_out
+                if message == f"flakes: `{' '.join(argv)}` did not finish in {timeout:g} s — killed, red":
+                    timed_out = True
+                print(message, **kwargs)
 
-        try:
-            result = flakes.certifying_run(root, argv, env=env, red_ids=red_ids, run="test_select",
-                                           before_tree=before, workers=cfg.get("test_workers"), certify=certify,
-                                           host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
-                                           unit=("stack", stack) if stack else None,
-                                           budget=flakes.RETRY_MAX_IDS - len(retried), record_heal=False,
-                                           touched=touched, quarantine=quarantine,
-                                           out=output if nightly else print)
-        except RuntimeError as exc:  # the command cannot start
-            print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
-            return EX_CANNOT_JUDGE if nightly else 1
-        if timed_out:
-            return EX_CANNOT_JUDGE
-        if result.state == "aborted":
-            print(f"test_select: {result.reason} — nothing certified", file=sys.stderr)
-            return EX_TEMPFAIL
-        if result.state == "suppressed":  # the remaining steps still run (v2.136 Q)
-            print(f"test_select: {label} red only from quarantined tests — the next step runs", file=sys.stderr)
-            held.append((label, result))
-            continue
-        if (stop := take(label, result)) is not None:
-            return stop
-    if held:  # records last: once every other step passed; the ledger is the visibility
-        # the matched entries re-read under the store's lock right before the accept (r1 #2)
-        why = flakes.quarantine_accept(root, quarantine or {}, [ln for _l, r in held for ln in r.pending], pending)
-        if not why:
-            return flakes.RunResult("suppressed", "red only from quarantined tests", complete=complete,
-                                    suppressed=tuple(i for _l, r in held for i in r.suppressed))
-        # r2 #2: no suppression — each such step takes the base retry ladder on its own
-        # first-attempt evidence, exactly as it would have without the quarantine
-        print(f"test_select: {why} — the base retry ladder decides", file=sys.stderr)
-        for label, result in held:
-            if (stop := take(label, result.resume())) is not None:
+            try:
+                result = flakes.certifying_run(root, argv, env=env, red_ids=red_ids, run="test_select",
+                                               before_tree=before, workers=cfg.get("test_workers"), certify=certify,
+                                               host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
+                                               unit=("stack", stack) if stack else None,
+                                               budget=flakes.RETRY_MAX_IDS - len(retried), record_heal=False,
+                                               touched=touched, quarantine=quarantine,
+                                               out=output if nightly else print)
+            except RuntimeError as exc:  # the command cannot start
+                print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
+                return EX_CANNOT_JUDGE if nightly else 1
+            if timed_out:
+                return EX_CANNOT_JUDGE
+            if result.state == "aborted":
+                print(f"test_select: {result.reason} — nothing certified", file=sys.stderr)
+                return EX_TEMPFAIL
+            if result.state == "suppressed":  # the remaining steps still run (v2.136 Q)
+                print(f"test_select: {label} red only from quarantined tests — the next step runs", file=sys.stderr)
+                held.append((label, result))
+                continue
+            if (stop := take(label, result)) is not None:
                 return stop
-    first_log = first_log_error = None
-    if retried:
-        # N-M2: the ledger and the first runs' log only once every step is green ("records last")
-        if not flakes.record(root, pending):
-            print("test_select: red — healed, but the flake ledger cannot be written", file=sys.stderr)
-            return 1
-        for tid in retried:
-            print(f"flakes: {tid} — {flakes.FLAKY_SAYS}")
-        if certify:
-            first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
-    return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
-                            complete=complete, rootkeys=rootkeys, repeated=repeated)
+        if held:  # records last: once every other step passed; the ledger is the visibility
+            # the matched entries re-read under the store's lock right before the accept (r1 #2)
+            why = flakes.quarantine_accept(root, quarantine or {}, [ln for _l, r in held for ln in r.pending], pending)
+            if not why:
+                for _l, r in held:
+                    flakes.release_held(r.held)
+                return flakes.RunResult("suppressed", "red only from quarantined tests", complete=complete,
+                                        suppressed=tuple(i for _l, r in held for i in r.suppressed))
+            # r2 #2: no suppression — each such step takes the base retry ladder on its own
+            # first-attempt evidence, exactly as it would have without the quarantine
+            print(f"test_select: {why} — the base retry ladder decides", file=sys.stderr)
+            for label, result in held:
+                if (stop := take(label, result.resume())) is not None:
+                    return stop
+        first_log = first_log_error = None
+        if retried:
+            # N-M2: the ledger and the first runs' log only once every step is green ("records last")
+            if not flakes.record(root, pending):
+                print("test_select: red — healed, but the flake ledger cannot be written", file=sys.stderr)
+                return 1
+            for tid in retried:
+                print(f"flakes: {tid} — {flakes.FLAKY_SAYS}")
+            if certify:
+                first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
+        return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
+                                complete=complete, rootkeys=rootkeys, repeated=repeated)
+    finally:  # r3 sweep: a held first attempt's evidence never outlives the run
+        for _l, r in held:
+            flakes.release_held(r.held)
 
 
 class _no_hold:
