@@ -2128,3 +2128,141 @@ def test_the_dry_run_names_a_verdict_severity_mismatch_and_allows_the_block(rend
                 "--with", str(rep.relative_to(out)))
     assert r.returncode == 0, r.stdout + r.stderr
     assert ("verdict block but the highest finding is" in r.stderr) is named, r.stderr
+
+
+# --- C2 (#267): the reviewer meets the policy's review cell, armed -------------------
+
+FLOOR = {"review_evidence": {"review_floor": {"armed": True}}}
+
+
+def _floor_repo(render, tmp_path, policy=FLOOR):
+    """The floor armed on the integration ref (main) before the fork."""
+    out, _base, _head = _repo(render, tmp_path)
+    if policy is not None:
+        _git(out, "checkout", "-q", "main")
+        (out / "docs/process/model-policy.local.json").write_text(json.dumps(policy))
+        _git(out, "add", "-A")
+        _git(out, "commit", "-q", "-m", "chore: policy")
+        _git(out, "checkout", "-q", "feature")
+        _git(out, "rebase", "-q", "main")
+    base = _git(out, "merge-base", "main", "HEAD").stdout.strip()
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    return out, base, head
+
+
+def _floor_attest(root, *extra, tier="1", model="claude-sonnet-5", rng=None,
+                  independence="bundle,non-implementing"):
+    report = []
+    if tier != "1":
+        rep = root / ".process-work/reviews/evidence.md"
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        rep.write_text("# Review\n\n" + EVIDENCE)
+        report = ["--with", ".process-work/reviews/evidence.md"]
+    return subprocess.run([sys.executable, str(root / "scripts/process/attest.py"), "--work", "widget",
+                           "--tier", tier, "--model", model, "--independence", independence,
+                           "--verdict", "pass", *(["--base", rng[0], "--head", rng[1]] if rng else []),
+                           *report, "--dry-run", *extra, "."], cwd=root, capture_output=True, text=True)
+
+
+def test_review_floor_refuses_a_lower_class_at_tier1(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path)
+    r = _floor_attest(out, model="claude-haiku-5", rng=(base, head))
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+    r = _floor_attest(out, model="claude-sonnet-5", rng=(base, head))
+    assert r.returncode == 0, r.stderr
+
+
+def test_review_floor_omitted_range_does_not_bypass(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path)
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_no_fork_branch_disarm_is_refused(render, tmp_path):
+    """Unrelated history: no fork point, and the branch's own policy disarms the floor —
+    the integration tip arms it, read without a fork."""
+    out, _base, _head = _floor_repo(render, tmp_path)
+    _git(out, "checkout", "-q", "--orphan", "lonely")
+    (out / "docs/process/model-policy.local.json").write_text(
+        json.dumps({"review_evidence": {"review_floor": {"armed": False}}}))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "root: disarmed")
+    root = _git(out, "rev-parse", "HEAD").stdout.strip()
+    (out / "widget.py").write_text("def widget():\n    return 42  # unrelated\n")
+    _git(out, "commit", "-qam", "feat: unrelated")
+    head = _git(out, "rev-parse", "HEAD").stdout.strip()
+    assert subprocess.run(["git", "merge-base", "main", "HEAD"], cwd=out, capture_output=True).returncode != 0
+    for rng in ((root, head), None):
+        r = _floor_attest(out, model="claude-haiku-5", rng=rng)
+        assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_accepts_only_listed_other_family_ids(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path, {"review_evidence": {
+        "review_floor": {"armed": True, "accept": ["gpt-6.1-sol"]}}})
+    cross = "bundle,non-implementing,cross-model"
+    r = _floor_attest(out, tier="2", model="gpt-6-sol", rng=(base, head), independence=cross)
+    assert r.returncode == 1 and "tiers.2.review" in r.stderr, r.stdout + r.stderr
+    r = _floor_attest(out, tier="2", model="gpt-6.1-sol-high", rng=(base, head), independence=cross)
+    assert r.returncode == 0, r.stderr
+    r = _floor_attest(out, tier="2", model="claude-opus-5", rng=(base, head), independence=cross)
+    assert r.returncode == 0, r.stderr
+
+
+def test_review_floor_takes_every_candidate_cell(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path, {
+        **FLOOR, "classes": {"design": {"review": "claude-fable-5"}}})
+    r = _floor_attest(out, model="claude-sonnet-5", rng=(base, head))  # clears tiers.1.review
+    assert r.returncode == 1 and "classes.design.review" in r.stderr, r.stdout + r.stderr
+    assert "tiers.1.review" not in r.stderr, r.stderr
+    r = _floor_attest(out, model="claude-fable-5", rng=(base, head))
+    assert r.returncode == 0, r.stderr
+
+
+def _launch_record(out, **rec):
+    d = out / ".git/process-dispatch"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "feature.json").write_text(json.dumps({"branch": "feature", "tier": 1, "model": "claude-haiku-5",
+                                                "started": 1, **rec}))
+
+
+MECHANICAL_REVIEW = {**FLOOR, "classes": {"mechanical": {"review": "claude-haiku-5"}}}
+
+
+def test_review_floor_ignores_a_stale_launch_record(render, tmp_path):
+    """A weaker class's execute record on the branch does not lower the cell."""
+    out, base, head = _floor_repo(render, tmp_path, MECHANICAL_REVIEW)
+    _launch_record(out, phase="execute", cls="mechanical", issue=None)
+    r = _floor_attest(out, model="claude-haiku-5", rng=(base, head))
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_ignores_an_overwritten_slot(render, tmp_path):
+    """The branch's launch slot, overwritten by another work's mechanical review."""
+    out, base, head = _floor_repo(render, tmp_path, MECHANICAL_REVIEW)
+    _launch_record(out, phase="review", cls="mechanical", issue=99)
+    r = _floor_attest(out, model="claude-haiku-5", rng=(base, head))
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_review_floor_without_a_cell_fails_closed(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path, {
+        **FLOOR, "tiers": {"1": {"review": None}}, "default": {"review": None}})
+    r = _floor_attest(out, model="claude-fable-5", rng=(base, head))
+    assert r.returncode == 1 and "names no review cell" in r.stderr and "tiers.1.review" in r.stderr, \
+        r.stdout + r.stderr
+
+
+def test_review_floor_unarmed_is_the_base(render, tmp_path):
+    out, base, head = _floor_repo(render, tmp_path, None)
+    r = _floor_attest(out, model="claude-haiku-5", rng=(base, head))
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stderr
+    r = _floor_attest(out, tier="2", model="gpt-6-sol", rng=(base, head),
+                      independence="bundle,non-implementing,cross-model")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stderr
+
+
+def test_review_floor_unarmed_legacy_tier1_without_range_passes(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stderr

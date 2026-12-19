@@ -101,6 +101,7 @@ from attest_evidence import (  # noqa: E402  (one file-set owner)
     evidence_problems,
     family_line,
     report_carries,
+    review_floor_problems,
     riding_report_path,
     snapshot,
     with_head,
@@ -1228,6 +1229,14 @@ def _main() -> int:
         blocks=None if args.plan_review else block_lines(args, root, journal_dir, records),
         journal_dir=journal_dir, snapshot=snap, round_=counted, family=family,
         exception=bool(args.exception), delta_fork=delta_fork)
+    # #267: every pass at tier 1+, a range or none — beside the evidence, never inside it
+    floor, floor_notes = review_floor_problems(
+        root, tier=int(args.tier) if args.tier.isascii() and args.tier.isdigit() else 0,
+        verdict=args.verdict, model=args.model, plan_review=args.plan_review,
+        base=record.get("base") or _full_or_none(root, rng[0]))
+    evidence += floor
+    for note in floor_notes:
+        print(f"attest: note — {note}", file=sys.stderr)
     if family.get("rewrite") and not args.exception:
         # T7: a same-family lens beside a recorded cross-model lens of this tree — attest
         # writes what was measured, not what was declared; no skip line is owed

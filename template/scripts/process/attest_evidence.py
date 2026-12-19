@@ -120,6 +120,9 @@ DEFAULTS = {
     # #268: armed, a range that touches gate code (or cannot be listed) owes the second
     # family at every tier the duty reads (2+), also below `cross_model_from_tier`
     "gate_code_cross_model": False,
+    # #267: armed, a pass's reviewer clears every candidate review cell of its tier
+    # (`review_floor_problems`); `accept`: model-id prefixes of other families it takes
+    "review_floor": {"armed": False, "accept": []},
     "ranks": {"claude-haiku": 0, "claude-sonnet": 1, "claude-opus": 2, "claude-fable": 3},
     "families": ["gpt-", "gemini-", "deepseek-"],  # gpt-/gemini-/deepseek-: cross-model families
     # pytest's own defaults; a project with other `python_files`/`python_classes` names them
@@ -413,6 +416,133 @@ def model_class(model: str, ranks: dict, families) -> tuple[str, int | None] | N
     if best is None:
         return None
     return best, ranks.get(best) if best in ranks else None
+
+
+# --- the trusted policy (C2 #267, C6, C3 #538) -----------------------------------
+# A flag a branch must not disarm is read where the branch does not write: the reviewed
+# base (when the call names a range) and the integration ref's own tip — the first of
+# `integration_refs` that resolves, no fork point needed. Either arms it; checkout HEAD is
+# never read.
+
+def integration_tip(root: Path) -> str | None:
+    """The first integration ref that resolves to a commit (`check_review.integration_refs`
+    order); None: none does."""
+    for ref in integration_refs(root):
+        if _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0:
+            return ref
+    return None
+
+
+@dataclass(frozen=True)
+class Trusted:
+    """The whole policy (`_policy_layers`, no harness variant) at the trusted refs."""
+    refs: tuple[str, ...] = ()  # (ref, …): the reviewed base first, then the integration tip
+    layers: tuple[dict, ...] = ()  # the merged policy at each ref, in `refs` order
+    problem: str = ""  # a layer at a trusted ref cannot be read: nothing is decided from it
+
+    @property
+    def cells(self) -> dict:
+        """The policy the cells come from: the reviewed base, else the integration tip."""
+        return self.layers[0] if self.layers else {}
+
+    def rules(self, i: int) -> dict:
+        rules = self.layers[i].get(POLICY_KEY, {})
+        return rules if isinstance(rules, dict) else {}
+
+    def flag(self, key: str):
+        """Each ref's value of `review_evidence.<key>` over the template's default."""
+        return [self.rules(i).get(key, DEFAULTS.get(key)) for i in range(len(self.layers))]
+
+
+def trusted_policy(root: Path, base: str | None) -> Trusted:
+    from dispatch import _merged  # late: dispatch is large
+    refs = [r for r in (base if base and _resolvable(root, base) else None, integration_tip(root)) if r]
+    layers = []
+    for ref in refs:
+        data, problem = _policy_layers(root, ref, _merged)
+        if problem:
+            return Trusted(tuple(refs), (), problem)
+        if not isinstance(data.get(POLICY_KEY, {}), dict):
+            return Trusted(tuple(refs), (), f"{POLICY_KEY} at {ref[:12]} must be an object")
+        layers.append(data)
+    return Trusted(tuple(refs), tuple(layers))
+
+
+def _floor_value(value) -> tuple[bool, list[str]] | None:
+    """(armed, accept) of a `review_floor` value; None: malformed."""
+    if not isinstance(value, dict):
+        return None
+    armed, accept = value.get("armed", False), value.get("accept", [])
+    if not isinstance(armed, bool) or not (isinstance(accept, list)
+                                           and all(isinstance(a, str) and a for a in accept)):
+        return None
+    return armed, accept
+
+
+def _cell_label(policy: dict, tier: int, phase: str, cls: str | None) -> str:
+    """Where `dispatch.cell_for`'s cell of (tier, phase, cls) comes from, as a policy path."""
+    rows = [(f"classes.{cls}", ((policy.get("classes") or {}).get(cls) or {}) if cls else {}),
+            (f"tiers.{tier}", (policy.get("tiers") or {}).get(str(tier)) or {}),
+            ("default", policy.get("default") or {})]
+    phases = (phase, "review") if phase == "plan_review" else (phase,)  # cell_for's order
+    for where, row in rows:
+        for p in phases:
+            if row.get(p):
+                return f"{where}.{p}"
+    return f"tiers.{tier}.{phase}"
+
+
+def _clears(model: str, cell: str, ranks: dict, families, accept: list[str]) -> bool:
+    mine, theirs = model_class(model, ranks, families), model_class(cell, ranks, families)
+    if mine and theirs and mine[1] is not None and theirs[1] is not None and mine[1] >= theirs[1]:
+        return True
+    return (bool(cell) and model.startswith(cell)) or any(model.startswith(a) for a in accept)
+
+
+def review_floor_problems(root: Path, *, tier: int, verdict: str, model: str, base: str | None,
+                          plan_review: bool, trusted: Trusted | None = None) -> tuple[list[str], list[str]]:
+    """(refusals, notes) — #267: armed at a trusted ref, a pass's reviewer clears the policy's
+    review cell of its tier and of every task class (`dispatch.cell_for`; no launch record is
+    read: none binds a class to the reviewed work). It clears a cell by a ranked class of at
+    least the cell's rank, the cell's model id as prefix, or a prefix in `accept`. Unarmed:
+    nothing."""
+    if verdict != "pass" or tier < 1:
+        return [], []
+    trusted = trusted if trusted is not None else trusted_policy(root, base)
+    if not trusted.refs:
+        return [], ["review_floor: neither a reviewed range nor an integration ref to read the "
+                    "policy at — the review floor is not checked"]
+    if trusted.problem:
+        return [f"review_floor: {trusted.problem}"], []
+    values = [_floor_value(v) for v in trusted.flag("review_floor")]
+    if any(v is None for v in values):
+        return [f"{POLICY_KEY}.review_floor must be {{\"armed\": true|false, \"accept\": [<model-id "
+                f"prefix>, …]}}"], []
+    if not any(armed for armed, _accept in values):
+        return [], []
+    from dispatch import cell_for  # late: dispatch is large
+    policy = trusted.cells
+    classes, problem = review_policy(root, trusted.refs[0])  # validated ranks and families
+    if problem:
+        return [f"review_floor: {problem}"], []
+    ranks, families = classes["ranks"], classes["families"]
+    accept = values[0][1]
+    phase = "plan_review" if plan_review else "review"
+    out: list[str] = []
+    for cls in [None, *sorted(policy.get("classes") or {})]:
+        label = _cell_label(policy, tier, phase, cls)
+        try:
+            cell = cell_for(policy, tier, phase, cls).model
+        except SystemExit:
+            out.append(f"review_floor: the policy names no {phase} cell for tier {tier}"
+                       + (f" and class {cls}" if cls else "") + f" ({label}) — no reviewer can be "
+                       "compared with it; name the cell in model-policy.json")
+            continue
+        if not _clears(model, cell, ranks, families, accept):
+            out.append(f"review_floor: the reviewer {model!r} does not meet {label} = {cell} — review "
+                       f"with a model of at least that class, or list an accepted other-family id "
+                       f"under {POLICY_KEY}.review_floor.accept")
+    return list(dict.fromkeys(out)), []
 
 
 # --- the measured families (T7, #478) ---------------------------------------------
