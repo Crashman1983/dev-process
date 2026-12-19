@@ -555,6 +555,26 @@ def test_form_row_counts_attributed_chains_only(render_git, tmp_path):
     assert "| rule.form |" in _run(out, "--decisions").stdout
 
 
+def test_form_attribution_uses_one_observation_snapshot(render_git, tmp_path):
+    """A workless observation appended while the report reads must never credit a chain."""
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    fake = {"chains": 1, "unattributed": 1, "by_entry": {}}
+    driver = ("import json, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, 'scripts/process')\n"
+              "import process_kpis\nread = []\n"
+              f"def table(*a, **k):\n    read.append(1)\n    return json.loads({json.dumps(json.dumps(fake))})\n"
+              "process_kpis.attest_table = table\n"
+              "import mechanisms\nfrom pathlib import Path\n"
+              "# the workless observation lands after the table was read: the race\n"
+              "mechanisms._workless_observations = lambda ctx: 1 if read else 0\n"
+              "rep = mechanisms.report(Path('.').resolve())\n"
+              "print(json.dumps(rep, default=mechanisms._plain))\n")
+    r = subprocess.run([sys.executable, "-c", driver], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    form = _rows(json.loads(r.stdout))["rule.form"]
+    assert form["attribution"]["attributed"] == 0 and form["attribution"]["status"] == "unattributed", form
+
+
 def test_review_cost_views_label_estimate_and_missing_rounds(render_git, tmp_path):
     out = _repo(render_git, tmp_path, telemetry=True)
     assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"

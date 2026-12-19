@@ -442,6 +442,9 @@ def read_code_round_tokens(ctx: Ctx, entry: dict) -> dict:
 
 def read_form(ctx: Ctx, entry: dict) -> dict:
     pk = _need_kpis(ctx)
+    # the observation log is read again below; a row appended between the reads must never
+    # credit a chain, so the workless count is taken on both sides of the table and must agree
+    before = _workless_observations(ctx)
     t = ctx.once("attest", lambda: pk.attest_table(ctx.root, ctx.since, ctx.now))
     by_entry = t.get("by_entry") or {}
     refused = int(by_entry.get("bundle", 0)) + int(by_entry.get("push", 0))
@@ -450,7 +453,9 @@ def read_form(ctx: Ctx, entry: dict) -> dict:
     # attributed chains come from the chain population: the chains less the chains without an
     # issue. An observation without a work is no chain; it stays in the unattributed count only.
     workless = ctx.once("workless", lambda: _workless_observations(ctx))
-    attributed = max(0, int(t["chains"]) - (k - workless))
+    attributed = max(0, int(t["chains"]) - (k - workless)) if workless == before else 0
+    if workless != before:  # the log moved under the report: nothing is attributed this run
+        k = max(k, 1)
     attribution = ({**_unattributed(Counter({"chain or observation without an issue": k})), "attributed": attributed}
                    if k else _status(attributed, Counter()))
     return {"facts": {"n": ctx.num(t["chains"], "process_kpis.attest_table: attest chains"),
