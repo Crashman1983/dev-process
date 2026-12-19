@@ -620,7 +620,13 @@ def parse(data) -> dict:
     # v2.135 U7.1: the adaptive train (`train.adaptive`, off) and its ceiling; only when
     # present, so an unchanged config keeps the push stamp's hash
     if "train" in data:
-        parsed["train"] = _train_block(data["train"])
+        block = _train_block(data["train"])
+        # review B4-r3 #8: a block of only U7.2 flags, all false, is the absent block —
+        # no adaptive defaults inserted (the push stamp's hash stays the base's)
+        if data["train"] and set(data["train"]) <= set(TRAIN_FLAGS) and not any(data["train"].values()):
+            block = None
+        if block is not None:
+            parsed["train"] = block
     # v2.135 U6 (I4): the receipt flags `checks.receipt_binding` and `checks.reuse_gates`,
     # off by default; only when present, so an unchanged config keeps the push stamp's hash
     if "checks" in data:

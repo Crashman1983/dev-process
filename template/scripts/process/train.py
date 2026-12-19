@@ -5588,7 +5588,6 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
         before = certificate.evidence_tree(wt)
         before_suffix = certificate.lane_suffix(wt)
         import receipts  # noqa: PLC0415
-        env_before = receipts.env_digest(wt, suite) if receipts.flags(cfg)["receipt_binding"] else None
         if not certificate.clear_run(wt):
             raise _ArmedRefusal("cannot clear the last run's stage markers", 1)
         timeout = _timeout_from_env(SUITE_TIMEOUT_ENV, cfg.get("merge_suite_timeout") or DEFAULT_SUITE_TIMEOUT)
@@ -5599,8 +5598,8 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
         if problem := certificate.noop_problem():
             raise _ArmedRefusal(f"the suite ran no recipe ({problem})", 1)
         # v2.135 I4: one first run, no retry — bound, its certificate carries the attribution
-        # the hook's bound reader (old...new) asks for, with the env sampled before the run
-        bound = ({"attribution": {**receipts.attribution(receipts.touched(wt, sha), base=sha), "env": env_before}}
+        # the hook's bound reader (old...new) asks for
+        bound = ({"attribution": receipts.attribution(receipts.touched(wt, sha), base=sha)}
                  if receipts.flags(cfg)["receipt_binding"] else {})
         ok, evidence = _certify_merge(wt, suite, before, env_names, log, cfg.get("merge_scope"),
                                       before_suffix=before_suffix, **bound)
@@ -6321,17 +6320,16 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     armed = receipts.flags(cfg)
     binding, never_heal = armed["receipt_binding"], armed["touched_never_heal"]
 
-    def _line(wt: Path) -> str | None:
-        """The memo key's binding suffix at this tree (`hp=… env=…`); "" unbound; None —
-        bound with an unknown `env`: no read, no write."""
-        return receipts.line_suffix(wt, binding, suite)
+    def _line(wt: Path) -> str:
+        """The memo key's binding suffix (`hp=…`); "" unbound."""
+        return receipts.line_suffix(binding)
     tainted: set[str] = set()  # evidence trees a suite run of this invocation saw red
     # the committed tree (HEAD^{tree}) of each worktree's last suite run, and every committed
     # tree a run of this invocation saw red — dirty start or not (review B4-r2 #3)
     suite_head: dict[Path, str] = {}
     red_heads: set[str] = set()
     gate_red: set[str] = set()  # heads whose gates this invocation saw red
-    suite_env: dict[Path, str | None] = {}  # each worktree's `env` before its last suite run
+    repeated_trees: set[str] = set()  # B4-r3 #4: trees whose suite run was repeated (abort, plugin)
 
     def _receipt(wt: Path, retried=(), rootkeys=None):
         """The one writer decision: None — not bound (the base); False — no reusable green;
@@ -6342,16 +6340,17 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         tree, head_tree = suite_before.get(wt), suite_head.get(wt)
         if tree is None or not head_tree or ((tree in tainted or head_tree in red_heads) and not retried):
             return False
+        if tree in repeated_trees or head_tree in repeated_trees:
+            return False  # B4-r3 #4: a repeated run's first failures are not all known
         att = receipts.attribution(receipts.touched(wt, base), retried, base=base, root=wt, rootkeys=rootkeys)
-        env = suite_env.get(wt)
-        return False if att is None or not env else {**att, "env": env}
+        return False if att is None else att
 
     def _touched_red(wt: Path | None) -> list[str]:
         """U7.2 (`train.touched_never_heal`): the known touched ids of `wt`'s last suite run,
-        read before any path retries that red — from its first run's sidecars (the finished
-        sessions of a partial set too) and, narrowing or not, from every `red_ids`
-        `lastfailed` this run wrote (review B4-r2 #1); [] when unarmed or none is known
-        (unknown ids follow the base decision)."""
+        read before any path retries that red — only from the sidecars this attempt wrote
+        (the finished sessions of a partial set too; review B4-r3 #5: never a `lastfailed`,
+        which an earlier run may have left); [] when unarmed or none is known (unknown ids
+        follow the base decision, and no receipt)."""
         if not never_heal or wt is None or wt not in suite_started:
             return []
         started = suite_started[wt][0]
@@ -6364,15 +6363,6 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 ids += known[0]
                 for i, keys in known[1].items():
                     rootkeys[i] = (*rootkeys.get(i, ()), *keys)
-        for e in red_ids or []:
-            if e.get("stack") is not None or not e.get("lastfailed"):
-                continue
-            try:
-                got = flakes.lastfailed_ids(wt / e["lastfailed"], since=started - certificate.FRESH_SLACK_S)
-            except (flakes.Unread, OSError):
-                continue  # missing, stale or unreadable: names nothing
-            flakes.receipts_add_rootkeys(rootkeys, got, [str(wt / (e.get("rootdir") or "."))])
-            ids += got
         if not ids:
             return []
         return receipts.classify(list(dict.fromkeys(ids)), receipts.touched(wt, base), wt, rootkeys)[0]
@@ -6567,8 +6557,6 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         suite_before[wt] = before
         if binding:
             suite_head[wt] = _out(wt, "rev-parse", "HEAD^{tree}")
-        # v2.135 I4: the environment before the run; the writers compare it after (r1 #2)
-        suite_env[wt] = receipts.env_digest(wt, suite) if binding else None
         attempt = flakes.new_attempt()
         folder = flakes.heal_folder(wt, attempt) if narrowing and not fresh_full and not flakes.unloadable(wt) else None
         # the `stages` file the certificate reads is this run's; a heal (#490) needs it whole
@@ -6597,8 +6585,20 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             log("the pytest_heal plugin cannot load in this suite — the run once more without it")
             flakes.mark_unloadable(wt)
             narrowing = False
+            if binding:  # B4-r3 #4: the repeat's green is no receipt
+                repeated_trees.update(t for t in (before, suite_head.get(wt)) if t)
             return full_suite(wt, key, kind, sel, rebound, board=board)
         if state == "aborted":
+            # B4-r3 #4: the finished sessions of the aborted run are classified before any
+            # repeat — a known touched failure is red now; under binding no repeat of this
+            # tree writes a receipt
+            if binding:
+                repeated_trees.update(t for t in (before, suite_head.get(wt)) if t)
+            if (hit := _touched_red(wt)):
+                log(f"{kind}: {hit[0]} is in a file the change touches — a touched test never heals; "
+                    "the aborted run counts red, no repeat")
+                last_suite.update(wt=wt, kind=kind, state="red", sel=sel, started=suite_started[wt][0])
+                return "red"  # no memo, no certificate, no stage times — as aborted
             return state
         if state == "red" and binding:
             if before:
@@ -6607,7 +6607,6 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 red_heads.add(suite_head[wt])
             # r2 #4: a tree that went red keeps no in-memory green either
             green_here.discard(key)
-            green_line.pop(key, None)
             load_greens.pop(key, None)
         receipt = _receipt(wt) if state == "green" else None
         _collect_stage_times(wt, stages, stage_seen, log)
@@ -6619,17 +6618,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared and not fresh_full else None
         if state == "green" and key and ran is not None and sel is None and receipt is not False \
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
-            line = _line(wt)
-            # bound: the memo names the env sampled before the run, unchanged after it (r1 #2);
-            # the in-memory green is held to the same check and names that env (r2 #4)
-            if line is not None and (not binding or (suite_env.get(wt) and line.endswith(f"env={suite_env[wt]}"))):
-                _remember_green_suite(root, key + line)
-                if binding:
-                    green_line[key] = line
-            if not binding or key in green_line:
-                green_here.add(key)
-                if load_ctx is not None:
-                    load_greens[key] = load_ctx
+            _remember_green_suite(root, key + _line(wt))
+            green_here.add(key)
+            if load_ctx is not None:
+                load_greens[key] = load_ctx
         if state == "green" and rebound:
             # LQ3: a base check or probe of a Selection round localizes only — no certificate,
             # no memo, no green marker a later `--retry` or heal could read
@@ -6818,7 +6810,6 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     last_wt: Path | None = None
     judged_lane_sha: str | None = None
     green_here: set[str] = set()  # trees whose suite this run saw green
-    green_line: dict[str, str] = {}  # bound: each green_here key's memo suffix (`hp=… env=…`)
     # v2.120 (S wiring): per worktree the Selection its last suite run ran under; the last
     # judged suite run (kind, verdict, Selection); the whole-suite greens this train certified
     # (before-tree → evidence, start) — the full-run record's input; the Selection of the
@@ -7011,8 +7002,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         if board and needs_full:
             return full_suite(wt, "", kind, board=True)
         key = _suite_key(wt, suite, merge_scope)
-        if key and key in green_here and memo and not fresh \
-                and (not binding or (green_line.get(key) is not None and green_line.get(key) == _line(wt))):
+        if key and key in green_here and memo and not fresh:
             # a bisection probe went green on this very tree minutes ago; the
             # rebuild after the drop is the same tree (downstream: ~25 minutes
             # paid twice for one tree). Only this run's verdicts: an earlier

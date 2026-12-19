@@ -607,18 +607,14 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     cacheable_base = bool(expected_base) or expected_mode == "shadow"
     mode_digest = certificate.evidence_hash(expected_mode)
     form_key = f"modes={mode_digest} base={expected_base or NO_BASE}"
-    # v2.135 I4 (`checks.receipt_binding`): every key names the binding and the
-    # environment (`hp=… env=…`), and a tree hit needs the exact key, its comparison base
-    # included. Arming it changes `proved` too, so every older stamp misses once; an
-    # unknown `env` reads and writes no stamp
+    # v2.135 I4 (`checks.receipt_binding`): every key names the binding (`hp=…`), and a
+    # tree hit needs the exact key, its comparison base included. Arming it changes
+    # `proved` too, so every older stamp misses once
     import receipts  # noqa: PLC0415
     armed = receipts.flags(cfg)
     binding = armed["receipt_binding"]
-    # a branch push runs the stacks' runners only; a merge push the configured suite too
-    push_suite = "" if klass == "branch" else None
-    line_suffix = receipts.line_suffix(root, binding, push_suite)
-    env_line = line_suffix  # the env before the run; compared again before a stamp is written
-    if binding and line_suffix is not None:
+    line_suffix: str | None = receipts.line_suffix(binding)
+    if binding:
         # the selection's own range, not the form gate's base: two pushes of one tree from
         # different old refs select differently (review B4-r1 #7); no range — no reuse
         line_suffix = None if changed is None else f"{line_suffix} rng={receipts.digest(changed)}"
@@ -707,6 +703,10 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     elif binding and healed:
         # I4: a green only through a heal is no reusable green — the next push tests again
         _say("no stamp — the tests were green only through a heal (checks.receipt_binding)")
+    elif binding and hits:
+        # review B4-r3 #3: the green came from a certificate this push did not revalidate
+        # against a stamp — the stamp would outlive it; the next push reads the certificate
+        _say("no stamp — the tests' green came from a certificate (checks.receipt_binding)")
     elif not skips:
         after = lane.evidence_suffix(root) if cfg else ""
         unclean, notes = _stamp_clean(root)
@@ -722,9 +722,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
         problem = problem or ("its gates went red in this train (a gate flake)" if tainted else None) \
-            or ("the test environment (env) cannot be told" if line_suffix is None else None) \
-            or ("the test environment (env) changed during the run"
-                if binding and receipts.line_suffix(root, binding, push_suite) != env_line else None)
+            or ("the selection range cannot be told" if line_suffix is None else None)
         if problem:
             _say(f"no stamp — {problem}")
         else:

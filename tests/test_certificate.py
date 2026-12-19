@@ -487,127 +487,48 @@ def test_full_coverage_requires_unique_declared_stages(repo, names):
     assert c.healed_complete(repo, now, expected={"unit", "lint"}) == (names == "unit lint")
 
 
-def _fake_python(path: Path, line: str) -> None:
-    """An executable named like an interpreter that reports `line` to the env probe."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"#!/bin/sh\necho '{line}'\n")
-    path.chmod(0o755)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="a POSIX shell stands in for the interpreter")
-def test_env_and_heal_policy_in_key(repo, monkeypatch):
-    """v2.135 AC-14 (U6.1 `env`, review B4-r1 #2): armed binding, a certificate carries the
-    `env` of the interpreter its configured test command actually runs (named by the
-    command's own words), sampled before and after the run; it misses on another
-    interpreter or runner version, a changed lockfile or lane executable, an old `env`
-    version or `heal_policy`. A command whose interpreter cannot be told (`make …`) has no
-    `env` — no bound certificate — and a `.venv` the command does not name is never used.
-    Unbound (flags off) the record carries nothing and is read as before."""
+def test_heal_policy_in_key(repo, monkeypatch):
+    """v2.135 AC-14 (U6.1; `env` rolled to the next release, B4 code cap): armed binding, a
+    certificate carries its attribution with `heal_policy`; an unbound record, a record
+    without attribution or with an old `heal_policy` misses a bound reader. Unbound (flags
+    off) the record carries nothing and is read as before."""
     import json
 
     monkeypatch.syspath_prepend(str(PROC))
     import certificate
     import receipts
-    py = repo / "tools/python3.99"
-    _fake_python(py, "/fake/bin/python3.99 3.99.0 cpython-399 9.9.9")
-    suite = "tools/python3.99 -m pytest -q"
+    suite = "python3 -m pytest -q"
     cfg = {"stacks": {}, "merge_suite": suite}
     (repo / "docs/process").mkdir(parents=True)
     (repo / "docs/process/testing.local.json").write_text(json.dumps(cfg))
-    (repo / "uv.lock").write_text("version = 1\n")
-    (repo / ".git/info/exclude").write_text(".venv/\n")
     _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "config, interpreter and lockfile")
-
-    def write(env="sample"):
-        att = receipts.attribution(frozenset())
-        if env == "sample":
-            env = receipts.env_digest(repo, suite)  # the writer's sample before its run
-        if env is not None:
-            att = {**att, "env": env}
-        return certificate.write(repo, "merge", suite, before_tree=certificate.evidence_tree(repo), writer="t",
-                                 attribution=att)
+    _git(repo, "commit", "-q", "-m", "config")
 
     def find():
         return certificate.find(repo, ("merge",), {"merge": suite})
 
     # flags off: the base — no attribution written, none required
-    assert receipts.line_suffix(repo, False) == ""
+    assert receipts.line_suffix(False) == ""
     ok, why = certificate.write(repo, "merge", suite, before_tree=certificate.evidence_tree(repo), writer="t")
     assert ok, why
     assert find() is not None and "attribution" not in find()
     (repo / "docs/process/testing.local.json").write_text(json.dumps({**cfg, "checks": {"receipt_binding": True}}))
     _git(repo, "commit", "-qam", "arm")
     assert find() is None  # an unbound record misses a bound reader
-    ok, why = write()
+    assert receipts.line_suffix(True) == receipts.HP_SUFFIX and "env" not in receipts.line_suffix(True)
+    ok, why = certificate.write(repo, "merge", suite, before_tree=certificate.evidence_tree(repo), writer="t",
+                                attribution=receipts.attribution(frozenset()))
     assert ok, why
     rec = find()
-    env = receipts.env_digest(repo, suite)
-    assert rec is not None and env and rec["attribution"]["env"] == env
-    assert rec["attribution"]["heal_policy"] == receipts.HEAL_POLICY
-    evidence = receipts.env_evidence(repo, suite)
-    assert "python=/fake/bin/python3.99 3.99.0 cpython-399 9.9.9" in evidence and "uv.lock@" in evidence, evidence
+    assert rec is not None and rec["attribution"]["heal_policy"] == receipts.HEAL_POLICY
+    assert "env" not in rec["attribution"], rec  # not bound in this release
 
-    # another interpreter version, another runner version: a miss
-    for line in ("/fake/bin/python3.99 3.99.1 cpython-399 9.9.9", "/fake/bin/python3.99 3.99.0 cpython-399 9.9.10"):
-        _fake_python(py, line)
-        assert find() is None, line
-    _fake_python(py, "/fake/bin/python3.99 3.99.0 cpython-399 9.9.9")
-    assert find() is not None
-    # sampled before and after: an environment that changed during the run writes nothing
-    ok, why = write(env="0" * 16)
-    assert not ok and "changed during the run" in why, why
-    ok, why = write(env=None)  # no sample before the run
-    assert not ok and "env" in why, why
-    # another or an unknown lane executable: a miss
-    with monkeypatch.context() as m:
-        m.setattr(certificate, "lane_suffix", lambda root: "\nlanes=remote@host:fp-other")
-        assert find() is None
-    with monkeypatch.context() as m:
-        m.setattr(certificate, "lane_suffix", lambda root: None)  # the lane host is unknown
-        assert find() is None
-        assert receipts.line_suffix(repo, True) is None  # line receipts: no read, no write
-        ok, why = write()
-        assert not ok and "env" in why
-    # a command whose interpreter its words do not name: unknown, even beside a `.venv`
-    _fake_python(repo / ".venv/bin/python", "/venv/python 3.99.0 cpython-399 9.9.9")
-    (repo / ".venv/pyvenv.cfg").write_text("home = /x\nversion_info = 3.99.0\n")
-    for other in ("make test-merge", "sh -c 'pytest'", "pytest -q && true"):
-        assert receipts.env_digest(repo, other) is None, other
-    # `uv run …` names uv's project environment — that `.venv`
-    assert "python=/venv/python 3.99.0" in receipts.env_evidence(repo, "uv run pytest -q")
-    assert "python=/venv/python 3.99.0" in receipts.env_evidence(repo, "uv run --frozen pytest -q")
-    # review B4-r2 #2: the command that runs is the one probed — an inline assignment (its own
-    # PATH), a `uv run` option that picks the interpreter, or a wrapper under uv: unknown
-    for other in ("PATH=/elsewhere tools/python3.99 -m pytest", "env PATH=/x tools/python3.99 -m pytest",
-                  "uv run --python 3.12 pytest", "uv run --project sub pytest", "uv run make test"):
-        assert receipts.env_digest(repo, other) is None, other
-    # a stack's `full` command runs too: probed itself; one that cannot be told is unknown
-    stack = {"paths": ["app/"], "runner": ["tools/python3.99", "-m", "pytest", "{paths}"], "tests": ["t/test_*.py"],
-             "map": [{"from": "app/*.py", "to": ["t"]}], "unmapped": "full"}
-    armed = {**cfg, "checks": {"receipt_binding": True}}
-    conf = repo / "docs/process/testing.local.json"
-    conf.write_text(json.dumps({**armed, "stacks": {"app": {**stack, "full": ["tools/python3.99", "-m", "pytest"]}}}))
-    assert receipts.env_digest(repo, "") is not None
-    _fake_python(repo / "tools/python3.98", "/fake/bin/python3.98 3.98.0 cpython-398 9.9.9")
-    conf.write_text(json.dumps({**armed, "stacks": {"app": {**stack, "full": ["tools/python3.98", "-m", "pytest"]}}}))
-    assert "python=/fake/bin/python3.98" in receipts.env_evidence(repo, "")
-    conf.write_text(json.dumps({**armed, "stacks": {"app": {**stack, "full": ["make", "test"]}}}))
-    assert receipts.env_digest(repo, "") is None
-    conf.write_text(json.dumps(armed))
-    # a changed lockfile is another environment
-    (repo / "uv.lock").write_text("version = 2\n")
-    _git(repo, "commit", "-qam", "lock")
-    assert receipts.env_digest(repo, suite) != env
-    _git(repo, "reset", "-q", "--hard", "HEAD~1")
-    assert find() is not None and receipts.env_digest(repo, suite) == env
-
-    # an old env version, a record without env, an old heal_policy: a miss
+    # a record without attribution, an old heal_policy: a miss
     path = certificate._store(repo, "merge") / f"{certificate.evidence_tree(repo)}-{certificate.evidence_hash(suite)}"
     good = json.loads(path.read_text())
-    for att in ({**good["attribution"], "env": "0" * 16}, {k: v for k, v in good["attribution"].items() if k != "env"},
-                {**good["attribution"], "heal_policy": receipts.HEAL_POLICY - 1}):
-        path.write_text(json.dumps({**good, "attribution": att}))
-        assert find() is None, att
+    for bad in ({k: v for k, v in good.items() if k != "attribution"},
+                {**good, "attribution": {**good["attribution"], "heal_policy": receipts.HEAL_POLICY - 1}}):
+        path.write_text(json.dumps(bad))
+        assert find() is None, bad
     path.write_text(json.dumps(good))
     assert find() is not None

@@ -695,36 +695,33 @@ certifies that tree — also for the merge.
   by a reader with the same range. A tree that went red keeps a receipt only
   through the narrowed heal of named tests the change does not touch; a
   `--retry`, whole or load re-run may still merge, but writes no memo or
-  certificate. A push green only through a heal writes no stamp, and a gate
+  certificate. A push green only through a heal or a certificate writes no
+  stamp, a green that came on the repeat of an aborted run writes no
+  receipt, and a gate
   run that went red then green in one train writes no gate stamp — nor
   does the push hook when `train --push` publishes that head. A commit
   that went red once in a train (a dirty start included) keeps no reusable
-  green of that train, in memory or on disk. Every
-  bound receipt also names its test environment (`env`: the interpreter
-  and pytest version each configured test command runs, tracked lockfiles,
-  remote lane identity), sampled before and after the run; another, a
-  changed or an unknown environment is a miss. Each command that may run
-  (the suite, each stack's `runner` and `full`) is probed itself; one
-  wrapped in `make`, npm or a shell line, with an inline assignment
-  (`VAR=… cmd`) or a `uv run` option that picks the interpreter has an
-  unknown environment, so it keeps no reusable receipt. The nightly full-run record carries its certificate's
+  green of that train, in memory or on disk. The test environment is not
+  part of the binding in this release. The nightly full-run record carries its certificate's
   attribution and is read the same way; a miss runs the full suite again.
   Binding alone governs the gate runner's stamps (older stamps are neither
   read nor written). Arming it changes the stamp key, so older stamps
   miss once. With
   `"train": {"touched_never_heal": true}`, a failed test whose file the
   change touches stays red on the train, in `finish` and in `test_select`,
-  before any retry or load wait — named by the narrowing sidecars or by a
-  `red_ids` `lastfailed` report; a test that cannot be named follows the
-  old decision.
+  before any retry, repeat or load wait — named only by the narrowing
+  sidecars this run wrote (a `lastfailed` report is not read); a test
+  that cannot be named follows the old decision and keeps no receipt, so
+  a red in a project without `"narrow": true` leaves no receipt, never a
+  false one.
   With `"checks": {"reuse_gates": true}`, the gate runner writes an
-  affirmative gate receipt (versioned, `result: green`, its route, with
-  binding armed its environment; the calling station only as provenance),
+  affirmative gate receipt (versioned, `result: green`, its route and push
+  destinations; the calling station only as provenance),
   and a branch push,
   the review-bundle preflight and `finish` on the same clean head read it
-  instead of running the gates again. A red, malformed or older receipt, a
-  moved comparison base, another route or an edited local gate script runs
-  them. A push whose exact commit passed before still reuses its tests, but
+  instead of running the gates again. A red, malformed, incomplete or
+  older receipt, a moved comparison base, another route or push
+  destination, or an edited local gate script runs them. A push whose exact commit passed before still reuses its tests, but
   asks the gate runner instead of stopping early. Two overlapping callers
   may both run the gates.
 

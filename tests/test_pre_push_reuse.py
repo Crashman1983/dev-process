@@ -684,9 +684,10 @@ raise SystemExit(pre_push.run(Path.cwd(), line, {**os.environ, "PROCESS_MERGE_RO
 @pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
 def test_gate_lookup_on_exact_sha(project, tmp_path, armed):
     """AC-14: armed, the exact-SHA hit no longer returns early — it reuses the tests and
-    launches the gate runner, whose affirmative receipt from the first push answers (no gate
-    runs); without that receipt the gates run and the tests stay reused. Flags off: the base
-    early return."""
+    launches the gate runner. The gate receipt is bound to the push destinations the gates
+    are told (review B4-r3 #2): a push of the same head to another ref runs the gates; the
+    same destination again reuses its receipt; without that receipt the gates run and the
+    tests stay reused. Flags off: the base early return."""
     import shutil
     out, bare, git = project
     # a cacheable probe gate (`exec` local gates never stamp)
@@ -702,12 +703,19 @@ def test_gate_lookup_on_exact_sha(project, tmp_path, armed):
     assert _probe(tmp_path) == ["g", "t app_tests"]
     r = _push(git, "origin", "feature:refs/heads/copy")
     assert r.returncode == 0 and "passed this push before" in r.stderr, r.stderr
-    assert _probe(tmp_path) == []
     if not armed:
+        assert _probe(tmp_path) == []
         assert "nothing to run" in r.stderr, r.stderr
         return
     assert "tests not run again" in r.stderr and "nothing to run" not in r.stderr, r.stderr
+    # another destination: the first push's receipt does not answer — the gates run
+    assert "— cached" not in r.stdout + r.stderr, r.stdout + r.stderr
+    assert _probe(tmp_path) == ["g"]
+    git("push", "-q", "--no-verify", "origin", ":refs/heads/copy")
+    r = _push(git, "origin", "feature:refs/heads/copy")  # the same destination again
+    assert r.returncode == 0 and "tests not run again" in r.stderr, r.stderr
     assert "— cached" in r.stdout + r.stderr, r.stdout + r.stderr  # the runner's receipt answered
+    assert _probe(tmp_path) == []
     shutil.rmtree(out / ".git/process-gates-ok")  # no receipt: the runner runs the gates
     r = _push(git, "origin", "feature:refs/heads/copy2")
     assert r.returncode == 0 and "tests not run again" in r.stderr, r.stderr
@@ -741,3 +749,32 @@ def test_a_bound_stamp_is_not_reused_under_another_selection_range(project, tmp_
     r = _push(git, "origin", "feature:refs/heads/y")  # the same tree, old ref c1: the range c1..c2
     assert r.returncode == 0 and _head(git) == c2, r.stderr
     assert any(line.startswith("t") for line in _probe(tmp_path)), r.stderr
+
+
+# --- review B4-r3 #3: under binding, a certificate's green leaves no push stamp --------------
+
+@pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
+def test_a_bound_certificate_hit_writes_no_push_stamp(project, tmp_path, armed):
+    """A branch push whose tests are spared by a push certificate. Flags off: the base
+    stamps the head (SHA/tree/reach). Bound: the green came from a certificate, so no stamp
+    of that head is written — a later push reads the certificate again, never a stamp."""
+    out, bare, git = project
+    if armed:
+        _write(out, CFG, json.dumps(_cfg(out, checks={"receipt_binding": True})))
+        git("commit", "-qam", "arm")
+    code = ("import sys; sys.path.insert(0, 'scripts/process'); import certificate, receipts, test_select, "
+            "testing_config; from pathlib import Path; "
+            "ok, why = certificate.write(Path('.'), 'push', test_select.push_evidence(testing_config.load(Path('.'))), "
+            "before_tree=certificate.evidence_tree(Path('.')), writer='test', "
+            f"attribution={'receipts.attribution(frozenset())' if armed else 'None'}); assert ok, why")
+    subprocess.run([sys.executable, "-c", code], cwd=out, check=True, env=_env(tmp_path))
+    head = _head(git)
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and "push certificate of tree" in r.stdout + r.stderr, r.stderr
+    assert _probe(tmp_path) == ["g"]
+    mine = [line for line in _stamps(out, git) if head in line]
+    if armed:
+        assert not mine, _stamps(out, git)
+        assert "no stamp — the tests' green came from a certificate" in r.stderr, r.stderr
+    else:
+        assert mine, _stamps(out, git)

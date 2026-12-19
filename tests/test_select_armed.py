@@ -739,21 +739,20 @@ def test_a_nightly_timeout_records_unjudged(nightly_repo, monkeypatch):
 
 def test_a_bound_reader_takes_the_full_run_record_only_through_the_predicate(opted, monkeypatch):
     """Armed binding, a full-run record without the certificate's attribution (written
-    before binding was armed), with another `env` or an old `heal_policy` owes a fresh full
+    before binding was armed) or with an old `heal_policy` owes a fresh full
     run; one carrying a matching attribution narrows. Flags off: the base."""
     import receipts
     repo, wt = opted
     base_cfg = testing_config.load(repo)
     bound_cfg = {**base_cfg, "checks": {"receipt_binding": True}}
     _blind(repo, base_cfg)
-    monkeypatch.setattr(receipts, "env_digest", lambda root, suite=None: "e1")
-    good = {"heal_policy": receipts.HEAL_POLICY, "touched": None, "base": None, "healed": [], "env": "e1"}
+    good = {"heal_policy": receipts.HEAL_POLICY, "touched": None, "base": None, "healed": []}
     _record(repo)  # written unbound
     assert ts.train_selection(repo, wt, _main(repo), base_cfg) is not None  # flags off: the base
     notes = []
     assert ts.train_selection(repo, wt, _main(repo), bound_cfg, log=notes.append) is None
     assert "fresh" in notes[-1] and "heal_policy" in notes[-1], notes
-    for att in ({**good, "env": "e0"}, {**good, "heal_policy": 0}):
+    for att in ({**good, "heal_policy": 0},):
         _record(repo, attribution=att)
         notes = []
         assert ts.train_selection(repo, wt, _main(repo), bound_cfg, log=notes.append) is None, att
@@ -764,7 +763,7 @@ def test_a_bound_reader_takes_the_full_run_record_only_through_the_predicate(opt
 
 def test_a_bound_nightly_record_carries_its_certificates_attribution(nightly_repo):
     """The writer: armed binding, the green full-run record carries the certificate's
-    attribution (with its `env`) in the same atomic write."""
+    attribution in the same atomic write (`env` is not bound in this release)."""
     import receipts
     repo = nightly_repo
     raw = json.loads((repo / testing_config.CONFIG).read_text())
@@ -777,4 +776,4 @@ def test_a_bound_nightly_record_carries_its_certificates_attribution(nightly_rep
     assert row["result"] == "green", row
     att = row["attribution"]
     assert att["heal_policy"] == receipts.HEAL_POLICY and att["healed"] == [], att
-    assert att["env"] == receipts.env_digest(repo, receipts.suite_of("merge", row["evidence"])), att
+    assert "env" not in att, att

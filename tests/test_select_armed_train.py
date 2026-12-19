@@ -119,8 +119,7 @@ bound = {}
 if cfg.get("checks", {}).get("receipt_binding"):  # a bound nightly record names its attribution
     import receipts
     ev = ts.merge_certificate_evidence(root, cfg)
-    bound = {"attribution": {**receipts.attribution(frozenset()),
-                             "env": receipts.env_digest(root, receipts.suite_of("merge", ev))}}
+    bound = {"attribution": receipts.attribution(frozenset())}
 arm = root / ".git/process-train/select-arm.json"
 arm.parent.mkdir()
 arm.write_text(json.dumps({"v": 1, "mode": "blind", "t": datetime.now(timezone.utc).isoformat(),
@@ -462,7 +461,6 @@ def test_a_healed_selection_certificate_is_read_by_the_hook_under_its_pinned_ran
     assert r.returncode == 0, log
     certs = [c for c in _merge_records(repo).values() if "\nselect=" in c.get("evidence", "")]
     assert certs and all((c.get("attribution") or {}).get("healed") for c in certs), certs
-    assert all((c.get("attribution") or {}).get("env") for c in certs), certs
     rows = _runs(env)
     if other:
         assert "merge-select certificate of tree" not in log, log

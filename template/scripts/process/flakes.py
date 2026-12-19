@@ -106,11 +106,10 @@ def _read_bounded(path: Path, since: float | None = None, limit: int | None = No
     return raw
 
 
-def lastfailed_ids(path: Path, since: float | None = None) -> list[str]:
+def lastfailed_ids(path: Path) -> list[str]:
     """The node ids of a pytest `lastfailed` file: a regular file (no symlink), at most
-    1 MiB, a UTF-8 JSON object whose keys are the ids. Measure-only (v2.88). `since`:
-    written by this run, else `Unread`."""
-    raw = _read_bounded(path, since)
+    1 MiB, a UTF-8 JSON object whose keys are the ids. Measure-only (v2.88)."""
+    raw = _read_bounded(path)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -610,6 +609,7 @@ class RunResult(NamedTuple):
     pending: tuple = ()  # with `record=False`: the ledger lines the caller writes once all is green
     first_text: str = ""  # with `record=False`: the first run's tail, for the caller's log
     rootkeys: dict = {}  # v2.135 I4: each retried id's session rootdir (the sidecar's `key[0]`)
+    repeated: bool = False  # v2.135 I4 (B4-r3 #4): an earlier attempt was repeated — its failures not all known
 
 
 def _workers_env(workers: int | None, halved: bool) -> dict:
@@ -1099,6 +1099,7 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
     env = clean_env(env)
     narrowing = heal and bool(narrow_units(red_ids)) and not unloadable(root)
     memory_repeat = False
+    repeated = False  # B4-r3 #4: any attempt run again (memory, the unloadable plugin)
     attempt, folder = "", None
     while True:
         attempt = new_attempt()
@@ -1113,13 +1114,26 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
                 "the run once more without it; no narrowed re-run in this repository for 30 days")
             mark_unloadable(root)
             narrowing = False
+            repeated = True
             continue
         if first.rc == 0:
-            return RunResult("green", "exit 0", complete=complete, before_suffix=suffix0)
+            return RunResult("green", "exit 0", complete=complete, before_suffix=suffix0, repeated=repeated)
         if first.cause in ("memory-exit", "memory-host") and not memory_repeat:
+            # U7.2 (B4-r3 #4): the finished sessions of the killed attempt may already name a
+            # touched failure — classified before the repeat, which must not replace that red
+            known = failed_ids(folder, attempt, first.start) \
+                if folder is not None and touched is not NOT_ARMED else None
+            if known:
+                import receipts  # noqa: PLC0415
+                hit, _unknown = receipts.classify(known[0], touched, root, known[1])
+                if hit:
+                    out(f"flakes: {hit[0]} is in a file the change touches — a touched test never heals; "
+                        "no repeat of the killed run")
+                    return RunResult("red", f"touched test {hit[0]} failed", complete=complete)
             out(f"flakes: the run was killed for memory ({first.cause}) — once more"
                 + (" with half the workers" if workers else ""))
             memory_repeat = True
+            repeated = True
             continue
         if first.cause:
             why = MEMORY_ABORT if first.cause.startswith("memory") else \

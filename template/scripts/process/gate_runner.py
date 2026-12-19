@@ -743,24 +743,29 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
     bound = None
     if reuse or armed["receipt_binding"]:
         # bound: the versioned, affirmative receipt. `checks.receipt_binding` governs every
-        # gate stamp (its `env`; an unknown one reads and writes nothing — no legacy stamp
-        # is read or written); `checks.reuse_gates` governs only cross-station reuse: without
-        # it the station is in the key, so each station reuses only its own runs
-        stamp_env = receipts.env_digest(root, "") if armed["receipt_binding"] else None
-        if armed["receipt_binding"] and stamp_env is None:
-            return None
+        # gate stamp (no legacy stamp is read or written); `checks.reuse_gates` governs
+        # only cross-station reuse: without it the station is in the key, so each station
+        # reuses only its own runs
         route = {"mode": mode_label, "merge_route": env.get("PROCESS_MERGE_ROUTE", "")}
         station = env.get(receipts.STATION_ENV, "")
-        # each gate's interpreter by its real path: a push hook launches the runner as
-        # `…/bin/python`, the review preflight as `…/bin/python3` — one interpreter, one key
-        # (review B4-r2 #7, found through a real hook push)
-        active_real = [(n, [os.path.realpath(w) if i == 0 and os.path.isabs(w) else w
-                            for i, w in enumerate(cmd)], meta) for n, cmd, meta in payload["active"]]
-        payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route, "active": active_real,
-                   **({} if reuse else {"station": station})}
-        bound = {"env": stamp_env, "route": route, "station": station}
+        # every destination the gates are told (review B4-r3 #2) — a local gate reads them
+        # all; a caller that names none (the review preflight) is the same-branch push
+        destinations = sorted(check_review.push_targets(env)) or [f"refs/heads/{branch}"]
+        # a gate interpreter by its environment's directory, not its alias: the push hook
+        # launches `…/bin/python`, the review preflight `…/bin/python3` — one environment,
+        # one key; another environment (another directory) stays another key (B4-r2 #7, r3)
+        active_env = [(n, [os.path.join(os.path.dirname(w), "python")
+                           if i == 0 and os.path.isabs(w) and _PY_ALIAS.fullmatch(os.path.basename(w)) else w
+                           for i, w in enumerate(cmd)], meta) for n, cmd, meta in payload["active"]]
+        payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route, "active": active_env,
+                   "destinations": destinations, **({} if reuse else {"station": station})}
+        bound = {"route": route, "station": station, "destinations": destinations, "head": head,
+                 "branch": branch}
     key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     return common / STAMP_STORE, key, head, branch, mode_label, bound
+
+
+_PY_ALIAS = re.compile(r"python(?:\d+(?:\.\d+)*)?")
 
 
 def _stamp_hit(store: Path, key: str, bound: dict | None = None) -> tuple[bool, list[str]]:
@@ -780,12 +785,18 @@ def _stamp_hit(store: Path, key: str, bound: dict | None = None) -> tuple[bool, 
             data = json.loads(raw)
         except ValueError:
             data = None
+        # the complete bound schema, its context checked against this lookup (B4-r3 #6)
+        att = data.get("attribution") if isinstance(data, dict) else None
         if not isinstance(data, dict) or data.get("v") != receipts.GATE_STAMP_VERSION \
-                or data.get("result") != "green" or not isinstance(data.get("shadow_failed", []), list):
-            print("gate-runner: the gate stamp is no green receipt of this version — gates run",
-                  file=sys.stderr)
+                or data.get("result") != "green" or not isinstance(data.get("shadow_failed"), list) \
+                or data.get("head") != bound["head"] or data.get("branch") != bound["branch"] \
+                or data.get("route") != bound["route"] or data.get("destinations") != bound["destinations"] \
+                or not isinstance(data.get("station"), str) or not isinstance(att, dict) \
+                or att.get("healed") != []:
+            print("gate-runner: the gate stamp is no complete green receipt of this version and "
+                  "context — gates run", file=sys.stderr)
             return False, []
-        ok, why = receipts.reusable(data, {"env": bound["env"]} if bound["env"] else {})
+        ok, why = receipts.reusable(data, {})
         if not ok:
             print(f"gate-runner: gate stamp {why}", file=sys.stderr)
             return False, []
@@ -809,13 +820,13 @@ def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str,
         "shadow_failed": list(shadow_failed or []),
     }
     if bound is not None:
-        # U6.2: the affirmative receipt — its version, an explicit green, the route it
-        # was keyed by, the station as provenance and the attribution (nothing healed, env)
+        # U6.2: the affirmative receipt — its version, an explicit green, the route and
+        # destinations it was keyed by, the station as provenance and the attribution
+        # (nothing healed)
         import receipts  # noqa: PLC0415
         record.update({"v": receipts.GATE_STAMP_VERSION, "result": "green", "route": bound["route"],
-                       "station": bound["station"],
-                       "attribution": {**receipts.attribution(None),
-                                       **({"env": bound["env"]} if bound["env"] else {})}})
+                       "destinations": bound["destinations"], "station": bound["station"],
+                       "attribution": receipts.attribution(None)})
     try:
         store.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".stamp-", dir=str(store))
@@ -1260,11 +1271,7 @@ def main() -> int:
         try:
             import certificate  # noqa: PLC0415
             store, key, s_head, s_branch, s_mode, s_bound = stamp_ctx
-            env_same = True
-            if s_bound is not None and s_bound["env"]:
-                import receipts  # noqa: PLC0415
-                env_same = receipts.env_digest(root, "") == s_bound["env"]  # unchanged during the run
-            if (env_same and certificate.clean_tree_problem(root) is None
+            if (certificate.clean_tree_problem(root) is None
                     and _head_and_branch(root) == (s_head, s_branch)):
                 _stamp_write(store, key, s_head, s_branch, s_mode, shadow_failed=shadow_failed, bound=s_bound)
         except Exception:  # noqa: BLE001

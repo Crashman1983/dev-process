@@ -506,10 +506,7 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     # `certificate.find`); a bound writer's range; the touched-test rule (U7.2)
     armed = receipts.flags(cfg)
     reader = receipts.reader_of(touched_range) if armed["receipt_binding"] else None
-    # bound: the range, and the environment before the run (the writer compares it after)
-    bind = ({"range": touched_range,
-             "env": receipts.env_digest(root, cfg.get("merge_suite") if klass == "merge" else "")}
-            if armed["receipt_binding"] else None)
+    bind = {"range": touched_range} if armed["receipt_binding"] else None
     touched = touched_range if armed["touched_never_heal"] else flakes.NOT_ARMED
 
     # P4.1 (v2.105 M3): check local certificate before running stack preflights — a merge
@@ -680,6 +677,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
     pending: list[dict] = []
     texts: list[str] = []
     complete = True
+    repeated = False
     for argv, cwd, timeout, label, stack in work:
         print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
         env = git_environment()
@@ -711,6 +709,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
             print(f"test_select: red — {label}", file=sys.stderr)
             return 1
         retried.extend(result.retried)
+        repeated = repeated or result.repeated
         for tid, keys in (result.rootkeys or {}).items():  # every session's rootdir (review B4-r1 #6)
             rootkeys[tid] = (*rootkeys.get(tid, ()), *(keys if isinstance(keys, tuple) else (keys,)))
         pending.extend(result.pending)
@@ -728,7 +727,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
         if certify:
             first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
     return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
-                            complete=complete, rootkeys=rootkeys)
+                            complete=complete, rootkeys=rootkeys, repeated=repeated)
 
 
 class _no_hold:
@@ -756,8 +755,11 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
                                    rootkeys=healed.rootkeys if healed is not None else None)
         if att is None:
             unbound = "a healed failure is touched or cannot be attributed (I4)"
+        elif healed is not None and healed.repeated:
+            # B4-r3 #4: the green came on the repeat of an attempt whose failures are not all known
+            unbound = "the green came on a repeated run (I4)"
         else:
-            extra["attribution"] = {**att, "env": bind.get("env")}
+            extra["attribution"] = att
     if healed is not None and healed.retried:
         extra.update({"retried": list(healed.retried), "first_log": healed.first_log,
                       "first_log_error": healed.first_log_error})
@@ -1889,8 +1891,8 @@ def selection_decision(root: Path, wt: Path, base: str, cfg: dict, *,
     import receipts  # noqa: PLC0415
     if receipts.flags(cfg)["receipt_binding"] or receipts.binding_at(root):
         # v2.135 I4: a bound reader takes the full-run record only through the one predicate
-        # (its attribution, `heal_policy`, `env`); a miss owes a fresh full run
-        ok, why = receipts.reusable(rec, {"env": receipts.env_digest(wt, receipts.suite_of("merge", rec.get("evidence")))})
+        # (its attribution, `heal_policy`); a miss owes a fresh full run
+        ok, why = receipts.reusable(rec, {})
         if not ok:
             return off(f"the full-run record is {why}", fresh=True)
     if not (route() if callable(route) else route):

@@ -623,10 +623,11 @@ def test_reuse_branch_push_then_review_preflight_runs_gates_once(render, tmp_pat
 
 
 def test_reuse_reruns_on_a_red_malformed_or_old_stamp(render, tmp_path):
-    """AC-14 [P/R]: armed (with `checks.receipt_binding`, so `env` binds), only an
-    affirmative receipt of this version under this env is reused — a red, malformed,
-    base-format, older-version, other-env or old-heal-policy body at the key reruns; a red
-    run writes nothing, and a stamp written with the flags off is not read once armed."""
+    """AC-14 [P/R]: armed (with `checks.receipt_binding`), only a complete affirmative
+    receipt of this version and this lookup's context is reused — a red, malformed,
+    base-format, older-version, minimal, other-head/branch/route/destination, healed or
+    old-heal-policy body at the key reruns (review B4-r3 #6); a red run writes nothing, and
+    a stamp written with the flags off is not read once armed."""
     out, push, preflight, runs = _reuse_project(render, tmp_path, armed=False)
     assert push().returncode == 0 and runs() == 1
     (out / "docs/process/testing.local.json").write_text(
@@ -634,12 +635,16 @@ def test_reuse_reruns_on_a_red_malformed_or_old_stamp(render, tmp_path):
     assert push().returncode == 0 and runs() == 2  # the flag-off (v2) stamp is another key
     stamp = _gate_stamps(out)[-1]
     good = json.loads(stamp.read_text())
-    assert good["attribution"]["env"], good
+    assert good["destinations"] == ["refs/heads/feature"] and "env" not in good["attribution"], good
     assert push().returncode == 0 and runs() == 2  # the warm hit
     att = good["attribution"]
+    minimal = {"v": good["v"], "result": "green", "attribution": att}  # no head, branch, route, destinations
     for body in ({**good, "result": "red"}, "not json", {k: good[k] for k in ("head", "branch", "mode", "shadow_failed")},
-                 {**good, "v": 2}, {**good, "attribution": {**att, "env": "0" * 16}},
-                 {**good, "attribution": {k: v for k, v in att.items() if k != "env"}},
+                 {**good, "v": 2}, minimal, {**minimal, "shadow_failed": []},
+                 {**good, "head": "0" * 40}, {**good, "branch": "other"},
+                 {**good, "route": {**good["route"], "merge_route": "train"}},
+                 {**good, "destinations": ["refs/heads/other"]}, {k: v for k, v in good.items() if k != "station"},
+                 {**good, "attribution": {**att, "healed": ["t.py::x"]}},
                  {**good, "attribution": {**att, "heal_policy": 0}}):
         before = runs()
         stamp.write_text(body if isinstance(body, str) else json.dumps(body))
@@ -698,30 +703,16 @@ def test_reuse_reruns_on_a_process_work_only_edit_that_turns_a_gate_red(render, 
     assert r.returncode == 1 and runs() == 2 and "probe" in r.stdout, r.stdout + r.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell stands in for the interpreter")
 def test_reuse_binding_alone_governs_gate_stamps(render, tmp_path):
     """Review B4-r1 #3: `checks.receipt_binding` without `checks.reuse_gates` — no legacy
-    stamp is read or written: the stamp is the bound receipt (its `env`), so a changed test
-    environment reruns the gates; without `reuse_gates` the station is in the key, so a
-    station reuses only its own runs."""
-    tool = "tools/python3.99"
-    stack = {"paths": ["app/"], "runner": [tool, "-m", "pytest", "{paths}"], "tests": ["tests/test_*.py"],
-             "map": [{"from": "app/*.py", "to": ["tests"]}], "unmapped": "skip"}
-    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=False, binding=True, stacks={"app": stack})
-
-    def interpreter(version):
-        p = out / tool
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(f"#!/bin/sh\necho '/fake/python3.99 {version} cpython-399 9.9.9'\n")
-        p.chmod(0o755)
-    interpreter("3.99.0")
+    stamp is read or written: the stamp is the bound receipt; without `reuse_gates` the
+    station is in the key, so a station reuses only its own runs. (`env` is not bound in
+    this release — rolled to the next.)"""
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=False, binding=True)
     r = push()
     assert r.returncode == 0 and runs() == 1, r.stdout + r.stderr
     (stamp,) = _gate_stamps(out)
     body = json.loads(stamp.read_text())
-    assert body["v"] == 3 and body["result"] == "green" and body["attribution"]["env"], body
+    assert body["v"] == 3 and body["result"] == "green" and "env" not in body["attribution"], body
     assert push().returncode == 0 and runs() == 1  # the same station: its own receipt
     assert preflight().returncode == 0 and runs() == 2  # another station: no cross-station reuse
-    interpreter("3.99.1")  # the test environment changed: the receipt misses
-    r = push()
-    assert r.returncode == 0 and "— cached" not in r.stdout and runs() == 3, r.stdout + r.stderr

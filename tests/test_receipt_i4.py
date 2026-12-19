@@ -61,6 +61,10 @@ def test_the_receipt_flags_parse_only_when_set():
     assert got["train"] == {"adaptive": False, "max_aboard": 4, "touched_never_heal": True}
     # review B4-r1 #8: the defaults written out keep the parsed form — and the push `proved` hash
     assert testing_config.parse({"checks": {"receipt_binding": False, "reuse_gates": False}}) == base
+    # review B4-r3 #8: a block of only the false U7.2 flag parses exactly like no block
+    assert testing_config.parse({"train": {"touched_never_heal": False}}) == base
+    assert testing_config.parse({"merge_suite": "make test", "train": {"touched_never_heal": False}}) \
+        == testing_config.parse({"merge_suite": "make test"})
     assert testing_config.parse({"train": {"adaptive": True, "touched_never_heal": False}}) \
         == testing_config.parse({"train": {"adaptive": True}})
     # A4's block keeps its parsed form when the new flag is absent (the push stamp's hash)
@@ -76,13 +80,13 @@ def test_the_receipt_flags_parse_only_when_set():
 def test_the_predicate_binds_heal_policy_and_the_range_of_a_healed_run():
     import receipts
     rng = frozenset({"src/b.py"})
-    env = {"env": "e1"}  # the readers add their own `env` (certificate.find, the gate runner)
+    env: dict = {}  # `env` is not bound in this release (rolled to the next)
 
     def reader(paths):
-        return {**receipts.reader_of(paths), **env}
-    clean = {"attribution": {**receipts.attribution(rng), **env}}
+        return receipts.reader_of(paths)
+    clean = {"attribution": receipts.attribution(rng)}
     healed = {"retried": ["t/test_f.py::test_x"],
-              "attribution": {**receipts.attribution(rng, ["t/test_f.py::test_x"]), **env}}
+              "attribution": receipts.attribution(rng, ["t/test_f.py::test_x"])}
     assert healed["attribution"]["healed"] == ["t/test_f.py::test_x"]
     assert not receipts.reusable({}, reader(rng))[0]  # no attribution: written before
     assert not receipts.reusable({"attribution": {**clean["attribution"], "heal_policy": 0}}, env)[0]
@@ -111,6 +115,11 @@ def test_ids_resolve_against_their_session_rootdir(tmp_path):
     assert receipts.id_path("t.py::x", root=tmp_path, rootkey=["clone", "", "pkg"]) == "pkg/t.py"
     assert receipts.id_path("t.py::x", root=tmp_path, rootkey=None) is None  # no rootdir: unnamed
     assert receipts.id_path("../t.py::x", root=None, rootkey=None) is None
+    # review B4-r3 #5: a file-only id (a collection error) is its file, from the session root
+    assert receipts.id_path("t.py", root=tmp_path, rootkey=str(tmp_path / "sub")) == "sub/t.py"
+    assert receipts.id_path("tests_app/test_flaky.py") == "tests_app/test_flaky.py"
+    assert receipts.classify(["tests_app/test_flaky.py"], frozenset({"tests_app/test_flaky.py"})) \
+        == (["tests_app/test_flaky.py"], [])
 
 
 # --- a reader that passes no range is bound (`certificate.find` reads the flag) ------------
@@ -123,8 +132,7 @@ def _certificate_store(tmp_path, flags):
     rng = frozenset({"a.py"})
     ok, why = certificate.write(root, "push", "pytest -q", before_tree=certificate.evidence_tree(root),
                                 writer="test", retried=["t.py::x"],
-                                attribution={**receipts.attribution(rng, ["t.py::x"]),
-                                             "env": receipts.env_digest(root)})
+                                attribution=receipts.attribution(rng, ["t.py::x"]))
     assert ok, why
     return certificate, root, rng
 
@@ -278,8 +286,7 @@ def _reusable(out, flags) -> list[dict]:
     (the most permissive reader there is)."""
     import receipts
     return [r for r in _certificates(out)
-            if not flags or receipts.reusable(r, {"touched": (r.get("attribution") or {}).get("touched"),
-                                                  "env": (r.get("attribution") or {}).get("env")})[0]]
+            if not flags or receipts.reusable(r, {"touched": (r.get("attribution") or {}).get("touched")})[0]]
 
 
 def _evidence_trees_with(out, path: str) -> set[str]:
@@ -388,8 +395,8 @@ def test_a_healed_untouched_certificate_is_reused_only_under_its_own_range(rende
     assert att["heal_policy"] == receipts.HEAL_POLICY and att["healed"] == [f"{FLAKY_PATH}::test_flaky"]
     same = receipts.touched(out, att["base"], cert["head"])  # base...tree, as the train reads it
     assert "src/b.py" in same and att["touched"] == receipts.digest(same), (att, log[-2000:])
-    env = {"env": receipts.env_digest(out, receipts.suite_of("merge", cert["evidence"]))}
-    assert env["env"] and att["env"] == env["env"], att  # written at the train's worktree, same env
+    env: dict = {}  # `env` is not bound in this release
+    assert "env" not in att, att
     assert receipts.reusable(cert, {**receipts.reader_of(same), **env})[0]
     for other in (frozenset(), same | {FLAKY_PATH}, None):  # a base check; a range touching the test; unread
         assert not receipts.reusable(cert, {**receipts.reader_of(other), **env})[0], other
@@ -721,7 +728,7 @@ def test_one_bare_id_failing_under_two_rootdirs_is_touched_if_either_is(tmp_path
     assert tid in hit and not unknown
 
 
-# --- review B4-r2 #1: touched ids from a measure-only report, and from a partial sidecar set --
+# --- review B4-r3 #5: a measure-only report is no touched evidence; a partial sidecar set --
 
 _LASTFAILED = {"stage": "unit", "lastfailed": ".pytest_cache/v/cache/lastfailed", "rootdir": "."}
 
@@ -736,17 +743,23 @@ def _cache_stage(tmp_path):
     return f"{sys.executable} {script} tests_app"
 
 
-@pytest.mark.parametrize("flags", _off_breaks("a touched id a measure-only report names heals by a whole re-run"))
-def test_a_touched_id_from_a_measure_only_report_stays_red(render, tmp_path, monkeypatch, flags):
-    """No `narrow`: no sidecars, yet the project's `red_ids` `lastfailed` names the failed
-    id. Armed, the touched test stays red before any retry."""
+@pytest.mark.parametrize("flags", [pytest.param(None, id="off"), pytest.param(ARMED, id="armed")])
+def test_a_measure_only_report_is_no_touched_evidence(render, tmp_path, monkeypatch, flags):
+    """Review B4-r3 #5: no `narrow`, so no sidecars of this attempt; the project's `red_ids`
+    `lastfailed` (which an earlier run may have left) is not read as touched evidence. The
+    ids are unknown: the base decision (the whole re-run), and armed no reusable receipt of
+    that tree — the documented residual: a measure-only project gets no receipt, never a
+    false one."""
     out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {FLAKY_PATH: FLAKY}, "main")],
                                red_ids=(_LASTFAILED,))
     (state / "FLAKE").write_text("x")
     rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, flags, red_ids=(_LASTFAILED,),
                                   suite=_cache_stage(tmp_path))
-    assert "a touched test never heals; no retry" in log and "retry_full" not in log, log[-3000:]
-    assert rc == 1 and ("blocked", "alpha") in written and not _has(out, "main", FLAKY_PATH), (rc, written)
+    assert "a touched test never heals" not in log, log[-3000:]
+    assert rc == 0 and _has(out, "main", FLAKY_PATH), (rc, written, log[-3000:])
+    if flags:
+        assert not [r for r in _reusable(out, flags) if _has(out, r["head"], FLAKY_PATH)], log[-3000:]
+        assert not _memo_with(out, FLAKY_PATH), _memo(out)
 
 
 def test_a_partial_sidecar_set_keeps_the_ids_it_names(tmp_path):
@@ -785,30 +798,6 @@ def test_a_red_that_started_dirty_taints_its_commit(render, tmp_path, monkeypatc
     assert not red_tree_certs and not _memo_with(out, "src/b.py"), (red_tree_certs, _memo(out), log[-3000:])
 
 
-# --- review B4-r2 #4: the in-memory green is bound like the memo --------------------------------
-
-@pytest.mark.parametrize("flags", [pytest.param(None, id="off"), pytest.param(BINDING_ONLY, id="binding")])
-def test_the_in_memory_green_is_held_to_the_memos_env_check(render, tmp_path, monkeypatch, flags):
-    """b1+b2 red, the probe [b1] green, b2 dropped, [b1] rebuilt. The test environment
-    changes while the probe runs (sampled before, again after). Flags off the rebuild reuses
-    the probe's green (the base). Bound, the probe left no memo — and no in-memory green
-    either: the rebuild runs the suite."""
-    import receipts
-    from test_train import _aborting
-    env = {"v": "e1"}
-    monkeypatch.setattr(receipts, "env_digest", lambda root, suite=None: env["v"])
-
-    def sh(sub, cmd, nth):
-        if len(sub) == 2:
-            return "red"
-        if len(sub) == 1 and env["v"] == "e1":
-            env["v"] = "e2"  # the environment moves during the probe's run
-        return "green"
-    r = _aborting(render, tmp_path, monkeypatch, n=2, cfg=flags, sh=sh)
-    reused = "suite green earlier in this train" in r.log
-    assert reused is (flags is None), r.log[-3000:]
-
-
 # --- review B4-r2 #5: the gate taint reaches the push hook ----------------------------------
 
 @pytest.mark.parametrize("flags", _off_breaks("the push hook writes a reusable gate stamp of a gate-flake head",
@@ -834,3 +823,107 @@ def test_a_gate_flake_head_pushed_by_the_train_leaves_no_stamp(render, tmp_path,
     heads = [json.loads(p.read_text()).get("head") for p in store.iterdir() if not p.name.startswith(".")] \
         if store.is_dir() else []
     assert red_head not in heads, (heads, log[-2000:])
+
+
+# --- review B4-r3 #4: an aborted attempt's finished sessions are classified before any repeat --
+
+_KILL_ONCE = '''k = Path(os.environ["HEAL_STATE"]) / "KILL"
+if rc and k.exists():
+    k.unlink()
+    with open(os.environ["PROCESS_SUITE_ABORT"], "a") as fh:
+        fh.write("watchdog tests_app 10 8.2\\n")
+sys.exit(rc)
+'''
+
+
+def _abort_once_stage(tmp_path):
+    """The unit stage, but a red run while KILL exists also aborts (an environment marker)."""
+    from test_train import _UNIT_STAGE
+    script = tmp_path / "stage_abort.py"
+    script.write_text(_UNIT_STAGE.replace("sys.exit(rc)\n", _KILL_ONCE))
+    assert script.read_text() != _UNIT_STAGE
+    (tmp_path / "heal-state").mkdir(exist_ok=True)
+    return f"{sys.executable} {script} tests_app"
+
+
+@pytest.mark.parametrize("flags", _off_breaks("a touched failure of an aborted run heals by the abort's repeat"))
+def test_the_train_classifies_an_aborted_runs_touched_failure_before_the_repeat(render, tmp_path, monkeypatch,
+                                                                               flags):
+    """The touched flaky test fails and the run aborts (a marker). Flags off the base waits
+    and repeats; the repeat is green and merges. Armed, the finished session named the
+    touched id: red now, no repeat."""
+    out, train, state = _world(render, tmp_path, monkeypatch, [("alpha", {FLAKY_PATH: FLAKY}, "main")])
+    (state / "FLAKE").write_text("x")
+    (state / "KILL").write_text("x")
+    monkeypatch.setattr(train.os, "getloadavg", lambda: (0.0, 0.0, 0.0), raising=False)  # an idle host: no wait
+    monkeypatch.setattr(train, "_abort_sleep", lambda s: None)
+    rc, row, written, log = _ride(out, train, tmp_path, monkeypatch, flags, suite=_abort_once_stage(tmp_path))
+    assert "the aborted run counts red, no repeat" in log and "repeating the run" not in log, log[-3000:]
+    assert rc == 1 and ("blocked", "alpha") in written and not _has(out, "main", FLAKY_PATH), (rc, written)
+
+
+@pytest.mark.parametrize("flags", _off_breaks("the green repeat of an aborted run leaves a reusable receipt",
+                                              BINDING_ONLY))
+def test_the_green_repeat_of_an_aborted_train_run_is_no_receipt(render, tmp_path, monkeypatch, flags):
+    """The first suite run aborts; its repeat is green and merges. Bound, the aborted
+    attempt's failures are not all known: no memo and no reusable certificate."""
+    from test_train import _aborting
+    r = _aborting(render, tmp_path, monkeypatch, n=1, cfg=flags, sh=lambda sub, cmd, nth: "abort" if nth == 1
+                  else "green")
+    assert "repeating the run" in r.log, r.log[-2000:]
+    assert [c["attribution"] for c in r.certs] == [False] and not _memo(r.out), (r.certs, _memo(r.out))
+
+
+@pytest.mark.parametrize("touched", ["off", frozenset({"elsewhere.py"}), frozenset({"tu/test_u.py"})],
+                         ids=["off", "untouched", "touched"])
+def test_the_certifying_path_classifies_a_killed_attempt_before_its_repeat(heal, monkeypatch, touched):  # noqa: F811
+    """The flaky test fails, then the run is killed for memory (137). Touched: red before the
+    repeat. Otherwise the repeat runs and is green — marked `repeated`, so a bound writer
+    (`finish`, `test_select`) writes no receipt."""
+    import functools
+    if touched != "off":
+        monkeypatch.setattr(heal.f, "certifying_run", functools.partial(heal.f.certifying_run, touched=touched))
+    (heal.state / "KILL").write_text("x")
+    kill = [sys.executable, "-c", "import os, pathlib, sys; k = pathlib.Path(os.environ['STATE']) / 'KILL'; "
+                                  "sys.exit(137 if k.exists() and (k.unlink() or True) else 0)"]
+    r = heal.go(flake=["FLAKE"], after_first=[kill])
+    if touched == frozenset({"tu/test_u.py"}):
+        assert r.state == "red" and "no repeat of the killed run" in " ".join(heal.said), (r, heal.said[-4:])
+        assert len(heal.runs()) == 1, heal.runs()
+    else:
+        assert r.state == "green" and r.repeated and len(heal.runs()) == 2, (r, heal.runs(), heal.said[-4:])
+
+
+def test_a_bound_writer_refuses_a_repeated_green(tmp_path, monkeypatch):
+    """`test_select._certify` under binding: a green marked `repeated` writes no certificate."""
+    import flakes
+    import test_select as ts
+    root = _commit_repo(tmp_path / "r", {"a.py": "a = 1\n", "docs/process/testing.local.json": json.dumps(
+        {"stacks": {}, **BINDING_ONLY})})
+    import testing_config
+    cfg = testing_config.load(root)
+    said: list[str] = []
+    monkeypatch.setattr("builtins.print", lambda *a, **k: said.append(" ".join(map(str, a))))
+    import certificate
+    rc = ts._certify(root, cfg, True, certificate.evidence_tree(root), klass="branch",
+                     healed=flakes.RunResult("green", "exit 0", repeated=True), bind={"range": frozenset()})
+    assert rc == 0 and any("the green came on a repeated run" in s for s in said), said
+
+
+@pytest.mark.parametrize("flags", _off_breaks("finish certifies the green repeat of a killed run", BINDING_ONLY))
+def test_finish_writes_no_certificate_for_the_green_repeat_of_a_killed_run(render, tmp_path, flags):
+    """`finish --tests`: the merge suite is killed for memory (137) once, its repeat is
+    green and merges. Bound, the killed attempt's failures are not known: no certificate."""
+    from test_finish import _heal_repo, _merge_certificate
+    kill = tmp_path / "kill_once.py"
+    once = tmp_path / "KILL"
+    once.write_text("x")
+    kill.write_text("import pathlib, subprocess, sys\n"
+                    f"k = pathlib.Path({str(once)!r})\n"
+                    "if k.exists():\n    k.unlink()\n    sys.exit(137)\n"
+                    "sys.exit(subprocess.run([sys.executable, 'suite.py']).returncode)\n")
+    suite = f"{sys.executable} {kill}"
+    out, _suite, r = _heal_repo(render, tmp_path, flake=False, cfg_extra={"merge_suite": suite, **(flags or {})})
+    assert r.returncode == 0 and "killed for memory" in r.stdout + r.stderr, r.stdout + r.stderr
+    assert _merge_certificate(out, suite) is None, r.stdout
+    assert "the green came on a repeated run" in r.stdout, r.stdout
