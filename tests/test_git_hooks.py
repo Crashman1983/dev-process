@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 
+import pytest
 import yaml
 
 
@@ -260,29 +261,51 @@ def _load_installer(out):
     return mod
 
 
-def test_failed_write_lint_update_preserves_settings_bytes(render, tmp_path, monkeypatch):
+def test_failed_write_lint_update_preserves_settings_bytes(render, tmp_path):
+    resource = pytest.importorskip("resource")  # POSIX: a real write that fails part-way
     out = _render(render, tmp_path)
     _git_init(out)
     settings = out / ".claude/settings.json"
     settings.parent.mkdir(exist_ok=True)
-    original = (json.dumps(FOREIGN, indent=2) + "\n").encode()
-    settings.write_bytes(original)
+    settings.write_text(json.dumps(FOREIGN, indent=2) + "\n", encoding="utf-8")
+    assert _install(out, "--write-lint").returncode == 0
     settings.chmod(0o640)
+    original = settings.read_bytes()
+    limit = 64                                   # far below the rewritten settings
+
+    def small_files():                           # writes past `limit` bytes fail (EFBIG)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    r = subprocess.run([sys.executable, "scripts/process/install_hooks.py", "--no-write-lint"],
+                       cwd=out, capture_output=True, text=True, preexec_fn=small_files)
+    assert settings.read_bytes() == original, r.stdout + r.stderr
+    assert settings.stat().st_mode & 0o777 == 0o640
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "left unchanged" in r.stderr
+    assert not [p.name for p in settings.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_write_lint_preserves_concurrent_settings_update(render, tmp_path, monkeypatch):
+    out = _render(render, tmp_path)
+    _git_init(out)
+    settings = out / ".claude/settings.json"
+    settings.parent.mkdir(exist_ok=True)
+    settings.write_text(json.dumps(FOREIGN, indent=2) + "\n", encoding="utf-8")
     mod = _load_installer(out)
-    # the serialised text cannot be encoded: a write that fails part-way
-    monkeypatch.setattr(mod.json, "dumps", lambda *a, **k: "\ud800")
-    try:
-        code = mod.main(["--write-lint", str(out)])
-    except Exception:  # noqa: BLE001 — the file state is the property under test
-        code = None
+    real_dumps = json.dumps
+    concurrent = dict(FOREIGN, permissions={"allow": ["Bash(ls:*)"], "deny": ["Bash(rm:*)"]})
+    saved = (real_dumps(concurrent, indent=2) + "\n").encode()
+
+    def dumps_while_another_save_lands(*a, **k):
+        settings.write_bytes(saved)              # another writer saves after our read
+        return real_dumps(*a, **k)
+
+    monkeypatch.setattr(mod.json, "dumps", dumps_while_another_save_lands)
+    code = mod.main(["--write-lint", str(out)])
     monkeypatch.undo()
-    assert settings.read_bytes() == original
+    assert settings.read_bytes() == saved        # the new deny survives
     assert code == 1
     assert not [p.name for p in settings.parent.iterdir() if p.name.endswith(".tmp")]
-    # a successful update keeps the file's mode
-    r = _install(out, "--write-lint")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert settings.stat().st_mode & 0o777 == 0o640
 
 
 def test_write_lint_can_be_removed_with_a_foreign_pre_push_hook(render, tmp_path):

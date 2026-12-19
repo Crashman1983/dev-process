@@ -134,9 +134,19 @@ def _owns_write_lint(group: object) -> bool:
             and any(_is_write_lint_hook(h) for h in group["hooks"]))
 
 
-def _replace_atomically(path: Path, text: str) -> None:
+class SettingsChanged(Exception):
+    """The settings file changed between this installer's read and its replace."""
+
+
+def _snapshot(path: Path) -> bytes | None:
+    return path.read_bytes() if path.exists() else None
+
+
+def _replace_atomically(path: Path, text: str, expected: bytes | None) -> None:
     """Write `text` to a sibling temp file, then rename it over `path`, keeping the old
-    file's mode — an interrupted write leaves the old bytes, never a truncated file."""
+    file's mode — an interrupted write leaves the old bytes, never a truncated file. The
+    file must still hold `expected` (None: absent) just before the rename, else nothing is
+    replaced (`SettingsChanged`): a save that landed meanwhile is never overwritten."""
     payload = text.encode("utf-8")
     if path.exists():
         mode = path.stat().st_mode & 0o7777
@@ -151,6 +161,8 @@ def _replace_atomically(path: Path, text: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, mode)
+        if _snapshot(path) != expected:
+            raise SettingsChanged
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -167,10 +179,14 @@ def set_write_lint(root: Path, enable: bool) -> tuple[int, str]:
     if settings.is_symlink() or (settings.exists() and not settings.is_file()):
         return 1, f"install_hooks: {shown} is not a regular file - left unchanged"
     data: object = {}
-    if settings.exists():
+    try:
+        original = _snapshot(settings)
+    except OSError as exc:
+        return 1, f"install_hooks: {shown} is not readable ({exc}) - left unchanged"
+    if original is not None:
         try:
-            data = json.loads(settings.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            data = json.loads(original.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
             return 1, f"install_hooks: {shown} is not readable JSON ({exc}) - left unchanged"
     hooks = data.get("hooks", {}) if isinstance(data, dict) else None
     post = hooks.get("PostToolUse", []) if isinstance(hooks, dict) else None
@@ -201,7 +217,11 @@ def set_write_lint(root: Path, enable: bool) -> tuple[int, str]:
             del data["hooks"]
     try:
         settings.parent.mkdir(parents=True, exist_ok=True)
-        _replace_atomically(settings, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        _replace_atomically(settings, json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                            original)
+    except SettingsChanged:
+        return 1, (f"install_hooks: {shown} changed while this ran - left unchanged; "
+                   f"run it again")
     except (OSError, ValueError) as exc:
         return 1, f"install_hooks: could not write {shown} ({exc}) - left unchanged"
     if enable:

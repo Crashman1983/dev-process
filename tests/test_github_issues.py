@@ -1572,9 +1572,9 @@ def test_bundle_template_groups_by_owner(render, tmp_path):
     assert t.startswith("---\nname: ")
     assert "## Origin" in t and "Discovered during" in t
     checklist = t.split("## Checklist", 1)[1]
-    # grouped by owner: each owner group heading is followed by its checklist items
+    # grouped by owner: one bundle holds one owner's causes, under its owner heading
     owners = re.findall(r"^### Owner: ", checklist, re.M)
-    assert len(owners) >= 2, checklist
+    assert len(owners) == 1, checklist
     items = re.findall(r"^- \[ \] .+$", checklist, re.M)
     assert len(items) >= 2, checklist
     # one EARS acceptance criterion per item, indented under it
@@ -1584,10 +1584,9 @@ def test_bundle_template_groups_by_owner(render, tmp_path):
             if line.startswith("- [ ] "):
                 assert "shall" in lines[i + 1] and lines[i + 1].startswith("  "), group
     assert "**Lead item**" in t
-    # consistent with refute.md: the exceptions keep their own issue, and an owner group
-    # is the mechanism that owns a cause, not another assignee
-    assert "another assignee, surface or tier, or an urgent lead item" in " ".join(t.split())
-    assert "### Owner: <the mechanism that owns the cause" in t
+    # the same owner boundary as refute.md: another owner keeps its own issue
+    assert "another owner, surface or tier, or an urgent lead item" in " ".join(t.split())
+    assert "assignee" not in t
     for k in KENNI:
         assert k not in t, f"{k} leaked in finding-bundle.md"
     finding = (out / ".github/ISSUE_TEMPLATE/finding.md").read_bytes()

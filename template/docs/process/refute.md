@@ -202,7 +202,7 @@ Follow-up issues are grouped by cause: one issue per cause, named once,
 listing every finding it explains. Several findings with one cause point at
 one missing owner (mandatory rule 4); the `PATTERN` line names it. Allowed
 alternative: one bundle issue per work, one checklist item per cause, except
-another assignee, surface or tier, or an urgent lead item.
+another owner, surface or tier, or an urgent lead item.
 
 A second owner proven by a differential test blocks when its result meets
 the [blocker scale](verification-independence.md#what-blocks-and-when-the-rounds-stop).

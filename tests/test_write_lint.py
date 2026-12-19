@@ -63,7 +63,8 @@ def _python_only_bin(bindir: Path) -> Path:
     return bindir
 
 
-def _registered_context(out: Path, payload: dict, path: str, log: Path | None = None) -> str:
+def _registered_context(out: Path, payload: dict, path: str, log: Path | None = None,
+                        extra_env: dict | None = None) -> str:
     """Install the opt-in, then run every PostToolUse command the project's settings register
     for the payload's tool, as Claude Code does (a shell, the payload on stdin). No registered
     hook is no context."""
@@ -76,6 +77,7 @@ def _registered_context(out: Path, payload: dict, path: str, log: Path | None = 
     env = {"PATH": path, "CLAUDE_PROJECT_DIR": str(out), "HOME": os.environ.get("HOME", "")}
     if log is not None:
         env["FAKE_RUFF_LOG"] = str(log)
+    env.update(extra_env or {})
     contexts = []
     for group in groups:
         if not re.fullmatch(group.get("matcher", ""), payload["tool_name"]):
@@ -115,7 +117,7 @@ sys.exit(1)
     assert {"--no-fix", "--no-fix-only"} <= set(calls[0]["argv"])
     for c in calls:
         assert Path(c["cwd"]).resolve() == out.resolve()
-        assert c["argv"][-1] == "pkg/mod.py"
+        assert c["argv"][-2:] == ["--", "pkg/mod.py"]   # the path is never read as an option
         assert "--fix" not in c["argv"]
 
 
@@ -204,3 +206,20 @@ def test_project_autofix_settings_leave_edited_file_unchanged(render, tmp_path):
         assert r.returncode == 0, r.stderr
         assert src.read_text(encoding="utf-8") == "import os\n", name
         assert "F401" in json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"], name
+
+
+def test_registered_hook_cannot_redirect_ruff_output(render, tmp_path):
+    ruff = shutil.which("ruff")
+    assert ruff, "real ruff is a dev dependency and must be on PATH (no skip)"
+    out = _render(render, tmp_path)
+    victim = out / "report.txt"
+    victim.write_text("keep me\n", encoding="utf-8")
+    src = out / "-dash.py"                       # a path that looks like an option
+    src.write_text("import os\n", encoding="utf-8")
+    bindir = _python_only_bin(tmp_path / "bin")
+    (bindir / "ruff").symlink_to(ruff)
+    context = _registered_context(out, _payload(out, src), str(bindir),
+                                  extra_env={"RUFF_OUTPUT_FILE": str(victim)})
+    assert victim.read_text(encoding="utf-8") == "keep me\n"
+    assert "F401" in context, context
+    assert src.read_text(encoding="utf-8") == "import os\n"

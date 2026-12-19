@@ -4,10 +4,10 @@ about: The follow-ups of one work in one issue, one checklist item per cause —
 labels: type:finding
 ---
 
-<!-- One bundle per work, never per finding (`refute.md`, "What happens with
-the findings"). A cause for another assignee, surface or tier, or an urgent
-lead item, keeps its own issue (`finding.md`). A small finding fixed on the
-branch is not a follow-up. -->
+<!-- One bundle per work and owner, never per finding (`refute.md`, "What
+happens with the findings"). A cause for another owner, surface or tier, or an
+urgent lead item, keeps its own issue (`finding.md`). A small finding fixed on
+the branch is not a follow-up. -->
 
 ## Origin
 
@@ -19,23 +19,18 @@ branch is not a follow-up. -->
 
 ## Checklist
 
-One item per cause, named once, with the findings it explains. Group the
-items by owner: the mechanism that owns the cause (mandatory rule 4), all on
-this work's surface and tier. Under each item write one acceptance criterion
-in an EARS pattern, so it is gradeable. Mark the one item to take first
-`**Lead item**`; a lead item that cannot wait for the bundle gets its own issue.
+One item per cause, named once, with the findings it explains, all under the
+one owner this bundle is for (mandatory rule 4). A cause for another owner,
+surface or tier, or an urgent lead item, keeps its own issue. Under each item
+write one acceptance criterion in an EARS pattern, so it is gradeable. Mark
+the one item to take first `**Lead item**`.
 
-### Owner: <the mechanism that owns the cause>
+### Owner: <the owner of these causes>
 
 - [ ] **Lead item** — <cause> — findings: <FINDING titles, verbatim> — severity: <blocker|major|minor|nit>
   When <trigger>, the system shall <response>.
 - [ ] <cause> — findings: <FINDING titles, verbatim> — severity: <…>
   If <unwanted condition>, then the system shall <response>.
-
-### Owner: <the mechanism that owns the cause>
-
-- [ ] <cause> — findings: <FINDING titles, verbatim> — severity: <…>
-  When <trigger>, the system shall <response>.
 
 ## Scope
 

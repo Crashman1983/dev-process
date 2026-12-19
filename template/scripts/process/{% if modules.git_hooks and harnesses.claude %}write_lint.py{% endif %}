@@ -9,7 +9,8 @@ own discovery applies the nearest configuration. Findings go back to the agent
 as `hookSpecificOutput.additionalContext` on stdout, exit 0.
 
 It never blocks and never edits: `--no-fix --no-fix-only` override a project's
-fix settings, and no cache is written. Without ruff
+fix settings, no cache is written, and no `RUFF_*` variable reaches ruff
+(`RUFF_OUTPUT_FILE` would redirect its report over a file). Without ruff
 (neither on PATH nor in the project's `.venv`), on a non-Python file, a file
 outside the repository, an unreadable payload or after the 10 s budget it is
 silent with exit 0. The push gate stays the guarantee. Pure stdlib.
@@ -41,6 +42,12 @@ def find_ruff(root: Path) -> str | None:
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
     return None
+
+
+def child_env() -> dict[str, str]:
+    """The environment without any `RUFF_*` variable: none may redirect ruff's output
+    (`RUFF_OUTPUT_FILE`) or change what it does; the flags above say it all."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("RUFF_")}
 
 
 def target(payload: object, root: Path) -> str | None:
@@ -75,8 +82,9 @@ def findings(payload: object, root: Path = ROOT) -> str | None:
         if remaining <= 0:
             return None
         try:
-            run = subprocess.run([ruff, *args, rel], cwd=root, capture_output=True, text=True,
-                                 stdin=subprocess.DEVNULL, timeout=remaining)
+            run = subprocess.run([ruff, *args, "--", rel], cwd=root, capture_output=True,
+                                 text=True, stdin=subprocess.DEVNULL, timeout=remaining,
+                                 env=child_env())
         except (OSError, subprocess.SubprocessError):
             return None
         # 1 = findings; 0 = clean; anything else (a config error) is left to the push gate
