@@ -86,6 +86,8 @@ def load_registry(root: Path) -> list[dict]:
                     raise RegistryError(f"{eid}: {field} none needs missing.{field} naming its writer")
             elif name not in READERS:
                 raise RegistryError(f"{eid}: {field} {name!r} is no reader ({', '.join(sorted(READERS))})")
+        if "attribution" in e and e["attribution"] not in ATTRIBUTION:
+            raise RegistryError(f"{eid}: attribution {e['attribution']!r} is none of {', '.join(sorted(ATTRIBUTION))}")
     return entries
 
 
@@ -100,9 +102,14 @@ class Ctx:
         self.kpis = None
         self._memo: dict[str, tuple[bool, object]] = {}
         self._heads: dict[str, set[str] | None] = {}
+        self.kpis_error = ""
         if self.telemetry:
-            import process_kpis  # noqa: PLC0415 — only when the module is rendered
-            self.kpis = process_kpis
+            try:
+                import process_kpis  # noqa: PLC0415 — only when the module is rendered
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 — its fields read missing, never a crash
+                self.kpis_error = f"process_kpis does not import ({type(exc).__name__}: {exc})"
+            else:
+                self.kpis = process_kpis
 
     def once(self, key: str, fn):
         """fn() once per report; its exception is raised again to every caller."""
@@ -118,7 +125,7 @@ class Ctx:
 
     def conf(self, n: int | None, **kw) -> str:
         if self.kpis is None:
-            return f"missing: {TELEMETRY_OFF}"
+            return f"missing: {self.kpis_error or TELEMETRY_OFF}"
         return self.kpis.confidence(n, **kw)
 
     def num(self, value, source: str, n: int | None = None, **kw) -> dict:
@@ -132,7 +139,7 @@ class _Off(Exception):
 
 def _need_kpis(ctx: Ctx):
     if ctx.kpis is None:
-        raise _Off(TELEMETRY_OFF)
+        raise _Off(ctx.kpis_error or TELEMETRY_OFF)
     return ctx.kpis
 
 
@@ -205,20 +212,21 @@ def _gate_data(ctx: Ctx) -> dict:
         if name in local:  # the project's own gate of that name ran: no template row's event
             unregistered[f"{name} (local gate at its head)"] += 1
             continue
+        if outcome != "pass":
+            cats = {t["category"] for t in triage
+                    if t["gate"] == name and len(t["commit"]) >= 7 and head.startswith(t["commit"])}
+            if not cats:
+                cell["reasons"]["failure without triage"] += 1
+                continue
+            if cats == {"unknown"}:
+                cell["reasons"]["failure triaged unknown"] += 1
+                continue
+            if "confirmed-defect" in cats:
+                cell["catches"].add(head)
+            # accepted-risk, infra-or-flake: attributed, no catch
         cell["runs"] += 1
         cell["cost"] += float(ev.get("duration_s") or 0.0)
         cell["inputs"].add(head)
-        if outcome == "pass":
-            continue
-        cats = {t["category"] for t in triage
-                if t["gate"] == name and len(t["commit"]) >= 7 and head.startswith(t["commit"])}
-        if "confirmed-defect" in cats:
-            cell["catches"].add(head)
-        elif not cats:
-            cell["reasons"]["failure without triage"] += 1
-        elif cats == {"unknown"}:
-            cell["reasons"]["failure triaged unknown"] += 1
-        # accepted-risk, infra-or-flake: attributed, no catch
     return {"per": per, "unregistered": unregistered, "triage_problems": problems}
 
 
@@ -368,6 +376,21 @@ def read_form(ctx: Ctx, entry: dict) -> dict:
                       "catches": ctx.num(refused, src, n=t["chains"])},
             "attribution": attribution}
 
+
+def attribute_cross_launches(ctx: Ctx, entry: dict) -> dict:
+    """Cross-model review launches, from the aggregate only: no record binds a report to its
+    launch, so none of them earns credit — each is unattributed and names that writer."""
+    pk = _need_kpis(ctx)
+    t = ctx.once("independence", lambda: pk.independence_table(ctx.root, ctx.since, ctx.now))
+    cross = int((t.get("by_relation") or {}).get("cross") or 0)
+    if not cross:
+        return {"status": "n/a", "attributed": 0}
+    return {**_unattributed(Counter({entry["missing"]["catch"]: cross})), "attributed": 0,
+            "source": "process_kpis.independence_table: cross launches (aggregate)"}
+
+
+# attribution without a catch: the entry's `attribution` names one of these
+ATTRIBUTION = {"review.cross_launches": attribute_cross_launches}
 
 READERS = {
     "gate.triaged": read_gate_triaged,
@@ -528,6 +551,11 @@ def row(ctx: Ctx, entry: dict) -> dict:
         out["facts"].update(part.get("facts", {}))
         if "attribution" in part:
             out["attribution"] = part["attribution"]
+    if entry.get("attribution"):
+        try:
+            out["attribution"] = ATTRIBUTION[entry["attribution"]](ctx, entry)
+        except (Exception, SystemExit) as exc:  # noqa: BLE001
+            out["missing"].append({"field": "attribution", "writer": _why(exc)})
     try:
         escapes, why = _escapes(ctx, entry)
     except (Exception, SystemExit) as exc:  # noqa: BLE001

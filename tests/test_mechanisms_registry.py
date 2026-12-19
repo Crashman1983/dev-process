@@ -107,9 +107,9 @@ def test_every_entry_is_well_formed(render, tmp_path):
     out = render(tmp_path / "on", {"project_name": "d", "modules": {"telemetry": True}})
     entries = _entries(out)
     r = _py(out, "import json, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, 'scripts/process')\n"
-                 "import mechanisms\nprint(json.dumps(sorted(mechanisms.READERS)))")
+                 "import mechanisms\nprint(json.dumps([sorted(mechanisms.READERS), sorted(mechanisms.ATTRIBUTION)]))")
     assert r.returncode == 0, r.stderr
-    readers = set(json.loads(r.stdout))
+    readers, attributions = (set(x) for x in json.loads(r.stdout))
     problems = []
     seen: set[str] = set()
     for e in entries:
@@ -136,6 +136,8 @@ def test_every_entry_is_well_formed(render, tmp_path):
                     problems.append(f"{eid}: {field} none without missing.{field} naming its writer")
             elif name not in readers:
                 problems.append(f"{eid}: {field} {name!r} is no reader of mechanisms.READERS")
+        if "attribution" in e and e["attribution"] not in attributions:
+            problems.append(f"{eid}: attribution {e['attribution']!r} is no reader of mechanisms.ATTRIBUTION")
     assert not problems, "\n".join(problems)
     # review rules and tier exceptions are hand-listed: checked for form only (above)
     assert any(e["kind"] == "review-rule" for e in entries)

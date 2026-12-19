@@ -7,6 +7,7 @@ real git history, and asserts on `--json`.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 
 SCRIPT = "scripts/process/mechanisms.py"
 OFF = "telemetry module off"
+VERDICT = re.compile(r"\b(?:prove|remove)\b", re.IGNORECASE)
 PLAN = ("# Plan\n\nissue: #7\ntier: 2\nplan-session model: claude-opus-5\n\n"
         "## Acceptance criteria\n\n- AC-1: When x, the widget shall answer 42.\n")
 RAW = ("SCENARIO 1 OWNER: HELD\nSCENARIO 2 FAIL-OPEN: CONFIRMED — a missing tool reads green\n"
@@ -155,6 +157,16 @@ def test_refute_once_records_shared_cross_model_missing(render_git, tmp_path):
     shutil.copy(out / ".process-work/reviews/widget-refute-r1.md",
                 out / ".process-work/reviews/2026-10-15-widget-refute-r1.md")
     _commit(out, "review: dated copy")
+    # one cross-model review launch: the aggregate knows it, no record binds it to a report
+    base = _git(out, "rev-parse", "HEAD")
+    launch = {"at": datetime.now(timezone.utc).isoformat(), "kind": "review.start", "issue": 7, "work": "7",
+              "path": "route", "base": base, "head": base, "reviewer_proof": "argv", "reviewer_model": "gpt-6-sol",
+              "authors_unmeasured": 0, "author_models": ["claude-opus-5"], "attempt": "cross", "relation": "cross"}
+    code = ("import json, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, 'scripts/process')\n"
+            "import observe_events\nfrom pathlib import Path\n"
+            f"assert observe_events.append(Path('.'), json.loads({json.dumps(json.dumps(launch))}))\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
     rows = _rows(_report(out))
     refute = rows["rule.refute"]
     assert refute["facts"]["n"]["value"] == 1, refute
@@ -171,7 +183,9 @@ def test_refute_once_records_shared_cross_model_missing(render_git, tmp_path):
         assert "catches" not in rec["facts"], rec
         assert _missing(rec)["catch"] == "per-work trigger facts"
     cross = rows["rule.cross_model"]
-    assert "catches" not in cross["facts"] and cross["attribution"]["status"] == "n/a", cross
+    assert "catches" not in cross["facts"] and "n" not in cross["facts"], cross  # no cross-model credit
+    assert cross["attribution"]["status"] == "unattributed" and cross["attribution"]["attributed"] == 0, cross
+    assert cross["attribution"]["reasons"] == {"per-report launch binding": 1}, cross
     assert _missing(cross)["catch"] == "per-report launch binding"
 
 
@@ -223,7 +237,7 @@ def test_rows_separate_attribution_from_missing_fields(render_git, tmp_path):
         if entry["catch"] == "none":
             assert "catches" not in r["facts"] and "n" not in r["facts"], r  # never a 0 for a missing catch
     for text in (json.dumps(rep), decisions.stdout, plain.stdout):
-        assert "prove" not in text.lower() and "remove" not in text.lower()
+        assert not VERDICT.search(text), VERDICT.search(text)
     rows = _rows(rep)
     code = rows["rule.review.code"]
     assert code["facts"]["n"]["value"] == 1 and code["facts"]["catches"]["value"] == 1, code
@@ -235,6 +249,15 @@ def test_rows_separate_attribution_from_missing_fields(render_git, tmp_path):
     shadow = rows["shadow.blocker_red_test"]
     assert "catches" not in shadow["facts"] and shadow["inputs"]["value"]["blockers"] == 3, shadow
     assert {"name": "plan-drift", "events": 1, "attribution": "unattributed — not in registry"} in rep["unregistered"]
+    # fail closed: a missing or malformed registry exits 2 with the reason, nothing else does
+    registry = out / "docs/process/mechanisms.json"
+    registry.write_text('{"entries": [{"id": "x"}]}', encoding="utf-8")
+    bad = _run(out, "--json")
+    assert bad.returncode == 2 and "mechanisms.json entry 0: needs" in bad.stderr, bad.stderr
+    registry.unlink()
+    gone = _run(out)
+    assert gone.returncode == 2 and "cannot be read" in gone.stderr, gone.stderr
+    assert _run(out, "--days", "0").returncode == 2
 
 
 def test_gate_events_resolve_identity_and_cleanliness(render_git, tmp_path):
@@ -274,12 +297,12 @@ def test_gate_events_resolve_identity_and_cleanliness(render_git, tmp_path):
     def fact(gate: str, name: str):
         return rows[f"gate.{gate}"]["facts"][name]["value"]
 
-    assert att("kernel") == {"status": "unattributed", "k": 2, "attributed": 1,
+    assert att("kernel") == {"status": "unattributed", "k": 2, "attributed": 0,
                              "reasons": {"failure without triage": 1, "run on a dirty or unknown tree": 1}}
     assert att("overlays") == {"status": "unattributed", "k": 1, "attributed": 1,
                                "reasons": {"run on a dirty or unknown tree": 1}}
     assert att("kernel") != att("overlays")
-    assert (fact("kernel", "n"), fact("kernel", "cost")) == (1, 2.5)
+    assert (fact("kernel", "n"), fact("kernel", "cost")) == (0, 0.0)  # an untriaged failure is no input
     assert (fact("overlays", "n"), fact("overlays", "cost")) == (1, 1.5)
     assert att("ui-check") == {"status": "attributed", "attributed": 1}, att("ui-check")
     assert fact("ui-check", "n") == 1
@@ -289,6 +312,7 @@ def test_gate_events_resolve_identity_and_cleanliness(render_git, tmp_path):
     assert att("review")["reasons"] == {"failure without triage": 1}
     assert att("decision-records")["reasons"] == {"failure triaged unknown": 1}
     assert fact("review", "catches") == 0 and fact("decision-records", "catches") == 0
+    assert fact("review", "n") == 0 and fact("decision-records", "n") == 0
     assert att("clarification") == {"status": "attributed", "attributed": 2}, att("clarification")
     assert fact("clarification", "catches") == 1
     assert att("plan-structure")["reasons"] == {"run without a head": 1}
@@ -363,8 +387,7 @@ def test_decision_list_numbers_only(render_git, tmp_path):
     assert "### refute COST phase\n\n- rule.refute (cost)" in three
     assert "### per-report launch binding" in three and "- rule.cross_model (catch)" in three
     assert "- gate.kernel: 1 (run on a dirty or unknown tree 1)" in three
-    low = md.lower()
-    assert "prove" not in low and "remove" not in low and "recommend" not in low and "?" not in md
+    assert not VERDICT.search(md) and "recommend" not in md.lower() and "?" not in md
 
 
 # --- T5 ------------------------------------------------------------------------------------------
