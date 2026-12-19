@@ -12,6 +12,7 @@ order of first appearance (each start's commits differ per run) and the 64-hex d
 from them, dates and times (`started`,
 `ts`, the log name's stamp, epoch seconds in a grant name), pids and process start times
 (`pid`, `pid_start`). Long text (the prompt) is kept as a digest of its normalised form."""
+import ast
 import contextlib
 import hashlib
 import importlib
@@ -684,3 +685,125 @@ def test_a_direct_start_has_no_launch_check(lab, capsys, tmp_path):
         d._record_path(out, "7-seam").unlink()
     assert [c["kind"] for c in spy.calls] == ["popen", "tmux_start", "tmux_start", "run"]
     assert not any(c["launch_check"] for c in spy.calls)
+
+
+# --- AC-7 to AC-9: the seam itself (red on the base: no `launch`) -------------------------------
+
+SPAWNS = ("_tmux_start", "_spawn_mark", "_fallback_launch")
+
+
+def _spawn_calls(tree: ast.Module) -> list[tuple[str, str]]:
+    """(enclosing top-level function, primitive) for each spawn primitive called in D."""
+    aliases = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.Import)
+               for a in n.names if a.name == "_dispatch_codex"}
+    found = []
+    for top in tree.body:
+        if not isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for node in ast.walk(top):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            name = None
+            if isinstance(f, ast.Name) and f.id in (*SPAWNS, "launch"):
+                name = f.id
+            elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
+                if f.value.id == "subprocess" and f.attr == "Popen":
+                    name = "subprocess.Popen"
+                elif f.value.id in aliases and f.attr == "launch":
+                    name = "_dispatch_codex.launch"
+                elif f.value.id == "subprocess" and f.attr == "run" and node.args and (
+                        (isinstance(node.args[0], ast.Name) and node.args[0].id == "argv")
+                        or (isinstance(node.args[0], ast.Attribute) and node.args[0].attr == "argv")):
+                    name = "subprocess.run(argv)"
+            if name:
+                found.append((top.name, name))
+    return found
+
+
+def test_only_launch_spawns():
+    """AC-7: every spawn primitive is called inside `launch` and its `_launch_*` arms only;
+    `_start` calls `launch` (once per path) and none of them (`_write_record` is not claimed: other
+    records are written elsewhere)."""
+    source = Path(__file__).resolve().parent.parent / "template/scripts/process/dispatch.py"
+    calls = _spawn_calls(ast.parse(source.read_text(encoding="utf-8")))
+    spawns = [(where, what) for where, what in calls if what != "launch"]
+    assert {what for _w, what in spawns} == {"subprocess.Popen", "_tmux_start", "_dispatch_codex.launch",
+                                             "_spawn_mark", "_fallback_launch", "subprocess.run(argv)"}
+    outside = [(where, what) for where, what in spawns if where != "launch" and not where.startswith("_launch_")]
+    assert outside == []
+    assert {what for where, what in calls if where == "_start"} == {"launch"}  # one per path: remote, local
+
+
+def _seam_spec(d, out: Path, tmp: Path, **kw):
+    """A spec for the local detached arm with every hook a no-op: what `_start` would hand over."""
+    wt = tmp / "wt-seam"
+    wt.mkdir(exist_ok=True)
+    log = d._records_dir(out) / "7-seam-plan-seam.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    rec = {"branch": "7-seam", "issue": 7, "phase": "plan", "model": "m", "worktree": str(wt), "log": str(log),
+           "runner": "detached"}
+    ran = kw.pop("ran", [])
+
+    def noop(name):
+        def hook(spec):
+            ran.append(name)
+            return spec
+        return hook
+    names = kw.pop("names", d._PRE_LAUNCH_ORDER)
+    base = {"phase": "plan", "issue": 7, "branch": "7-seam", "runner": "detached", "remote": False,
+            "supervised": False, "argv": [str(tmp / "bin" / "claude"), "-p", "x"],
+            "extra": {"PROCESS_WORKER": "7-seam"}, "model": "m", "label": "m", "policy": {}, "rec": rec,
+            "worktree": wt, "log": log, "hooks": tuple((n, noop(n)) for n in names)}
+    return d.LaunchSpec(**{**base, **kw})
+
+
+def test_a_spec_with_a_wrong_hook_set_is_refused(lab, tmp_path):
+    """AC-8: a spec whose hooks are missing one, reordered, or not its arm's set raises before
+    any hook or spawn primitive runs."""
+    out, d, _codex, spy, _norm = lab()
+    order = list(d._PRE_LAUNCH_ORDER)
+    assert order == ["sync", "delta", "umbrella_cap", "grants", "probe", "record", "launcher", "resume_recheck"]
+    assert list(d._SUPERVISED_ORDER) == ["review_bundle", "publication"]
+    swapped = [order[1], order[0], *order[2:]]
+    for case in ({"names": order[:4] + order[5:]}, {"names": swapped}, {"names": [*order, "extra"]},
+                 {"names": order, "supervised": True, "harness": "codex"},
+                 {"names": [*order, "publication", "review_bundle"], "supervised": True, "harness": "codex"},
+                 {"names": ["sync"], "remote": True}):
+        ran: list[str] = []
+        with pytest.raises(ValueError, match="hook"):
+            d.launch(out, _seam_spec(d, out, tmp_path, ran=ran, **case))
+        assert ran == [] and spy.calls == [], case
+    assert not d._record_path(out, "7-seam").exists()
+    ran = []
+    assert d.launch(out, _seam_spec(d, out, tmp_path, ran=ran)) == 0
+    assert ran == order and [c["kind"] for c in spy.calls] == ["popen"]
+
+
+def test_launch_fields_only_when_known(lab, capsys, tmp_path):
+    """AC-9: `launcher` and `session_id` are written when the spec names them, with the arm's
+    `handle`; without them none of the three keys is in the record or in `launch.json`."""
+    out, d, codex, spy, _norm = lab()
+    assert d.launch(out, _seam_spec(d, out, tmp_path)) == 0
+    rec = _record(d, out, "7-seam")
+    assert not set(NEW_FIELDS) & set(rec)
+    d._record_path(out, "7-seam").unlink()
+    assert d.launch(out, _seam_spec(d, out, tmp_path, launcher="claude", session_id="s-1")) == 0
+    rec = _record(d, out, "7-seam")
+    assert (rec["launcher"], rec["session_id"], rec["handle"]) == ("claude", "s-1", rec["pid"])
+    d._record_path(out, "7-seam").unlink()
+    # the supervised arm: the supervisor invocation is the handle; launch.json carries the record
+    for fields in ({}, {"launcher": "codex", "session_id": "s-2"}):
+        spec = _seam_spec(d, out, tmp_path, supervised=True, harness="codex",
+                          names=(*d._PRE_LAUNCH_ORDER, *d._SUPERVISED_ORDER), **fields)
+        assert d.launch(out, spec) == 0
+        rec = _record(d, out, "7-seam")
+        launch = _launch_json(rec)
+        if fields:
+            assert (rec["launcher"], rec["session_id"], rec["handle"]) == ("codex", "s-2", rec["invocation"])
+            assert (launch["record"]["launcher"], launch["record"]["session_id"]) == ("codex", "s-2")
+        else:
+            _no_new_fields(rec, launch)
+        spy.reap()
+        d._record_path(out, "7-seam").unlink()
+    capsys.readouterr()
