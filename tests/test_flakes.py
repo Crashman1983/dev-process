@@ -1255,10 +1255,19 @@ def test_quarantine_add_refuses_incomplete_entries(tmp_path):
         (("add", "tu::test_x", "--issue", "#7"), "not a tracked file"),            # a directory prefix
         (("add", "tu/test_*.py::test_x", "--issue", "#7"), "not a tracked file"),  # a pathspec glob
         (("add", "tu/../tu/test_u.py::test_flaky", "--issue", "#7"), "not repository-relative"),
+        (("add", "tu/test_gone_now.py::test_x", "--issue", "#7"), "not a tracked file"),  # deleted, unstaged
     ]
+    (root / "tu/test_gone_now.py").write_text("def test_x(): pass\n")
+    (root / "tu/test_ü.py").write_text("def test_x(): pass\n")  # git quotes this path
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "more"], check=True)
+    (root / "tu/test_gone_now.py").unlink()
     for args, why in refusals:
         r = _q_cli(root, *args)
         assert r.returncode == 1 and why in r.stdout + r.stderr, (args, r.stdout + r.stderr)
+    r = _q_cli(root, "add", "tu/test_ü.py::test_x", "--issue", "#9")  # r2 #4: a quoted path is still one file
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _q_cli(root, "drop", "tu/test_ü.py::test_x").returncode == 0
     subprocess.run(["git", "-C", str(root), "checkout", "-q", "-b", "feature"], check=True)
     r = _q_cli(root, "add", "tu/test_u.py::test_other", "--issue", "#8")
     assert r.returncode == 1 and "only from the integration branch" in r.stdout + r.stderr, r.stdout + r.stderr
@@ -1451,3 +1460,23 @@ def test_suppressions_preserve_recent_heals_at_the_ledger_limit(tmp_path, monkey
     for n in range(20):
         assert f.record(root, [{"event": "healed", "id": f"h{n}", "unit": "u", "tree": "t", "run": "test_select"}])
     assert len([e for e in f.ledger(root) if e["event"] == "healed"]) == 10
+
+
+def test_a_malformed_neighbour_entry_does_not_break_the_accept(tmp_path):
+    """Code review r2 #6: beside the matched valid entry, an entry whose `id` is a list or an
+    object. The accept revalidates the exact matched entry and records; no TypeError."""
+    root = _q_repo(tmp_path)
+    f = _flakes()
+    assert _q_cli(root, "add", Q_TID, "--issue", "#7").returncode == 0
+    (entry,) = _q_entries(root)
+    store = root / ".git/process-quarantine.json"
+    store.write_text(json.dumps({"entries": [entry, {**entry, "id": ["x"]}, {**entry, "id": {"a": 1}}]}))
+    line = {"event": "suppressed", "id": Q_TID, "unit": "u", "tree": "t", "run": "test_select",
+            "issue": "#7", "until": entry["until"], "entry": entry}
+    assert f.quarantine_accept(root, {"entries": [entry], "pushing": frozenset({"feature"})}, [line]) is None
+    assert [e["id"] for e in f.ledger(root) if e["event"] == "suppressed"] == [Q_TID]
+    assert all("entry" not in e for e in f.ledger(root))
+    changed = {**entry, "until": entry["added"]}  # the matched entry itself changed: refused, nothing recorded
+    store.write_text(json.dumps({"entries": [changed]}))
+    assert "changed during the run" in f.quarantine_accept(root, {"entries": [entry]}, [line])
+    assert len([e for e in f.ledger(root) if e["event"] == "suppressed"]) == 1

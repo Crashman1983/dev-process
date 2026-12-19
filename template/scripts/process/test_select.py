@@ -700,7 +700,26 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
     texts: list[str] = []
     complete = True
     repeated = False
-    suppressed: list[str] = []
+    held: list[tuple[str, flakes.RunResult]] = []  # v2.136 Q: the suppressed steps, until the accept
+
+    def take(label: str, result) -> int | None:
+        """A step's non-suppressed verdict: an exit code (stop), or None (it is green)."""
+        nonlocal repeated, complete
+        if result.state == "aborted":
+            print(f"test_select: {result.reason} — nothing certified", file=sys.stderr)
+            return EX_TEMPFAIL
+        if result.state != "green":
+            print(f"test_select: red — {label}", file=sys.stderr)
+            return 1
+        retried.extend(result.retried)
+        repeated = repeated or result.repeated
+        for tid, keys in (result.rootkeys or {}).items():  # every session's rootdir (review B4-r1 #6)
+            rootkeys[tid] = (*rootkeys.get(tid, ()), *(keys if isinstance(keys, tuple) else (keys,)))
+        pending.extend(result.pending)
+        complete = complete and result.complete
+        if result.retried:
+            texts.append(f"# {label}\n{result.first_text}")
+        return None
     for argv, cwd, timeout, label, stack in work:
         print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
         env = git_environment()
@@ -731,28 +750,22 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
             return EX_TEMPFAIL
         if result.state == "suppressed":  # the remaining steps still run (v2.136 Q)
             print(f"test_select: {label} red only from quarantined tests — the next step runs", file=sys.stderr)
-            suppressed.extend(result.suppressed)
-            pending.extend(result.pending)
+            held.append((label, result))
             continue
-        if result.state != "green":
-            print(f"test_select: red — {label}", file=sys.stderr)
-            return 1
-        retried.extend(result.retried)
-        repeated = repeated or result.repeated
-        for tid, keys in (result.rootkeys or {}).items():  # every session's rootdir (review B4-r1 #6)
-            rootkeys[tid] = (*rootkeys.get(tid, ()), *(keys if isinstance(keys, tuple) else (keys,)))
-        pending.extend(result.pending)
-        complete = complete and result.complete
-        if result.retried:
-            texts.append(f"# {label}\n{result.first_text}")
-    if suppressed:  # records last: once every other step passed; the ledger is the visibility
+        if (stop := take(label, result)) is not None:
+            return stop
+    if held:  # records last: once every other step passed; the ledger is the visibility
         # the matched entries re-read under the store's lock right before the accept (r1 #2)
-        why = flakes.quarantine_accept(root, quarantine or {}, pending)
-        if why:
-            print(f"test_select: red — {why}", file=sys.stderr)
-            return 1
-        return flakes.RunResult("suppressed", "red only from quarantined tests", complete=complete,
-                                suppressed=tuple(suppressed))
+        why = flakes.quarantine_accept(root, quarantine or {}, [ln for _l, r in held for ln in r.pending], pending)
+        if not why:
+            return flakes.RunResult("suppressed", "red only from quarantined tests", complete=complete,
+                                    suppressed=tuple(i for _l, r in held for i in r.suppressed))
+        # r2 #2: no suppression — each such step takes the base retry ladder on its own
+        # first-attempt evidence, exactly as it would have without the quarantine
+        print(f"test_select: {why} — the base retry ladder decides", file=sys.stderr)
+        for label, result in held:
+            if (stop := take(label, result.resume())) is not None:
+                return stop
     first_log = first_log_error = None
     if retried:
         # N-M2: the ledger and the first runs' log only once every step is green ("records last")

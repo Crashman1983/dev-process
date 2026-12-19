@@ -496,9 +496,19 @@ def quarantine_lock(path: Path):
 def _one_tracked_file(root: Path, file: str) -> bool:
     """Exactly one tracked regular file of that literal path (code review r1 #7): no
     directory prefix, pathspec glob or link."""
-    listed = _git_line(root, "ls-files", "-s", "--", f":(literal){file}")
-    rows = (listed or "").splitlines()
-    return len(rows) == 1 and rows[0].startswith("100") and rows[0].split("\t", 1)[-1] == file
+    try:
+        r = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "-s", "--", f":(literal){file}"],
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    rows = [row for row in r.stdout.split(b"\0") if row] if r.returncode == 0 else []
+    if len(rows) != 1 or not rows[0].startswith(b"100") \
+            or rows[0].split(b"\t", 1)[-1] != file.encode("utf-8", "surrogateescape"):
+        return False
+    try:  # r2 #4: and present in the checkout as a regular file (an unstaged deletion is none)
+        return stat.S_ISREG(os.lstat(root / file).st_mode)
+    except OSError:
+        return False
 
 
 def _write_quarantine(path: Path, entries: list) -> None:
@@ -878,6 +888,7 @@ class RunResult(NamedTuple):
     rootkeys: dict = {}  # v2.135 I4: each retried id's session rootdir (the sidecar's `key[0]`)
     repeated: bool = False  # v2.135 I4 (B4-r3 #4): an earlier attempt was repeated — its failures not all known
     suppressed: tuple = ()  # v2.136 Q: state "suppressed" — red only from these quarantined ids (never green)
+    resume: object = None  # with "suppressed": the base retry ladder on the first attempt's evidence (r2 #2)
 
 
 def _workers_env(workers: int | None, halved: bool) -> dict:
@@ -1376,12 +1387,18 @@ def direct_pytest(argv) -> bool:
     return head == "pytest" or (bool(_PYTHON.fullmatch(head)) and words == ["-m", "pytest"])
 
 
-def _resolve(word: str, env: dict, cwd: Path) -> Path | None:
+def _resolve(word: str, env: dict, cwd: Path) -> tuple[Path | None, str | None]:
+    """The launcher as the child finds it from `cwd` (its own working directory), or why the
+    lookup is ambiguous: a relative (or empty) `PATH` entry names another file from another
+    directory (code review r2 #1)."""
     if os.sep in word or (os.altsep and os.altsep in word):
         p = Path(word) if os.path.isabs(word) else cwd / word
-        return p if p.is_file() else None
-    found = shutil.which(word, path=env.get("PATH", os.defpath))
-    return Path(found) if found else None
+        return (p if p.is_file() else None), None
+    entries = env.get("PATH", os.defpath).split(os.pathsep)
+    if any(not os.path.isabs(e) for e in entries):
+        return None, f"the launcher {word} is looked up through a relative PATH entry"
+    found = shutil.which(word, path=os.pathsep.join(entries))
+    return (Path(found) if found else None), None
 
 
 def _is_binary(path: Path) -> bool:
@@ -1406,8 +1423,8 @@ def _entry_script_problem(path: Path) -> str | None:
     if not first.startswith(b"#!"):
         return "has no interpreter line"
     words = first[2:].decode("utf-8", "replace").split()
-    if len(words) != 1 or not _is_binary(Path(words[0])):
-        return "names no interpreter binary"
+    if len(words) != 1 or not os.path.isabs(words[0]) or not _is_binary(Path(words[0])):
+        return "names no interpreter binary by an absolute path"  # a relative one is the child's cwd's
     try:
         tree = ast.parse(raw.decode("utf-8"))
     except (SyntaxError, UnicodeDecodeError, ValueError):
@@ -1449,7 +1466,11 @@ def launcher_problem(argv, env: dict, cwd: Path) -> str | None:
     `pytest` console script that only calls pytest's entry point, or an interpreter binary
     with `-m pytest` and no `pytest` module beside it. Anything else is ambiguous."""
     word = str(argv[0])
-    path = _resolve(word, env, cwd)
+    if env.get("PYTHONPATH"):  # r2 sweep: an import path ahead of site-packages may shadow pytest
+        return "PYTHONPATH is set — pytest's own modules are not certain"
+    path, ambiguous = _resolve(word, env, cwd)
+    if ambiguous:
+        return ambiguous
     if path is None:
         return f"the launcher {word} cannot be found"
     if os.path.basename(word) == "pytest":
@@ -1586,35 +1607,35 @@ def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path
     if (why := tree_problem() or launcher_problem(argv, env, Path(cwd) if cwd else root)):
         return refused(why)  # re-checked at the decision: the tree and the launcher as they are now
     tree = certificate.evidence_tree(root)
-    lines = ({**cost, "tree": tree, "outcome": "suppressed"},) + tuple(
-        {"event": "suppressed", "id": e["id"], "unit": unit[1], "tree": tree, "run": "test_select",
-         "issue": e["issue"], "until": e["until"]} for _i, e in named)
+    record(root, [{**cost, "tree": tree, "outcome": "clean"}])  # r2 #5: its cost, whatever follows
+    lines = tuple({"event": "suppressed", "id": e["id"], "unit": unit[1], "tree": tree, "run": "test_select",
+                   "issue": e["issue"], "until": e["until"], "entry": e} for _i, e in named)
     return tuple(e["id"] for _i, e in named), lines, None
 
 
-def quarantine_accept(root: Path, quarantine: dict, pending: list) -> str | None:
-    """Records `pending` (the suppression's ledger lines, heals beside them) under the
-    store's lock once every suppressed id's entry is still the one the run matched and still
-    valid now (code review r1 #2); why not, or None. Nothing is recorded on a why."""
+def quarantine_accept(root: Path, quarantine: dict, lines: list, pending: list = ()) -> str | None:
+    """Records the suppression's `lines` (and the heals `pending` beside them) under the
+    store's lock once the exact entry each line matched is still in the store, once, and
+    still valid now (code review r1 #2, r2 #6); why not, or None. Nothing is recorded on a
+    why. A malformed neighbour entry is no match and no error."""
     path = quarantine_path(root)
     if path is None:
         return "the git common dir cannot be read"
-    snap = {e.get("id"): e for e in quarantine.get("entries") or [] if isinstance(e, dict)}
+    pushing = quarantine.get("pushing") or frozenset()
     try:
         with quarantine_lock(path):
             entries, why = quarantine_entries(root)
             if why:
                 return f"{why} — nothing is suppressed"
-            now = {e.get("id"): e for e in entries if isinstance(e, dict)}
-            for line in pending:
-                if line.get("event") != "suppressed":
-                    continue
-                tid = line.get("id")
-                cur = now.get(tid)
-                if cur is None or cur != snap.get(tid) \
-                        or quarantine_problem(cur, time.time(), quarantine.get("pushing") or frozenset()):
-                    return f"the quarantine entry for {tid} changed during the run"
-            if not record(root, list(pending)):
+            for line in lines:
+                matched = line.get("entry")
+                same = [e for e in entries if isinstance(e, dict) and e == matched]
+                if not isinstance(matched, dict) or len(same) != 1 \
+                        or sum(1 for e in entries if isinstance(e, dict) and e.get("id") == matched.get("id")) != 1 \
+                        or quarantine_problem(same[0], time.time(), pushing):
+                    return f"the quarantine entry for {line.get('id')} changed during the run"
+            kept = [{k: v for k, v in ln.items() if k != "entry"} for ln in lines]
+            if not record(root, kept + list(pending)):
                 return "the quarantine's ledger cannot be written"
     except OSError as exc:
         return f"the store's lock cannot be taken ({exc})"
@@ -1682,6 +1703,85 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
                 f"environment: the run aborted ({(first.abort or ('exit 75',))[0]})"
             return RunResult("aborted", why, complete=False)
         break
+    def ladder() -> RunResult:
+        """The base retry ladder on the first attempt's evidence (`folder`, `first`)."""
+        if folder is None:
+            return RunResult("red", f"exit {first.rc}", complete=complete)
+        plan = plan_narrow(root, red_ids, folder=folder, attempt=attempt, start=first.start, before_tree=before_tree,
+                           complete=complete, unit=unit, budget=budget, make_failed=first.make_failed,
+                           touched=touched)
+        if plan.no:
+            out(f"flakes: no narrowed re-run — {plan.no}")
+            return RunResult("red", f"exit {first.rc}; {plan.no}", complete=complete)
+        out(f"flakes: {len(plan.retried)} failed test(s) in {', '.join(plan.red)}: {', '.join(plan.retried)} — "
+            "the run once more, those tests only where pytest may narrow")
+        saved = save_markers(root, folder / "markers")
+        try:
+            ids = write_ids(folder, plan)
+        except OSError as exc:
+            return RunResult("red", f"exit {first.rc}; the ids file cannot be written ({exc})", complete=complete)
+        if not saved:  # N-M4: the first run's markers are still in place — never cleared for a backup
+            return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
+        if not certificate.clear_run(root, keep=folder.name):
+            restore_markers(root, folder / "markers", folder.name)
+            return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
+        suffix1 = certificate.lane_suffix(root)
+        again = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat),
+                                          **heal_env(env, folder, "rerun", attempt, ids=ids)},
+                         out=out, timeout=timeout, cwd=cwd)
+        rejected = None
+        failed_again = False
+        if again.cause:
+            restore_markers(root, folder / "markers", folder.name)
+            return RunResult("aborted", MEMORY_ABORT if again.cause.startswith("memory") else
+                             f"environment: the re-run aborted ({again.cause})", complete=False)
+        if again.rc != 0:
+            rejected = f"the re-run is red (exit {again.rc})"
+        sidecars, why = read_sidecars(folder / "rerun", attempt, again.start)
+        if why:
+            rejected = rejected or why
+        else:
+            proof, failed_again = rerun_proves(plan, sidecars)
+            rejected = proof if failed_again else (rejected or proof)
+        if rejected is None and (certificate.evidence_tree(root) != before_tree or certificate.clean_tree_problem(root)):
+            rejected = "the tree changed during the re-run"
+        if rejected is None and unit is None and not certificate.healed_complete(root, again.start):
+            rejected = "not every stage has a fresh green marker"
+        if rejected is None and unit is None:
+            dropped = [st for st in plan.stages if st not in (certificate.run_stages(root) or [])]
+            if dropped:
+                rejected = f"the re-run dropped the stage {dropped[0]} of the first run"
+        busy: dict[str, bool] = {}
+        if rejected is None:
+            for name, lane in plan.lanes.items():
+                why, busy[name] = lane_binding(lane, host_lanes, first.lanes, again.lanes,
+                                               [suffix0, suffix1, certificate.lane_suffix(root)])
+                if why:
+                    rejected = f"{name}: {why}"
+                    break
+        if rejected:
+            restore_markers(root, folder / "markers", folder.name)
+            out(f"flakes: the narrowed re-run does not heal — {rejected}")
+            return RunResult("red", f"exit {first.rc}; {rejected}", complete=complete, again=failed_again)
+        tree = certificate.evidence_tree(root)
+        entries = [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree, "run": run,
+                    "certify": certify, "narrowed": True,
+                    **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})} for tid in plan.retried]
+        if not record_heal:  # the caller records once every step is green (N-M2)
+            return RunResult("green", "healed", tuple(plan.retried), complete=complete, busy=any(busy.values()),
+                             before_suffix=suffix0, pending=tuple(entries), first_text=first.text,
+                             rootkeys=dict(plan.rootkeys), repeated=repeated)
+        if not record(root, entries):  # a heal nobody can count is no heal (refute hardening)
+            restore_markers(root, folder / "markers", folder.name)
+            out("flakes: the narrowed re-run is green, but the flake ledger cannot be written — red")
+            return RunResult("red", f"exit {first.rc}; the flake ledger cannot be written", complete=complete)
+        for tid in plan.retried:
+            out(f"flakes: {tid} — {FLAKY_SAYS}")
+        log, log_error = certificate.store_log(root, attempt, first.text) if certify else (None, None)
+        return RunResult("green", "healed", tuple(plan.retried), log, log_error, complete=complete,
+                         busy=any(busy.values()), before_suffix=suffix0, rootkeys=dict(plan.rootkeys),
+                         repeated=repeated)
+
     if quarantine is not None and quarantine.get("entries"):
         why = "no sidecars (the stack is not opted in with red_ids narrow, or the plugin cannot load)"
         if folder is not None:
@@ -1693,84 +1793,9 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
             if ids:
                 out(f"flakes: red only from quarantined tests: {', '.join(ids)} — suppressed, never green")
                 return RunResult("suppressed", f"exit {first.rc}; red only from quarantined tests",
-                                 complete=complete, pending=lines, suppressed=ids)
+                                 complete=complete, pending=lines, suppressed=ids, resume=ladder)
         out(f"flakes: the quarantine suppresses nothing — {why}")
-    if folder is None:
-        return RunResult("red", f"exit {first.rc}", complete=complete)
-    plan = plan_narrow(root, red_ids, folder=folder, attempt=attempt, start=first.start, before_tree=before_tree,
-                       complete=complete, unit=unit, budget=budget, make_failed=first.make_failed,
-                       touched=touched)
-    if plan.no:
-        out(f"flakes: no narrowed re-run — {plan.no}")
-        return RunResult("red", f"exit {first.rc}; {plan.no}", complete=complete)
-    out(f"flakes: {len(plan.retried)} failed test(s) in {', '.join(plan.red)}: {', '.join(plan.retried)} — "
-        "the run once more, those tests only where pytest may narrow")
-    saved = save_markers(root, folder / "markers")
-    try:
-        ids = write_ids(folder, plan)
-    except OSError as exc:
-        return RunResult("red", f"exit {first.rc}; the ids file cannot be written ({exc})", complete=complete)
-    if not saved:  # N-M4: the first run's markers are still in place — never cleared for a backup
-        return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
-    if not certificate.clear_run(root, keep=folder.name):
-        restore_markers(root, folder / "markers", folder.name)
-        return RunResult("red", f"exit {first.rc}; the first run's markers cannot be set aside", complete=complete)
-    suffix1 = certificate.lane_suffix(root)
-    again = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat),
-                                      **heal_env(env, folder, "rerun", attempt, ids=ids)},
-                     out=out, timeout=timeout, cwd=cwd)
-    rejected = None
-    failed_again = False
-    if again.cause:
-        restore_markers(root, folder / "markers", folder.name)
-        return RunResult("aborted", MEMORY_ABORT if again.cause.startswith("memory") else
-                         f"environment: the re-run aborted ({again.cause})", complete=False)
-    if again.rc != 0:
-        rejected = f"the re-run is red (exit {again.rc})"
-    sidecars, why = read_sidecars(folder / "rerun", attempt, again.start)
-    if why:
-        rejected = rejected or why
-    else:
-        proof, failed_again = rerun_proves(plan, sidecars)
-        rejected = proof if failed_again else (rejected or proof)
-    if rejected is None and (certificate.evidence_tree(root) != before_tree or certificate.clean_tree_problem(root)):
-        rejected = "the tree changed during the re-run"
-    if rejected is None and unit is None and not certificate.healed_complete(root, again.start):
-        rejected = "not every stage has a fresh green marker"
-    if rejected is None and unit is None:
-        dropped = [st for st in plan.stages if st not in (certificate.run_stages(root) or [])]
-        if dropped:
-            rejected = f"the re-run dropped the stage {dropped[0]} of the first run"
-    busy: dict[str, bool] = {}
-    if rejected is None:
-        for name, lane in plan.lanes.items():
-            why, busy[name] = lane_binding(lane, host_lanes, first.lanes, again.lanes,
-                                           [suffix0, suffix1, certificate.lane_suffix(root)])
-            if why:
-                rejected = f"{name}: {why}"
-                break
-    if rejected:
-        restore_markers(root, folder / "markers", folder.name)
-        out(f"flakes: the narrowed re-run does not heal — {rejected}")
-        return RunResult("red", f"exit {first.rc}; {rejected}", complete=complete, again=failed_again)
-    tree = certificate.evidence_tree(root)
-    entries = [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree, "run": run,
-                "certify": certify, "narrowed": True,
-                **({"busy_window": True} if busy.get(plan.unit_of.get(tid)) else {})} for tid in plan.retried]
-    if not record_heal:  # the caller records once every step is green (N-M2)
-        return RunResult("green", "healed", tuple(plan.retried), complete=complete, busy=any(busy.values()),
-                         before_suffix=suffix0, pending=tuple(entries), first_text=first.text,
-                         rootkeys=dict(plan.rootkeys), repeated=repeated)
-    if not record(root, entries):  # a heal nobody can count is no heal (refute hardening)
-        restore_markers(root, folder / "markers", folder.name)
-        out("flakes: the narrowed re-run is green, but the flake ledger cannot be written — red")
-        return RunResult("red", f"exit {first.rc}; the flake ledger cannot be written", complete=complete)
-    for tid in plan.retried:
-        out(f"flakes: {tid} — {FLAKY_SAYS}")
-    log, log_error = certificate.store_log(root, attempt, first.text) if certify else (None, None)
-    return RunResult("green", "healed", tuple(plan.retried), log, log_error, complete=complete,
-                     busy=any(busy.values()), before_suffix=suffix0, rootkeys=dict(plan.rootkeys),
-                     repeated=repeated)
+    return ladder()
 
 
 # --- a timeout under host load is the environment (v2.119 T, #501) -----------------------

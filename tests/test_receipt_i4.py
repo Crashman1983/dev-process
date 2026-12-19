@@ -1125,7 +1125,7 @@ def test_a_quarantined_red_pushes_and_leaves_no_reusable_green(render, tmp_path)
     events = _q_ledger(out)
     assert [(e["event"], e.get("id"), e.get("issue")) for e in events] == \
         [("quarantine-replay", None, None), ("suppressed", Q_ID, "#7")], events
-    assert events[0]["outcome"] == "suppressed" and events[0]["ids"] == 1 and events[0]["seconds"] >= 0, events
+    assert events[0]["outcome"] == "clean" and events[0]["ids"] == 1 and events[0]["seconds"] >= 0, events
     # the gate stamp proves gates only: the gate runner's own rule writes it (as for a green
     # push), the suppressed test red neither writes nor removes one
     after = _q_gate_stamps(out)
@@ -1260,6 +1260,9 @@ def test_a_bare_id_in_another_rootdir_is_never_suppressed(render, tmp_path):
                       "tests/test_x.py::test_one has no valid quarantine entry for its file",
                       store=[_q_entry("a/tests/test_x.py::test_one")], partial=True)
     assert "flakes: red only from quarantined tests: a/tests/test_x.py::test_one" in said, said  # a's step
+    # r2 #5: a's replay ran and its cost stays recorded although b's red ends the push
+    replays = [e for e in _q_ledger(out) if e.get("event") == "quarantine-replay"]
+    assert [(e["unit"], e["outcome"]) for e in replays] == [("a", "clean")], replays
 
 
 def _q_case(case, render, tmp_path):
@@ -1472,3 +1475,74 @@ def test_the_train_ignores_the_quarantine(render, tmp_path):
     assert "integration branch itself is red" in r.stderr, text[-3000:]
     _q_ignored(text, out)
     assert _q_stores(out) == before
+
+
+def test_relative_path_wrapper_is_never_suppressed(render, tmp_path):
+    """Code review r2 #1: `PATH` starts with the relative entry `tools`; the stack runs in
+    `sub/`. From the hook's directory `tools/pytest` is a genuine entry point, from the
+    child's it is a wrapper whose check fails on the first attempt only. An ambiguous
+    lookup is no direct pytest: the base ladder decides, red."""
+    genuine = (Path(sys.executable).parent / "pytest").read_text()
+    wrapper = f"#!{sys.executable}\n" + _Q_WRAPPER
+    stack = {"paths": ["sub/app/"], "cwd": "sub", "runner": ["pytest", "-q", "-p", "no:cacheprovider", "{paths}"],
+             "tests": ["sub/app_tests/test_*.py"], "map": [{"from": "sub/app/*.py", "to": ["sub/app_tests"]}],
+             "unmapped": "skip"}
+    files = {"tools/pytest": genuine, "sub/tools/pytest": wrapper, "sub/pytest.ini": "[pytest]\n",
+             "sub/app_tests/test_q.py": Q_TESTS, "sub/app/code.py": "x = 1\n"}
+    out, _bare, git, state, cfg = _q_project(render, tmp_path, stacks={"app": stack}, main_files=files,
+                                             exe=("tools/pytest", "sub/tools/pytest"))
+    from test_pre_push import _push, _write
+    _write(out, "sub/app/code.py", "x = 2\n")
+    git("commit", "-qam", "the stack's change")
+    tid = "sub/app_tests/test_q.py::test_q"
+    _q_store(out, [_q_entry(tid)])
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    before = _q_stores(out)
+    (state / "CHECK_ONCE").write_text("x")
+    env = {**Q_ENV, "HEAL_STATE": str(state), "PATH": "tools" + os.pathsep + os.environ["PATH"]}
+    r = _push(git, "origin", "feature", env=env)
+    said = r.stdout + r.stderr
+    assert r.returncode == 1 and "wrapper check: FAIL" in said and "t suite" in _q_probe(tmp_path), said
+    assert "flakes: the quarantine suppresses nothing — the launcher pytest is looked up through a relative " \
+        "PATH entry" in said, said
+    assert not [e for e in _q_ledger(out) if e.get("event") == "suppressed"]
+    assert _q_stores(out) == before
+
+
+_Q_FLAKY = """import os
+from pathlib import Path
+
+
+def test_ok():
+    with open(os.environ["PROBE"], "a") as fh:
+        fh.write("t suite\\n")
+
+
+def test_q():
+    once = Path(os.environ["HEAL_STATE"]) / "RED_ONCE"
+    if once.exists():
+        once.unlink()
+        raise AssertionError("red on the first attempt only")
+"""
+
+
+def test_revocation_preserves_the_base_heal(render, tmp_path):
+    """Code review r2 #2: the quarantined test fails once, and its entry is dropped while
+    the suite runs. The accept refuses the suppression; the step then takes the base retry
+    ladder on its first attempt's evidence, whose narrowed re-run heals it — as on the base."""
+    out, _bare, git, state, cfg = _q_project(render, tmp_path, red=False,
+                                             main_files={"app_tests/test_q.py": _Q_FLAKY,
+                                                         "app_tests/test_revoke.py": _Q_REVOKE})
+    _q_store(out, [_q_entry()])
+    _q_config(out, git, cfg, Q_ARMED, "arm")
+    (state / "RED_ONCE").write_text("x")
+    (state / "REVOKE").write_text("x")
+    r, said = _q_push(git, tmp_path, "origin", "feature")
+    assert not (state / "RED_ONCE").exists() and not (state / "REVOKE").exists(), said
+    assert "the quarantine entry for app_tests/test_q.py::test_q changed during the run" in said, said
+    assert "the base retry ladder decides" in said, said
+    assert r.returncode == 0, said  # the base ladder's heal
+    events = _q_ledger(out)
+    assert [e["id"] for e in events if e.get("event") == "healed"] == [Q_ID], events
+    assert not [e for e in events if e.get("event") == "suppressed"], events
+    assert "red only from quarantined tests: app_tests" not in said.split("changed during the run")[-1], said
