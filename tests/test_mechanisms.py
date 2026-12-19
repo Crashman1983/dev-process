@@ -113,6 +113,7 @@ def test_telemetry_off_shows_flags_and_refute(render_git, tmp_path):
     rep = json.loads(r.stdout)
     assert rep["unregistered"] == {"missing": OFF}
     assert rep["class3"]["code_cap"]["missing"] == OFF
+    assert rep["followups"] == {"missing": OFF}
     assert not (out / "scripts/process/process_kpis.py").exists()
 
 
@@ -364,3 +365,27 @@ def test_decision_list_numbers_only(render_git, tmp_path):
     assert "- gate.kernel: 1 (run on a dirty or unknown tree 1)" in three
     low = md.lower()
     assert "prove" not in low and "remove" not in low and "recommend" not in low and "?" not in md
+
+
+# --- T5 ------------------------------------------------------------------------------------------
+
+def test_followups_per_merged_work(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    _git(out, "checkout", "-q", "-b", "7-alpha")
+    _write(out, "src/alpha.py", "A = 1\n")
+    _commit(out, "feat: alpha (#7)")
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-ff", "-m", "train: merge 7-alpha\n\nCloses #7", "7-alpha")
+    _review_report(out, "7-r1.md", "review: alpha\nwork: #7\nround: 1",
+                   "FINDING sev=minor action=follow-up issue=#40 at=src/alpha.py:1 name the constant\n"
+                   "FINDING sev=minor action=follow-up issue=#40 at=src/alpha.py:1 document the constant\n"
+                   "FINDING sev=major action=follow-up issue=#40 at=src/alpha.py:1 test the constant\n")
+    _commit(out, "review: alpha")
+    rep = _report(out)
+    assert "followups" in rep, sorted(rep)
+    got = rep["followups"]
+    assert "works" in got, got
+    (work,) = [w for w in got["works"] if w["issue"] == 7]
+    assert work["follow_up_issues"]["value"] == 1 and work["refs"] == ["40"], work
+    assert work["follow_up_issues"]["confidence"].startswith("confidence: low"), work

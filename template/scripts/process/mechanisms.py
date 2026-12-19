@@ -572,11 +572,48 @@ def unregistered(ctx: Ctx) -> list[dict] | dict:
             for name, k in sorted(gates["unregistered"].items())]
 
 
+def followups(ctx: Ctx) -> dict:
+    """Follow-ups per merged work: the distinct `issue=` refs of its `action=follow-up`
+    findings (#354 AC-4) — three findings naming one issue are one follow-up issue."""
+    try:
+        pk = _need_kpis(ctx)
+        works = pk.merged_works(ctx.root)
+        reports = pk._shadow_reports(ctx.root)
+        if isinstance(reports, str):
+            raise LookupError(reports)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        return {"missing": _why(exc)}
+    if works.get("why"):
+        return {"missing": f"merged works not read ({works['why']})"}
+    merged = works["works"]
+    refs: dict[int, set[str]] = {n: set() for n in merged}
+    reasons: Counter = Counter()
+    for r in reports:
+        for f in r.findings:
+            if f.get("action") != "follow-up":
+                continue
+            ref = (f.get("issue") or "").lstrip("#")
+            if not ref or ref == "-":
+                reasons["follow-up without an issue= ref"] += 1
+                continue
+            own = [int(w) for w in r.works if w.isdigit() and int(w) in merged]
+            if not own:
+                reasons["work is no merged work"] += 1
+                continue
+            for n in own:
+                refs[n].add(ref)
+    src = "process_kpis.merged_works + _shadow_reports: distinct issue= of action=follow-up"
+    return {"works": [{"issue": n, "follow_up_issues": ctx.num(len(refs[n]), src, n=len(merged)),
+                       "refs": sorted(refs[n])} for n in sorted(merged)],
+            "attribution": _status(sum(len(v) for v in refs.values()), reasons)}
+
+
 def report(root: Path, *, days: int = DAYS, now: datetime | None = None) -> dict:
     entries = load_registry(root)
     ctx = Ctx(root, entries, days, now or datetime.now(timezone.utc))
     return {"registry": REGISTRY, "days": days, "telemetry": ctx.telemetry,
-            "rows": [row(ctx, e) for e in entries], "unregistered": unregistered(ctx), "class3": class3(ctx)}
+            "rows": [row(ctx, e) for e in entries], "unregistered": unregistered(ctx), "class3": class3(ctx),
+            "followups": followups(ctx)}
 
 
 # --- output -----------------------------------------------------------------------------------------
