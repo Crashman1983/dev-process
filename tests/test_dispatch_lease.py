@@ -485,3 +485,24 @@ def test_cold_start_withdraws_on_a_published_steward_hold(lw):
         assert _cold(w, "cold-start-due") == []
     finally:
         _kill_launches(launches)
+
+
+def test_cold_start_withdraws_command_when_published_report_identity_cannot_be_encoded(lw):
+    """A published decision report whose note carries a lone surrogate (escaped JSON, parsed
+    strictly) has no identity: the view counts as unreadable — the command is withdrawn,
+    `cold-start-held` stands, and the tick goes on."""
+    w = lw
+    launches, _wt5 = _cold_b5(w)
+    try:
+        w.d.autopilot(w.out)
+        assert [h["reason"] for h in _cold(w)] == ["cold-start-due"]
+        row = {"worker": "b5", "state": "blocked", "blocked_class": "decision", "epoch": int(time.time()) + 1,
+               "note": "which layout \ud800 now", "branch": "b5", "phase": "execute"}
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=w.out,
+                              input=json.dumps(row, ensure_ascii=True) + "\n",
+                              capture_output=True, text=True, check=True).stdout.strip()
+        _git(w.out, "update-ref", "refs/process/reports/otherhost", blob)
+        w.d.autopilot(w.out)  # never raises
+        assert _cold(w, "cold-start-due") == [] and _cold(w, "cold-start-held")
+    finally:
+        _kill_launches(launches)

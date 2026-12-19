@@ -9251,6 +9251,8 @@ def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
             raise ValueError(snapshot.scan_error)
         # the strict local and published view (a steward hold another host published wins)
         reports = _report.read_reports(root, remote=True, strict=True)
+        for r in reports:  # every row has an identity (a lone surrogate has none): else unreadable
+            report_identity(r)
     except (SystemExit, OSError, ValueError, _report.ReportReadError) as exc:
         hold("repo:cold-start", "cold-start-held", {"why": f"the records, reports or policy cannot be read ({exc})"},
              ["unreadable", str(exc)])

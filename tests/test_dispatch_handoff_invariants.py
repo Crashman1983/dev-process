@@ -1087,11 +1087,34 @@ def _review_block_with_a_question(render, base):
         _git(w.out, "add", "-A")
         _git(w.out, "commit", "-qm", "plan: the question")
         oq = w.d._owner_questions()
-        assert oq.ask(w.out, RB_Q_PLAN, Q_BLOCK.encode(), now=ASKED) == 0
+        # asked by the branch's execute session (its record is replaced by the review's later):
+        # the question records its deciding phase, so a veto returns a real VetoState
+        step = pytest.MonkeyPatch()
+        step.setattr(oq, "_record", lambda _root, branch: {"branch": branch, "issue": 7, "phase": "execute"})
+        try:
+            assert oq.ask(w.out, RB_Q_PLAN, Q_BLOCK.encode(), now=ASKED) == 0
+        finally:
+            step.undo()
+        assert "phase execute)" in (w.out / RB_Q_PLAN).read_text()
         asked["qid"] = _git(w.out, "log", "-1", "--format=%s").rsplit("=", 1)[1]
         _git(w.out, "push", "-q", "origin", RB)
     w = review_block_world(render, base, before_review=ask)
-    return w, w.d._owner_questions(), asked["qid"]
+    oq = w.d._owner_questions()
+    assert _rb_veto(w, oq) is False  # readable, and no veto yet — not a diagnostic
+    return w, oq, asked["qid"]
+
+
+def _rb_veto(w, oq):
+    """The veto reader's verdict for the branch's fix, as the drain probes it."""
+    from test_dispatch_repair_rows import RB
+    probe = {"branch": RB, "worktree": str(w.out), "phase": "execute", "issue": 7, "plan_review": False}
+    return oq.veto_state(w.out, probe, None, w.d._this())
+
+
+def _a_real_veto(w, oq):
+    state = _rb_veto(w, oq)
+    assert isinstance(state, oq.VetoState), state  # a valid veto, not the unreadable fallback
+    return state
 
 
 def _lock_attempt(w, mp, suffix):
@@ -1183,9 +1206,17 @@ def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
     w, oq, qid = _review_block_with_a_question(render, tmp_path / "before-veto")
     try:
         assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+        _a_real_veto(w, oq)
+        w.tick(drain=False)
+        # no repair: nothing consumed; the only queued work is the veto's own rework (its brief
+        # names the question; no fix, pin or repair flag), never the block's fix
+        assert w.repairs() == [], w.reasons()
+        assert [(e["phase"], f"q={qid}" in str(e.get("brief")), bool(e.get("fix")), "train_fix" in e,
+                 "repair_flag" in e) for e in w.queued()] == [("execute", True, False, False, False)], w.queued()
         w.tick()
         w.tick()
-        assert w.executes() == 0 and w.repairs() == [] and not [e for e in w.queued() if e.get("fix")]
+        rec = w.d._load_record(w.out, w.rec["branch"])[1]
+        assert w.executes() == 1 and w.repairs() == [] and not rec.get("fix") and not rec.get("train_fix"), rec
     finally:
         w.close()
     # between the judgement and the handoff: the veto lands, the handoff's pin no longer holds
@@ -1200,6 +1231,7 @@ def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
         step.setattr(w.d, "review_block_fix", veto_first)
         w.tick()
         step.undo()
+        _a_real_veto(w, oq)
         w.tick()
         assert res == [0] and w.executes() == 0, w.reasons()
     finally:
@@ -1223,6 +1255,7 @@ def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
         threads[0].join(60)
         step.undo()
         assert fired and res == [0]
+        _a_real_veto(w, oq)
         w.tick()
         assert w.executes() == 0 and w.holds("owner-veto-held"), w.reasons()
     finally:
@@ -1233,6 +1266,7 @@ def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
         w.tick(drain=False)
         assert len(w.queued()) == 1 and w.executes() == 0
         assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+        _a_real_veto(w, oq)
         w.tick()
         assert w.executes() == 0 and w.holds("owner-veto-held"), w.reasons()
     finally:
@@ -1256,6 +1290,7 @@ def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
         step.undo()
         threads[0].join(60)
         assert fired and res == [0]
+        _a_real_veto(w, oq)
         assert w.executes() == 0 and w.holds("owner-veto-held"), w.reasons()
     finally:
         w.close()
