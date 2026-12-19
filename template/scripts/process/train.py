@@ -5925,8 +5925,7 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         note = f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}"
         receipt = (root, b, (shas or {}).get(b), "preboard-red", stamp, [cmd])
         if notes is None:
-            _write(root, "blocked", note, b)
-            _drop_receipt(*receipt)
+            _drop_receipt(*receipt, report=_write(root, "blocked", note, b))
         else:  # the run writes it after its final report check (v2.128 O, code review r2); the
             # U1.4 receipt too — a repair started mid-run would change that snapshot as well
             notes.append((b, note, receipt))
@@ -6230,9 +6229,9 @@ def _run_batch(root: Path, *args, **kwargs) -> int:
         return _run_batch_body(root, *args, preboard_notes=notes, **kwargs)
     finally:
         for worker, note, *receipt in notes:
-            _write(root, "blocked", note, worker)
+            written = _write(root, "blocked", note, worker)
             if receipt:
-                _drop_receipt(*receipt[0])
+                _drop_receipt(*receipt[0], report=written)
 
 
 def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
@@ -7174,13 +7173,13 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         for b in conflicted if conflicts else []:
             print(f"train: {b} did not board — merge conflict with the batch; its worker rebases "
                   f"(report: blocked){unfetched}")
-            _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: merge conflict — rebase onto {local}"
-                   + (" (origin's branches were not fetched)" if unfetched else ""), b)
-            _drop_receipt(root, b, shas.get(b), "conflict", stamp)
+            written = _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: merge conflict — rebase onto "
+                             f"{local}" + (" (origin's branches were not fetched)" if unfetched else ""), b)
+            _drop_receipt(root, b, shas.get(b), "conflict", stamp, report=written)
         for b in blamed:
             print(f"train: {b} was dropped as the offender — its worker owes a fix (report: blocked)")
-            _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: red with it aboard", b)
-            _drop_receipt(root, b, shas.get(b), "red", stamp, blame_sig.get(b))
+            written = _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: red with it aboard", b)
+            _drop_receipt(root, b, shas.get(b), "red", stamp, blame_sig.get(b), report=written)
 
     base_state = ""  # the base's verdict, checked once ("": not yet)
     retried = told = False
@@ -8140,27 +8139,29 @@ def _checked_out(root: Path, b: str) -> bool:
 
 
 def _drop_receipt(root: Path, branch: str, oid: str | None, cause: str, stamp: str,
-                  signature: list[str] | None = None) -> None:
+                  signature: list[str] | None = None, *, report: dict | None = None) -> None:
     """v2.135 U1.4 (`autopilot.repair`): the drop receipt next to the prose `blocked` — only with
     the exact boarded OID (dispatch derives the offer id from branch and OID; no OID, no receipt:
-    the prose stands). `signature`: the red tests' files, or the preboard command."""
+    the prose stands). `signature`: the red tests' files, or the preboard command. `report`: the
+    train's own `blocked` record just written — the receipt names it, so the launch gate reads
+    past exactly that report and no other."""
     if not oid:
         return
     try:
         import dispatch as _dispatch  # noqa: PLC0415
         if _dispatch._repair_armed_quiet(root):
             _dispatch.write_drop_receipt(root, branch=branch, oid=oid, cause=cause, round_=stamp,
-                                         signature=signature)
+                                         signature=signature, report=report)
     except Exception as exc:  # noqa: BLE001 — a lost receipt is no repair; the prose report stands
         print(f"train: drop receipt for {branch} not written — {exc}", file=sys.stderr)
 
 
-def _write(root: Path, state: str, note: str, worker: str) -> None:
+def _write(root: Path, state: str, note: str, worker: str) -> dict | None:
     try:
-        _report.write_report(root, state, issue=None, note=note, worker=worker,
-                             blocked_class="red" if state == "blocked" else None)
+        return _report.write_report(root, state, issue=None, note=note, worker=worker,
+                                    blocked_class="red" if state == "blocked" else None)
     except SystemExit:
-        pass
+        return None
 
 
 def _cleanup(root: Path, stamp: str) -> bool:

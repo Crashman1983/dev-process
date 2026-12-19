@@ -5960,7 +5960,8 @@ def _handoff_fields(e: dict, entry: dict) -> bool:
         entry["attempt"] = e["attempt"]
     if "train_fix" in e:
         pin = e["train_fix"]
-        if not (isinstance(pin, dict) and set(pin) == {"offer_id", "oid"} and "launch_id" in entry
+        if not (isinstance(pin, dict) and {"offer_id", "oid"} <= set(pin) <= {"offer_id", "oid", "report"}
+                and "launch_id" in entry and ("report" not in pin or _report_identity(pin["report"]) == pin["report"])
                 and isinstance(pin["offer_id"], str) and re.fullmatch(r"[0-9a-f]{32}", pin["offer_id"])
                 and isinstance(pin["oid"], str) and re.fullmatch(r"[0-9a-f]{40,64}", pin["oid"])):
             return False
@@ -6658,6 +6659,11 @@ def _unresolved_decision(root: Path, branch: str, head: str) -> str | None:
     return None
 
 
+def _the_train_drop(r: dict, ident: dict, branch: str) -> bool:
+    return (r.get("state") == "blocked" and r.get("worker") == branch and not r.get("by")
+            and r.get("blocked_class") == "red" and _report_identity(r) == ident)
+
+
 def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
     """What stands against a bound successor's launch: None, else (hold reason, why, VetoState
     or None). Read again at the gate and, under the branch lock, right before the spawn:
@@ -6687,9 +6693,10 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
             # the strict local and published view: a hold another host published counts
             reports = _report.read_reports(root, remote=True, strict=True)
             seen = reports
-            if isinstance(pin, dict):  # U1.4: the drop's own `blocked` (the train-report rule) is this
-                import tower  # noqa: PLC0415 — repair's trigger, not a hold; any other report still holds
-                seen = [r for r in reports if not tower._train_written(r)]
+            if isinstance(pin, dict) and isinstance(pin.get("report"), dict):
+                # U1.4: the drop's own `blocked`, the exact line its receipt names, is this repair's
+                # trigger, not a hold; any other report — a steward's, a decision, infra — still holds
+                seen = [r for r in reports if not _the_train_drop(r, pin["report"], branch)]
             rep = session_report({"branch": branch, "started": src.get("started")}, seen)
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
@@ -6909,8 +6916,11 @@ def _stop_cancelling(root: Path, branch: str, *, force: bool) -> int:
         mine = [e for e, b in resolved if b == branch]
         try:  # U1.4: staged and open offers are stopped before the source record is removed
             offers = _offer_stop_all(root, branch)
-        except (_QueueReadError, OSError) as exc:
-            return _stop_queue_unknown(branch, exc)
+        except OSError as exc:  # not even the branch stop could be written: the source stands
+            print(f"dispatch: not stopped — the train offers of {branch} cannot be stopped ({exc}); "
+                  f"see {_queue_dir(root) / OFFERS_FILE} and {_queue_dir(root) / OFFER_STOPS_FILE}",
+                  file=sys.stderr)
+            return 1
         if mine:
             _queue_save(root, [e for e in entries if e not in mine])
             for e in mine:
@@ -6930,6 +6940,7 @@ def _stop_cancelling(root: Path, branch: str, *, force: bool) -> int:
 # (one train-fix, before its entry), `disposed` (a receipt's final word). Receipts:
 # `<common>/process-drops.jsonl`, written by the train with the exact boarded OID.
 OFFERS_FILE = "offers.jsonl"
+OFFER_STOPS_FILE = "offer-stops.jsonl"  # branch-scoped stops, written without reading the offers
 DROPS_FILE = "process-drops.jsonl"
 REPAIR_MAX_ATTEMPTS = 3  # train-fix repairs per work item (branch), `autopilot.repair_max_attempts`
 REPAIR_CAUSES = ("red", "preboard-red")  # the passenger's own red: one train-fix
@@ -6937,6 +6948,7 @@ RIDE_CAUSES = ("env", "unattributed")  # no blame: the passenger rides the next 
 _OFFER_FIELDS = {"offered": ("offer_id", "branch", "oid"), "open": ("offer_id",), "stopped": ("offer_id",),
                  "consumed": ("offer_id", "receipt", "launch_id"), "disposed": ("receipt",)}
 _DROP_FIELDS = ("receipt", "branch", "oid", "cause")
+_REPORT_IDENTITY = ("epoch", "ts", "host", "worker", "note")
 
 
 def offer_id(branch: str, oid: str) -> str:
@@ -6958,6 +6970,8 @@ def _valid_offer_row(row: dict) -> bool:
 
 def _valid_drop_row(row: dict) -> bool:
     sig = row.get("signature")
+    if "report" in row and _report_identity(row["report"]) != row["report"]:
+        return False
     return (row["kind"] == "drop" and all(isinstance(row.get(k), str) and row[k] for k in _DROP_FIELDS)
             and (sig is None or isinstance(sig, str)
                  or (isinstance(sig, list) and all(isinstance(s, str) for s in sig))))
@@ -7033,6 +7047,7 @@ def _offer_stage(root: Path, rec: dict, tip: str) -> str:
     if st is None:
         _offer_append(root, {"kind": "offered", "offer_id": oid_, "branch": branch, "oid": tip,
                              "issue": rec.get("issue"), "tier": rec.get("tier"),
+                             **({"quick": True} if rec.get("quick") else {}),
                              "source": {"started": rec["started"], "phase": rec.get("phase"),
                                         **{k: rec[k] for k in ("invocation", "worktree")
                                            if isinstance(rec.get(k), str)}}})
@@ -7047,8 +7062,20 @@ def _offer_stage(root: Path, rec: dict, tip: str) -> str:
 
 
 def _offer_stop_all(root: Path, branch: str) -> list[str]:
-    """`dispatch stop`, under the queue lock: every staged or open offer of the branch is stopped."""
-    states = _offer_states(_offers_load(root))
+    """`dispatch stop`, under the queue lock: every staged or open offer of the branch is stopped.
+    An unreadable offer history never blocks the stop: a branch-scoped stop row goes to its own
+    file, and the consumer treats every offer of the branch staged before it as stopped."""
+    try:
+        states = _offer_states(_offers_load(root))
+    except _QueueReadError as exc:
+        path = _queue_dir(root) / OFFER_STOPS_FILE
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"kind": "branch-stop", "branch": branch, "ts": time.time()}, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        print(f"dispatch: {_queue_dir(root) / OFFERS_FILE} is damaged ({exc}) — every train offer of {branch} "
+              f"is stopped by a branch stop in {path}; repair the offers file", file=sys.stderr)
+        return ["branch-stop"]
     hit = [o for o, v in states.items() if v["offered"].get("branch") == branch and v["state"] in ("offered", "open")]
     for o in hit:
         _offer_append(root, {"kind": "stopped", "offer_id": o, "why": "dispatch stop"})
@@ -7057,12 +7084,23 @@ def _offer_stop_all(root: Path, branch: str) -> list[str]:
     return hit
 
 
+def _report_identity(rep: object) -> dict | None:
+    """The fields that name one report line exactly (its writer cannot reuse them)."""
+    if not isinstance(rep, dict):
+        return None
+    ident = {k: rep.get(k) for k in _REPORT_IDENTITY}
+    return ident if all(isinstance(v, (str, int)) and not isinstance(v, bool) for v in ident.values()) else None
+
+
 def write_drop_receipt(root: Path, *, branch: str, oid: str, cause: str, round_: str,
-                       signature: list[str] | str | None = None) -> None:
-    """The train's drop receipt (beside its prose `blocked`); dispatch derives the offer id."""
+                       signature: list[str] | str | None = None, report: dict | None = None) -> None:
+    """The train's drop receipt (beside its prose `blocked`, whose identity it carries);
+    dispatch derives the offer id."""
     path = common_dir(root) / DROPS_FILE
+    ident = _report_identity(report)
     row = {"kind": "drop", "receipt": uuid.uuid4().hex, "branch": branch, "oid": oid, "cause": cause,
-           "round": round_, "ts": time.time(), **({"signature": signature} if signature else {})}
+           "round": round_, "ts": time.time(), **({"signature": signature} if signature else {}),
+           **({"report": ident} if ident else {})}
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(row, sort_keys=True) + "\n")
         fh.flush()
@@ -7078,23 +7116,20 @@ def _repair_signature(rc: dict) -> str:
 
 
 def _train_fix_pin(root: Path, branch: str, oid: object) -> str | None:
-    """None while `branch` still stands at the exact OID the train boarded and dropped; else why
-    not (moved, gone, unreadable) — a repair never runs on newer work than the drop judged.
-    Origin's branch, when origin has it, must be that OID; the local branch that OID or behind it
-    (the start fast-forwards it)."""
+    """None while origin's `branch`, read fresh (never a tick's cached head), stands at the exact
+    OID the train boarded and dropped; else why not (moved, deleted, unreadable, no origin) — a
+    repair never runs on newer work than the drop judged."""
     if not (isinstance(oid, str) and _review.GIT_SHA.fullmatch(oid)):
         return "the repair carries no boarded OID"
-    local = _out(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}")
-    remote = _remote_head_or_none(root, branch) if _git(root, "remote", "get-url", "origin").returncode == 0 else ""
-    if remote is None:
+    r = _git(root, "ls-remote", "origin", f"refs/heads/{branch}")
+    if r.returncode != 0:
         return f"origin's {branch} cannot be read"
-    if remote and remote != oid:
-        return f"origin's {branch} moved from the dropped {oid[:12]} to {remote[:12]}"
-    if not local and not remote:
-        return f"{branch} is gone"
-    if local and local != oid and not (remote == oid and _git(root, "merge-base", "--is-ancestor", local,
-                                                              oid).returncode == 0):
-        return f"{branch} moved from the dropped {oid[:12]} to {local[:12]}"
+    published = next((sha.strip() for sha, _, ref in (ln.partition("\t") for ln in r.stdout.splitlines())
+                      if ref.strip() == f"refs/heads/{branch}"), "")
+    if not published:
+        return f"origin has no {branch} (deleted upstream?)"
+    if published != oid:
+        return f"origin's {branch} moved from the dropped {oid[:12]} to {published[:12]}"
     return None
 
 
@@ -7120,6 +7155,9 @@ def repair_train_drops(root: Path) -> None:
     try:
         with _strict_record_reads(), _QueueLock(root):
             rows = _offers_load(root)
+            stops = _jsonl_strict(_queue_dir(root) / OFFER_STOPS_FILE,
+                                  lambda r: r["kind"] == "branch-stop" and isinstance(r.get("branch"), str)
+                                  and isinstance(r.get("ts"), (int, float)))
             entries = queue_load(root)
             settle(root, "repair", "repo:offers")
             done = {r["receipt"] for r in rows if r["kind"] == "disposed"}
@@ -7127,7 +7165,7 @@ def repair_train_drops(root: Path) -> None:
             limit = _repair_max_attempts(root)
             for rc in receipts:
                 if rc["receipt"] not in done:
-                    _repair_one(root, rc, states, rows, entries, limit)
+                    _repair_one(root, rc, states, rows, entries, limit, stops)
     except (_QueueReadError, OSError, ValueError) as exc:
         deliver_hold(root, "repo:offers", "offers-unreadable", {"why": str(exc)}, stamp=[str(exc)],
                      source="repair", subject={"repo": "offers"})
@@ -7147,7 +7185,8 @@ def _repair_hold_subject(root: Path, branch: str, entries: list[dict]) -> dict |
     return {"successor": {"branch": branch}}
 
 
-def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: list[dict], limit: int) -> None:
+def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: list[dict], limit: int,
+                stops: list[dict] = ()) -> None:
     branch, oid = rc["branch"], rc["oid"]
     o = offer_id(branch, oid)
     st = states.get(o)
@@ -7165,6 +7204,10 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
     if st is None:
         hold("drop-unmatched", "a drop receipt without a matching offer (another tip, or never offered)")
         return dispose("unmatched")
+    if st["state"] in ("offered", "open") and any(
+            s_["branch"] == branch and s_["ts"] >= st["offered"].get("ts", 0) for s_ in stops):
+        hold("drop-stopped", "the branch was stopped while its offer history was damaged — never repaired")
+        return dispose("stopped")
     if st["state"] == "offered":
         found = _load_record(root, branch)
         if found and all(found[1].get(k) == st["offered"]["source"].get(k) for k in ("started", "phase")):
@@ -7197,10 +7240,13 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
     if len(used) >= limit:
         hold("repair-limit", f"{len(used)} train-fix repair(s) of this work item already (limit {limit})")
         return dispose("held")
+    off = st["offered"]
+    if off.get("quick"):  # a planless Tier 0/1 run: `--fix` is no /quick start — never enqueued
+        hold("repair-quick", "a quick run's drop: no train-fix route for /quick; its worker or the lead acts")
+        return dispose("held")
     if moved := _train_fix_pin(root, branch, oid):
         hold("repair-moved", moved)
         return dispose("moved")
-    off = st["offered"]
     lid = _train_fix_launch_id(o)
     consumed = {"kind": "consumed", "offer_id": o, "receipt": rc["receipt"], "launch_id": lid,
                 "branch": branch, "signature": sig}
@@ -7209,7 +7255,8 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
     st.update(state="consumed", consumed=consumed)
     try:
         ok = queue_add(root, issue=off["issue"], phase="execute", tier=off.get("tier"), branch=branch, fix=True,
-                       launch_id=lid, source=off["source"], train_fix={"offer_id": o, "oid": oid}, _locked=True)
+                       launch_id=lid, source=off["source"], _locked=True,
+                       train_fix={"offer_id": o, "oid": oid, **({"report": rc["report"]} if rc.get("report") else {})})
         why = "an equal entry is queued by another route"
     except (OSError, SystemExit, TypeError) as exc:
         ok, why = False, str(exc)
@@ -7908,18 +7955,6 @@ def _rebuild_lines(text: str) -> Counter[str]:
                    if m.group("mode") == "rebuild")
 
 
-def _rebuild_plan_paths(root: Path, tip: str, branch: str) -> list[str]:
-    """The own plan paths at `tip`, where `REPLAN … rebuild` lines are read: a Spec Kit
-    `specs/<feature>/tasks.md` stands for its `plan.md`."""
-    out: list[str] = []
-    for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
-        if rel.endswith("/tasks.md"):
-            rel = rel[: -len("tasks.md")] + "plan.md"
-        if rel not in out:
-            out.append(rel)
-    return out
-
-
 def rebuild_needs_plan_review(root: Path, branch: str, tip: str | None) -> list[str]:
     """Own non-waived Tier 2+ plans at `tip` carrying readable `REPLAN … rebuild` lines
     not yet covered by a passing Tier >= plan_tier `-plan` review. Comparing rebuild
@@ -7929,8 +7964,14 @@ def rebuild_needs_plan_review(root: Path, branch: str, tip: str | None) -> list[
     import check_review as _review  # noqa: PLC0415
     if not tip:
         return []
+    seen: set[str] = set()
     candidates: list[tuple[int, str, set[str], Counter[str]]] = []
-    for rel in _rebuild_plan_paths(root, tip, branch):
+    for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
+        if rel.endswith("/tasks.md"):
+            rel = rel[: -len("tasks.md")] + "plan.md"
+        if rel in seen:
+            continue
+        seen.add(rel)
         text = _out(root, "show", f"{tip}:{rel}")
         if not text or _review.review_waived(text):
             continue
@@ -8990,6 +9031,20 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
               {"issue": entry.get("issue") or (intent or {}).get("start", {}).get("issue"),
                "phase": entry.get("phase") or (intent or {}).get("start", {}).get("phase")},
               after=wait_end(*names))
+    try:  # U1.4: an open train offer (its source retired) waits on the train — its own clock
+        offer_rows = _offers_load(root)
+    except (_QueueReadError, OSError):
+        offer_rows = []  # the repair step holds an unreadable store
+    opened = {r["offer_id"]: r["ts"] for r in offer_rows if r["kind"] == "open" and isinstance(r.get("ts"), (int, float))}
+    for o, st in _offer_states(offer_rows).items():
+        scope, key = f"offered:{o}", hold_id("offer", o, "open")
+        if st["state"] == "open" and o in opened:
+            branch = st["offered"].get("branch")
+            clock(scope, key, opened[o], "review-pass", None, {"branch": branch, "state": "offered",
+                                                               "tip": st["offered"].get("oid")})
+        elif key in clocks:  # consumed or stopped: the clock closes
+            clocks.pop(key)
+            settle(root, "dwell", scope, "idle", dry_run=dry_run)
     if not dry_run:
         kept = {k: v for k, v in clocks.items() if k in seen or now - float(v) < 14 * 86400}
         try:
@@ -9540,7 +9595,6 @@ class Advance(NamedTuple):
     offer_tip: str | None = None
     note: str | None = None
     effect: str | None = None
-    rebuild: bool = False  # U1.4: the successor after a rebuild's final plan-review lens (gated)
 
 
 class ChainContext(NamedTuple):
@@ -9756,11 +9810,12 @@ def judge_pushed(ctx: ChainContext) -> Hold | Advance:
     if code is None or done is None:
         return Hold(f"dispatch: {branch} reported pushed — cannot read its plan or code on origin; "
                     "not queuing a review", "stderr", reason="unknown")
-    if _repair_armed_quiet(root):  # U1.4 rebuild row: before the task and code checks
+    if not done and _repair_armed_quiet(root):  # U1.4 rebuild row, cut (DECISION 2026-12-19 B2b code r2)
         rebuilt = rebuild_needs_plan_review(root, branch, _tip_on_origin(root, branch, fetch=False))
         if rebuilt:
-            return Advance("review", True, note=f"dispatch: {branch} — {', '.join(rebuilt)} recorded `REPLAN … "
-                           "rebuild`: its plan review first, then by task state")
+            return Hold(f"dispatch: {branch} — {', '.join(rebuilt)} recorded `REPLAN … rebuild` with open tasks; "
+                        "the rebuild route is not in this release — nothing launched, the steward decides",
+                        "stderr", reason="rebuild-held")
     if not done:
         return Hold(f"dispatch: {branch} reported pushed — its plan still has open tasks; the worker is at it")
     if not code:
@@ -9792,50 +9847,24 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
     lens, why = second_lens(root, rec, branch, plan_review_state(root, wt_rec, branch)[0])
     if why and why.endswith(NO_EXECUTE):
         return Hold(f"dispatch: {branch} — {why}")
-    rebuilt = not lens and _repair_armed_quiet(root) and _rebuild_reviewed(root, branch)
-    if rebuilt:
-        # U1.4: after the final lens of a rebuild review, by task state (unknown holds)
-        done = work_complete_on_origin(root, branch)
-        if done is None:
-            return Hold(f"dispatch: {branch} passed its rebuild plan review — task state unreadable", "stderr",
-                        reason="unknown")
-        code = _branch_code_on_origin(root, branch) if done else False
-        if code is None:
-            return Hold(f"dispatch: {branch} passed its rebuild plan review — its code on origin cannot be read",
-                        "stderr", reason="unknown")
-        if done and code:
-            return Advance("review", note=f"dispatch: {branch} — rebuild reviewed, all tasks done: code review",
-                           rebuild=True)
+    if not lens and _repair_armed_quiet(root) and _rebuild_reviewed(root, branch) \
+            and work_complete_on_origin(root, branch) is not False:
+        # U1.4 rebuild route (all tasks done → code review), cut (DECISION 2026-12-19 B2b code r2)
+        return Hold(f"dispatch: {branch} passed its rebuild plan review with every task done (or unreadable); "
+                    "the rebuild route is not in this release — nothing launched, the steward decides",
+                    "stderr", reason="rebuild-held")
     return Advance("review" if lens else "execute", bool(lens), lens,
-                   note=f"dispatch: {branch} — {why}" if why else None, rebuild=rebuilt)
-
-
-def _branch_code_on_origin(root: Path, branch: str) -> bool | None:
-    """Origin's branch carries code beyond its integration base (bookkeeping aside). Unlike
-    `new_code_on_origin`, a plan-review attestation after the code does not hide it: the
-    rebuild review attests the plan, the code before it is still unreviewed. None: unknown."""
-    tip = _tip_on_origin(root, branch, fetch=False)
-    if not tip:
-        return None
-    base = _integration_base(root, tip)
-    listed = _git(root, "rev-list", tip, *([f"^{base}"] if base else []))
-    if listed.returncode != 0:
-        return None
-    for c in listed.stdout.split():
-        touched = _commit_touches(root, c)
-        if touched is None:
-            return None
-        if any(not f.startswith(BOOKKEEPING) for f in touched):
-            return True
-    return False
+                   note=f"dispatch: {branch} — {why}" if why else None)
 
 
 def _rebuild_reviewed(root: Path, branch: str) -> bool:
-    """U1.4: the branch's own plans carry a `REPLAN … rebuild` line (now covered by the pass)."""
+    """U1.4: origin's tip of the branch carries a `REPLAN … rebuild` line in its own plans."""
     tip = _tip_on_origin(root, branch, fetch=False)
     if not tip:
         return False
-    for rel in _rebuild_plan_paths(root, tip, branch):
+    for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
+        if rel.endswith("/tasks.md"):
+            rel = rel[: -len("tasks.md")] + "plan.md"
         if _rebuild_lines(_out(root, "show", f"{tip}:{rel}") or ""):
             return True
     return False
@@ -10048,13 +10077,9 @@ def _chain_fork_point(state: ChainProgress) -> ChainProgress | None:
         print(f"dispatch: {ctx.record['branch']} — {state.advance.effect} would skip the plan gates; "
               "nothing queued (the steward looks)", file=sys.stderr)
         return None
-    if (state.advance.phase != "execute" and not state.advance.rebuild) or state.advance.effect is not None:
-        return state  # a named effect (Q's returns) runs no plan gates; a rebuild's successor does
+    if state.advance.phase != "execute" or state.advance.effect is not None:
+        return state  # a named effect (Q's returns) runs no plan gates
     if wt is None or not wt.is_dir():
-        if state.advance.rebuild:  # U1.4: the rebuild's successor never passes its gates unread
-            print(f"dispatch: {ctx.record['branch']} — rebuild reviewed, but its worktree is unavailable: the "
-                  "plan gates cannot run; nothing queued", file=sys.stderr)
-            return None
         if ctx.service_tick:
             hold = _plan_gate_hold(ctx, "unknown", "steward", "the worktree is unavailable")
             print(hold.msg, file=sys.stderr)
@@ -10173,6 +10198,14 @@ def _chain_offer(state: ChainProgress) -> ChainProgress | None:
         ready = _tip_passed(ctx.root, branch, ctx.issue, tip)
     except Exception:  # noqa: BLE001 — unproven is no offer on the board; the chain goes on unchanged
         ready = False
+    if not ready and _repair_armed_quiet(ctx.root):
+        # U1.4: a repair offer retires the source, so it needs the exact tip's own qualifying pass
+        deliver_hold(ctx.root, f"offer:{branch}", "offer-unproven",
+                     {"branch": branch, "tip": tip, "why": "the review-pass is not proven at this exact tip "
+                      "(no own code or quick-review pass added there, or a block stands) — no train offer; "
+                      "the session stands"},
+                     stamp=[branch, tip], source="repair", subject={"record": branch}, dry_run=ctx.dry_run)
+        return None
     if ready:
         deliver_hold(ctx.root, f"ready:{branch}", "ready-to-land",
                      {"branch": branch, "tip": tip, "phase": rec.get("phase"), **_finish_command(ctx.root, rec)},

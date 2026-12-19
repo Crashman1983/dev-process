@@ -51,7 +51,7 @@ def _to_review_pass(w, *, tick=True, tip=TIP):
     w.d._report.write_report(w.out, "review-pass", issue=5, note="", worker="b5")
     w.mp.setattr(w.d, "_attested_origin_tip", lambda *_a, **_k: tip)
     w.mp.setattr(w.d, "_train_offer_hold", lambda *_a, **_k: None)
-    w.mp.setattr(w.d, "_tip_passed", lambda *_a, **_k: False)
+    w.mp.setattr(w.d, "_tip_passed", lambda *_a, **_k: True)  # the tip's own pass (offer-unproven aside)
     w.mp.setattr(w.d, "_same_chain_session", lambda *_a, **_k: True)
     w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None)  # the world has no origin: TIP is synthetic
     if tick:
@@ -295,6 +295,7 @@ def test_i2_entry_launched_and_retired_before_the_repeat(world):
     with pytest.raises(Kill):
         w.tick()
     w.d.drain(w.out, True)
+    time.sleep(1.0)  # the fake worker writes its line asynchronously
     assert _executes(w) == 2
     w.kill_workers()
     assert w.d.stop(w.out, "b5", force=True) == 0
@@ -327,12 +328,13 @@ def test_other_causes_never_repair(world, cause, hold):
 
 # --- repair limits (per work item, per signature) -------------------------------------------
 
-def _seed_offer(w, oid, *, consumed_sig=None):
+def _seed_offer(w, oid, *, consumed_sig=None, quick=False):
     """An open offer of b5 at `oid` (optionally consumed once with signature `consumed_sig`)."""
     o = w.d.offer_id("b5", oid)
     w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None)
     w.d._offer_append(w.out, {"kind": "offered", "offer_id": o, "branch": "b5", "oid": oid, "issue": 5,
-                              "tier": 2, "source": {"started": 1, "phase": "review"}})
+                              "tier": 2, "source": {"started": 1, "phase": "review"},
+                              **({"quick": True} if quick else {})})
     w.d._offer_append(w.out, {"kind": "open", "offer_id": o})
     if consumed_sig:
         w.d._offer_append(w.out, {"kind": "consumed", "offer_id": o, "receipt": "r-" + oid[:6],
@@ -485,15 +487,80 @@ def test_an_unreadable_drop_store_holds_and_closes_on_a_clean_read(world):
     assert not w.holds("drops-unreadable") and _executes(w) == 2
 
 
-def test_an_unreadable_offer_store_holds_and_the_stop_refuses(world):
+def test_an_unreadable_offer_store_holds_and_the_stop_still_stops(world, capsys):
+    """A torn offers file holds the consumer; `dispatch stop` still stops (a branch-scoped stop
+    row beside it, naming the damaged file), and once the file is repaired the stopped
+    branch's drop is never repaired."""
     w = world
     _armed_only(w)
     _to_review_pass(w)
-    _offers_path(w).write_text(_offers_path(w).read_text() + "not json\n")
+    good = _offers_path(w).read_text()
+    _offers_path(w).write_text(good + '{"kind": "open", "off')  # a torn tail
     _drop(w)
     w.tick()
     assert w.holds("offers-unreadable") and _executes(w) == 1
-    assert w.owner_stop() != 0  # it may hold an open offer: the stop says so instead of guessing
+    capsys.readouterr()
+    assert w.owner_stop() == 0
+    assert str(_offers_path(w)) in capsys.readouterr().err
+    _offers_path(w).write_text(good)  # the operator repairs the file
+    w.tick()
+    assert _executes(w) == 1 and _fixes(w) == [] and w.holds("drop-stopped")
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_a_torn_offer_file_never_blocks_a_stop(render, tmp_path, armed):
+    """Flag off (or on), queue empty: a torn offers file — the stop works on every branch."""
+    out = render(tmp_path / "repo", {"project_name": "h", "modules": {}})
+    _repo(out)
+    if armed:
+        _arm(out)
+    d = _load_dispatch(out)
+    d._queue_dir(out).mkdir(parents=True, exist_ok=True)
+    (d._queue_dir(out) / "offers.jsonl").write_text('{"kind": "offered", "offer_id": "x"')
+    _git(out, "branch", "other")
+    assert d.main(["--root", str(out), "stop", "other"]) in (0, 2)  # 2: nothing ran on it — the base word
+
+
+def test_an_unproven_tip_holds_and_keeps_the_source(world):
+    """Armed, the review-pass at a tip without its own qualifying pass stages nothing: the
+    source stands on a visible hold. Flag off the base retires it as before."""
+    w = world
+    _to_review_pass(w, tick=False)
+    w.mp.setattr(w.d, "_tip_passed", lambda *_a, **_k: False)
+    w.tick()
+    if w.armed:
+        assert w.d.records(w.out) and _offers(w) == [] and w.holds("offer-unproven")
+    else:
+        assert not w.d.records(w.out) and not w.holds("offer-unproven")
+
+
+def test_a_quick_passengers_drop_holds(world):
+    """A planless quick run's drop: `repair-quick`, nothing enqueued (`--fix` is no /quick)."""
+    w = world
+    _armed_only(w)
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    _seed_offer(w, "1" * 40, quick=True)
+    time.sleep(0.05)
+    _drop(w, oid="1" * 40)
+    w.tick()
+    assert _fixes(w) == [] and w.holds("repair-quick")
+
+
+def test_an_open_offer_has_a_dwell_clock_that_closes_on_consumption(world):
+    """The source retired, an open offer still ages: past the limit a visible dwell hold
+    (state `offered`); consumed, the clock and its hold close."""
+    w = world
+    _armed_only(w)
+    w.set_autopilot({"repair": True, "dwell": True, "dwell_hours": {"review-pass": 0.0001}})
+    _to_review_pass(w)
+    time.sleep(1.0)
+    w.d._autopilot_dwell(w.out)
+    held = [h for h in w.holds("dwell") if (h.get("detail") or {}).get("state") == "offered"]
+    assert len(held) == 1 and held[0]["detail"]["branch"] == "b5"
+    _drop(w)
+    w.tick()
+    w.d._autopilot_dwell(w.out)
+    assert not [h for h in w.holds("dwell") if (h.get("detail") or {}).get("state") == "offered"]
 
 
 def test_a_repeated_tick_adds_no_hold(world):
@@ -700,13 +767,14 @@ def test_preboard_receipts_wait_for_the_end_of_the_batch(render, tmp_path, monke
     """A mixed batch (bad fails its preboard, alpha survives): a controller tick while the
     survivor's batch is built consumes nothing — the receipt is written with its note after
     `_run_batch` exits; the tick after the run consumes it."""
-    from test_train import _branch, _load_train, _preboard_run
-    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    from test_train import _branch, _load_train, _preboard_run, _with_origin
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
     _repo(out)
     _branch(out, "alpha", {"src/a.py": "a\n"})
     _branch(out, "bad", {"src/BROKEN": "x\n"})
     if armed:
         _arm(out)
+    _with_origin(out, tmp_path)  # the consumer checks origin's branch at the boarded OID
     d = _load_dispatch(out)
     sha = _git(out, "rev-parse", "refs/heads/bad").stdout.strip()
     o = d.offer_id("bad", sha)
@@ -765,6 +833,52 @@ def _train_drop_world(render, tmp_path):
     return d, out, launches, oid
 
 
+@pytest.mark.parametrize("armed", [False, True])
+def test_ac4_a_published_pass_dropped_red_repairs_once(render, tmp_path, armed):
+    """AC-4 end to end, nothing seeded: a review session passes (its pass published at the tip),
+    `chain` offers it, the real `train.run` drops it red, `chain` → drain launches exactly one
+    train-fix execute. Flag off: the review retires and nothing repairs."""
+    from test_train import _branch, _load_train, _run_in_process, _with_origin
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    if armed:
+        _arm(out)
+    _with_origin(out, tmp_path)
+    launches = tmp_path / "launches"
+    _fake_command(out, f'echo "$PROCESS_PHASE $PROCESS_WORKER $$" >> {launches}\nexec sleep 30\n')
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "fake worker")
+    _branch(out, "alpha", {"src/BROKEN": "x\n"})
+    _git(out, "checkout", "-q", "alpha")  # the review's own pass for issue #1, added at the tip
+    (out / ".process-work/journal/review.md").write_text(
+        "REVIEW work=1 tier=2 reviewer=fresh model=cross independence=bundle,non-implementing "
+        "verdict=pass round=1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: 1 pass")
+    _git(out, "checkout", "-q", "main")
+    _branch(out, "beta", {"src/b.py": "b\n"})
+    for b in ("main", "alpha", "beta"):
+        _git(out, "push", "-q", "origin", b)
+    d = _load_dispatch(out)
+    try:
+        assert d.start(out, issue=1, phase="review", tier=2, branch="alpha", title=None, dry_run=False) == 0
+        time.sleep(1.5)
+        _kill_all(launches)
+        d._report.write_report(out, "review-pass", issue=1, note="", worker="alpha", model="claude-opus-5")
+        real_drain, d.drain = d.drain, lambda *_a, **_k: 0  # the offer tick launches nothing
+        assert d.chain(out) == 0
+        assert not d.records(out)  # the review retired on both revisions
+        suite = "test ! -e src/BROKEN"
+        _run_in_process(_load_train(out), out, push=True, suite=suite, retry=suite)
+        d.drain = real_drain
+        assert d.chain(out) == 0
+        time.sleep(1.5)
+        assert _launched(launches) == (["review", "execute"] if armed else ["review"])
+        assert [r["phase"] for r in d.records(out)] == (["execute"] if armed else [])
+    finally:
+        _kill_all(launches)
+
+
 def _kinds_at(out):
     path = _load_dispatch(out)._queue_dir(out) / "offers.jsonl"
     return [json.loads(ln)["kind"] for ln in path.read_text().splitlines()]
@@ -797,13 +911,16 @@ def test_a_real_train_drop_launches_the_train_fix(render, tmp_path):
         _kill_all(launches)
 
 
-def test_a_steward_hold_after_the_drop_still_holds_the_train_fix(render, tmp_path):
-    """Any other `blocked` (here the steward's, after the train's) is still a hold."""
+@pytest.mark.parametrize("by, note", [("steward", "dropped from train r9: the steward holds it"),
+                                      (None, "dropped from train r9: decision — the owner decides")])
+def test_another_blocked_after_the_drop_still_holds_the_train_fix(render, tmp_path, by, note):
+    """Only the exact report the receipt names is read past: a later `blocked` — the steward's
+    (`--by steward`), or one whose note merely starts like the train's — still holds."""
     d, out, launches, _oid = _train_drop_world(render, tmp_path)
     try:
         time.sleep(1.1)
-        d._report.write_report(out, "blocked", issue=1, note="decision: the owner decides the design",
-                               worker="alpha")
+        d._report.write_report(out, "blocked", issue=1, note=note, worker="alpha", by=by,
+                               blocked_class="decision" if by is None else None)
         assert d.chain(out) == 0
         time.sleep(1.0)
         assert _launched(launches) == []
@@ -825,19 +942,39 @@ def test_a_train_fix_holds_when_the_branch_moved_before_consumption(render, tmp_
         _kill_all(launches)
 
 
-def test_a_train_fix_holds_when_the_branch_moved_after_consumption(render, tmp_path, monkeypatch):
-    """Consumed at A (the entry pins A), the branch then advances to B: the real drain holds."""
+def _origin_only(out, branch, *, delete=False):
+    """Another clone moves (or deletes) origin's branch; this controller's refs stay put."""
+    other = out.parent / f"elsewhere-{os.urandom(3).hex()}"
+    origin = _git(out, "remote", "get-url", "origin").stdout.strip()
+    assert _git(out.parent, "clone", "-q", origin, str(other)).returncode == 0
+    if delete:
+        assert _git(other, "push", "-q", "origin", "--delete", branch).returncode == 0
+        return
+    _git(other, "checkout", "-q", branch)
+    (other / "src/elsewhere.py").write_text("elsewhere\n")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-q", "-m", "elsewhere")
+    assert _git(other, "push", "-q", "origin", branch).returncode == 0
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_a_train_fix_holds_when_origin_moves_inside_the_tick(render, tmp_path, monkeypatch, delete):
+    """Consumed at A (the entry pins A); within the same `chain` call, before its drain, another
+    clone moves origin's branch (or deletes it) while the local ref stays at A: the drain reads
+    origin fresh and holds."""
     d, out, launches, oid = _train_drop_world(render, tmp_path)
     try:
         real_drain = d.drain
-        monkeypatch.setattr(d, "drain", lambda *_a, **_k: 0)
+
+        def drain_after_a_move(*a, **k):
+            fix = [e for e in d.queue_load(out) if e.get("fix")]
+            assert len(fix) == 1 and fix[0]["train_fix"]["oid"] == oid
+            _origin_only(out, "alpha", delete=delete)
+            return real_drain(*a, **k)
+        monkeypatch.setattr(d, "drain", drain_after_a_move)
         assert d.chain(out) == 0
-        fix = [e for e in d.queue_load(out) if e.get("fix")]
-        assert len(fix) == 1 and fix[0]["train_fix"]["oid"] == oid
-        _advance(out, "alpha", oid)
-        monkeypatch.setattr(d, "drain", real_drain)
-        d.drain(out)
         time.sleep(1.0)
+        assert _git(out, "rev-parse", "refs/heads/alpha").stdout.strip() == oid
         assert _launched(launches) == []
         assert [h for h in d.open_holds(out) if h.get("reason") == "repair-moved"]
     finally:
@@ -936,12 +1073,12 @@ def _rebuild_first_leg(replan, armed):
     return d, out, [(r["phase"], bool(r.get("plan_review"))) for r in d.records(out)], launches
 
 
-def test_a_rebuild_with_open_tasks_launches_its_plan_review(replan):
-    """The real tick and drain: armed, `judge_pushed` routes the rebuild before its open-task
-    return, through the handoff step, and `start` launches the plan review [R]."""
+def test_a_rebuild_with_open_tasks_holds_armed(replan):
+    """Armed (the rebuild route is cut, DECISION 2026-12-19 B2b code r2): a visible
+    `rebuild-held` hold, nothing launched, the session stays [R]."""
     d, out, recs, launches = _rebuild_first_leg(replan, True)
-    assert _launched(launches) == ["execute", "review"] and recs == [("review", True)]
-    assert d.queue_load(out) == []
+    assert _launched(launches) == ["execute"] and recs == [("execute", False)]
+    assert d.queue_load(out) == [] and [h for h in d.open_holds(out) if h["reason"] == "rebuild-held"]
 
 
 def test_a_rebuild_with_open_tasks_holds_on_the_base(replan):
@@ -957,7 +1094,7 @@ def rebuild_review(render, tmp_path):
     by the real `start` and passed at the tip (round 2). `chain` then judges that review."""
     made = []
 
-    def make(armed: bool, done: bool, *, speckit: bool = False, gates_red: bool | str = False):
+    def make(armed: bool, done: bool, *, speckit: bool = False):
         top = tmp_path / f"r{len(made)}"
         top.mkdir()
         out = render(top / "repo", {"project_name": "d", "modules": {"speckit": True} if speckit else {}})
@@ -1005,47 +1142,34 @@ def rebuild_review(render, tmp_path):
         wt = d._worktrees(out)[BR]
         _plan_pass(wt, base, _git(wt, "rev-parse", "HEAD").stdout.strip(), 2)
         _commit_push(wt, "review: 55-plan rebuild pass")
-        if gates_red == "unreadable":
-            d.plan_gates = lambda *_a, **_k: 0  # not a gate result: unknown
-        elif gates_red:
-            d.plan_gates = lambda *_a, **_k: "FAILED gates: plan-quality (synthetic)"
-        else:
-            d.plan_gates = lambda *_a, **_k: None  # the project's plan gates are not this route's subject
+        d.plan_gates = lambda *_a, **_k: None  # the project's plan gates are not this route's subject
         d._report.write_report(out, "review-pass", issue=55, note="", worker=BR, model="claude-opus-5")
         assert d.chain(out) == 0
         time.sleep(1.5)
-        return _launched(launches)[1:], [(r["phase"], bool(r.get("plan_review"))) for r in d.records(out)]
+        held = bool([h for h in d.open_holds(out) if h["reason"] == "rebuild-held"])
+        return _launched(launches)[1:], [(r["phase"], bool(r.get("plan_review"))) for r in d.records(out)], held
     yield make
     for launches in made:
         _kill_all(launches)
 
 
-def test_after_the_rebuild_review_all_done_goes_to_code_review(rebuild_review):
-    """Armed: the final lens of a rebuild with every task done and code pushed starts the code
-    review, through the plan gates [R]."""
-    assert rebuild_review(True, True) == (["review"], [("review", False)])
+def test_after_the_rebuild_review_all_done_holds_armed(rebuild_review):
+    """Armed: the final lens of a rebuild with every task done would have taken the cut route
+    (code review) — a visible `rebuild-held` hold, nothing launched, the plan review stays [R]."""
+    assert rebuild_review(True, True) == ([], [("review", True)], True)
 
 
 def test_after_the_rebuild_review_all_done_goes_to_execute_on_the_base(rebuild_review):
     """The same review state flag off: `judge_plan_review` returns execute, as before [P]."""
-    assert rebuild_review(False, True) == (["execute"], [("execute", False)])
+    assert rebuild_review(False, True) == (["execute"], [("execute", False)], False)
 
 
 def test_after_the_rebuild_review_open_tasks_go_to_execute(rebuild_review):
     """An open task: execute on either revision [P]."""
     for armed in (False, True):
-        assert rebuild_review(armed, False) == (["execute"], [("execute", False)]), armed
+        assert rebuild_review(armed, False) == (["execute"], [("execute", False)], False), armed
 
 
-def test_the_rebuild_successor_holds_on_red_plan_gates(rebuild_review):
-    """Red or unreadable plan gates hold either successor (code review, execute): nothing
-    launches, the plan review stays."""
-    for done in (True, False):
-        for gates in (True, "unreadable"):
-            assert rebuild_review(True, done, gates_red=gates) == ([], [("review", True)]), (done, gates)
-
-
-def test_a_spec_kit_rebuild_reaches_code_review(rebuild_review):
-    """Spec Kit: the `REPLAN … rebuild` line sits in `specs/<feature>/plan.md`, the tasks in its
-    `tasks.md` — the final lens reads the plan, so all-done goes to the code review [R]."""
-    assert rebuild_review(True, True, speckit=True) == (["review"], [("review", False)])
+def test_a_spec_kit_rebuild_holds_armed(rebuild_review):
+    """Spec Kit: the `REPLAN … rebuild` line in `specs/<feature>/plan.md` is seen — held too."""
+    assert rebuild_review(True, True, speckit=True) == ([], [("review", True)], True)
