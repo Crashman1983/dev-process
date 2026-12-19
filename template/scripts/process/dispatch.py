@@ -5958,6 +5958,13 @@ def _handoff_fields(e: dict, entry: dict) -> bool:
         if not _is_strict_int(e["attempt"]) or "launch_id" not in entry:
             return False
         entry["attempt"] = e["attempt"]
+    if "train_fix" in e:
+        pin = e["train_fix"]
+        if not (isinstance(pin, dict) and set(pin) == {"offer_id", "oid"} and "launch_id" in entry
+                and isinstance(pin["offer_id"], str) and re.fullmatch(r"[0-9a-f]{32}", pin["offer_id"])
+                and isinstance(pin["oid"], str) and re.fullmatch(r"[0-9a-f]{40,64}", pin["oid"])):
+            return False
+        entry["train_fix"] = dict(pin)
     return True
 
 
@@ -6168,7 +6175,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               warm: bool = False, fix: bool = False, brief: str | None = None,
               refs: list[str] | tuple[str, ...] = (), lens: dict | None = None,
               resume: dict | None = None, resume_check=None,
-              launch_id: str | None = None, source: dict | None = None, _locked: bool = False) -> bool:
+              launch_id: str | None = None, source: dict | None = None, train_fix: dict | None = None,
+              _locked: bool = False) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -6197,6 +6205,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
         entry: dict = {"issue": int(issue), "phase": phase, "tier": tier, "branch": branch}
         if launch_id is not None:  # S1: a chain successor bound to its source
             entry.update(launch_id=launch_id, source=source)
+            if train_fix is not None:  # U1.4: the drop's offer and the exact boarded OID it repairs
+                entry["train_fix"] = dict(train_fix)
         if harness is not None:
             entry["harness"] = harness
         if plan_review:
@@ -6669,11 +6679,18 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
         return ("launch-held", f"the source worktree is on {on or 'a detached or unreadable HEAD'}, not {branch}",
                 None)
     oq = _owner_questions()
+    pin = e.get("train_fix")
+    if isinstance(pin, dict) and (moved := _train_fix_pin(root, branch, pin.get("oid"))):
+        return ("repair-moved", moved, pin.get("oid"))
     if not e.get("resume"):
         try:
             # the strict local and published view: a hold another host published counts
             reports = _report.read_reports(root, remote=True, strict=True)
-            rep = session_report({"branch": branch, "started": src.get("started")}, reports)
+            seen = reports
+            if isinstance(pin, dict):  # U1.4: the drop's own `blocked` (the train-report rule) is this
+                import tower  # noqa: PLC0415 — repair's trigger, not a hold; any other report still holds
+                seen = [r for r in reports if not tower._train_written(r)]
+            rep = session_report({"branch": branch, "started": src.get("started")}, seen)
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
         head = _out(Path(wt), "rev-parse", "HEAD")
@@ -7060,6 +7077,27 @@ def _repair_signature(rc: dict) -> str:
     return hashlib.sha256(json.dumps([rc.get("cause"), sig]).encode()).hexdigest()[:16]
 
 
+def _train_fix_pin(root: Path, branch: str, oid: object) -> str | None:
+    """None while `branch` still stands at the exact OID the train boarded and dropped; else why
+    not (moved, gone, unreadable) — a repair never runs on newer work than the drop judged.
+    Origin's branch, when origin has it, must be that OID; the local branch that OID or behind it
+    (the start fast-forwards it)."""
+    if not (isinstance(oid, str) and _review.GIT_SHA.fullmatch(oid)):
+        return "the repair carries no boarded OID"
+    local = _out(root, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}")
+    remote = _remote_head_or_none(root, branch) if _git(root, "remote", "get-url", "origin").returncode == 0 else ""
+    if remote is None:
+        return f"origin's {branch} cannot be read"
+    if remote and remote != oid:
+        return f"origin's {branch} moved from the dropped {oid[:12]} to {remote[:12]}"
+    if not local and not remote:
+        return f"{branch} is gone"
+    if local and local != oid and not (remote == oid and _git(root, "merge-base", "--is-ancestor", local,
+                                                              oid).returncode == 0):
+        return f"{branch} moved from the dropped {oid[:12]} to {local[:12]}"
+    return None
+
+
 def _repair_max_attempts(root: Path) -> int:
     value = autopilot_settings(root).get("repair_max_attempts")
     return value if _is_strict_int(value) and value > 0 else REPAIR_MAX_ATTEMPTS
@@ -7159,6 +7197,9 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
     if len(used) >= limit:
         hold("repair-limit", f"{len(used)} train-fix repair(s) of this work item already (limit {limit})")
         return dispose("held")
+    if moved := _train_fix_pin(root, branch, oid):
+        hold("repair-moved", moved)
+        return dispose("moved")
     off = st["offered"]
     lid = _train_fix_launch_id(o)
     consumed = {"kind": "consumed", "offer_id": o, "receipt": rc["receipt"], "launch_id": lid,
@@ -7168,7 +7209,7 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
     st.update(state="consumed", consumed=consumed)
     try:
         ok = queue_add(root, issue=off["issue"], phase="execute", tier=off.get("tier"), branch=branch, fix=True,
-                       launch_id=lid, source=off["source"], _locked=True)
+                       launch_id=lid, source=off["source"], train_fix={"offer_id": o, "oid": oid}, _locked=True)
         why = "an equal entry is queued by another route"
     except (OSError, SystemExit, TypeError) as exc:
         ok, why = False, str(exc)
@@ -7867,6 +7908,18 @@ def _rebuild_lines(text: str) -> Counter[str]:
                    if m.group("mode") == "rebuild")
 
 
+def _rebuild_plan_paths(root: Path, tip: str, branch: str) -> list[str]:
+    """The own plans at `tip` whose text carries `REPLAN … rebuild` lines: a Spec Kit
+    `specs/<feature>/tasks.md` is read as its `plan.md`."""
+    out: list[str] = []
+    for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
+        if rel.endswith("/tasks.md"):
+            rel = rel[: -len("tasks.md")] + "plan.md"
+        if rel not in out:
+            out.append(rel)
+    return out
+
+
 def rebuild_needs_plan_review(root: Path, branch: str, tip: str | None) -> list[str]:
     """Own non-waived Tier 2+ plans at `tip` carrying readable `REPLAN … rebuild` lines
     not yet covered by a passing Tier >= plan_tier `-plan` review. Comparing rebuild
@@ -7876,14 +7929,8 @@ def rebuild_needs_plan_review(root: Path, branch: str, tip: str | None) -> list[
     import check_review as _review  # noqa: PLC0415
     if not tip:
         return []
-    seen: set[str] = set()
     candidates: list[tuple[int, str, set[str], Counter[str]]] = []
-    for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
-        if rel.endswith("/tasks.md"):
-            rel = rel[: -len("tasks.md")] + "plan.md"
-        if rel in seen:
-            continue
-        seen.add(rel)
+    for rel in _rebuild_plan_paths(root, tip, branch):
         text = _out(root, "show", f"{tip}:{rel}")
         if not text or _review.review_waived(text):
             continue
@@ -9493,6 +9540,7 @@ class Advance(NamedTuple):
     offer_tip: str | None = None
     note: str | None = None
     effect: str | None = None
+    rebuild: bool = False  # U1.4: the successor after a rebuild's final plan-review lens (gated)
 
 
 class ChainContext(NamedTuple):
@@ -9755,7 +9803,8 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
             return Hold(f"dispatch: {branch} passed its rebuild plan review — its code on origin cannot be read",
                         "stderr", reason="unknown")
         if done and code:
-            return Advance("review", note=f"dispatch: {branch} — rebuild reviewed, all tasks done: code review")
+            return Advance("review", note=f"dispatch: {branch} — rebuild reviewed, all tasks done: code review",
+                           rebuild=True)
     return Advance("review" if lens else "execute", bool(lens), lens,
                    note=f"dispatch: {branch} — {why}" if why else None)
 
@@ -9785,7 +9834,7 @@ def _rebuild_reviewed(root: Path, branch: str) -> bool:
     tip = _tip_on_origin(root, branch, fetch=False)
     if not tip:
         return False
-    for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
+    for rel in _rebuild_plan_paths(root, tip, branch):
         if _rebuild_lines(_out(root, "show", f"{tip}:{rel}") or ""):
             return True
     return False
@@ -9998,9 +10047,13 @@ def _chain_fork_point(state: ChainProgress) -> ChainProgress | None:
         print(f"dispatch: {ctx.record['branch']} — {state.advance.effect} would skip the plan gates; "
               "nothing queued (the steward looks)", file=sys.stderr)
         return None
-    if state.advance.phase != "execute" or state.advance.effect is not None:
-        return state  # a named effect (Q's returns) runs no plan gates
+    if (state.advance.phase != "execute" and not state.advance.rebuild) or state.advance.effect is not None:
+        return state  # a named effect (Q's returns) runs no plan gates; a rebuild's successor does
     if wt is None or not wt.is_dir():
+        if state.advance.rebuild:  # U1.4: the rebuild's successor never passes its gates unread
+            print(f"dispatch: {ctx.record['branch']} — rebuild reviewed, but its worktree is unavailable: the "
+                  "plan gates cannot run; nothing queued", file=sys.stderr)
+            return None
         if ctx.service_tick:
             hold = _plan_gate_hold(ctx, "unknown", "steward", "the worktree is unavailable")
             print(hold.msg, file=sys.stderr)

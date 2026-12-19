@@ -53,6 +53,7 @@ def _to_review_pass(w, *, tick=True, tip=TIP):
     w.mp.setattr(w.d, "_train_offer_hold", lambda *_a, **_k: None)
     w.mp.setattr(w.d, "_tip_passed", lambda *_a, **_k: False)
     w.mp.setattr(w.d, "_same_chain_session", lambda *_a, **_k: True)
+    w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None)  # the world has no origin: TIP is synthetic
     if tick:
         w.tick()
 
@@ -329,6 +330,7 @@ def test_other_causes_never_repair(world, cause, hold):
 def _seed_offer(w, oid, *, consumed_sig=None):
     """An open offer of b5 at `oid` (optionally consumed once with signature `consumed_sig`)."""
     o = w.d.offer_id("b5", oid)
+    w.mp.setattr(w.d, "_train_fix_pin", lambda *_a, **_k: None)
     w.d._offer_append(w.out, {"kind": "offered", "offer_id": o, "branch": "b5", "oid": oid, "issue": 5,
                               "tier": 2, "source": {"started": 1, "phase": "review"}})
     w.d._offer_append(w.out, {"kind": "open", "offer_id": o})
@@ -693,6 +695,155 @@ def test_the_real_preboard_writes_a_receipt_with_the_boarded_sha(render, tmp_pat
         assert got == []
 
 
+@pytest.mark.parametrize("armed", [False, True])
+def test_preboard_receipts_wait_for_the_end_of_the_batch(render, tmp_path, monkeypatch, armed):
+    """A mixed batch (bad fails its preboard, alpha survives): a controller tick while the
+    survivor's batch is built consumes nothing — the receipt is written with its note after
+    `_run_batch` exits; the tick after the run consumes it."""
+    from test_train import _branch, _load_train, _preboard_run
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "alpha", {"src/a.py": "a\n"})
+    _branch(out, "bad", {"src/BROKEN": "x\n"})
+    if armed:
+        _arm(out)
+    d = _load_dispatch(out)
+    sha = _git(out, "rev-parse", "refs/heads/bad").stdout.strip()
+    o = d.offer_id("bad", sha)
+    d._offer_append(out, {"kind": "offered", "offer_id": o, "branch": "bad", "oid": sha, "issue": 1, "tier": 2,
+                          "source": {"started": int(time.time()) - 60, "phase": "review"}})
+    d._offer_append(out, {"kind": "open", "offer_id": o})
+    d.queue_add = lambda *_a, **_k: True  # the consumption is the subject, not the queued start
+
+    def consumed():
+        return [r for r in d._offers_load(out) if r["kind"] == "consumed"]
+    train = _load_train(out)
+    seen: list[int] = []
+    real_build = train.build_train
+
+    def tick_then_build(*a, **k):  # a controller tick at every build, the survivor's batch included
+        d.repair_train_drops(out)
+        seen.append(len(consumed()))
+        return real_build(*a, **k)
+    monkeypatch.setattr(train, "build_train", tick_then_build)
+    rc, _builds, writes = _preboard_run(train, out, monkeypatch, preboard="test ! -e src/BROKEN",
+                                        preboard_timeout=60)
+    assert rc == 0 and writes and writes[0][2] == "bad"
+    assert seen and set(seen) == {0}
+    d.repair_train_drops(out)
+    assert len(consumed()) == (1 if armed else 0)
+
+
+def _train_drop_world(render, tmp_path):
+    """Armed, a real origin; alpha passed review (an open offer at its tip, its source retired);
+    the real train boards alpha and beta and drops alpha red — its own `blocked` report and its
+    drop receipt written by `train.run`."""
+    from test_train import _branch, _load_train, _run_in_process, _with_origin
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _arm(out)
+    _with_origin(out, tmp_path)
+    launches = tmp_path / "launches"
+    _fake_command(out, f'echo "$PROCESS_PHASE $PROCESS_WORKER $$" >> {launches}\nexec sleep 30\n')
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "fake worker")
+    _branch(out, "alpha", {"src/BROKEN": "x\n"})
+    _branch(out, "beta", {"src/b.py": "b\n"})
+    for b in ("main", "alpha", "beta"):
+        _git(out, "push", "-q", "origin", b)
+    d = _load_dispatch(out)
+    oid = _git(out, "rev-parse", "refs/heads/alpha").stdout.strip()
+    wt = tmp_path / "wt-alpha"  # the retired review's worktree: the veto check reads it
+    assert _git(out, "worktree", "add", "-q", str(wt), "alpha").returncode == 0
+    o = d.offer_id("alpha", oid)
+    d._offer_append(out, {"kind": "offered", "offer_id": o, "branch": "alpha", "oid": oid, "issue": 1, "tier": 2,
+                          "source": {"started": int(time.time()) - 60, "phase": "review", "worktree": str(wt)}})
+    d._offer_append(out, {"kind": "open", "offer_id": o})
+    suite = "test ! -e src/BROKEN"
+    _run_in_process(_load_train(out), out, push=True, suite=suite, retry=suite)
+    assert [(r["branch"], r["cause"], r["oid"]) for r in _receipts(out)] == [("alpha", "red", oid)]
+    return d, out, launches, oid
+
+
+def _kinds_at(out):
+    path = _load_dispatch(out)._queue_dir(out) / "offers.jsonl"
+    return [json.loads(ln)["kind"] for ln in path.read_text().splitlines()]
+
+
+def _advance(out, branch, oid):
+    """The branch moves on past the dropped OID (in its worktree, and on origin)."""
+    wt = out.parent / "wt-alpha"
+    (wt / "src/later.py").write_text("later\n")
+    _git(wt, "add", "-A")
+    _git(wt, "commit", "-q", "-m", "later work")
+    assert _git(wt, "push", "-q", "origin", branch).returncode == 0
+    new = _git(out, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+    assert new != oid
+    return new
+
+
+def test_a_real_train_drop_launches_the_train_fix(render, tmp_path):
+    """Train drop → chain → drain: the train's own diagnostic `blocked` is the repair's trigger
+    (the train-report rule), not a hold — the train-fix execute launches [R]."""
+    d, out, launches, oid = _train_drop_world(render, tmp_path)
+    try:
+        assert d.chain(out) == 0
+        time.sleep(1.5)
+        assert _launched(launches) == ["execute"]
+        assert [r["phase"] for r in d.records(out) if r["branch"] == "alpha"] == ["execute"]
+        assert d.queue_load(out) == [] and _kinds_at(out)[-2:] == ["consumed", "disposed"]
+        assert not [h for h in d.open_holds(out) if h.get("reason") == "launch-held"]
+    finally:
+        _kill_all(launches)
+
+
+def test_a_steward_hold_after_the_drop_still_holds_the_train_fix(render, tmp_path):
+    """Any other `blocked` (here the steward's, after the train's) is still a hold."""
+    d, out, launches, _oid = _train_drop_world(render, tmp_path)
+    try:
+        time.sleep(1.1)
+        d._report.write_report(out, "blocked", issue=1, note="decision: the owner decides the design",
+                               worker="alpha")
+        assert d.chain(out) == 0
+        time.sleep(1.0)
+        assert _launched(launches) == []
+        assert [h for h in d.open_holds(out) if h.get("reason") == "launch-held"]
+    finally:
+        _kill_all(launches)
+
+
+def test_a_train_fix_holds_when_the_branch_moved_before_consumption(render, tmp_path):
+    """The train boarded A, the branch advanced to B: the drop is not consumed, a hold stands."""
+    d, out, launches, oid = _train_drop_world(render, tmp_path)
+    try:
+        _advance(out, "alpha", oid)
+        assert d.chain(out) == 0
+        time.sleep(1.0)
+        assert _launched(launches) == [] and not [e for e in d.queue_load(out) if e.get("fix")]
+        assert [h for h in d.open_holds(out) if h.get("reason") == "repair-moved"]
+    finally:
+        _kill_all(launches)
+
+
+def test_a_train_fix_holds_when_the_branch_moved_after_consumption(render, tmp_path, monkeypatch):
+    """Consumed at A (the entry pins A), the branch then advances to B: the real drain holds."""
+    d, out, launches, oid = _train_drop_world(render, tmp_path)
+    try:
+        real_drain = d.drain
+        monkeypatch.setattr(d, "drain", lambda *_a, **_k: 0)
+        assert d.chain(out) == 0
+        fix = [e for e in d.queue_load(out) if e.get("fix")]
+        assert len(fix) == 1 and fix[0]["train_fix"]["oid"] == oid
+        _advance(out, "alpha", oid)
+        monkeypatch.setattr(d, "drain", real_drain)
+        d.drain(out)
+        time.sleep(1.0)
+        assert _launched(launches) == []
+        assert [h for h in d.open_holds(out) if h.get("reason") == "repair-moved"]
+    finally:
+        _kill_all(launches)
+
+
 # --- the rebuild route, real REPLAN fixtures through the tick and `start` --------------------
 
 BR = "55-replan"
@@ -799,41 +950,98 @@ def test_a_rebuild_with_open_tasks_holds_on_the_base(replan):
     assert _launched(launches) == ["execute"] and recs == [("execute", False)]
 
 
-def _after_the_rebuild_review(replan, done, phase):
-    """After the final plan-review lens of a rebuild, launched by the real `start`."""
-    d, out, wt, base, launches = replan(True, done=done)
-    assert d.chain(out) == 0
-    time.sleep(1.5)
-    assert _launched(launches) == ["execute", "review"]
-    _kill_all(launches)
-    _plan_pass(wt, base, _git(wt, "rev-parse", "HEAD").stdout.strip(), 2)
-    _commit_push(wt, "review: 55-plan rebuild pass")
-    d.plan_gates = lambda *_a, **_k: None  # the project's plan gates are not this route's subject
-    d._report.write_report(out, "review-pass", issue=55, note="", worker=BR, model="claude-opus-5")
-    assert d.chain(out) == 0
-    time.sleep(1.5)
-    assert _launched(launches) == ["execute", "review", phase]
-    assert [(r["phase"], bool(r.get("plan_review"))) for r in d.records(out)] == [(phase, False)]
+@pytest.fixture
+def rebuild_review(render, tmp_path):
+    """The same valid state on either revision: a reviewed Tier 2 plan, then a pushed
+    `REPLAN … rebuild` with code (task 2 open, or every task ticked), its plan review launched
+    by the real `start` and passed at the tip (round 2). `chain` then judges that review."""
+    made = []
+
+    def make(armed: bool, done: bool, *, speckit: bool = False, gates_red: bool = False):
+        top = tmp_path / f"r{len(made)}"
+        top.mkdir()
+        out = render(top / "repo", {"project_name": "d", "modules": {"speckit": True} if speckit else {}})
+        _repo(out)
+        _git(top, "init", "-q", "--bare", str(top / "origin.git"))
+        _git(out, "remote", "add", "origin", str(top / "origin.git"))
+        launches = top / "launches"
+        made.append(launches)
+        _fake_command(out, f'echo "$PROCESS_PHASE $PROCESS_WORKER $$" >> {launches}\nexec sleep 30\n')
+        if armed:
+            pol = out / "docs/process/model-policy.json"
+            data = json.loads(pol.read_text())
+            data["autopilot"] = {"repair": True}
+            pol.write_text(json.dumps(data))
+        _git(out, "add", "-A")
+        _git(out, "commit", "-q", "-m", "policy")
+        _git(out, "push", "-q", "origin", "main")
+        d = _load_dispatch(out)
+        _git(out, "checkout", "-q", "-b", BR)
+        plan, tasks = ("specs/55-replan/plan.md", "specs/55-replan/tasks.md") if speckit else (PLAN, PLAN)
+        (out / plan).parent.mkdir(parents=True, exist_ok=True)
+        if speckit:
+            (out / plan).write_text("# Plan\n- tier: 2\n- issue: #55\n")
+            (out / tasks).write_text("- [ ] T1 task 1\n- [ ] T2 task 2\n")
+        else:
+            (out / plan).write_text("# Plan\n- tier: 2\n- issue: #55\n\n## Tasks\n- [ ] task 1\n- [ ] task 2\n")
+        _git(out, "add", "-A")
+        _git(out, "commit", "-q", "-m", "plan: 55")
+        base = _git(out, "rev-parse", "main").stdout.strip()
+        _plan_pass(out, base, _git(out, "rev-parse", "HEAD").stdout.strip(), 1)
+        _commit_push(out, "review: 55-plan pass")
+        text = (out / tasks).read_text().replace("- [ ] T1", "- [x] T1").replace("- [ ] task 1", "- [x] task 1")
+        if done:
+            text = text.replace("- [ ] T2", "- [x] T2").replace("- [ ] task 2", "- [x] task 2")
+        (out / tasks).write_text(text)
+        (out / plan).write_text((out / plan).read_text() + "\nREPLAN work=55 round=2: rebuild — new design needed\n")
+        (out / "app.py").write_text("x = 1\n")
+        _commit_push(out, "feat: task 1, rebuild")
+        _git(out, "checkout", "-q", "main")
+        assert d.start(out, issue=55, phase="review", tier=2, branch=BR, title=None, dry_run=False,
+                       plan_review=True) == 0
+        time.sleep(1.5)
+        assert _launched(launches) == ["review"]
+        _kill_all(launches)
+        wt = d._worktrees(out)[BR]
+        _plan_pass(wt, base, _git(wt, "rev-parse", "HEAD").stdout.strip(), 2)
+        _commit_push(wt, "review: 55-plan rebuild pass")
+        if gates_red:
+            d.plan_gates = lambda *_a, **_k: "FAILED gates: plan-quality (synthetic)"
+        else:
+            d.plan_gates = lambda *_a, **_k: None  # the project's plan gates are not this route's subject
+        d._report.write_report(out, "review-pass", issue=55, note="", worker=BR, model="claude-opus-5")
+        assert d.chain(out) == 0
+        time.sleep(1.5)
+        return _launched(launches)[1:], [(r["phase"], bool(r.get("plan_review"))) for r in d.records(out)]
+    yield make
+    for launches in made:
+        _kill_all(launches)
 
 
-def test_after_the_rebuild_review_open_tasks_go_to_execute(replan):
-    _after_the_rebuild_review(replan, False, "execute")
+def test_after_the_rebuild_review_all_done_goes_to_code_review(rebuild_review):
+    """Armed: the final lens of a rebuild with every task done and code pushed starts the code
+    review, through the plan gates [R]."""
+    assert rebuild_review(True, True) == (["review"], [("review", False)])
 
 
-def test_after_the_rebuild_review_all_done_goes_to_code_review(replan):
-    _after_the_rebuild_review(replan, True, "review")
+def test_after_the_rebuild_review_all_done_goes_to_execute_on_the_base(rebuild_review):
+    """The same review state flag off: `judge_plan_review` returns execute, as before [P]."""
+    assert rebuild_review(False, True) == (["execute"], [("execute", False)])
 
 
-def test_after_the_rebuild_review_all_done_goes_to_execute_on_the_base(replan, monkeypatch):
-    """The base after the same plan pass (reached by hand: the base never routes the rebuild):
-    `judge_plan_review` returns execute whatever the task state [P]."""
-    d, out, wt, base, launches = replan(False, done=True)
-    rec = {"branch": BR, "phase": "review", "plan_review": True, "issue": 55}
-    _plan_pass(wt, base, _git(wt, "rev-parse", "HEAD").stdout.strip(), 2)
-    _commit_push(wt, "review: 55-plan rebuild pass")
-    monkeypatch.setattr(d, "plan_review_state", lambda *_a, **_k: (2, True))
-    monkeypatch.setattr(d, "second_lens", lambda *_a, **_k: (None, None))
-    ctx = d.ChainContext(*([out, rec] + [None] * (len(d.ChainContext._fields) - 2)))
-    ctx = ctx._replace(worktree=rec) if "worktree" in ctx._fields else ctx
-    adv = d.judge_plan_review(ctx)
-    assert adv.phase == "execute" and not adv.plan_review
+def test_after_the_rebuild_review_open_tasks_go_to_execute(rebuild_review):
+    """An open task: execute on either revision [P]."""
+    for armed in (False, True):
+        assert rebuild_review(armed, False) == (["execute"], [("execute", False)]), armed
+
+
+def test_the_rebuild_successor_holds_on_red_plan_gates(rebuild_review):
+    """Red plan gates hold either successor: nothing launches, the plan review stays."""
+    for done in (True, False):
+        assert rebuild_review(True, done, gates_red=True) == ([], [("review", True)]), done
+
+
+def test_a_spec_kit_rebuild_reaches_code_review(rebuild_review):
+    """Spec Kit: the `REPLAN … rebuild` line sits in `specs/<feature>/plan.md`, the tasks in its
+    `tasks.md` — the final lens reads the plan, so all-done goes to the code review [R]."""
+    assert rebuild_review(True, True, speckit=True) == (["review"], [("review", False)])

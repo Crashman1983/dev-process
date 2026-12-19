@@ -5923,11 +5923,13 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         print(f"train: {b} did not board — the preboard check `{cmd}` is red on {base}+{b} twice; "
               "its worker owes a fix (report: blocked)", file=sys.stderr)
         note = f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}"
-        _drop_receipt(root, b, (shas or {}).get(b), "preboard-red", stamp, [cmd])
+        receipt = (root, b, (shas or {}).get(b), "preboard-red", stamp, [cmd])
         if notes is None:
             _write(root, "blocked", note, b)
-        else:  # the run writes it after its final report check (v2.128 O, code review r2)
-            notes.append((b, note))
+            _drop_receipt(*receipt)
+        else:  # the run writes it after its final report check (v2.128 O, code review r2); the
+            # U1.4 receipt too — a repair started mid-run would change that snapshot as well
+            notes.append((b, note, receipt))
     return kept, checks
 
 
@@ -6223,12 +6225,14 @@ def _run_batch(root: Path, *args, **kwargs) -> int:
     """`_run_batch_body`, and the preboard's drop notes after it, on every way out: the
     train's own `blocked` written mid-run would change the report snapshot an origin
     passenger's recheck compares, and abort every batch (v2.128 O, code review r2)."""
-    notes: list[tuple[str, str]] = []
+    notes: list[tuple] = []  # (worker, note[, drop receipt])
     try:
         return _run_batch_body(root, *args, preboard_notes=notes, **kwargs)
     finally:
-        for worker, note in notes:
+        for worker, note, *receipt in notes:
             _write(root, "blocked", note, worker)
+            if receipt:
+                _drop_receipt(*receipt[0])
 
 
 def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
