@@ -684,18 +684,19 @@ INTEGRATE = "uv run scripts/process/finish.py --apply --tests"
 INTEGRATION_FLAG = "authoritative_integration"
 
 
-def policy_root(root: Path) -> Path | None:
+def policy_root(root: Path) -> Path:
     """The checkout whose model policy (with its local overlay) decides the U3.7 flag for every
     worktree of the repository: the main worktree, which owns the common git dir. A bare
-    repository's linked worktree reads its own. None when git cannot list the worktrees."""
+    repository's linked worktree, or a repository whose worktrees git cannot list, reads its
+    own checkout (the base's source)."""
     try:
         out = _read(root, "worktree", "list", "--porcelain", "-z")
     except review.GitReadError:
-        return None
+        return root
     fields = out.decode("utf-8", errors="surrogateescape").split("\0")
     first = next((f for f in fields if f.startswith("worktree ")), None)
     if first is None:
-        return None
+        return root
     if "bare" in fields[fields.index(first) + 1:fields.index(first) + 3]:
         return root
     return Path(first.removeprefix("worktree "))
@@ -708,8 +709,6 @@ def integration_flag(root: Path) -> bool | None:
     is no boolean. Unlike `dispatch.umbrella_flag` this read fails closed: a caller treats None
     as armed and refuses the closing landing."""
     source = policy_root(root)
-    if source is None:
-        return None
     try:
         import dispatch  # noqa: PLC0415 — the policy reader
 
