@@ -1101,7 +1101,7 @@ def _blocker_field(args, root: Path, journal_dir: Path, records, snap, record: d
         return []
     out: list[str] = []
     for rel, data in snap.carried:
-        if data is None or not rel.endswith(".md") or record_kind(rel) is not None:
+        if data is None or not rel.endswith(".md") or not riding_report_path(rel):
             continue  # a review report only, never a plan or a shard
         for problem in blocker_field_problems(data.decode("utf-8", "replace")):
             if args.verdict == "pass":
@@ -1112,7 +1112,8 @@ def _blocker_field(args, root: Path, journal_dir: Path, records, snap, record: d
         root, keys={work_key(w) for w in round_ids(args, root, records)},
         blocks=block_lines(args, root, journal_dir, records), round_=counted,
         head=record.get("head") or _full_or_none(root, rng[1]) or _commit_id(root, "HEAD") or None,
-        base=record.get("base") or _full_or_none(root, rng[0]), carried=snap.carried, jrel=snap.jrel)
+        base=record.get("base") or _full_or_none(root, rng[0]), carried=snap.carried, jrel=snap.jrel,
+        old=snap.old)
     return out
 
 
@@ -1263,11 +1264,13 @@ def _main() -> int:
         exception=bool(args.exception), delta_fork=delta_fork)
     # #267: every pass at tier 1+, a range or none — beside the evidence, never inside it;
     # the policy at the reviewed base and the integration tip (C2's trusted lookup)
-    trusted = trusted_policy(root, record.get("base") or _full_or_none(root, rng[0]))
+    # (a delta review's line base is the branch's own commit: its fork point is the reviewed base)
+    trusted_base = delta_fork or record.get("base") or _full_or_none(root, rng[0])
+    trusted = trusted_policy(root, trusted_base)
     floor, floor_notes = review_floor_problems(
         root, tier=int(args.tier) if args.tier.isascii() and args.tier.isdigit() else 0,
         verdict=args.verdict, model=args.model, plan_review=args.plan_review,
-        base=record.get("base") or _full_or_none(root, rng[0]), trusted=trusted)
+        base=trusted_base, trusted=trusted)
     evidence += floor
     for note in floor_notes:
         print(f"attest: note — {note}", file=sys.stderr)

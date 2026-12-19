@@ -563,8 +563,8 @@ _BLOCKER_FINDING = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?[*_]*FINDING[ \t]+(?P<bod
 _FINDING_KEYS = {"sev", "action", "issue", "gate", "origin", "kind", "by", "class", "rule", "at"}
 # an item, not the rubric's prose (`**BLOCKER** is a regression`, `**BLOCKER**: a …`)
 _BLOCKER_ITEM = re.compile(r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*BLOCKER(?!\*)(?P<body>.*)$", re.MULTILINE)
-_BLOCKER_CLAUSE = re.compile(r"(?:—|–|--)[ \t]*(?P<kind>red|no red test)[ \t]*:[ \t]*(?P<text>[^—–]*?)[ \t*]*$",
-                             re.IGNORECASE)
+# the last clause marker of the title; its text runs to the line's end (a dash in a reason stays)
+_BLOCKER_CLAUSE = re.compile(r"(?:—|–|--)[ \t]*(?P<kind>red|no red test)[ \t]*:", re.IGNORECASE)
 _TEST_PATH = re.compile(r"(?:\btests?/|[\w./-]+\.\w+::\w|\btest_\w+\.\w+)")
 
 
@@ -591,8 +591,10 @@ def blockers(text: str) -> list[str]:
 
 def blocker_clause(title: str) -> tuple[str, str] | None:
     """(`red` | `no red test`, its text) of a blocker title; None: no clause."""
-    m = _BLOCKER_CLAUSE.search(title)
-    return (m.group("kind").lower(), m.group("text").strip()) if m else None
+    m = None
+    for m in _BLOCKER_CLAUSE.finditer(title):
+        pass
+    return (m.group("kind").lower(), title[m.end():].strip().rstrip("*").strip()) if m else None
 
 
 def blocker_field_problems(text: str) -> list[str]:
@@ -630,28 +632,48 @@ def blocker_field_armed(trusted: Trusted) -> bool | None:
 
 
 def blocker_hold_problems(root: Path, *, keys: set, blocks: list[tuple[int, str]] | None, round_: int,
-                          head: str | None, base: str | None, carried, jrel: str = "") -> list[str]:
+                          head: str | None, base: str | None, carried, jrel: str = "",
+                          old: str | None = None) -> list[str]:
     """C6 armed: a later round of the work is held while the standing block's report — the
     review reports the commit adding the highest earlier block line adds or changes
-    (`_pass_commits(any_review=True)`) — still lacks the field. The report is read at E: as
-    this attestation carries it, else at head. A block written without a riding report has
-    none to hold on; a block outside the branch's commits is not the branch's."""
+    (`_pass_commits(any_review=True)`), else the reports in that commit's tree whose header
+    names the work and the round (one committed before it rode) — still lacks the field.
+    The commits are those of the reviewed head and of the checkout (`old`), as
+    `spent_reports` lists them. The report is read at E: as this attestation carries it,
+    else at head. A block with no report found has none to hold on (a note says so); a
+    block outside the branch's commits is not the branch's."""
     earlier = [r for r, _line in blocks or [] if r < round_]
     if not earlier or not head:
         return []
     standing = max(earlier)
     tip = integration_tip(root)
-    spec = [head, "--not", tip] if tip else [f"{base}..{head}"] if base else None
-    if spec is None:
-        return []
-    listed = _git(root, "rev-list", *spec)
-    if listed.returncode:
-        return [f"the commits of block round {standing} cannot be listed — the blocker field of its "
-                f"report cannot be checked"]
-    rels = sorted({p for _c, f, touched in _pass_commits(root, listed.stdout.split(), keys, jrel=jrel,
-                                                         any_review=True, all_passes=True)
-                   if f.get("verdict") == "block" and f.get("round") == str(standing)
-                   for p in touched if _is_report_path(p)})
+    commits: list[str] = []
+    for at in dict.fromkeys(t for t in (head, old) if t and not t.startswith("-")):
+        spec = [at, "--not", tip] if tip else [f"{base}..{at}"] if base else None
+        if spec is None:
+            continue
+        listed = _git(root, "rev-list", *spec)
+        if listed.returncode:
+            return [f"the commits of block round {standing} cannot be listed — the blocker field of its "
+                    f"report cannot be checked"]
+        commits += [c for c in listed.stdout.split() if c not in commits]
+    found = [(c, touched) for c, f, touched in _pass_commits(root, commits, keys, jrel=jrel, any_review=True,
+                                                              all_passes=True)
+             if f.get("verdict") == "block" and f.get("round") == str(standing)]
+    rels = sorted({p for _c, touched in found for p in touched if _is_report_path(p)})
+    if found and not rels:
+        from check_review import report_header  # noqa: PLC0415
+        for c, _touched in found:
+            listing = _git(root, "ls-tree", "-r", "-z", "--name-only", c, "--", REVIEW_REPORTS + "/")
+            for p in listing.stdout.split("\0") if listing.returncode == 0 else []:
+                header = report_header(_show(root, c, p) or "") if _is_report_path(p) else {}
+                if ({work_key(w.lstrip("#")) for w in header.get("work", [])} & keys
+                        and str(standing) in header.get("round", [])):
+                    rels.append(p)
+        rels = sorted(set(rels))
+    if found and not rels:
+        print(f"attest: note — block round {standing} has no review report this attestation can find; "
+              f"its blockers' field is not checked", file=sys.stderr)
     riding = {rel: data for rel, data in carried if data is not None}
     out: list[str] = []
     for rel in rels:

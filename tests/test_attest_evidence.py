@@ -5059,6 +5059,22 @@ def test_journal_cross_model_skip_lifts_tier2_when_armed(repo):
     assert JOURNAL_SKIP in r.stderr and "journal_cross_model_skip" in r.stderr, r.stderr
 
 
+def test_journal_cross_model_skip_from_the_form_writer_passes_attest_and_gate(repo):
+    """The writer's line in today's shard rides the attestation it lands in; the committed
+    single-family pass then clears the review gate."""
+    _main_policy(repo, LIFT_ARM)
+    w = subprocess.run([sys.executable, "scripts/process/form.py", "skip", "--journal", "--kind", "cross-model",
+                        "--work", "widget", "--reason", "reviewer unavailable"], cwd=repo, capture_output=True,
+                       text=True)
+    assert w.returncode == 0 and SHARD in w.stdout, w.stderr
+    r = _attest(repo, "--with", _report(repo), "--commit", independence=SINGLE)
+    assert r.returncode == 0 and JOURNAL_SKIP in r.stderr, r.stderr
+    assert JOURNAL_SKIP in _git(repo, "show", f"HEAD:{SHARD}")
+    gate = subprocess.run([sys.executable, "scripts/process/check_review.py", "."], cwd=repo,
+                          capture_output=True, text=True)
+    assert gate.returncode == 0, gate.stdout + gate.stderr
+
+
 def test_journal_skip_on_the_advanced_target_does_not_lift(repo):
     _main_policy(repo, LIFT_ARM)
     _append(repo, OLDER_SHARD, JOURNAL_SKIP, commit="docs: reviewer unavailable")

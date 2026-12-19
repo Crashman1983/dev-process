@@ -1026,7 +1026,7 @@ def write_journal_skip(root: Path, work: str, kind: str, reason: str) -> str:
     why = ev.append_checked(root, rel, ident, head + (line + "\n").encode(), separate=b"\n")
     if why:
         raise OSError(why)
-    print(f"attest with --with {shlex.quote(rel)}")
+    print("attest carries today's shard with the line (commit it, or attest from this branch today)")
     return rel
 
 
