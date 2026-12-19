@@ -486,12 +486,14 @@ def _remote_scoped(root: Path, updates: list, targets: list[str], env: dict[str,
     return rc if rc in (0, 2, 75) else 1
 
 
-def _closing_refusal(root: Path, lines: list) -> str | None:
+def _closing_refusal(root: Path, lines: list, env: dict[str, str], url: str | None) -> str | None:
     """U3.7 / I5 on every route: a push to the integration branch that closes an umbrella
     (its archive move, or the drop of its last open part) under
-    `umbrella.authoritative_integration` passes only as the exact commit whose closing run
-    `finish --apply --tests` recorded green. The flag is read first (off: the base, nothing
-    read); an unreadable flag or policy refuses the closing push."""
+    `umbrella.authoritative_integration` passes only on the one-shot authorization that
+    `finish --apply --tests` wrote for exactly this push (remote URL, ref, old and new SHA)
+    after its green run. The flag is read first (off: the base, nothing read). An unreadable
+    flag, or a range that touches a policy and cannot be told, refuses. Runs whatever
+    `PROCESS_SKIP` says (review r1 #5): it reads nothing while the flag is off."""
     if not lines:
         return None
     armed = umbrella.integration_flag(root)
@@ -500,24 +502,22 @@ def _closing_refusal(root: Path, lines: list) -> str | None:
     for line in lines:
         old = line.remote_sha if line.remote_sha.strip("0") else None
         try:
-            stems = umbrella.closing(root, old, line.local_sha) if old else []
+            stems = umbrella.close_check(root, old, line.local_sha) if old else []
         except (GitReadError, umbrella.PolicyError) as exc:
-            if armed is None:
-                continue  # neither the flag nor the range can be read: the base decides
-            return f"umbrella: cannot tell whether this push closes an umbrella ({exc}) — refused"
+            return f"umbrella: {exc} — refused; land a closing change with `{umbrella.INTEGRATE}`"
         if not stems:
             continue
         if armed is None:
             return (f"umbrella: this push closes {', '.join(stems)} and the model policy cannot be read "
                     f"(`umbrella.authoritative_integration` fails closed) — repair it, then `{umbrella.INTEGRATE}`")
-        record = certificate.closed(root, line.local_sha)
-        if record is None or not set(stems) <= set(record.get("stems") or ()):
-            return (f"umbrella: this push closes {', '.join(stems)} without a recorded green closing run of "
-                    f"{line.local_sha[:12]} — land it with `{umbrella.INTEGRATE}` (authoritative integration)")
+        if not certificate.consume_close_auth(root, env.get(certificate.CLOSE_AUTH_ENV), url=url,
+                                              ref=line.remote_ref, old=line.remote_sha, new=line.local_sha):
+            return (f"umbrella: this push closes {', '.join(stems)} outside the closing landing of "
+                    f"`{umbrella.INTEGRATE}` (no authorization for exactly this push) — refused")
     return None
 
 
-def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
+def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | None = None) -> int:
     skips = merge_route.process_skips(env)
     rc = merge_route.guard(root, lines, [], env, merge_route._skipped_gates(env))
     if rc:
@@ -577,8 +577,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         except GitReadError as exc:
             _say(f"umbrella unjudgeable: {exc}")
             return 2
-    if "gates" not in skips and (refusal := _closing_refusal(
-            root, [ln for ln in updates if ln.remote_ref in merge_targets])):
+    if refusal := _closing_refusal(root, [ln for ln in updates if ln.remote_ref in merge_targets], env, url):
         _say(refusal)
         return 1
     if klass == "merge" and len(lines) == 1 and not skips:
@@ -832,7 +831,7 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
     if ref not in set(integration_targets(root)):
         _say("armed push: the target is not the integration branch — refused")
         return 1
-    if refusal := _closing_refusal(Path(home), lines):  # the train home carries the policy overlay
+    if refusal := _closing_refusal(root, lines, env, url):  # the flag from `umbrella.policy_root`
         _say(f"armed push: {refusal}")
         return 1
     if problem := pushed_commit_problem(root, new) or _frontend_checkout_problem(root, new):
@@ -899,7 +898,7 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
         if overrides:
             _say(f"armed push: inherited Git repository environment {', '.join(overrides)} — refused")
             return rc
-        rc = _run(root, lines, env, ran) if armed is None else _run_armed(root, lines, env, ran, armed, url)
+        rc = _run(root, lines, env, ran, url) if armed is None else _run_armed(root, lines, env, ran, armed, url)
         return rc
     except Exception as exc:  # noqa: BLE001 — a crash is a refusal, never a pass
         _say(f"the frame failed ({type(exc).__name__}: {exc}) — the push is refused")

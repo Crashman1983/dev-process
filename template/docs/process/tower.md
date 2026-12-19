@@ -619,10 +619,12 @@ no umbrella closes without a green integration run on its closing commit. The
 landing that closes it — the exact archive move, or the drop of its last open
 part — is never quiet and reuses no certificate: `finish.py --apply --tests`
 runs the configured suite fresh, records the green for that commit, then lands
-on the leased target. A bare `--apply`, `--tests-passed` or another command is
-refused, as are a closing push past finish (the pre-push hook), a closing train
-passenger, and — the read fails closed — any closing landing while the model
-policy cannot be read. Until a closing landing with a green run is on the
+on the leased target with a one-shot authorization for exactly that push. A
+bare `--apply`, `--tests-passed` or another command is refused, as are a
+closing push past finish (the pre-push hook, whatever `PROCESS_SKIP` says), a
+closing train passenger or staged train, and — the read fails closed — any
+closing landing while the model policy cannot be read. The flag is read from
+the main worktree's policy and its local overlay, for every worktree. Until a closing landing with a green run is on the
 target the tower shows `umbrella-integration-due` instead of `umbrella-closed`.
 
 ### Project step for systemd user timers

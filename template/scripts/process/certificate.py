@@ -720,8 +720,9 @@ def is_selected(evidence: str | None) -> bool:
 # Not a certificate kind: `find` never returns it, and nothing reuses it in place of a run
 # (plan review B1 finding 7 — a suite may read `.process-work/`, which the evidence tree
 # omits). It records that `finish --apply --tests` ran the configured suite green on exactly
-# this commit (its whole tree, the policy included) before the leased push: the hook lets
-# that push through, and the tower reads which closing landing reached the target.
+# this commit (its whole tree, the policy included). Only the tower reads it, for which
+# closing landing reached the target; the hook lets a closing push through only on the
+# one-shot push authorization below (review r1 #1).
 CLOSE = "close"
 
 
@@ -768,3 +769,60 @@ def closes(root: Path) -> list[dict]:
 def closed(root: Path, commit: str) -> dict | None:
     """The closing receipt of exactly `commit`, or None."""
     return next((r for r in closes(root) if r["commit"] == commit), None)
+
+
+# The push authorization of one closing landing: `finish` writes it right before its leased
+# push and hands the nonce to that push alone (`CLOSE_AUTH_ENV`); the hook consumes it — one
+# shot, for the exact remote URL, ref, old and new SHA. A killed or refused finish leaves no
+# nonce anywhere a later push could name, so no later push of the same commit passes.
+CLOSE_AUTH = "close-auth"
+CLOSE_AUTH_ENV = "PROCESS_UMBRELLA_CLOSE_AUTH"
+
+
+def _auth_path(root: Path, nonce: str) -> Path | None:
+    common = _common(root)
+    if common is None or not nonce or not all(c in "0123456789abcdef" for c in nonce) or len(nonce) != 32:
+        return None
+    return common / STORE / CLOSE_AUTH / nonce
+
+
+def authorize_close(root: Path, *, url: str, ref: str, old: str, new: str) -> str | None:
+    """A fresh nonce bound to (url, ref, old, new), or None when it cannot be written."""
+    import secrets  # noqa: PLC0415
+
+    nonce = secrets.token_hex(16)
+    path = _auth_path(root, nonce)
+    if path is None:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{nonce}.tmp")
+        tmp.write_text(json.dumps({"url": url, "ref": ref, "old": old, "new": new, "pid": os.getpid(),
+                                   "time": time.time()}), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return None
+    return nonce
+
+
+def consume_close_auth(root: Path, nonce: str | None, *, url: str | None, ref: str, old: str, new: str) -> bool:
+    """True only for the exact authorization `nonce` names; it is removed on every read."""
+    path = _auth_path(root, nonce or "")
+    if path is None:
+        return False
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            path.unlink()
+    return isinstance(record, dict) and url is not None and record == {
+        **record, "url": url, "ref": ref, "old": old, "new": new}
+
+
+def drop_close_auth(root: Path, nonce: str | None) -> None:
+    path = _auth_path(root, nonce or "")
+    if path is not None:
+        with contextlib.suppress(OSError):
+            path.unlink()

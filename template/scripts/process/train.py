@@ -1397,7 +1397,7 @@ def _umbrella_closing(root: Path, target: str, tips: dict[str, str]) -> dict[str
     umbrella on the pinned `target` — its archive move or the drop of its last open part, a
     quiet range the train would merge without a run — with the reason: the closing landing runs
     through `finish --apply --tests`. Flag off: nothing is read (the base). An unreadable flag
-    refuses a closing passenger; with the flag on, a range that cannot be told refuses."""
+    refuses a closing passenger; a range that touches a policy and cannot be told refuses."""
     if not tips:
         return {}
     armed = _umbrella.integration_flag(root)
@@ -1406,10 +1406,9 @@ def _umbrella_closing(root: Path, target: str, tips: dict[str, str]) -> dict[str
     out: dict[str, str] = {}
     for branch, tip in tips.items():
         try:
-            stems = _umbrella.closing(root, target, tip)
+            stems = _umbrella.close_check(root, target, tip)
         except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError) as exc:
-            if armed:
-                out[branch] = f"umbrella close unknown — {exc}"
+            out[branch] = f"umbrella close unknown — {exc}"
             continue
         if stems:
             why = " (the model policy cannot be read: the flag fails closed)" if armed is None else ""
@@ -7995,6 +7994,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     if critical_blocked:
         _report_dropped(conflicts=False)
         raise EnvironmentRed("; ".join(critical_blocked))
+    # U3.7 (review r1 #3): the staged combination itself, before the push or the local
+    # fast-forward — passengers that close nothing alone may close an umbrella together
+    if closed := _umbrella_closing(root, base, {"the staged train": staged}):
+        _report_dropped(conflicts=False)
+        raise EnvironmentRed(f"the staged train {staged[:12]} {closed['the staged train']}")
     if push:
         # origin first, local second: a rejected push (branch protection, a
         # race with another push) must leave local main untouched and the

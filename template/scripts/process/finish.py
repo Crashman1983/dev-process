@@ -976,8 +976,21 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             if not _umbrella_current(landing):
                 return _umbrella_moved()
             dest = f"refs/heads/{default}"
-            if not _sh(root, ["git", "push", "-q", f"--force-with-lease={dest}:{checked.target}",
-                              "origin", f"{checked.tip}:{dest}"], route):
+            nonce = None
+            if closes:  # U3.7 (review r1 #1): a one-shot authorization for exactly this push
+                url = _git("remote", "get-url", "--push", "origin")
+                nonce = url and certificate.authorize_close(root, url=url, ref=dest, old=checked.target,
+                                                            new=checked.tip)
+                if not nonce:
+                    print("finish: cannot write the closing push authorization — nothing merged", file=sys.stderr)
+                    return 1
+            try:
+                pushed = _sh(root, ["git", "push", "-q", f"--force-with-lease={dest}:{checked.target}",
+                                    "origin", f"{checked.tip}:{dest}"],
+                             {**route, certificate.CLOSE_AUTH_ENV: nonce} if nonce else route)
+            finally:
+                certificate.drop_close_auth(root, nonce)
+            if not pushed:
                 print("finish: umbrella push refused — run a fresh finish check", file=sys.stderr)
                 return 1
             published = published_sha = checked.tip

@@ -684,20 +684,58 @@ INTEGRATE = "uv run scripts/process/finish.py --apply --tests"
 INTEGRATION_FLAG = "authoritative_integration"
 
 
+def policy_root(root: Path) -> Path | None:
+    """The checkout whose model policy (with its local overlay) decides the U3.7 flag for every
+    worktree of the repository: the main worktree, which owns the common git dir. A bare
+    repository's linked worktree reads its own. None when git cannot list the worktrees."""
+    try:
+        out = _read(root, "worktree", "list", "--porcelain", "-z")
+    except review.GitReadError:
+        return None
+    fields = out.decode("utf-8", errors="surrogateescape").split("\0")
+    first = next((f for f in fields if f.startswith("worktree ")), None)
+    if first is None:
+        return None
+    if "bare" in fields[fields.index(first) + 1:fields.index(first) + 3]:
+        return root
+    return Path(first.removeprefix("worktree "))
+
+
 def integration_flag(root: Path) -> bool | None:
-    """`umbrella.authoritative_integration` of the model policy: True, False (absent: the
-    base), or None when the policy cannot be read — unlike `dispatch.umbrella_flag` this
-    read fails closed: a caller treats None as armed and refuses the closing landing."""
+    """`umbrella.authoritative_integration` of the model policy of `policy_root` — the same
+    source for every worktree: True, False (absent, or an `umbrella` value that is no mapping,
+    as the validator reads it: the base), or None when the policy cannot be read or the flag
+    is no boolean. Unlike `dispatch.umbrella_flag` this read fails closed: a caller treats None
+    as armed and refuses the closing landing."""
+    source = policy_root(root)
+    if source is None:
+        return None
     try:
         import dispatch  # noqa: PLC0415 — the policy reader
 
-        block = dispatch.load_policy(root).get("umbrella")
+        block = dispatch.load_policy(source).get("umbrella")
     except (SystemExit, Exception):  # any failed read is unreadable: fail closed
         return None
-    if block is not None and not isinstance(block, dict):
-        return None
-    value = (block or {}).get(INTEGRATION_FLAG, False)
+    if not isinstance(block, dict):
+        return False  # `_check_umbrella_flags` judges only a mapping: anything else carries no flag
+    value = block.get(INTEGRATION_FLAG, False)
     return value if isinstance(value, bool) else None
+
+
+def close_check(root: Path, target: str | None, tip: str | None) -> list[str]:
+    """`closing`, failing closed (U3.7 review r1 #4): when the closing status cannot be read,
+    the range may continue only if it provably touches no umbrella policy file; otherwise
+    `PolicyError` (the caller refuses or holds)."""
+    try:
+        return closing(root, target, tip)
+    except (review.GitReadError, PolicyError) as exc:
+        try:
+            touched = _read(root, "diff", "--name-only", "-z", "--no-renames", f"{target}...{tip}", "--", DIRECTORY)
+        except review.GitReadError:
+            touched = b"?"
+        if touched.strip(b"\0"):
+            raise PolicyError(f"cannot tell whether this range closes an umbrella ({exc})") from exc
+        return []
 
 
 def _open(policy: Policy) -> bool:
