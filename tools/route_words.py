@@ -26,10 +26,12 @@ Counting convention (one convention, applied identically to both renders):
   nothing. A file that does not exist in the render (an absent `.local` overlay)
   counts nothing.
 - Supervised calls: the output schema handed to each attempt is part of its input.
-- Schema retry: one more call with the same input. The previous release's pin measured
-  the same two calls as its `major-only-retry` row (`PINNED_AS`).
-- AC-2: `drops` — every row strictly lower, the supervised rows at most the pin
-  (`SUPERVISED_AT_PIN`, owner decision "Supervised input = previous release").
+- Schema retry: one more call with the same input (`schema-retry`, pinned as such).
+- AC-2: `no_growth` — with every flag off no row grows against the previous release:
+  words and reads at most the pin's (lead decision T9; v2.134's strict drop was a one-time
+  aim), the supervised rows at the pin (`SUPERVISED_AT_PIN`, owner decision "Supervised
+  input = previous release"), the review bundle's plan-quality shadow section the one
+  allowance (`PLAN_QUALITY_WORDS`).
 - Entries: each standalone harness selection is rendered; a phase is entered through
   that harness's own adapter (a dispatched worker loads its harness's command), and a
   document-only harness (`agents_md`) enters a phase by `AGENTS.md` and the process
@@ -587,10 +589,10 @@ def manifest(projects: dict[str, Path], probes: dict[str, dict]) -> list[dict]:
     return rows
 
 
-# rows compared with another pinned row: the schema retry against the previous release's same
-# two first-turn calls. The gate review with its refuter's report compares with the pin's own
-# `gate-refuted` row — the same fixture, its report in the diff (supervised input = previous release)
-PINNED_AS = {f"/{SCHEMA_RETRY}": "/major-only-retry"}
+# rows compared with another pinned row: none since the pin measures the release whose rows
+# these are (the schema retry as `schema-retry`, the gate review with its refuter's report as
+# `gate-refuted`); kept so a renamed row can name its pinned one
+PINNED_AS: dict[str, str] = {}
 
 
 def pinned(rid: str) -> str:
@@ -601,24 +603,28 @@ def pinned(rid: str) -> str:
     return rid
 
 
-# AC-2 exception, owner decision "Supervised input = previous release" (structural rebuild plan):
-# the supervised review input (Codex, Antigravity) is the previous release's prompt and bundle
-# word for word, so its rows may equal the pin or drop only slightly — reads at most the pin's.
-# Only these rows; every other row stays strict (words lower, reads lower where non-zero).
+# Owner decision "Supervised input = previous release" (structural rebuild plan): the
+# supervised review input (Codex, Antigravity) is the previous release's prompt and bundle word
+# for word, so its rows stay at the pin.
 SUPERVISED_AT_PIN = ("*/supervised:*",)
-# The owner approved "at most the pin". Measured on top of it: the output schema every call is
-# handed carries the T5 key `"x-refute": null` (2 words) that the previous release's had not;
-# the controller reads the key's presence (`current()`), so it stays. Per call; owner decision
-# "+2 Wörter akzeptieren" (plan: Decisions).
-SCHEMA_KEY_WORDS = 2
+# Lead decision T9 (autopilot plan, owner autonomy mandate): the one always-on growth on a
+# non-supervised review or refuter row — the review bundle's plan-quality section in shadow
+# (`make_review_bundle._plan_quality`: the AC-BASE note and the PLAN-FACTS verdict that U8 puts
+# in front of the reviewer unarmed). Words only, per call, at most the measured maximum; reads
+# never grow.
+PLAN_QUALITY_WORDS = 32
+PLAN_QUALITY_GROUPS = ("review", "refute")
 
 
-def drops(rid: str, old: dict, new: dict) -> bool:
-    """AC-2 for one row against its pinned row."""
-    if any(fnmatch.fnmatchcase(rid, pattern) for pattern in SUPERVISED_AT_PIN):
-        return (new["words"] <= old["words"] + SCHEMA_KEY_WORDS * new["calls"]
-                and new["reads"] <= old["reads"])
-    return new["words"] < old["words"] and (new["reads"] < old["reads"] or new["reads"] == old["reads"] == 0)
+def no_growth(rid: str, old: dict, new: dict) -> bool:
+    """AC-2 since v2.135 (lead decision T9): with every flag off no row grows against its
+    pinned row — words and reads at most the pin's; a non-supervised review or refuter row
+    may carry the plan-quality shadow section on top (`PLAN_QUALITY_WORDS` per call)."""
+    allowance = 0
+    if (new.get("group") in PLAN_QUALITY_GROUPS
+            and not any(fnmatch.fnmatchcase(rid, pattern) for pattern in SUPERVISED_AT_PIN)):
+        allowance = PLAN_QUALITY_WORDS * new["calls"]
+    return new["words"] <= old["words"] + allowance and new["reads"] <= old["reads"]
 
 
 def discover(projects: dict[str, Path], probes: dict[str, dict]) -> tuple[set[str], set[str]]:
@@ -756,8 +762,8 @@ def main(argv: list[str]) -> int:
     if args.json:
         Path(args.json).write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
     old = json.loads(Path(args.compare).read_text())["rows"] if args.compare else {}
-    # with --compare, AC-2 decides the exit status too (fix check): no pin row, no drop (`drops`:
-    # strict, the supervised rows at most the pin), a failed render
+    # with --compare, AC-2 decides the exit status too (fix check): no pin row, no growth (`no_growth`:
+    # at most the pin, the plan-quality allowance on review rows), a failed render
     worse = []
     for rid, v in sorted(values.items()):
         o = old.get(pinned(rid))
@@ -767,10 +773,10 @@ def main(argv: list[str]) -> int:
             worse.append(f"{rid}: render failed")
         if args.compare and not o:
             worse.append(f"{rid}: no pinned row")
-        elif args.compare and not drops(rid, o, v):
+        elif args.compare and not no_growth(rid, o, v):
             worse.append(f"{rid}: {o['words']}/{o['reads']} -> {v['words']}/{v['reads']}")
     for w in worse:
-        print(f"not a drop: {w}", file=sys.stderr)
+        print(f"grows: {w}", file=sys.stderr)
     return 0 if rows == found and not missed and not worse else 1
 
 

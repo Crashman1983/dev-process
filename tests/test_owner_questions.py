@@ -2,6 +2,7 @@
 import datetime as dt
 import importlib.util
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -1065,3 +1066,80 @@ def test_missing_pin_confirmation_rejects_malformed_candidate(repo):
     assert "candidate confirmation contents changed" in result.stderr
     assert git_out(repo, "rev-parse", "HEAD") == tip
     assert git_out(repo, "status", "--porcelain") == ""
+
+
+# --- U3.3: the digest — the open owner questions as one message, nothing answered ---------
+
+
+def test_digest_renders_open_questions_as_one_message_and_answers_nothing(oq, repo, capsys):
+    assert _ask(oq, repo) == 0  # proceeds on A, veto window open
+    waits = BLOCK.replace("Which list order does the overview use?", "Ship the export now?").replace(
+        "one line of code", "one line of code; the deploy")
+    assert _ask(oq, repo, waits) == 3
+    d = oq._dispatch()
+    d.deliver_hold(repo, "umbrella:2026-07-04-package/a", "dropped-predecessor", {
+        "umbrella": "2026-07-04-package", "question": "a was dropped — what happens to b?",
+        "options": [{"label": "A", "text": "roll b too"}, {"label": "B", "text": "drop the dependency"}],
+        "recommendation": "A"}, stamp=["a", ["b"]], source="umbrella-order")
+    holds = d.common_dir(repo) / d.DISPATCH_DIR / "queue" / "holds.jsonl"
+    before = (git_out(repo, "rev-parse", "HEAD"), git_out(repo, "status", "--porcelain"),
+              (repo / PLAN).read_bytes(), holds.read_bytes())
+    capsys.readouterr()
+    result = oq.digest(repo, now=NOW)
+    kinds = {i["kind"]: i for i in result["items"]}
+    assert set(kinds) == {"veto-window", "waiting", "hold"}, result
+    assert kinds["veto-window"]["veto_until"] == "2026-12-10T1200Z"
+    assert kinds["veto-window"]["recommendation"].startswith("A")
+    assert kinds["waiting"]["question"] == "Ship the export now?" and kinds["waiting"]["recommendation"].startswith("A")
+    assert kinds["hold"]["recommendation"] == "A"
+    text = oq.render_digest(result)
+    assert text.startswith("owner questions — all open (3), one message")
+    assert "veto until 2026-12-10T1200Z" in text and "waits for the owner" in text
+    assert text.count("recommendation: A") == 3
+    assert oq.main(["--root", str(repo), "digest"]) == 0
+    assert "Ship the export now?" in capsys.readouterr().out
+    after = (git_out(repo, "rev-parse", "HEAD"), git_out(repo, "status", "--porcelain"),
+             (repo / PLAN).read_bytes(), holds.read_bytes())
+    assert after == before  # nothing answered, nothing written
+    [command] = kinds["waiting"]["commands"]
+    assert " --option A " in command
+    args = shlex.split(command.replace("<the owner's words>", "yes, ship it"))
+    assert oq.main(["--root", str(repo), *args]) == 0, capsys.readouterr()  # the rendered command answers
+    unknown = oq.digest(repo, umbrella="2026-07-04-none")
+    assert unknown["items"] == [] and "no readable umbrella" in unknown["problem"]
+
+
+def test_digest_says_unknown_when_the_integration_plans_cannot_be_read(oq, repo, monkeypatch, capsys):
+    """An unreadable integration snapshot may hide a merged question whose veto window is still
+    open: both formats say `unknown — <why>`, never `none open`."""
+    real = oq._review.record_texts
+    monkeypatch.setattr(oq._review, "record_texts",
+                        lambda root, kinds, ref=None, **kw: None if ref else real(root, kinds, ref=ref, **kw))
+    capsys.readouterr()
+    assert oq.main(["--root", str(repo), "digest"]) == 0
+    text = capsys.readouterr().out
+    assert "none open" not in text and "unknown — the plans on" in text, text
+    assert oq.main(["--root", str(repo), "digest", "--json"]) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["items"] == [] and got["unknown"] and got["unknown"][0].startswith("unknown — the plans on"), got
+
+
+def test_digest_scoped_to_an_umbrella_keeps_a_landed_parts_late_veto(oq, repo, monkeypatch):
+    """A part landed with its question's veto window still open: the merged row names the
+    integration ref, not the part's branch — the scoped digest finds it by the archived
+    part plan and still offers the veto command."""
+    from types import SimpleNamespace
+    assert _ask(oq, repo) == 0
+    archived = PLAN.replace("plans/", "plans/archive/")
+    (repo / archived).parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "mv", PLAN, archived)
+    git(repo, "commit", "-qm", "archive the plan")
+    _merge(repo)
+    git(repo, "branch", "-D", "7-feature")
+    d = oq._dispatch()
+    part = SimpleNamespace(branch="7-feature", plans=(PLAN, archived))
+    monkeypatch.setattr(d, "_umbrella_policies", lambda _root: {"pkg": SimpleNamespace(parts={"a": part})})
+    scoped = oq.digest(repo, umbrella="pkg", now=NOW)
+    veto = [i for i in scoped["items"] if i["kind"] == "veto-window"]
+    assert len(veto) == 1 and veto[0]["branch"] != "7-feature", scoped
+    assert any(c.startswith(f"veto {veto[0]['id']} ") for c in veto[0]["commands"]), veto

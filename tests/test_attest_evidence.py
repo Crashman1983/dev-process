@@ -4902,3 +4902,55 @@ def test_report_new_uses_the_existing_tier2_post_pass_delta_rules(repo, case):
     path.write_text(path.read_text().replace("## Acceptance", "Observed the widget.\n\n## Acceptance"))
     result = _attest(repo, "--base", passed, "--head", head, "--with", FIX_REPORT, "--dry-run")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# --- v2.135 U1.7/U1.8 (#563, #538): attest fixes behind plan_quality.attest_fixes -------------
+
+def _arm_attest_fixes(repo):
+    """Arm the flag where it is read: at the integration target (main), never on the branch."""
+    _git(repo, "checkout", "-q", "main")
+    (repo / "docs/process/plan-structure.local.json").write_text(
+        json.dumps({"plan_quality": {"attest_fixes": True}}))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "arm attest_fixes")
+    _git(repo, "checkout", "-q", "7-widget")
+
+
+def _review_row(repo, model, phase="review", **fields):
+    """A review session's own `pushed` row after its attest push (#563)."""
+    _row(repo, model)
+    path = Path(_git(repo, "rev-parse", "--git-common-dir"))
+    path = (path if path.is_absolute() else repo / path) / "process-tower/reports.jsonl"
+    lines = path.read_text().splitlines()
+    rec = {**json.loads(lines[-1]), "phase": phase, **fields}
+    path.write_text("\n".join([*lines[:-1], json.dumps(rec)]) + "\n")
+
+
+def test_author_models_ignores_review_rows_when_armed(repo):
+    """AC-20 [R]: a review-phase `pushed` row is no author once `attest_fixes` is armed — the
+    same-family reviewer's earlier attest push no longer refuses the cross-model pass."""
+    _review_row(repo, "claude-opus-5")
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr  # flag off: the base
+    _arm_attest_fixes(repo)
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 0 and "is not measured" in r.stderr, r.stderr
+
+
+def test_author_models_reads_a_non_string_phase_as_none_when_armed(repo):
+    """Code review r2-6: armed, a row whose `phase` is no string (`[]`, `{}`) counts as no
+    phase, as on the base — an unrelated one never crashes attribution, a related one is an
+    author."""
+    _arm_attest_fixes(repo)
+    _review_row(repo, "claude-opus-5", phase={}, issue=99)  # unrelated
+    _review_row(repo, "claude-opus-5", phase=[])  # this work's: an author
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr
+
+
+def test_author_models_keeps_implementing_rows_when_armed(repo):
+    _arm_attest_fixes(repo)
+    _row(repo, "claude-opus-5")  # an execute row (no review phase) still counts
+    r = _attest(repo, "--with", _report(repo))
+    assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr

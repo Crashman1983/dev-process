@@ -1055,12 +1055,14 @@ def _blocking_work(work: str) -> str:
     return re.sub(r"^#(?=[0-9]+$)", "", work)
 
 
-def blocking_report(root: Path, *, tip: str, block: dict) -> tuple[str, str] | None:
-    """Return the sole committed code report for this review block."""
+def blocking_report(root: Path, *, tip: str, block: dict, plan: bool = False) -> tuple[str, str] | None:
+    """Return the sole committed code report for this review block; with `plan`, the plan
+    review's report (`phase: plan`) for a `<work>-plan` block."""
     head, base, work = (block.get(key, "") for key in ("head", "base", "work"))
-    if block.get("verdict") != "block" or not head or not work:
+    if block.get("verdict") != "block" or not head or not work or plan and not work.endswith("-plan"):
         return None
-    work = _blocking_work(work)
+    work = _blocking_work(work.removesuffix("-plan") if plan else work)
+    phases = ([["plan"]] if plan else [[], ["code"]])
     # Keep the modes as well as the NUL-delimited names. A symlink under the
     # reports directory cannot stand in for the committed Markdown it names.
     listed = _git_bytes(root, "ls-tree", "-r", "-z", tip, "--", REVIEW_REPORTS)
@@ -1083,7 +1085,7 @@ def blocking_report(root: Path, *, tip: str, block: dict) -> tuple[str, str] | N
         header = report_header(shown, strict=True, literal_work=True)
         artifact = report_artifact(shown, strict=True)
         works = header.get("work", [])
-        if (header.get("verdict") != ["block"] or header.get("phase", []) not in ([], ["code"])
+        if (header.get("verdict") != ["block"] or header.get("phase", []) not in phases
                 or len(works) != 1 or _blocking_work(works[0]) != work
                 or artifact.get("head") != head or (base and artifact.get("base") not in (None, base))
                 or header != report_header(text, strict=True, literal_work=True)

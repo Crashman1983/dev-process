@@ -6,6 +6,7 @@
     uv run scripts/process/owner_questions.py answer <id> (--text T | --stdin) [--option L] [--via WORD]
     uv run scripts/process/owner_questions.py confirm <work> --examples [--risk CLASS] [--digest HEX] [--via WORD]
     uv run scripts/process/owner_questions.py confirm --missing-pin SHA --work WORK [--digest HEX] [--via WORD]
+    uv run scripts/process/owner_questions.py digest [--umbrella STEM] [--json]
 
 A worker that needs an owner decision writes the question in the owner's form
 (docs/process/tower.md, "A worker's decision partner") and runs `ask`. A reversible
@@ -29,6 +30,7 @@ another record, 7 the follow-up branch could not be made. Sibling imports; stdli
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import hashlib
 import json
@@ -38,6 +40,7 @@ import stat
 import tempfile
 import time
 import unicodedata
+import uuid
 import re
 import subprocess
 import sys
@@ -922,9 +925,61 @@ def veto_brief(qid: str, question: str, words: str, phase: str, option: str, pla
     return brief
 
 
+def _return_snapshot(root: Path, branch: str) -> str | None:
+    """U1.2 (`autopilot.repair`): what the veto's own return is authorized against — the
+    branch's record and its queued work, read before the veto commits. None: disarmed."""
+    d = _dispatch()
+    try:
+        if not d.autopilot_flag(root, "repair"):
+            return None
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — authorization unknown: the return holds
+        return f"unknown: the policy cannot be read ({exc})"
+    try:
+        rec = _record(root, branch)
+        mine = [e for e in d.queue_load(root, read_only=True) if d._effective_branch(root, e) in (branch, None)]
+        offers = d._offer_snapshot(root, branch)
+    except (OSError, ValueError, SystemExit, d._QueueReadError) as exc:
+        return f"unknown: {exc}"
+    if offers:  # U1.4: a train offer (open, stopped, consumed) — the return is never queued blind over it
+        return f"unknown: {branch} has a train offer ({', '.join(s for _o, s in offers)})"
+    return json.dumps([None if rec is None else [rec.get("started"), rec.get("phase")], mine], sort_keys=True)
+
+
 def _enqueue_return(root: Path, branch: str, wt: Path, qid: str, proceeded: QLine, words: str, plan: str,
-                    date: str) -> None:
-    """A veto of work without a dispatch record queues the return itself (once)."""
+                    date: str, snapshot: str | None = None) -> None:
+    """A veto of work without a dispatch record queues the return itself (once). Armed
+    (`snapshot`), under the queue lock and only while the branch's record and queued work are
+    as they were before the veto committed: a stop that cancelled them since wins."""
+    d = _dispatch()
+    if snapshot is None:
+        return _enqueue_return_locked(root, branch, wt, qid, proceeded, words, plan, date, locked=False)
+    if snapshot.startswith("unknown"):
+        try:
+            recorded = _record(root, branch) is not None
+        except ValueError:
+            recorded = False
+        if not recorded:  # with a record, the controller's veto row returns it
+            why = f"the automatic return's authorization is unknown ({snapshot.removeprefix('unknown: ')})"
+            print(f"q={qid}: the veto is committed; {why} — nothing queued, held for the steward")
+            d.deliver_hold(root, f"record:{branch}", "owner-veto-held",
+                           {"branch": branch, "q": qid, "phase": proceeded.phase, "why": why},
+                           stamp=[qid, why], source="owner-veto")
+        return None
+    try:
+        with d._QueueLock(root):
+            if _return_snapshot(root, branch) != snapshot:
+                print(f"q={qid}: the veto is committed; {branch}'s session or queued work changed since (a stop "
+                      "or a successor) — nothing queued here, the controller or the steward returns it")
+                return None
+            return _enqueue_return_locked(root, branch, wt, qid, proceeded, words, plan, date, locked=True)
+    except (OSError, d._QueueReadError) as exc:
+        print(f"q={qid}: the veto is committed, but the rework could not be queued ({exc}) — "
+              "the steward queues it (the tower shows owner-veto-held)")
+        return None
+
+
+def _enqueue_return_locked(root: Path, branch: str, wt: Path, qid: str, proceeded: QLine, words: str, plan: str,
+                           date: str, *, locked: bool) -> None:
     d = _dispatch()
     try:
         if _record(root, branch) is not None:
@@ -936,11 +991,21 @@ def _enqueue_return(root: Path, branch: str, wt: Path, qid: str, proceeded: QLin
         if len(issues) != 1:
             print(f"q={qid}: {branch} maps to {len(issues)} issues — the steward queues the rework")
             return
-        if any(e.get("branch") == branch for e in d.queue_load(root)):
+        # flags off: the base match (top-level rows only); armed: a tagged start counts too —
+        # the drain's veto check holds it
+        queued = d.queue_load(root)
+        if (any(d._queue_entry(e).get("branch") == branch or d._effective_branch(root, e) == branch
+                for e in queued) if locked else any(e.get("branch") == branch for e in queued)):
             return  # a queued phase returns when it ends
         tier = highest_tier(own_plan_texts(wt, "HEAD", branch) or [])
+        # armed (`locked`): the return is marked like every handoff successor — the drain's launch
+        # gate and pre-spawn recheck read the veto again, so a later veto replaces it
+        mark = ({"launch_id": uuid.uuid4().hex, "_locked": True,
+                 "source": {"started": int(time.time()), "phase": proceeded.phase, "worktree": str(wt)}}
+                if locked else {})
         d.queue_add(root, issue=next(iter(issues)), phase=proceeded.phase, tier=tier, branch=branch,
-                    brief=veto_brief(qid, proceeded.question, words, proceeded.phase, proceeded.option, plan, date))
+                    brief=veto_brief(qid, proceeded.question, words, proceeded.phase, proceeded.option, plan, date),
+                    **mark)
         print(f"q={qid}: {proceeded.phase} of {branch} queued again")
     except (OSError, ValueError, SystemExit) as exc:
         print(f"q={qid}: the veto is committed, but the rework could not be queued ({exc}) — "
@@ -1092,13 +1157,53 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
              "nothing written")
         print("\n".join(new))
         return EXIT_REFUSED
-    if not _commit_plan(wt, rel, before, after, f"decision: {action} q={qid}", _commit_body(raw, via)):
+    snapshot = _return_snapshot(root, hit.branch) if action == "veto" else None
+    with _veto_lock(root, hit.branch, action):
+        # the last word is read under the lock: a plan, branch or worktree that moved while the
+        # owner's line was prepared is never overwritten with the stale copy
+        if moved := _plan_moved(wt, rel, before, hit.branch):
+            _say(f"the {action} of q={qid} was NOT recorded: {moved} while it was prepared — nothing written; "
+                 "run it again")
+            return EXIT_REFUSED
+        committed = _commit_plan(wt, rel, before, after, f"decision: {action} q={qid}", _commit_body(raw, via))
+    if not committed:
         print("\n".join(new))
         return EXIT_COMMIT
     print(f"q={qid}: {action} recorded in {hit.branch}:{rel}")
     if action == "veto":
-        _enqueue_return(root, hit.branch, wt, qid, proceeded, words, rel, date)
+        _enqueue_return(root, hit.branch, wt, qid, proceeded, words, rel, date, snapshot)
     return 0
+
+
+def _plan_moved(wt: Path, rel: str, before: bytes, branch: str) -> str | None:
+    """What changed since the plan was read: the worktree's branch, uncommitted edits to the
+    plan, or its bytes. None: unchanged."""
+    if _current_branch(wt) != branch:
+        return f"{wt} is no longer on {branch}"
+    status = _git(wt, "--no-optional-locks", "status", "--porcelain", "-z", "--", rel)
+    if status.returncode != 0 or status.stdout.strip(b"\0"):
+        return f"{rel} has uncommitted edits"
+    try:
+        if (wt / rel).read_bytes() != before:
+            return f"{rel} changed"
+    except OSError as exc:
+        return f"{rel} cannot be read ({exc})"
+    return None
+
+
+def _veto_lock(root: Path, branch: str, action: str):
+    """U1.3: a veto commits under the branch lock whenever `autopilot.repair` or
+    `autopilot.execute_publish` is armed — the lock a launch's last veto recheck and a
+    publication's final authorization take. Only around the commit: the return it queues
+    afterwards takes the queue lock, which is never taken inside the branch lock."""
+    if action != "veto":
+        return contextlib.nullcontext()
+    d = _dispatch()
+    try:
+        armed = d.autopilot_flag(root, "repair") or d.autopilot_flag(root, "execute_publish")
+    except (Exception, SystemExit):  # noqa: BLE001 — the policy cannot be read: lock anyway (harmless)
+        armed = True
+    return d._review_slot_lock(root, branch) if armed else contextlib.nullcontext()
 
 
 def veto(root: Path, qid: str, data: bytes, *, via: str | None = None, now: _dt.datetime | None = None) -> int:
@@ -1551,8 +1656,12 @@ def return_brief(vetoes: tuple[Veto, ...]) -> str:
     return brief[:MAX_TEXT]
 
 
-def _requeue(ctx, d, phase: str, brief: str) -> None:
+def _requeue(ctx, d, phase: str, brief: str, bind: dict | None = None) -> dict | None:
+    """Stop the session and queue `phase`. A queue failure after the stop returns
+    {phase, why, command}: the controller holds the handoff until the successor exists."""
     rec, branch = ctx.record, ctx.record["branch"]
+    if d.autopilot_flag(ctx.root, "repair"):
+        return _requeue_handoff(ctx, d, phase, brief, bind)
     with d._strict_record_reads():
         rc = d.stop(ctx.root, branch, force=False, keep_report=True)
     if rc != 0:
@@ -1566,22 +1675,42 @@ def _requeue(ctx, d, phase: str, brief: str) -> None:
         d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=tier, branch=branch, plan_review=False,
                     brief=brief, cls=rec.get("cls"), harness=d.carried_harness(rec, phase))
     except (OSError, SystemExit) as exc:
+        command = (f"dispatch.py queue add --issue {ctx.issue} --phase {phase}"
+                   + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch} --brief "
+                   f"{json.dumps(brief, ensure_ascii=False)}")
         print(f"dispatch: {branch} stopped, but {phase} could not be queued ({exc}) — queue it by hand: "
-              f"dispatch.py queue add --issue {ctx.issue} --phase {phase}"
-              + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch} --brief "
-              f"{json.dumps(brief, ensure_ascii=False)}", file=sys.stderr)
-        return
+              f"{command}", file=sys.stderr)
+        return {"phase": phase, "why": str(exc), "command": command}
     print(f"dispatch: {branch} — {phase} queued again ({brief[:120]})")
+    return None
 
 
-def veto_return(ctx, d) -> None:
+def _requeue_handoff(ctx, d, phase: str, brief: str, bind: dict | None = None) -> None:
+    """U1.2 (`autopilot.repair`): the same successor through dispatch's one handoff step —
+    queued and the session retired in one critical section, or nothing changes."""
+    rec, branch = ctx.record, ctx.record["branch"]
+    tier = rec.get("tier")
+    if tier is None and ctx.worktree is not None:
+        tier = highest_tier(own_plan_texts(ctx.worktree, "HEAD", branch, d) or [])
+    try:
+        d.handoff_step(ctx.root, rec, {"issue": ctx.issue, "phase": phase, "tier": tier, "branch": branch,
+                                  "plan_review": False, "brief": brief, "cls": rec.get("cls"),
+                                  "harness": d.carried_harness(rec, phase)}, bind=bind)
+    except d.HandoffRefused as exc:
+        print(f"dispatch: {branch} — {exc}; retried next tick", file=sys.stderr)
+        return None
+    print(f"dispatch: {branch} — {phase} queued again ({brief[:120]})")
+    return None
+
+
+def veto_return(ctx, d) -> dict | None:
     """`owner-veto.return`: stop the ended session, queue the deciding phase with the owner's words."""
     state = veto_state(ctx.root, ctx.record, ctx.report, d)
     if not isinstance(state, VetoState) or state.rework or not state.ended:
         print(f"dispatch: {ctx.record['branch']} — the owner veto changed under the tick; retried next tick",
               file=sys.stderr)
         return
-    _requeue(ctx, d, state.target, return_brief(state.vetoes))
+    return _requeue(ctx, d, state.target, return_brief(state.vetoes))
 
 
 def worker_wrote(rec: dict, rep: dict | None) -> bool:
@@ -1730,6 +1859,19 @@ def answer_resume(ctx, d) -> None:
             return "owner answer or blocked report changed"
         return None
 
+    if d.autopilot_flag(ctx.root, "repair"):
+        # U1.2: through the handoff step, which keeps the ended source (the resume reads it)
+        try:
+            d.handoff_step(ctx.root, rec, {"issue": ctx.issue, "phase": phase, "tier": rec.get("tier"),
+                                      "branch": branch, "brief": answer_brief(state, phase),
+                                      "cls": rec.get("cls"), "track": rec.get("track"),
+                                      "harness": d.carried_harness(rec, phase), "resume": resume,
+                                      "resume_check": recheck}, retire=False)
+        except d.HandoffRefused as exc:
+            print(f"dispatch: {branch} — owner answer not queued: {exc} (the steward decides)", file=sys.stderr)
+            return
+        print(f"dispatch: {branch} — owner answer q={state.id}; {phase} queued again")
+        return
     try:
         added = d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=rec.get("tier"), branch=branch,
                             brief=answer_brief(state, phase), cls=rec.get("cls"), track=rec.get("track"),
@@ -1820,7 +1962,7 @@ def proceed_brief(qid: str, option: str, phase: str) -> str:
     return f"Owner question q={qid} proceeded on recommendation {option}; continue the {phase} phase with it."
 
 
-def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> None:
+def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> dict | None:
     """`owner-proceed.blocked`: convert the question, stop the parked session, queue the same phase."""
     rec, branch = ctx.record, ctx.record["branch"]
     state = proceed_state(ctx.root, rec, ctx.report, d)
@@ -1836,7 +1978,11 @@ def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> None:
             return
     else:
         option = _proceeded_option(ctx.worktree, state.id, branch, d)
-    _requeue(ctx, d, phase, proceed_brief(state.id, option, phase))
+    # U1.2: the successor is bound to the exact block it resolves — that report's identity and
+    # the conversion commit (the worktree's HEAD now); the launch gate holds on any other report
+    head = d._out(ctx.worktree, "rev-parse", "HEAD") if ctx.worktree is not None else ""
+    bind = {"report": d.report_identity(ctx.report), "commit": head} if head and ctx.report else None
+    return _requeue(ctx, d, phase, proceed_brief(state.id, option, phase), bind)
 
 
 def _proceeded_option(wt: Path, qid: str, branch: str, d) -> str:
@@ -2109,6 +2255,94 @@ def vetoable(root: Path, now: _dt.datetime | None = None) -> list[dict]:
     return sorted(rows.values(), key=lambda r: (order.get(r["state"], 9), r["until"], r["id"]))
 
 
+# --- U3.3: the open owner questions as one message (rendering only) --------------------------
+
+def _options(options) -> list[dict]:
+    return [o._asdict() if isinstance(o, Option) else dict(o) for o in options or ()]
+
+
+def digest(root: Path, *, umbrella: str | None = None, now: _dt.datetime | None = None) -> dict:
+    """Every open owner question this clone can see, as one list: decisions taken on the
+    recommendation inside their veto window (`vetoable`), questions that wait for the owner
+    (an open `DECISION NEEDED … owner: … — q=` line in a worktree's plans), and holds that
+    carry an owner question. `umbrella` keeps those of one umbrella's parts. Reads only:
+    nothing is answered, nothing is written."""
+    d = _dispatch()
+    items: list[dict] = []
+    unknown: list[str] = []  # a source that cannot be read: the digest never says "none open" then
+    for row in vetoable(root, now):
+        if not row["id"] and row["state"] == "unknown":
+            why = next((f["what"] for f in row["flags"] if f.get("what")), "a source cannot be read")
+            unknown.append(f"unknown — {why}")
+        if row["id"] and row["state"] in ("open", "unknown"):
+            items.append({"kind": "veto-window", "id": row["id"], "branch": row["branch"], "plan": row["plan"],
+                          "question": row["question"], "options": row["options"],
+                          "recommendation": row["recommendation"], "proceeded_on": row["chosen"],
+                          "veto_until": row["until"], "state": row["state"], "commands": row["commands"]})
+    seen = {item["id"] for item in items}
+    for branch, wt in sorted(d._worktrees(root).items()):
+        if branch.startswith("owner-veto/") or not Path(wt).is_dir():
+            continue
+        for rel, text in _review.record_texts(Path(wt), PLAN_KINDS) or []:
+            for line in q_lines(text):
+                if line.role != "waiting" or not line.open or line.id in seen:
+                    continue
+                seen.add(line.id)
+                block = block_after(fenced_lines(text)[0], line.line)
+                options = _options(block.options)
+                labels = [o.key for o in block.options]
+                pick = next((x for x in labels if x and block.recommendation.upper().startswith(x.upper())),
+                            labels[0] if labels else "<L>")  # a waiting question needs `--option`
+                items.append({"kind": "waiting", "id": line.id, "branch": branch, "plan": rel,
+                              "question": line.question, "options": options,
+                              "recommendation": block.recommendation, "veto_until": "", "state": "waits",
+                              "commands": [f'answer {line.id} --option {pick} --text "<the owner\'s words>"']})
+    for hold in d.open_holds(root):
+        detail = hold.get("detail")
+        if isinstance(detail, dict) and isinstance(detail.get("question"), str):
+            items.append({"kind": "hold", "id": hold["id"], "scope": hold.get("scope"), "umbrella": detail.get("umbrella"),
+                          "question": detail["question"], "options": _options(detail.get("options")),
+                          "recommendation": str(detail.get("recommendation") or ""), "veto_until": "",
+                          "state": "held", "commands": [detail["command"]] if detail.get("command") else []})
+    if umbrella is not None:
+        policies = d._umbrella_policies(root) or {}
+        if umbrella not in policies:
+            return {"umbrella": umbrella, "items": [], "problem": f"no readable umbrella {umbrella!r}",
+                    **({"unknown": unknown} if unknown else {})}
+        parts = policies[umbrella].parts.values()
+        branches = {part.branch for part in parts}
+        plans = {path for part in parts for path in part.plans}  # a landed part's question: its archived plan
+        items = [i for i in items if i.get("branch") in branches or i.get("plan") in plans
+                 or i.get("umbrella") == umbrella]
+    return {"umbrella": umbrella, "items": items, **({"unknown": unknown} if unknown else {})}
+
+
+def render_digest(result: dict) -> str:
+    items = result["items"]
+    scope = f"umbrella {result['umbrella']}" if result.get("umbrella") else "all open"
+    unknown = result.get("unknown") or []
+    if result.get("problem"):
+        return "\n".join([f"owner questions — {scope}: {result['problem']}", *unknown])
+    if not items:
+        return "\n".join([f"owner questions — {scope}: {unknown[0]}", *unknown[1:]]) if unknown \
+            else f"owner questions — {scope}: none open"
+    lines = [f"owner questions — {scope} ({len(items)}), one message; nothing here answers them:", *unknown]
+    for n, item in enumerate(items, 1):
+        where = item.get("branch") or item.get("scope") or ""
+        window = (f"proceeded on {item['proceeded_on']}, veto until {item['veto_until']}" if item["kind"] == "veto-window"
+                  else "waits for the owner")
+        lines.append(f"{n}. {item['question']} [{window}] ({where}{', ' + item['plan'] if item.get('plan') else ''})")
+        for option in item["options"]:
+            lines.append(f"   - option {option.get('key') or option.get('label')}: "
+                         f"{option.get('label') if option.get('key') else option.get('text', '')}"
+                         + (f" — {option['effect']}" if option.get("effect") else ""))
+        if item["recommendation"]:
+            lines.append(f"   recommendation: {item['recommendation']}")
+        for command in item["commands"]:
+            lines.append(f"   action: {command}" if item["kind"] == "hold" else f"   owner_questions.py {command}")
+    return "\n".join(lines)
+
+
 # --- CLI --------------------------------------------------------------------------------------
 
 def _input(args) -> bytes | None:
@@ -2152,9 +2386,16 @@ def main(argv: list[str]) -> int:
     c.add_argument("--risk", choices=_hold.RISKS[1:])
     c.add_argument("--digest", help="digest printed by the preview")
     c.add_argument("--via", help="how the confirmation reached the tool: session, bridge, steward, …")
+    g = sub.add_parser("digest", help="the open owner questions of one umbrella, or all, as one message")
+    g.add_argument("--umbrella", metavar="STEM")
+    g.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
     root = Path(args.root).resolve()
     root = Path(_out(root, "rev-parse", "--show-toplevel") or root)  # from a subdirectory too
+    if args.command == "digest":
+        result = digest(root, umbrella=args.umbrella)
+        print(json.dumps(result, indent=2) if args.json else render_digest(result))
+        return EXIT_REFUSED if result.get("problem") else 0
     if args.command == "confirm":
         work = args.work or args.pin_work
         if not work or (args.work and args.pin_work) or (args.examples and args.pin_work):

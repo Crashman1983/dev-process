@@ -26,6 +26,9 @@ What it assembles (all from state the process already keeps):
   reports    — the latest state each worker reported (`report.py`)
   holds      — the branches the train holds (`train_holds`, the train's own
                rule), for live local branches ahead of the integration branch
+  board      — the autopilot's open holds (`dispatch.py` `deliver_hold`,
+               `holds.jsonl` in the queue folder): what waits on a person, with
+               its scope, reason and delivery; showing one acknowledges nothing
   wip        — with the mandate's `steering` block: per track its limit, the
                issues in progress on it (`in_progress`, every host as last
                fetched; dormant ones apart) and dispatch's WIP overrides of 7 days
@@ -2361,6 +2364,24 @@ def local_findings(root: Path) -> list[dict]:
 
 # --- assembly -------------------------------------------------------------------------
 
+_UNREAD = object()
+
+
+def _umbrella_integration(root: Path, snapshot, stem: str, armed: bool | None, unread: str = "") -> dict:
+    """U3.7: a closed umbrella under authoritative integration. `umbrella-closed` only once a
+    closing landing with a green run is on the target; until then `umbrella-integration-due`
+    with the command. The archive move is a closing landing too: it runs the suite again."""
+    command = (f"commit the exact archive move on a lead branch from {snapshot.target_ref} and land it "
+               f"with `{_umbrella.INTEGRATE}` — it runs the configured suite fresh, then lands")
+    if armed and _umbrella.closed_on_target(root, snapshot, stem):
+        return {"kind": "umbrella-closed", "severity": "low", "what": stem,
+                "because": f"all parts are closed and the closing landing ran green; {command}"}
+    why = (f"{unread} (`umbrella.authoritative_integration` fails closed)"
+           if armed is None else "no closing landing with a green run of the configured suite is on the target")
+    return {"kind": "umbrella-integration-due", "severity": "medium", "what": stem,
+            "because": f"all parts are closed, but {why}; {command}"}
+
+
 def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
     import dispatch  # noqa: PLC0415
 
@@ -2377,6 +2398,7 @@ def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
         return [], [unreadable("umbrella policy", str(exc))]
 
     groups, findings = [], []
+    armed, unread = _UNREAD, ""
     for stem, policy in policies.items():
         rows = []
         for part in policy.parts.values():
@@ -2404,9 +2426,18 @@ def _umbrella_sections(root: Path) -> tuple[list[dict], list[dict]]:
                    "runtime_seconds": sum(cost.wall_seconds for cost in costs) if costs else None}
             if part.rounds is not None:
                 row["rounds"] = part.rounds
+            if part.after:  # U3.5: declared order — `waiting` while a predecessor has not landed
+                row["after"] = list(part.after)
+                if part.waiting:
+                    row["waiting"] = list(part.waiting)
             rows.append(row)
         groups.append({"stem": stem, "parts": rows})
         if all(p.state in ("landed", "dropped") for p in policy.parts.values()):
+            if armed is _UNREAD:
+                armed, unread = _umbrella.integration_state(root)  # read once, only for a closed umbrella
+            if armed is not False:  # U3.7 / I5 (`umbrella.authoritative_integration`; unreadable: armed)
+                findings.append(_umbrella_integration(root, snapshot, stem, armed, unread))
+                continue
             findings.append({"kind": "umbrella-closed", "severity": "low", "what": stem,
                              "because": "all parts are closed; commit the exact archive move on a lead "
                                         "branch and land it with finish.py --apply"})
@@ -2419,6 +2450,7 @@ DEFAULT_SECTIONS = (
     "overlaps", "plans", "questions", "sessions", "reviews",
     "gates", "lanes", "balance", "reports", "historical_done_count",
     "holds", "wip", "remote_fetched", "findings", "umbrellas", "risks", "vetoable", "owner_examples",
+    "board",
 )
 SECTIONS = (*DEFAULT_SECTIONS, "controller")
 _SECTION_DEPS: dict[str, tuple[str, ...]] = {
@@ -2502,6 +2534,26 @@ def slow_sections(root: Path, table: dict) -> dict:
     return {"lanes": lanes(root), "findings": found, "risks": _risk_field(root)}
 
 
+def board(root: Path) -> list[dict]:
+    """The board: every open autopilot hold (`dispatch.open_holds`, its one reader), plus each
+    open controller publication of `publish.jsonl` that no open `publish` hold names yet (v2.135
+    U2): one in flight, or one whose session was stopped. No journal: the holds alone."""
+    import dispatch  # noqa: PLC0415
+    import execute_publish  # noqa: PLC0415
+    held = dispatch.open_holds(root)
+    try:
+        pending = execute_publish.open_publications(root, dispatch)
+    except (OSError, ValueError) as exc:
+        return [*held, {"id": "publish:journal", "reason": "journal-unreadable", "scope": "publish:journal",
+                        "source": "publish", "detail": {"why": str(exc)}}]
+    named = {(h.get("detail") or {}).get("invocation") for h in held
+             if h.get("source") == "publish" and isinstance(h.get("detail"), dict)}
+    return [*held, *({"id": f"publish:{o['invocation'][:12]}", "reason": "publication-open",
+                      "scope": f"publish:{o['branch']}", "source": "publish",
+                      "detail": {"invocation": o["invocation"], "why": f"last row {o['last']}"}}
+                     for o in pending if o["invocation"] not in named)]
+
+
 def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
           prompt_minutes: int = PROMPT_MINUTES, all_reports: bool = False,
           full_paths: bool = False, sections: list[str] | tuple[str, ...] | None = None,
@@ -2554,6 +2606,8 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["questions"] = questions(root, wts, elsewhere)
     if "vetoable" in need:
         table["vetoable"] = vetoable(root)
+    if "board" in need:
+        table["board"] = board(root)
     if show_examples:
         table["owner_examples"] = owner_examples(root, ref, inventory, remote=remote)
     if "sessions" in need:
@@ -2655,6 +2709,15 @@ def render(table: dict) -> str:
             lines.append(f"  - {s['branch']}: {s['phase']} #{s['issue']} {s['model']} {s['where']} "
                          f"{s['state'].upper()}"
                          + (f" · {s['minutes_since_output']} min ago: {s['last_output'][-100:]}" if s['last_output'] else ""))
+    if held := table.get("board"):
+        lines.append(f"board — open holds ({len(held)}):")
+        for h in held:
+            detail = h.get("detail")
+            why = (detail.get("why") or detail.get("state") or "") if isinstance(detail, dict) else (detail or "")
+            lines.append(f"  - {h['id']} [{h.get('reason')}] {h.get('scope')}" + (f": {str(why)[:160]}" if why else "")
+                         + ("" if (h.get("delivery") or {}).get("ok") else " (board only)"))
+            if isinstance(detail, dict) and detail.get("command"):  # the action, as the JSON names it
+                lines.append(f"      run: {detail['command']}")
     live = [v for v in table.get("vetoable") or [] if v.get("state") in ("open", "unknown")]
     if live:
         lines.append(f"decided on the recommendation, veto open ({len(live)}):")
@@ -2716,7 +2779,8 @@ def render(table: dict) -> str:
                 for phase in ("plan", "code") if (record := part[f"{phase}_review"])
             )
             rounds = observed or (part["review_state"] if part["review_state"] != "recorded" else "none")
-            lines.append(f"  - {part['id']} #{part['issue']} {part['branch']} {part['plan']} — {part['state']}; "
+            state = part["state"] + (f" (waiting for {', '.join(part['waiting'])})" if part.get("waiting") else "")
+            lines.append(f"  - {part['id']} #{part['issue']} {part['branch']} {part['plan']} — {state}; "
                          f"recorded reviews: {rounds} at {part['source_sha'] or 'unknown'}; "
                          f"blocking rounds {count}{cap}; local history {duration}")
     if table["findings"]:

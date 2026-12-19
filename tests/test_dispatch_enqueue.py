@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -453,3 +454,189 @@ def test_deferred_plan_review_uses_its_cell_and_inherits_track(local, monkeypatc
     assert _chain_drain(d, root) == 0
     assert seen == [("sonnet", "product")]
     assert d.queue_load(root) == []
+
+
+# --- U3.4 next package (`autopilot.next_package`, AC-11) -------------------------------------
+
+def _arm(root, block):
+    pol = root / "docs/process/model-policy.json"
+    data = json.loads(pol.read_text())
+    data["autopilot"] = block
+    pol.write_text(json.dumps(data))
+
+
+def _intents(d, root):
+    return [e["intent"] for e in d.queue_load(root) if "intent" in e]
+
+
+def _holds_of(d, root, reason):
+    return [h for h in d.open_holds(root) if h["reason"] == reason]
+
+
+def _snapshot(d, root):
+    q = d._queue_path(root)
+    return (q.read_bytes() if q.exists() else None, sorted(r["branch"] for r in d.records(root)))
+
+
+@pytest.fixture
+def fake_gh(tmp_path, monkeypatch):
+    """A `gh` on PATH: `issue list` prints issues.json; `api …/issues/<n>/dependencies/blocked_by`
+    prints blockers-<n>-p<page>.json, else blockers-<n>.json on page 1 ([] otherwise), or fails
+    when blockers-<n>.err exists."""
+    import os
+    state = tmp_path / "gh-state"
+    state.mkdir()
+    bindir = tmp_path / "gh-bin"
+    bindir.mkdir()
+    gh = bindir / "gh"
+    gh.write_text(f"""#!/bin/sh
+S={state}
+case "$1" in
+  issue) [ -f "$S/issue.err" ] && exit 1; cat "$S/issues.json" ;;
+  api) n=$(echo "$2" | sed 's#.*/issues/\\([0-9]*\\)/.*#\\1#')
+       p=$(echo "$2" | sed -n 's#.*[?&]page=\\([0-9]*\\).*#\\1#p'); p=${{p:-1}}
+       [ -f "$S/blockers-$n.err" ] && exit 1
+       if [ -f "$S/blockers-$n-p$p.json" ]; then cat "$S/blockers-$n-p$p.json"
+       elif [ "$p" = 1 ] && [ -f "$S/blockers-$n.json" ]; then cat "$S/blockers-$n.json"; else echo '[]'; fi ;;
+  *) exit 1 ;;
+esac
+""")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+    def issues(*numbers, label="ready-for-agent", blocked=()):
+        rows = [{"number": n, "labels": [{"name": label}] + ([{"name": "blocked"}] if n in blocked else [])}
+                for n in numbers]
+        (state / "issues.json").write_text(json.dumps(rows))
+    issues.state = state
+    return issues
+
+
+def _tick_line(d, root, capsys):
+    d.autopilot(root)
+    return next((ln for ln in capsys.readouterr().out.splitlines() if "next package would be" in ln), None)
+
+
+def test_next_package_shadow_claims_queues_and_starts_nothing(local, monkeypatch, capsys, fake_gh):
+    """AC-11 through a fake `gh` on PATH: armed, it only shows the candidate — queue bytes,
+    records and starts equal flags-off."""
+    d, root = local
+    fake_gh(9, 8, 3, blocked=(3,))
+    launched = []
+    monkeypatch.setattr(d, "start", lambda *_a, **kw: launched.append(kw["issue"]) or 0)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    _arm(root, {"next_package": False})
+    assert _tick_line(d, root, capsys) is None
+    off = _snapshot(d, root)
+    _arm(root, {"next_package": True})
+    line = _tick_line(d, root, capsys)
+    assert _snapshot(d, root) == off and launched == []
+    assert line is not None and "next package would be: #8 (lowest ready issue" in line
+
+
+def test_next_package_shadow_skips_an_issue_with_an_open_blocker(local, monkeypatch, capsys, fake_gh):
+    d, root = local
+    fake_gh(8, 9)
+    (fake_gh.state / "blockers-8.json").write_text(json.dumps([{"number": 2, "state": "open"}]))
+    (fake_gh.state / "blockers-9.json").write_text(json.dumps([{"number": 3, "state": "closed"}]))
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    _arm(root, {"next_package": True})
+    assert "next package would be: #9 (" in _tick_line(d, root, capsys)
+
+
+def test_next_package_shadow_reads_every_dependency_page(local, monkeypatch, capsys, fake_gh):
+    """R3-7 verify: an open blocker on a later page still skips the issue; a list longer than
+    the page cap is unknown, never a candidate."""
+    d, root = local
+    fake_gh(8, 9)
+    closed = [{"number": 100 + i, "state": "closed"} for i in range(100)]
+    (fake_gh.state / "blockers-8-p1.json").write_text(json.dumps(closed))
+    (fake_gh.state / "blockers-8-p2.json").write_text(json.dumps([{"number": 2, "state": "open"}]))
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    _arm(root, {"next_package": True})
+    assert "next package would be: #9 (" in _tick_line(d, root, capsys)
+    monkeypatch.setattr(d, "DEPENDENCY_PAGES", 1)
+    line = _tick_line(d, root, capsys)
+    assert "next package would be: unknown (the dependencies of #8 cannot be read)" in line
+
+
+def test_next_package_shadow_unknown_dependencies_are_no_candidate(local, monkeypatch, capsys, fake_gh):
+    d, root = local
+    fake_gh(8, 9)
+    (fake_gh.state / "blockers-8.err").write_text("")
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    _arm(root, {"next_package": True})
+    line = _tick_line(d, root, capsys)
+    assert "next package would be: unknown (the dependencies of #8 cannot be read)" in line
+
+
+def test_next_package_shadow_an_unreadable_queue_is_unknown(local, monkeypatch, capsys, fake_gh):
+    d, root = local
+    fake_gh(8)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)  # the shadow alone reads the queue
+    _arm(root, {"next_package": True})
+    path = d._queue_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json")
+    line = _tick_line(d, root, capsys)
+    assert "next package would be: unknown (" in line and "#8" not in line
+    assert path.read_text() == "{not json"
+
+
+def test_next_package_shadow_unreadable_issues_say_so(local, monkeypatch, capsys, fake_gh):
+    d, root = local
+    fake_gh(8)
+    (fake_gh.state / "issue.err").write_text("")
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    _arm(root, {"next_package": True})
+    line = _tick_line(d, root, capsys)
+    assert "next package would be: unknown (no issue reader, or the issues cannot be read)" in line
+    assert _intents(d, root) == [] and _holds_of(d, root, "next-package-unknown") == []
+
+
+def test_next_package_default_reader_reads_gh(local, monkeypatch, tmp_path):
+    """The template's reader is `gh issue list`; a `blocked` label is an open blocker."""
+    d, root = local
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    rows = [{"number": 8, "labels": [{"name": "ready-for-agent"}]},
+            {"number": 9, "labels": [{"name": "ready-for-agent"}, {"name": "blocked"}]}]
+    gh = bindir / "gh"
+    gh.write_text(f"#!/bin/sh\necho '{json.dumps(rows)}'\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{__import__('os').environ['PATH']}")
+    assert d.ISSUE_READER is d._gh_issue_reader
+    assert d._gh_issue_reader(root, "ready-for-agent") == [
+        {"number": 8, "labels": ["ready-for-agent"], "blocked": False},
+        {"number": 9, "labels": ["ready-for-agent", "blocked"], "blocked": True}]
+    gh.write_text("#!/bin/sh\nexit 1\n")
+    assert d._gh_issue_reader(root, "ready-for-agent") is None
+
+
+def test_next_package_shadow_follows_the_umbrella_order(local, monkeypatch, capsys, fake_gh):
+    """U3.4 order, shown: inside an umbrella a part waits for its `after=` predecessor; parts go in
+    declaration order ahead of the issue number."""
+    d, root = local
+    pol = root / ".process-work/umbrellas/2026-07-04-package.md"
+    pol.parent.mkdir(parents=True, exist_ok=True)
+    pol.write_text("# Package\n\n"
+                   "umbrella-part: a issue=#41 branch=41-alpha plan=2026-07-04-alpha owns=app/\n"
+                   "umbrella-part: b issue=#42 branch=42-beta plan=2026-07-04-beta owns=frontend/ after=a\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "umbrella")
+    origin = root.parent / "origin.git"  # the umbrella policy is read on origin's integration branch
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "remote", "remove", "origin"], cwd=root, capture_output=True)
+    _git(root, "remote", "add", "origin", str(origin))
+    _git(root, "push", "-q", "--no-verify", "origin", "main")
+    _arm(root, {"next_package": True, "max_parallel": 3})
+    fake_gh(40, 41, 42)
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_k: 0)
+    d.autopilot(root)
+    assert "next package would be: #41 (next umbrella part" in capsys.readouterr().out
+    assert _intents(d, root) == []
+    fake_gh(40, 42)  # 41 is gone; 42 still waits for a
+    d.autopilot(root)
+    assert "next package would be: #40 (lowest ready issue" in capsys.readouterr().out

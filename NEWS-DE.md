@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.135.0 — Autopilot: jeder Zustand hat einen nächsten Schritt, Prüfungen laufen einmal
+
+Der Dispatcher kann freigegebene Arbeit jetzt weiter selbst tragen: Jeder Zustand, den er erreicht, geht weiter, wartet mit Absicht oder zeigt einen Halt mit Grund auf dem Tower-Board, sodass nichts mehr still endet. Jeder neue Schritt ist Opt-in und wird je Projekt einzeln eingeschaltet: eine Verweildauer je Zustand, eine automatische Reparatur nach einem roten Zug-Abwurf, die Veröffentlichung eines Execute aus der Sandbox durch den Controller, eine anpassbare Zuggröße, Belege, die spätere Stationen lesen, statt dieselben Tests erneut laufen zu lassen, und ein Schirm, der erst nach einem frischen Integrationslauf schließt. Pläne und Fixes werden an der Quelle geprüft: Ein Fix, der ein Akzeptanzkriterium fallen lässt, oder ein Akzeptanztest, der schon auf der Basis grün ist, wird vor dem Review gemeldet. Kein Weg liest mehr als vorher; Review-Wege tragen bis zu 32 Wörter mehr für die Planqualitäts-Hinweise.
+
+Bekannte Grenzen: Flake-Quarantäne, die Attest-Ausnahme für einen nicht verfügbaren Reviewer, die Controller-Lease und der Kaltstart sind ins nächste Release verschoben; Budget und nächstes Paket werden angezeigt, nicht ausgeführt; die Reparatur handelt nur nach einem roten Zug-Abwurf und hält in jedem anderen Fall.
+
 ## v2.134.0 — Struktureller Umbau: eine Quelle je Regel, weniger Wörter
 
 Jede Prozessregel steht jetzt an einer Stelle und erreicht jedes Werkzeug gleich, und jede Phase stellt ein paar konkrete Fragen statt langer Anweisungen. Fast jeder Weg gibt dem Modell weniger Wörter zu lesen als vorher; der Gewinn ist bescheiden, wenige Prozent beim Code-Review und etwa ein Zehntel beim Planreview. Reviews verlangen, jeden Blocker gegen den stärksten Beleg abzuwägen, dass er nicht hält. Das überwachte Review mit Codex und Antigravity behält genau die Eingabe des vorigen Releases, weil jede gemessene neue Formulierung dieses Review in irgendeiner Hinsicht schlechter machte. Ein Refute muss jetzt von einem separaten Refuter kommen; ein Gate-Code-Review, das schon unter dem vorigen Release lief, braucht deshalb eine frische Refute-Runde, bevor es bestehen kann.

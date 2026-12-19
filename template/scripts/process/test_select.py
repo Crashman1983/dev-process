@@ -458,14 +458,58 @@ def merge_certificate_evidence(root: Path, cfg: dict) -> str | None:
     return certificate.merge_evidence(root, cfg["merge_suite"], cfg.get("merge_scope"))
 
 
+class Outcome(int):
+    """What `run` returns (v2.135 U6.1): the exit code, as before, plus `healed` — this
+    run went red and was green only through a heal (the narrowed re-run of named ids).
+    A caller that writes a reusable receipt on its green (the push stamps, the publish
+    proof) reads it: under `checks.receipt_binding` a healed run leaves none."""
+
+    healed: bool
+    repeated: bool  # B4 verify #4: green only on the repeat of an aborted attempt
+
+    def __new__(cls, rc: int, healed: bool = False, repeated: bool = False):
+        obj = super().__new__(cls, int(rc))
+        obj.healed = bool(healed)
+        obj.repeated = bool(repeated)
+        return obj
+
+    @property
+    def rc(self) -> int:
+        return int(self)
+
+
 def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         owed: list[str] | None = None, tree: str | None = None, hits: list[str] | None = None,
         push_range: tuple[str, str] | None = None, lookup: bool = True,
         certified: list[tuple[str, list[str]]] | None = None, timeout: float | None = None,
-        full_head: str | None = None) -> int:
+        full_head: str | None = None, touched_range: frozenset[str] | set[str] | None = None) -> Outcome:
     """`owed`, when given, receives the stacks this branch push left to the gate host;
-    `hits`, when given, the kind of the certificate that spared the run (no test ran)."""
+    `hits`, when given, the kind of the certificate that spared the run (no test ran).
+    `touched_range` (v2.135 I4): the touched set of this run's comparison range (None:
+    unknown) — what a certificate reader under `checks.receipt_binding`
+    compares a healed certificate's range with. Returns an `Outcome` (an int)."""
+    seen: dict = {}
+    rc = _run(root, cfg, changed, klass, certify=certify, owed=owed, tree=tree, hits=hits,
+              push_range=push_range, lookup=lookup, certified=certified, timeout=timeout,
+              full_head=full_head, touched_range=touched_range,
+              seen=seen)
+    return Outcome(rc, bool(seen.get("healed")) and int(rc) == 0, bool(seen.get("repeated")) and int(rc) == 0)
+
+
+def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
+         owed: list[str] | None, tree: str | None, hits: list[str] | None,
+         push_range: tuple[str, str] | None, lookup: bool,
+         certified: list[tuple[str, list[str]]] | None, timeout: float | None,
+         full_head: str | None, touched_range, seen: dict) -> int:
     import lane  # noqa: PLC0415 — fcntl only where tests run
+    import receipts  # noqa: PLC0415
+
+    # v2.135 I4: the reader's range for the one predicate (the flag itself is read by
+    # `certificate.find`); a bound writer's range; the touched-test rule (U7.2)
+    armed = receipts.flags(cfg)
+    reader = receipts.reader_of(touched_range) if armed["receipt_binding"] else None
+    bind = {"range": touched_range} if armed["receipt_binding"] else None
+    touched = touched_range if armed["touched_never_heal"] else flakes.NOT_ARMED
 
     # P4.1 (v2.105 M3): check local certificate before running stack preflights — a merge
     # certificate is only written locally by `train.py`/`finish.py` after every stack's
@@ -478,16 +522,16 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     elif klass == "merge":
         wanted = merge_certificate_evidence(root, cfg) if cfg["merge_suite"] else None
         if wanted:
-            hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
+            hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree, reader=reader)
         if hit is None and not certify and "train_select" in cfg and push_range is not None:
             hit = _selection_hit(root, cfg, tree, push_range)
     else:
         pushed = push_evidence(cfg, root)
-        hit = certificate.find(root, ("push",), {"push": pushed}, tree=tree) if pushed else None
+        hit = certificate.find(root, ("push",), {"push": pushed}, tree=tree, reader=reader) if pushed else None
         if hit is None and cfg["merge_suite"]:
             wanted = merge_certificate_evidence(root, cfg)
             if wanted:
-                hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree)
+                hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree, reader=reader)
     if hit:
         if hit.get("kind") == "merge-select":
             print(f"test_select: merge-select certificate of tree {hit['tree'][:12]} — "
@@ -573,7 +617,7 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     if not work:
         print("test_select: nothing to test for this change" if not deferred
               else "test_select: nothing else to test here")
-        return _certify(root, cfg, certify and not deferred, before)
+        return _certify(root, cfg, certify and not deferred, before, bind=bind)
     # a run under `make -n` proves nothing: make exits 0 having run no recipe, and the
     # push was accepted on it (#265). Other altering flags and variables (a `make X=1`
     # wrapper) still run the tests — they only deny the certificate, as before
@@ -600,14 +644,16 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 return EX_CANNOT_JUDGE
             attempt_start = time.time()
             healed = _run_work(root, cfg, work, klass=klass, certify=certify, before=start_tree,
-                               nightly=full_head is not None)
+                               nightly=full_head is not None, touched=touched)
             if isinstance(healed, int):
                 return healed
+            seen["healed"] = bool(healed.retried)
+            seen["repeated"] = healed.repeated
             if full_head is not None:
                 # The current markers belong to this attempt while it still holds the lane.
                 return _certify(root, cfg, certify, before, klass=klass, healed=healed,
                                 before_suffix=before_suffix, certified=certified,
-                                full_head=full_head, since=attempt_start)
+                                full_head=full_head, since=attempt_start, bind=bind)
     except lane.LaneBusy as busy:
         lane.give_up(name, str(busy), settings=settings)  # this run stops: it gave up the lane
         print(lane.tempfail_message(busy, settings["lanes"][name]["wait"]), file=sys.stderr)
@@ -615,11 +661,11 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
     print(f"test_select: green in {int(time.monotonic() - started)} s"
           + (f" — owed on the gate host: {', '.join(deferred)}" if deferred else ""))
     return _certify(root, cfg, certify and not deferred, before, klass=klass, healed=healed,
-                    before_suffix=before_suffix)
+                    before_suffix=before_suffix, bind=bind)
 
 
 def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
-              before: str | None, nightly: bool = False):
+              before: str | None, nightly: bool = False, touched=flakes.NOT_ARMED):
     """The steps under one retry rule (#490, `flakes.py`): every step — the
     `merge_suite`, or each stack step in order — through `flakes.certifying_run`: its
     own abort marker, `test_workers`, a memory kill repeated once (then 75), and for a
@@ -630,9 +676,11 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
     red_ids = cfg.get("red_ids") or []
     host_lanes = frozenset(certificate._remote_lanes(root) or ())
     retried: list[str] = []
+    rootkeys: dict = {}
     pending: list[dict] = []
     texts: list[str] = []
     complete = True
+    repeated = False
     for argv, cwd, timeout, label, stack in work:
         print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
         env = git_environment()
@@ -651,7 +699,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
                                            host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
                                            unit=("stack", stack) if stack else None,
                                            budget=flakes.RETRY_MAX_IDS - len(retried), record_heal=False,
-                                           out=output if nightly else print)
+                                           touched=touched, out=output if nightly else print)
         except RuntimeError as exc:  # the command cannot start
             print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
             return EX_CANNOT_JUDGE if nightly else 1
@@ -664,6 +712,9 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
             print(f"test_select: red — {label}", file=sys.stderr)
             return 1
         retried.extend(result.retried)
+        repeated = repeated or result.repeated
+        for tid, keys in (result.rootkeys or {}).items():  # every session's rootdir (review B4-r1 #6)
+            rootkeys[tid] = (*rootkeys.get(tid, ()), *(keys if isinstance(keys, tuple) else (keys,)))
         pending.extend(result.pending)
         complete = complete and result.complete
         if result.retried:
@@ -679,7 +730,7 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
         if certify:
             first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
     return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
-                            complete=complete)
+                            complete=complete, rootkeys=rootkeys, repeated=repeated)
 
 
 class _no_hold:
@@ -695,8 +746,23 @@ class _no_hold:
 
 def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass: str = "branch",
              healed=None, before_suffix=certificate._UNSET, certified: list | None = None,
-             full_head: str | None = None, since: float | None = None) -> int:
+             full_head: str | None = None, since: float | None = None, bind: dict | None = None) -> int:
+    """`bind` (v2.135 I4, `checks.receipt_binding`): `{"range": the touched set}` — every
+    certificate carries its attribution, and a heal of a touched or unattributed id
+    writes none."""
     extra: dict = {} if before_suffix is certificate._UNSET else {"before_suffix": before_suffix}
+    unbound = None
+    if bind is not None:
+        import receipts  # noqa: PLC0415
+        att = receipts.attribution(bind["range"], healed.retried if healed is not None else (), root=root,
+                                   rootkeys=healed.rootkeys if healed is not None else None)
+        if att is None:
+            unbound = "a healed failure is touched or cannot be attributed (I4)"
+        elif healed is not None and healed.repeated:
+            # B4-r3 #4: the green came on the repeat of an attempt whose failures are not all known
+            unbound = "the green came on a repeated run (I4)"
+        else:
+            extra["attribution"] = att
     if healed is not None and healed.retried:
         extra.update({"retried": list(healed.retried), "first_log": healed.first_log,
                       "first_log_error": healed.first_log_error})
@@ -716,6 +782,9 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
             if ev is None:
                 print("test_select: no merge certificate — the scope of the run is unknown")
                 return 0
+            if unbound:
+                print(f"test_select: no merge certificate — {unbound}")
+                return 0
             ok, why = certificate.write(root, "merge", ev, before_tree=before,
                                         writer=NIGHTLY_CERT_WRITER,
                                         env_names=cfg["certificate_env"], **extra)
@@ -726,6 +795,9 @@ def _certify(root: Path, cfg: dict, certify: bool, before: str | None, *, klass:
         pushed = push_evidence(cfg, root)
         if pushed is None:
             print("test_select: no certificate — the lane host is unknown")
+            return 0
+        if unbound:
+            print(f"test_select: no certificate — {unbound}")
             return 0
         ok, why = certificate.write(root, "push", pushed, before_tree=before,
                                     writer="test_select --certify", env_names=cfg["certificate_env"], **extra)
@@ -1666,7 +1738,12 @@ def _selection_hit(root: Path, cfg: dict, tree: str | None, push_range: tuple[st
         sel = train_selection(root, root, old, cfg, log=lambda line: print(f"test_select: {line}", file=sys.stderr))
         if not sel or not sel.evidence or sel.tree != tree:
             return None
-        hit = certificate.find(root, ("merge",), {"merge": sel.evidence}, tree=tree)
+        import receipts  # noqa: PLC0415
+        # the pinned range old..new (review B4-r2 #6): a healed, attributed certificate of
+        # this selection is read under its own range
+        reader = (receipts.reader_of(receipts.touched(root, old, new))
+                  if receipts.flags(cfg)["receipt_binding"] else None)
+        hit = certificate.find(root, ("merge",), {"merge": sel.evidence}, tree=tree, reader=reader)
         return {**hit, "kind": "merge-select"} if hit and hit.get("evidence") == sel.evidence else None
     except Exception:
         return None
@@ -1814,6 +1891,13 @@ def selection_decision(root: Path, wt: Path, base: str, cfg: dict, *,
         return off(f"cannot read full-run health ({exc})", fresh=True)
     if problem:
         return off(problem, fresh=True)
+    import receipts  # noqa: PLC0415
+    if receipts.flags(cfg)["receipt_binding"] or receipts.binding_at(root):
+        # v2.135 I4: a bound reader takes the full-run record only through the one predicate
+        # (its attribution, `heal_policy`); a miss owes a fresh full run
+        ok, why = receipts.reusable(rec, {})
+        if not ok:
+            return off(f"the full-run record is {why}", fresh=True)
     if not (route() if callable(route) else route):
         return off("this departure has no supported standalone push guard")
     try:
@@ -1967,6 +2051,9 @@ def record_full_run(root: Path, tree: str, evidence: str | None, verdict: str, *
             if why := _green_refusal(root, baseline, head, started, cert["time"]):
                 return refuse(why)
             row.update(ended=cert["time"], green_head=head, proved_stages=sorted(stages))
+            if isinstance(cert.get("attribution"), dict):
+                # v2.135 I4: the certificate's attribution, in this same atomic write
+                row["attribution"] = cert["attribution"]
         else:
             bhead = baseline.get("head")
             if bhead != head and _is_ancestor(root, head, bhead) and _is_ancestor(root, bhead, _integration_tip(root)[1]):
@@ -3087,7 +3174,16 @@ def main(argv: list[str]) -> int:
                 for s in steps:
                     print(f"{s['name']}: {s['action']}" + (f" — {' '.join(s['targets'])}" if s["targets"] else ""))
             return 0
-        return run(root, cfg, changed, args.klass, certify=args.certify)
+        touched_range = changed
+        if args.klass == "merge":
+            # the full suite is selected regardless of the range; the range only binds
+            # (I4) and stops touched heals (U7.2): built from `--base` when a flag needs it,
+            # None (unknown — no receipt, the base decision) when it cannot be read
+            import receipts  # noqa: PLC0415
+            armed = receipts.flags(cfg)
+            touched_range = (receipts.touched(root, args.base)
+                             if armed["receipt_binding"] or armed["touched_never_heal"] else None)
+        return run(root, cfg, changed, args.klass, certify=args.certify, touched_range=touched_range)
     except (testing_config.ConfigError, Unjudgeable) as exc:
         print(f"test_select: {exc} — nothing run", file=sys.stderr)
         return 2

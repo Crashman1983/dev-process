@@ -89,11 +89,14 @@ def _supervised(out: Path, tmp: Path, branch: str, **kwargs) -> tuple[str, str]:
     real = codex.subprocess.run
 
     def run(argv, *a, **k):  # the preflight runs the gates; the bundle text does not depend on it
-        if argv and str(argv[1]).endswith("make_review_bundle.py"):
+        if len(argv) > 1 and str(argv[1]).endswith("make_review_bundle.py"):
             argv = [argv[0], argv[1], "--skip-preflight", *argv[2:]]
         return real(argv, *a, **k)
-    codex.subprocess.run = run
-    review = codex.prepare_review(out, tmp, **kwargs)
+    codex.subprocess.run = run  # the shared `subprocess` module: restored, or later tests in this worker see it
+    try:
+        review = codex.prepare_review(out, tmp, **kwargs)
+    finally:
+        codex.subprocess.run = real
     return codex.review_prompt(review), Path(review["binding"]["bundle"]).read_text()
 
 
@@ -191,9 +194,12 @@ def test_the_outer_prompt_reads_the_controller_checkout(render, tmp_path):
     codex = _codex(out, "codex_controller")
     real = codex.subprocess.run
     codex.subprocess.run = lambda argv, *a, **k: real(
-        [argv[0], argv[1], "--skip-preflight", *argv[2:]] if str(argv[1]).endswith("make_review_bundle.py")
-        else argv, *a, **k)
-    review = codex.prepare_review(wt, tmp_path / "b", tier=2, plan_review=False, plan_paths=[], work="7")
+        [argv[0], argv[1], "--skip-preflight", *argv[2:]]
+        if len(argv) > 1 and str(argv[1]).endswith("make_review_bundle.py") else argv, *a, **k)
+    try:
+        review = codex.prepare_review(wt, tmp_path / "b", tier=2, plan_review=False, plan_paths=[], work="7")
+    finally:
+        codex.subprocess.run = real
     prompt = codex.review_prompt(review)
     head = _flat(Path(review["binding"]["bundle"]).read_text()).split("## Diff under review")[0]
     assert "Every finding passes." not in prompt and "Every finding passes." not in head

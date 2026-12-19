@@ -157,13 +157,22 @@ def _changed(root: Path, updates: list) -> set[str]:
 
 
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
-           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False) -> int:
+           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False,
+           no_cache: bool = False, home: str | None = None) -> int:
     """The process gates, launched as every other caller launches them
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
-    the push goes — the merge-only checks are hard only on a merge push."""
+    the push goes — the merge-only checks are hard only on a merge push.
+    `home` (v2.135 U2, a controller publication): the controller checkout's runner
+    orchestrates the gates of this checkout (`--root`), without its clean-HEAD cache
+    (`--no-cache`), and answers with its verdict code (0 green, red 1, abort 75, anything
+    else unknown 2) — the candidate's own runner never decides."""
+    from gate_invoke import DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED  # noqa: PLC0415
     from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: PLC0415
+    from receipts import STATION_ENV  # noqa: PLC0415
 
-    argv = gate_runner_argv(root)
+    argv = gate_runner_argv(Path(home) if home else root)
+    if argv is not None and home:
+        argv = [*argv, "--root", str(root), "--no-cache", "--dispatch-verdict"]  # never a cached green
     if argv is None:
         _say(f"the process gates cannot start — {not_runnable_reason(root)}; the push is refused")
         return 1
@@ -172,10 +181,13 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
     if fresh_verdict:
         # the armed push: no clean-HEAD cache, and B's runner verdict, never a lookalike text
         argv = [*argv, "--no-cache", "--dispatch-verdict"]
+    elif no_cache and not home:  # a tainted head (r2 #5): the gates run, and leave no stamp
+        argv = [*argv, "--no-cache"]
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
         r = run_isolated(argv, cwd=root, timeout=GATES_TIMEOUT_S,
-                         env={**env, "PYTHONDONTWRITEBYTECODE": "1", PUSH_TARGETS_ENV: told})
+                         env={**env, "PYTHONDONTWRITEBYTECODE": "1", PUSH_TARGETS_ENV: told,
+                              STATION_ENV: "push"})
     except subprocess.TimeoutExpired:
         _say(f"the process gates did not finish in {GATES_TIMEOUT_S} s — refused")
         return 1
@@ -188,6 +200,8 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
              "PyYAML 6); if the lines above are uv's own error (`×`, `Caused "
              "by:`), uv could not provide it — a launch problem, not a gate "
              "finding (docs/process/testing.md, \"Without the package index\")")
+    if home:
+        return {0: 0, DISPATCH_RED: 1, DISPATCH_GIT_RED: 1, DISPATCH_ABORT: 75}.get(r.returncode, 2)
     return 0 if r.returncode == 0 else 1
 
 
@@ -481,7 +495,42 @@ def _remote_scoped(root: Path, updates: list, targets: list[str], env: dict[str,
     return rc if rc in (0, 2, 75) else 1
 
 
-def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
+def _closing_refusal(root: Path, lines: list, env: dict[str, str], url: str | None, *,
+                     consume: bool = False) -> str | None:
+    """U3.7 / I5 on every route: a push to the integration branch that closes an umbrella
+    (its archive move, or the drop of its last open part) under
+    `umbrella.authoritative_integration` passes only on the one-shot authorization that
+    `finish --apply --tests` wrote for exactly this push (remote URL, ref, old and new SHA)
+    after its green run. The flag is read first (off: the base, nothing read). An unreadable
+    flag, or a range that touches a policy and cannot be told, refuses. Runs whatever
+    `PROCESS_SKIP` says (review r1 #5): it reads nothing while the flag is off. The early call
+    checks the authorization; the final one (`consume`, after every other check of the frame)
+    takes it, and both demand the live finish invocation as an ancestor (review r2 #2)."""
+    if not lines:
+        return None
+    armed, why = umbrella.integration_state(root)
+    if armed is False:
+        return None
+    for line in lines:
+        old = line.remote_sha if line.remote_sha.strip("0") else None
+        try:
+            stems = umbrella.close_check(root, old, line.local_sha, direct=True) if old else []
+        except (GitReadError, umbrella.PolicyError) as exc:
+            return f"umbrella: {exc} — refused; land a closing change with `{umbrella.INTEGRATE}`"
+        if not stems:
+            continue
+        if armed is None:
+            return (f"umbrella: this push closes {', '.join(stems)} and {why} "
+                    f"(`umbrella.authoritative_integration` fails closed) — repair it, then `{umbrella.INTEGRATE}`")
+        check = certificate.consume_close_auth if consume else certificate.close_auth_ok
+        if not check(root, env.get(certificate.CLOSE_AUTH_ENV), url=url,
+                     ref=line.remote_ref, old=line.remote_sha, new=line.local_sha):
+            return (f"umbrella: this push closes {', '.join(stems)} outside the closing landing of "
+                    f"`{umbrella.INTEGRATE}` (no authorization for exactly this push) — refused")
+    return None
+
+
+def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | None = None) -> int:
     skips = merge_route.process_skips(env)
     rc = merge_route.guard(root, lines, [], env, merge_route._skipped_gates(env))
     if rc:
@@ -541,6 +590,9 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         except GitReadError as exc:
             _say(f"umbrella unjudgeable: {exc}")
             return 2
+    if refusal := _closing_refusal(root, [ln for ln in updates if ln.remote_ref in merge_targets], env, url):
+        _say(refusal)
+        return 1
     if klass == "merge" and len(lines) == 1 and not skips:
         line = updates[0]
         if line.remote_sha.strip("0") and all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
@@ -602,34 +654,62 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     cacheable_base = bool(expected_base) or expected_mode == "shadow"
     mode_digest = certificate.evidence_hash(expected_mode)
     form_key = f"modes={mode_digest} base={expected_base or NO_BASE}"
-    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}"
+    # v2.135 I4 (`checks.receipt_binding`): every key names the binding (`hp=…`), and a
+    # tree hit needs the exact key, its comparison base included. Arming it changes
+    # `proved` too, so every older stamp misses once
+    import receipts  # noqa: PLC0415
+    armed = receipts.flags(cfg)
+    binding = armed["receipt_binding"]
+    line_suffix: str | None = receipts.line_suffix(binding)
+    if binding:
+        # the selection's own range, not the form gate's base: two pushes of one tree from
+        # different old refs select differently (review B4-r1 #7); no range — no reuse
+        line_suffix = None if changed is None else f"{line_suffix} rng={receipts.digest(changed)}"
+    # review B4-r2 #5: a head whose gates went red in the pushing train is tainted — its
+    # gates run fresh and no reusable gate or push stamp of it is read or written
+    tainted = binding and bool(head) and head in env.get(receipts.GATE_TAINT_ENV, "").split()
+    if tainted:
+        line_suffix = None
+    hp = line_suffix or ""
+    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}"
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
-    tree_key = f"{tree_proof} {form_key}" if tree_proof else ""
+    tree_key = f"{tree_proof} {form_key}{hp}" if tree_proof else ""
     # #499: what a green selection run of this push proved — the configuration and
     # lane (`proved`) and the code paths since the fork. Only a branch push writes it
     reach = None
     if klass == "branch" and changed is not None and head:
         code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
-        reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths))
-    stamps = _stamps(root) if not skips and suffix is not None and cacheable_base else set()
-    if head and sha_key in stamps:
+        reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths) + hp)
+    publish_home = ran.get("publish_home")  # v2.135 U2: a controller publication's pinned frame
+    # a publication never reuses evidence: no stamp is read (SHA, tree, delta) and no
+    # certificate is looked up below — its tests run fresh
+    stamps = (_stamps(root) if not skips and suffix is not None and cacheable_base and line_suffix is not None
+              and not publish_home else set())
+    sha_hit = bool(head) and sha_key in stamps
+    if sha_hit and not armed["reuse_gates"]:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
+        ran.update(green="sha-stamp", binding=binding)  # what a publish proof reads (U2, I4)
         return 0
+    # v2.135 U6.2 (`checks.reuse_gates`): the exact-SHA hit reuses the tests only; the
+    # gates go through the gate runner, whose own receipt decides whether they run
     # A tree hit only reuses tests. Every gate still runs with current inputs.
     # Require the new key format so stamps from before this check rerun once.
-    tree_hit = bool(tree_proof) and any(
+    tree_hit = sha_hit or bool(tree_proof) and (tree_key in stamps if binding else any(
         re.fullmatch(r"modes=[0-9a-f]{16} base=(?:[0-9a-f]{40}|[0-9a-f]{64}|none)", key[len(tree_proof) + 1:])
         for key in stamps if key.startswith(tree_proof + " ")
-    )
+    ))
     gate_report = ""
     if "gates" not in skips:
         ran["gates"] = True
         with tempfile.TemporaryDirectory(prefix="process-form-receipt-") as directory:
             receipt = Path(directory) / "form"
             gate_env = {**env, RECEIPT_ENV: str(receipt), "PRE_COMMIT_TO_REF": updates[0].local_sha}
-            if _gates(root, gate_env, [ln.remote_ref for ln in lines]):
-                return 1
+            gated = _gates(root, gate_env, [ln.remote_ref for ln in lines],
+                           **({"no_cache": True} if tainted else {}),
+                           **({"home": publish_home} if publish_home else {}))  # the base call otherwise
+            if gated:
+                return gated
             try:
                 gate_report = receipt.read_text(encoding="utf-8").strip()
             except (OSError, UnicodeError):
@@ -637,11 +717,15 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     testable = bool(cfg) and bool(cfg["stacks"] or (klass == "merge" and cfg["merge_suite"]))
     owed: list[str] = []
     selected = False  # this push ran its own selection, green, with no certificate hit
+    healed = False  # v2.135 I4: that run was green only through a heal
+    repeated = False  # B4 verify #4: ... or only on the repeat of an aborted attempt
     hits: list[str] = []
     wants_tests = testable and scope == "code" and "tests" not in skips
     delta = (_delta_hit(root, head, stamps, scope, reach)
              if wants_tests and not tree_hit and stamps and reach and klass == "branch" else None)
-    if tree_hit:
+    if sha_hit:
+        _say(f"{head[:10]} passed this push before ({klass}, {scope}) — tests not run again")
+    elif tree_hit:
         _say(f"tree {tree[:12]} passed this push before ({klass}, {scope}) — gates only")
     elif delta:
         base, delta_classes = delta
@@ -657,18 +741,32 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             route["push_range"] = (line.remote_sha, line.local_sha)
         try:
             rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree,
-                                 hits=hits, **route)
+                                 hits=hits, touched_range=changed, lookup=not publish_home, **route)
         except test_select.Unjudgeable as exc:
             _say(f"cannot select tests: {exc}")
             return 2
         if rc:
             return rc
         selected = not hits
+        healed = bool(getattr(rc, "healed", False))
+        repeated = bool(getattr(rc, "repeated", False))
     if "merge-select" in hits:
         _say("no stamp — a selection certificate is no full pass")
     elif owed:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
         _say(f"no stamp — owed on the gate host: {', '.join(owed)}")
+    elif healed and (binding or publish_home):
+        # I4: a green only through a heal is no reusable green — the next push tests again
+        # (a controller publication: always, whatever the binding)
+        _say("no stamp — the tests were green only through a heal"
+             + (" (checks.receipt_binding)" if binding else " (a controller publication)"))
+    elif repeated and (binding or publish_home):
+        _say("no stamp — the tests were green only on a repeated run"
+             + (" (checks.receipt_binding)" if binding else " (a controller publication)"))
+    elif binding and hits:
+        # review B4-r3 #3: the green came from a certificate this push did not revalidate
+        # against a stamp — the stamp would outlive it; the next push reads the certificate
+        _say("no stamp — the tests' green came from a certificate (checks.receipt_binding)")
     elif not skips:
         after = lane.evidence_suffix(root) if cfg else ""
         unclean, notes = _stamp_clean(root)
@@ -683,6 +781,9 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                        or expected_base != comparison_base(root, head) else None)
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
+        problem = problem or ("its gates went red in this train (a gate flake)" if tainted else None) \
+            or ("the selection range cannot be told" if line_suffix is None else None)
+        ran["refusal"] = problem  # v2.135 U2: an evidence refusal is no publish proof either
         if problem:
             _say(f"no stamp — {problem}")
         else:
@@ -695,10 +796,15 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             _write_stamps(root, keys)
             if notes:
                 _say(f"stamp written — uncommitted notes left aside ({notes} file(s))")
+    # v2.135 U2: how this push went green, for a controller publication's proof (I4)
+    ran.update(green=("tree-stamp" if tree_hit else "delta-stamp" if delta else
+                      ("certificate" if hits else "run") if wants_tests else "no-tests"),
+               binding=binding, owed=list(owed), healed=healed, hits=list(hits))
     return 0
 
 
 ARMED_CONTEXT_ENV = merge_route.ARMED_CONTEXT_ENV
+PUBLISH_CONTEXT_ENV = "PROCESS_PUBLISH_CONTEXT"  # = execute_publish.CONTEXT_ENV
 _ARMED_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 # what git hands a hook itself, besides the push's private config
 _ARMED_HOOK_ENV = ("GIT_DIR", "GIT_INDEX_FILE", *_ARMED_CONFIG_ENV)
@@ -753,6 +859,9 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
     if ref not in set(integration_targets(root)):
         _say("armed push: the target is not the integration branch — refused")
         return 1
+    if refusal := _closing_refusal(root, lines, env, url):  # the flag from `umbrella.policy_root`
+        _say(f"armed push: {refusal}")
+        return 1
     if problem := pushed_commit_problem(root, new) or _frontend_checkout_problem(root, new):
         _say(f"armed push: {problem} — refused")
         return 1
@@ -774,7 +883,10 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
         return 1
     tree = certificate.evidence_tree(root)
     wanted = test_select.merge_certificate_evidence(root, cfg)
-    hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree) if tree and wanted else None
+    import receipts  # noqa: PLC0415
+    # v2.135 I4: bound by the root's flag inside `find`; the range is the train's (old...new)
+    reader = receipts.reader_of(receipts.touched(root, old, new)) if receipts.flags(cfg)["receipt_binding"] else None
+    hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree, reader=reader) if tree and wanted else None
     if hit is None or wanted != evidence or hit.get("head") != new or hit.get("writer") != "train":
         _say("armed push: no full merge certificate from this staging run — use the manual train")
         return 1
@@ -803,6 +915,8 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
     rc = 1
     armed = env.pop(ARMED_CONTEXT_ENV, None)
     os.environ.pop(ARMED_CONTEXT_ENV, None)  # never inherited by a gate, a suite or a test
+    publish = env.pop(PUBLISH_CONTEXT_ENV, None)  # v2.135 U2: a controller publication's pinned hook
+    os.environ.pop(PUBLISH_CONTEXT_ENV, None)
     try:
         # git hands the hook GIT_DIR, GIT_INDEX_FILE, …: a gate or test that
         # builds its own repo would write into this one. Ordinary suites inherit
@@ -811,10 +925,28 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
         # hook and the push's private config (`_armed_child_env`), refuse before the drop.
         overrides = [] if armed is None else repository_overrides(env, os.environ, allow=_ARMED_HOOK_ENV)
         drop_local_env(env, os.environ)
+        if publish is not None:  # the pinned hooksPath is the push's alone, as the armed train's
+            try:
+                ran["publish_home"] = str(json.loads(publish)["home"])
+            except (ValueError, KeyError, TypeError):
+                ran["publish_home"] = "\0unreadable"  # hook_verdict refuses the context
+            env = _armed_child_env(env, route=True)
+            for name in [*_ARMED_CONFIG_ENV, *(k for k in os.environ if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")))]:
+                os.environ.pop(name, None)
         if overrides:
             _say(f"armed push: inherited Git repository environment {', '.join(overrides)} — refused")
             return rc
-        rc = _run(root, lines, env, ran) if armed is None else _run_armed(root, lines, env, ran, armed, url)
+        rc = _run(root, lines, env, ran, url) if armed is None else _run_armed(root, lines, env, ran, armed, url)
+        if rc == 0:  # U3.7: the final check takes a closing push's authorization, last
+            targets = set(integration_targets(root))
+            if refusal := _closing_refusal(root, [ln for ln in lines if ln.remote_ref in targets
+                                                  and ln.local_sha.strip("0")], env, url, consume=True):
+                _say(refusal)
+                rc = 1
+        if publish is not None:  # the proof writer: final authorization, then the proof (I3)
+            import execute_publish  # noqa: PLC0415
+            rc = 1 if armed is not None else execute_publish.hook_verdict(
+                publish, root, lines, rc, merge_route.process_skips(env), ran, url)
         return rc
     except Exception as exc:  # noqa: BLE001 — a crash is a refusal, never a pass
         _say(f"the frame failed ({type(exc).__name__}: {exc}) — the push is refused")
