@@ -3457,9 +3457,93 @@ def handover_session(rec: dict) -> str:
     return (m.group(1) if m.groups() else m.group(0)).strip()
 
 
+# K1 (one-runner release): a supervised run's activity — both stream logs of its evidence
+# folder, bounded and redacted; visibility only, never the run's outcome
+ACTIVITY_TAIL_BYTES = 16384  # read from the end of each stream
+ACTIVITY_LINE_CHARS = 200
+ACTIVITY_CLOCK_SLACK_S = 300  # a log time this far ahead is a wrong clock, no signal (tower's CLOCK_SKEW_SECONDS)
+_SECRET_VALUE = re.compile(
+    r"((?:[\w.-]*(?:token|secret|password|passwd|api[_-]?key|authorization)[\w.-]*)[\"']?\s*[:=]\s*[\"']?)"
+    r"([^\s\"',;&]+)", re.IGNORECASE)
+_SECRET_BEARER = re.compile(r"(\bBearer\s+)[^\s\"',;]+", re.IGNORECASE)
+_SECRET_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[a-z]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
+_MASK = "***"
+
+
+def redact_activity(text: str) -> str:
+    """Mask what looks like a secret in an activity line: the value after a name holding
+    token, secret, password, api key or authorization; a `Bearer` credential; long `sk-`
+    and GitHub keys. A floor, not a guarantee: activity is visibility only."""
+    text = _SECRET_BEARER.sub(lambda m: m.group(1) + _MASK, text)
+    text = _SECRET_KEY.sub(_MASK, text)
+    return _SECRET_VALUE.sub(lambda m: m.group(1) + (m.group(2) if m.group(2) == _MASK else _MASK), text)
+
+
+def _stream_tail(path: Path, lines: int, now: float) -> tuple[list[str], float | None] | None:
+    """(the last `lines` non-blank lines, ANSI stripped, redacted and cut; the write time or
+    None when it lies in the future) of one stream log — None when it is missing or unreadable."""
+    try:
+        size = path.stat().st_size
+        mtime = path.stat().st_mtime
+        with path.open("rb") as fh:
+            fh.seek(max(0, size - ACTIVITY_TAIL_BYTES))
+            data = fh.read(ACTIVITY_TAIL_BYTES)
+    except OSError:
+        return None
+    text = data.decode("utf-8", "replace").splitlines()
+    if size > ACTIVITY_TAIL_BYTES and text:
+        text = text[1:]  # the cut first line: a fragment, maybe of a secret without its name
+    # redact a bounded window (the patterns backtrack), then cut: a secret at the cut is masked whole
+    out = [redact_activity(_ANSI.sub("", ln)[:2 * ACTIVITY_LINE_CHARS])[:ACTIVITY_LINE_CHARS] for ln in text]
+    out = [ln for ln in out if ln.strip()][-max(lines, 1):]
+    return out, (None if mtime - now > ACTIVITY_CLOCK_SLACK_S else mtime)
+
+
+def activity_streams(rec: dict, lines: int = 1, now: float | None = None) -> dict[str, tuple[list[str], float | None]]:
+    """A supervised run's readable stream logs (`stdout`, `stderr`) of its evidence folder,
+    each as `_stream_tail`. Any other run, or no evidence folder: empty."""
+    if not supervised_run(rec):
+        return {}
+    folder = rec.get("evidence") or (str(Path(rec["log"]).parent)
+                                     if rec.get("log") and Path(rec["log"]).name == "stdout.log" else "")
+    if not folder:
+        return {}
+    now = time.time() if now is None else now
+    out = {}
+    for stream in ("stdout", "stderr"):
+        tail = _stream_tail(Path(folder) / f"{stream}.log", lines, now)
+        if tail is not None:
+            out[stream] = tail
+    return out
+
+
+def last_activity(rec: dict, lines: int = 1, now: float | None = None) -> tuple[str, list[str], float | None] | None:
+    """(stream, its tail, its write time) of the newer non-empty stream of a supervised run;
+    None when neither shows anything. A stream with a future time is the older one."""
+    shown = [(stream, tail, mtime) for stream, (tail, mtime) in activity_streams(rec, lines, now).items() if tail]
+    if not shown:
+        return None
+    return max(shown, key=lambda s: -1.0 if s[2] is None else s[2])
+
+
+def activity_epoch(rec: dict, now: float | None = None) -> float | None:
+    """The newest write time of a supervised run's non-empty stream logs — the tower's
+    activity signal. None: no signal (another run, nothing written, unreadable, a future time)."""
+    times = [mtime for tail, mtime in activity_streams(rec, 1, now).values() if tail and mtime is not None]
+    return max(times) if times else None
+
+
+def _minutes_since(mtime: float | None, now: float | None = None) -> int | None:
+    return None if mtime is None else max(0, int(((time.time() if now is None else now) - mtime) // 60))
+
+
 def last_output(rec: dict, lines: int = 1) -> tuple[str, int | None]:
     """What the worker shows: the live tmux screen for a tmux worker (escape
-    codes are not words), else the log tail; and minutes since it wrote."""
+    codes are not words), for a supervised run the newer of its two streams
+    (`last_activity`, redacted), else the log tail; and minutes since it wrote."""
+    found = last_activity(rec, lines)
+    if found is not None:
+        return "\n".join(found[1]), _minutes_since(found[2])
     log = Path(rec.get("log") or "")
     mins = int((time.time() - log.stat().st_mtime) // 60) if log.is_file() else None
     if rec.get("tmux_window") and rec.get("state") in (None, "live", "dead", "remote"):
@@ -5462,9 +5546,14 @@ def list_sessions(root: Path) -> int:
         where = ("another host" if r.get("remote") else
                  f"{r.get('tmux_session')}:{r.get('tmux_name')}" if r.get("tmux_window") else f"pid {r.get('pid')}")
         sid = handover_session(r)
+        tail = f" · {since} min ago: {last[-120:]}" if last else ""
+        act = last_activity(r, now=now)
+        if act is not None:  # K1: a supervised run's newer stream, named
+            ago = _minutes_since(act[2], now)
+            tail = f" · activity {'' if ago is None else f'{ago} min ago '}({act[0]}): {act[1][-1]}"
         print(f"- {r['branch']}: {r['phase']} #{r.get('issue')} {r.get('model')} {where} "
               f"{r.get('outcome', r['state']).upper()} ({mins} min)" + (f" · session: {sid}" if sid else "")
-              + (f" · {since} min ago: {last[-120:]}" if last else ""))
+              + tail)
     return 0
 
 
@@ -5507,10 +5596,24 @@ def show_log(root: Path, branch: str, lines: int) -> int:
         print(f"dispatch: no record for {branch}", file=sys.stderr)
         return 2
     _p, rec = found
-    text, mins = last_output(rec, lines)
     head = f"{branch} — {rec.get('phase')} #{rec.get('issue')} {rec.get('model')} — {rec['state']}"
     if sid := handover_session(rec):
         head += f" — session {sid}"
+    if supervised_run(rec):
+        # K1: both streams as activity; the outcome stays the receipt's, a review's result its file's
+        now = time.time()
+        streams = activity_streams(rec, lines, now)
+        print(head + (f" — outcome {rec['outcome']}" if rec.get("outcome") else ""))
+        print("activity — not the outcome")
+        for stream in ("stdout", "stderr"):
+            tail, mtime = streams.get(stream, ([], None))
+            ago = _minutes_since(mtime, now)
+            print(f"{stream}" + (f" ({ago} min ago)" if ago is not None and stream in streams else "")
+                  + (":" if stream in streams else ": (no log)"))
+            if stream in streams:
+                print("\n".join(f"  {ln}" for ln in tail) if tail else "  (nothing yet)")
+        return 0
+    text, mins = last_output(rec, lines)
     print(head + (f" — last write {mins} min ago" if mins is not None else ""))
     print(text or "(nothing yet)")
     return 0

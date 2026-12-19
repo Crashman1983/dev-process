@@ -1642,17 +1642,21 @@ def remote_branches(root: Path, ref: str | None, local_branches: set[str],
 
 def quiet_too_long(minutes_since_commit: int | None, report_minutes_ago: int | None,
                    report_state: str | None, stale_minutes: int,
-                   status_minutes_ago: int | None = None) -> bool:
+                   status_minutes_ago: int | None = None, *,
+                   activity_minutes_ago: int | None = None) -> bool:
     """The one owner of "stale": no commit, no report and no status-file update
     (a cell's `status_file`, #270) for `stale_minutes`, and not parked on a
     waiting state (`PARKED`). No report or status file at all is quiet; an
     unknown commit age is not. The `stale-worker` finding asks it of a
-    worktree, `--wait` of a live session (`stale_sessions`)."""
+    worktree, `--wait` of a live session (`stale_sessions`), which also passes
+    a supervised run's newest stream-log write (`activity_minutes_ago`; None:
+    no signal)."""
     if report_state in PARKED:
         return False
     return ((minutes_since_commit or 0) >= stale_minutes
             and (report_minutes_ago is None or report_minutes_ago >= stale_minutes)
-            and (status_minutes_ago is None or status_minutes_ago >= stale_minutes))
+            and (status_minutes_ago is None or status_minutes_ago >= stale_minutes)
+            and (activity_minutes_ago is None or activity_minutes_ago >= stale_minutes))
 
 
 def status_age(path: str | None, now: float) -> int | None:
@@ -1725,8 +1729,9 @@ def stale_sessions(root: Path, stale_minutes: int) -> list[dict]:
     — each as a synthetic `stale` record naming the last report, the last
     commit and the last printed line. A session's quiet starts no earlier
     than the session: the previous phase's commit is not its silence.
-    `episode` changes with every commit or report, so a session that stirs
-    and falls silent again is a new stale episode."""
+    `episode` changes with every commit or report (and a supervised run's
+    stream-log write), so a session that stirs and falls silent again is a
+    new stale episode."""
     try:
         import dispatch as _dispatch
     except ImportError:
@@ -1745,8 +1750,12 @@ def stale_sessions(root: Path, stale_minutes: int) -> list[dict]:
         own_epoch = int(own.get("epoch") or 0) if own else None
         quiet_commit = int((now - max(commit or 0, started)) // 60)
         quiet_report = None if own_epoch is None else int((now - own_epoch) // 60)
+        # K1: a supervised run's stream logs are a sign of life too (stderr-only workers);
+        # the activity time also keys the episode, so a new silence after it is announced again
+        active = _dispatch.activity_epoch(rec, now) if hasattr(_dispatch, "activity_epoch") else None
         if not quiet_too_long(quiet_commit, quiet_report, (own or {}).get("state"), stale_minutes,
-                              status_age(rec.get("status_file"), now)):
+                              status_age(rec.get("status_file"), now),
+                              activity_minutes_ago=None if active is None else max(0, int((now - active) // 60))):
             continue
         if _dispatch.phase_over(root, rec, own, local=True) is True:
             continue  # done with its phase, waiting to be stopped — not silent work
@@ -1767,7 +1776,8 @@ def stale_sessions(root: Path, stale_minutes: int) -> list[dict]:
             "last_commit": _epoch_iso(commit),
             "minutes_since_commit": None if commit is None else int((now - commit) // 60),
             "last_output": line[-200:],
-            "episode": f"{started}:{max(commit or 0, own_epoch or 0, started)}",
+            "episode": f"{started}:{max(commit or 0, own_epoch or 0, started)}"
+                       + ("" if active is None else f":{int(active)}"),
             "note": f"no report and no commit for {quiet} min — read `dispatch.py log {rec['branch']}`, "
                     f"then nudge it (`dispatch.py say`) or stop it",
         })
