@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.135.0 — Autopilot: every state has a next step, checks run once
+
+The dispatcher can now carry approved work further on its own: every state it reaches either moves on, waits on purpose, or shows a hold with a reason on the Tower board, so nothing ends silently. Each new step is opt-in and switched on one at a time per project: a dwell limit per state, an automatic repair after a red train drop, publication of a sandboxed execute by the controller, an adaptive train size, receipts that later stations read instead of re-running the same tests, and an umbrella that closes only after a fresh integration run. Plans and fixes are checked at the source: a fix that drops an acceptance criterion or an acceptance test that already passes on the base is flagged before review. No route reads more than before; review routes carry up to 32 extra words for the plan-quality notes.
+
+Known limits: flake quarantine, the attest exception for an unavailable reviewer, the controller lease and the cold start were moved to the next release; the budget and the next package are shown, not acted on; the repair acts only on a red train drop and holds in every other case.
+
 ## v2.134.0 — Structural rebuild: one source per rule, fewer words
 
 Each process rule now lives in one place and reaches every tool the same way, and each phase asks a few concrete questions instead of long directions. Almost every route hands the model fewer words to read than before; the gains are modest, a few percent on code review and about a tenth on plan review. Reviews ask the reviewer to weigh each blocker against the strongest evidence that it does not hold. The supervised Codex and Antigravity review keeps exactly the previous release's input, because every measured new wording made that review worse in some way. A refute now has to come from a separate refuter, so a gate-code review that was already running under the previous release needs a fresh refute round before it can pass.
