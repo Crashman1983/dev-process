@@ -5923,6 +5923,7 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         print(f"train: {b} did not board — the preboard check `{cmd}` is red on {base}+{b} twice; "
               "its worker owes a fix (report: blocked)", file=sys.stderr)
         note = f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}"
+        _drop_receipt(root, b, (shas or {}).get(b), "preboard-red", stamp, [cmd])
         if notes is None:
             _write(root, "blocked", note, b)
         else:  # the run writes it after its final report check (v2.128 O, code review r2)
@@ -7171,9 +7172,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                   f"(report: blocked){unfetched}")
             _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: merge conflict — rebase onto {local}"
                    + (" (origin's branches were not fetched)" if unfetched else ""), b)
+            _drop_receipt(root, b, shas.get(b), "conflict", stamp)
         for b in blamed:
             print(f"train: {b} was dropped as the offender — its worker owes a fix (report: blocked)")
             _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: red with it aboard", b)
+            _drop_receipt(root, b, shas.get(b), "red", stamp, blame_sig.get(b))
 
     base_state = ""  # the base's verdict, checked once ("": not yet)
     retried = told = False
@@ -7184,6 +7187,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     unattributed: list[dict] = outcome.setdefault("unattributed", []) if outcome is not None else []
     # the files of this round's red tests, read at rule 1 (#535 T2); None: unknown
     red_files: set[str] | None = None
+    # U1.4: each blamed passenger's failure signature (its round's red tests' files), kept at blame
+    # time — `red_files` is this round's only and is gone by the report
+    blame_sig: dict[str, list[str] | None] = {}
     seen = p.get("reports_seen")  # the report identities at boarding; None: no check
     origin_sources = p.get("origin_reports_seen")
     origin_passengers = {c["branch"] for c in p["candidates"] if (c.get("by") or "").startswith(ORIGIN_PASS)}
@@ -7663,6 +7669,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             if new is not None:
                 offender, ids = new
                 blamed.append(offender)
+                blame_sig[offender] = sorted(red_files) if red_files else None
                 retried = False
                 searching = ""
                 rounds[-1]["offender"] = {"rule": "new-test", "candidate": offender, "ids": ids}
@@ -7755,6 +7762,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 _end_round(measure, f"dropped:{offender}")
                 continue
             blamed.append(offender)
+            blame_sig[offender] = sorted(red_files) if red_files else None
             rounds[-1]["offender"] = {"rule": rule, "candidate": offender}
             # the rest is a new combination: it earns its own flake re-run (the
             # base does not change — its verdict is kept)
@@ -8125,6 +8133,22 @@ def _checked_out(root: Path, b: str) -> bool:
     """Is `b` the branch of a worktree of this clone? None readable counts as yes."""
     r = _git(root, "worktree", "list", "--porcelain")
     return r.returncode != 0 or f"branch refs/heads/{b}" in r.stdout.splitlines()
+
+
+def _drop_receipt(root: Path, branch: str, oid: str | None, cause: str, stamp: str,
+                  signature: list[str] | None = None) -> None:
+    """v2.135 U1.4 (`autopilot.repair`): the drop receipt next to the prose `blocked` — only with
+    the exact boarded OID (dispatch derives the offer id from branch and OID; no OID, no receipt:
+    the prose stands). `signature`: the red tests' files, or the preboard command."""
+    if not oid:
+        return
+    try:
+        import dispatch as _dispatch  # noqa: PLC0415
+        if _dispatch._repair_armed_quiet(root):
+            _dispatch.write_drop_receipt(root, branch=branch, oid=oid, cause=cause, round_=stamp,
+                                         signature=signature)
+    except Exception as exc:  # noqa: BLE001 — a lost receipt is no repair; the prose report stands
+        print(f"train: drop receipt for {branch} not written — {exc}", file=sys.stderr)
 
 
 def _write(root: Path, state: str, note: str, worker: str) -> None:
