@@ -6,6 +6,7 @@ Minimal form: the `train.dropped` row (red, preboard-red) and the rebuild route 
 other trigger holds on the board. The B2 `world` (real records, queue and `start`, a fake worker
 that appends one line per launch) runs each case base and armed: base must stay the base. The
 store paths are spelled out here, so a base without the stores fails on its assertions."""
+import hashlib
 import json
 import os
 import signal
@@ -202,7 +203,7 @@ def test_i1_veto_after_consumption_before_drain(world):
     oq = w.d._owner_questions()
     w.mp.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("plan", (), False, True))
     w.tick()
-    assert _executes(w) == 1 and w.holds("owner-veto")
+    assert _executes(w) == 1 and w.holds("owner-veto-held")  # a veto over a train-fix never becomes rework
 
 
 def test_kill_between_retirement_and_open_holds(world):
@@ -536,6 +537,33 @@ def test_a_regular_file_at_the_queue_path_stops_as_the_base(render, tmp_path):
     assert queue.is_file() and queue.read_text() == "not a directory\n"
 
 
+@pytest.mark.parametrize("left", ["offers-dir", "gen-only"])
+def test_a_damaged_offer_history_flag_off_still_records_a_branch_stop(world, left):
+    """Verify NEW: flag off after an armed past, the offers file is not a regular file (or only
+    the generation counter is left): offer history counts as present — the stop records a
+    branch stop row; restored and re-armed, the branch's earlier offer never repairs."""
+    w = world
+    _armed_only(w)
+    _to_review_pass(w)
+    offers = _offers_path(w)
+    saved = offers.read_text()
+    w.set_autopilot({})
+    offers.unlink()
+    if left == "offers-dir":
+        offers.mkdir()
+    assert (w.d._queue_dir(w.out) / "offers.gen").exists()
+    w.owner_stop()
+    stops = (w.d._queue_dir(w.out) / "offer-stops.jsonl").read_text().splitlines()
+    assert [json.loads(ln)["branch"] for ln in stops] == ["b5"]
+    if offers.is_dir():
+        offers.rmdir()
+    offers.write_text(saved)
+    w.set_autopilot({"repair": True})
+    _drop(w)
+    w.tick()
+    assert _executes(w) == 1 and w.holds("drop-stopped")
+
+
 def test_an_unproven_tip_holds_and_keeps_the_source(world):
     """Armed, the review-pass at a tip without its own qualifying pass stages nothing: the
     source stands on a visible hold. Flag off the base retires it as before."""
@@ -665,6 +693,12 @@ def test_an_open_offer_clock_closes_when_its_tip_landed(world):
     assert len(offered()) == 1  # not told: the clock stays
     w.mp.setattr(w.d._review, "integration_refs", real)
     assert offered() == []
+    # terminal: the landed offer is no longer open — a later unreadable read cannot restart its clock
+    assert _offers(w)[-1]["kind"] == "disposed" and _offers(w)[-1]["why"] == "landed"
+    w.mp.setattr(w.d._review, "integration_refs", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable")))
+    time.sleep(1.0)
+    assert offered() == [] and not w.d._offers_peek(w.out, "b5")
+    assert w.owner_stop() == 2  # nothing open to stop: the base word
 
 
 def test_a_repeated_tick_adds_no_hold(world):
@@ -930,13 +964,20 @@ def _train_drop_world(render, tmp_path):
     oid = _git(out, "rev-parse", "refs/heads/alpha").stdout.strip()
     wt = tmp_path / "wt-alpha"  # the retired review's worktree: the veto check reads it
     assert _git(out, "worktree", "add", "-q", str(wt), "alpha").returncode == 0
-    o = d.offer_id("alpha", oid)
-    d._offer_append(out, {"kind": "offered", "offer_id": o, "branch": "alpha", "oid": oid, "issue": 1, "tier": 2,
-                          "source": {"started": int(time.time()) - 60, "phase": "review", "worktree": str(wt)}})
-    d._offer_append(out, {"kind": "open", "offer_id": o, **d._drops_at(out)})
+    # the store rows spelled out (no helper the base lacks): offer id = the passenger's branch and OID
+    o = hashlib.sha256(json.dumps(["offer", "alpha", oid]).encode()).hexdigest()[:32]
+    drops = _common(out) / "process-drops.jsonl"
+    offers = d._queue_dir(out) / "offers.jsonl"
+    offers.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    with open(offers, "a", encoding="utf-8") as fh:
+        for row in ({"kind": "offered", "offer_id": o, "branch": "alpha", "oid": oid, "issue": 1, "tier": 2,
+                     "source": {"started": int(now) - 60, "phase": "review", "worktree": str(wt)}, "ts": now},
+                    {"kind": "open", "offer_id": o, "ts": now,
+                     "drops_at": drops.stat().st_size if drops.exists() else 0}):
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
     suite = "test ! -e src/BROKEN"
     _run_in_process(_load_train(out), out, push=True, suite=suite, retry=suite)
-    assert [(r["branch"], r["cause"], r["oid"]) for r in _receipts(out)] == [("alpha", "red", oid)]
     return d, out, launches, oid
 
 
@@ -1113,28 +1154,36 @@ def test_a_steward_block_then_started_still_holds_the_train_fix(render, tmp_path
         _kill_all(launches)
 
 
-def test_a_veto_replacing_a_queued_train_fix_keeps_the_drop_report(render, tmp_path, monkeypatch):
-    """r3 #9: an owner veto replaces the queued train-fix with its rework; the rework keeps
-    the train's drop-report exemption (not the OID pin), so the second drain launches it past
-    the train's own `blocked`."""
-    d, out, launches, _oid = _train_drop_world(render, tmp_path)
+def test_a_real_veto_over_a_queued_train_fix_holds(render, tmp_path, monkeypatch):
+    """Verify 9: the owner vetoes (a real ask and veto commit in the source worktree) while the
+    train-fix is queued. It is never turned into rework past the pin: a visible
+    `owner-veto-held`, nothing launches — also on the next drain."""
+    from test_dispatch import Q_BLOCK, Q_PLAN_TEXT
+    from test_dispatch_handoff_invariants import ASKED, VETOED
+    d, out, launches, oid = _train_drop_world(render, tmp_path)
     try:
         real_drain = d.drain
         monkeypatch.setattr(d, "drain", lambda *_a, **_k: 0)
         assert d.chain(out) == 0
         [fix] = [e for e in d.queue_load(out) if e.get("fix")]
-        assert fix["drop_report"] and fix["train_fix"]["oid"] == _oid
+        assert fix["train_fix"]["oid"] == oid
+        wt = out.parent / "wt-alpha"
+        plan = ".process-work/plans/2026-12-09-alpha.md"
+        (wt / plan).parent.mkdir(parents=True, exist_ok=True)
+        (wt / plan).write_text(Q_PLAN_TEXT.replace("#7", "#1"))
+        _git(wt, "add", "-A")
+        _git(wt, "commit", "-q", "-m", "plan")
         oq = d._owner_questions()
-        veto = oq.Veto("q1", ".process-work/plans/p.md", "execute", "A", "Which way?", "not A", "2026-12-19")
-        monkeypatch.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("execute", (veto,), False, True))
+        assert oq.ask(wt, plan, Q_BLOCK.encode(), now=ASKED) == 0
+        qid = _git(wt, "log", "-1", "--format=%s").stdout.strip().rsplit("=", 1)[1]
+        assert oq.veto(out, qid, b"no, by name", now=VETOED) == 0
         monkeypatch.setattr(d, "drain", real_drain)
-        assert d.chain(out) == 0  # first drain: the train-fix is replaced by the veto's rework
-        [rework] = d.queue_load(out)
-        assert rework["drop_report"] == fix["drop_report"] and "train_fix" not in rework
+        for _ in range(2):
+            assert d.chain(out) == 0
+            time.sleep(1.0)
         assert _launched(launches) == []
-        assert d.chain(out) == 0  # second drain: the rework launches past the train's own report
-        time.sleep(1.5)
-        assert _launched(launches) == ["execute"] and d.queue_load(out) == []
+        assert [e["launch_id"] for e in d.queue_load(out)] == [fix["launch_id"]]  # never rework
+        assert [h for h in d.open_holds(out) if h.get("reason") == "owner-veto-held"]
     finally:
         _kill_all(launches)
 
@@ -1291,7 +1340,7 @@ def rebuild_review(render, tmp_path):
     by the real `start` and passed at the tip (round 2). `chain` then judges that review."""
     made = []
 
-    def make(armed: bool, done: bool, *, speckit: bool = False, unpushed: bool = False):
+    def make(armed: bool, done: bool, *, speckit: bool = False, unpushed: bool = False, patch=None):
         top = tmp_path / f"r{len(made)}"
         top.mkdir()
         out = render(top / "repo", {"project_name": "d", "modules": {"speckit": True} if speckit else {}})
@@ -1344,6 +1393,8 @@ def rebuild_review(render, tmp_path):
             _git(wt, "add", "-A")
             _git(wt, "commit", "-q", "-m", "later, not pushed")
         d.plan_gates = lambda *_a, **_k: None  # the project's plan gates are not this route's subject
+        for name, wrap in (patch or {}).items():
+            setattr(d, name, wrap(getattr(d, name)))
         d._report.write_report(out, "review-pass", issue=55, note="", worker=BR, model="claude-opus-5")
         assert d.chain(out) == 0
         time.sleep(1.5)
@@ -1380,3 +1431,31 @@ def test_a_rebuild_whose_local_tip_differs_from_origin_holds_armed(rebuild_revie
     """r3 #7: the rebuild check reads the artifact the final lens cleared (the local worktree
     tip); local and origin differ — `rebuild-held`, nothing launched, even with a task open."""
     assert rebuild_review(True, False, unpushed=True) == ([], [("review", True)], True)
+
+
+def test_a_rebuild_with_unreadable_plans_holds_armed(rebuild_review):
+    """Verify 7: the rebuild metadata cannot be read at the cleared tip — `rebuild-held`, never
+    execute (even with a task open)."""
+    assert rebuild_review(True, False, patch={"_rebuild_reviewed": lambda _real: lambda *_a, **_k: None}) == (
+        [], [("review", True)], True)
+
+
+def test_the_rebuild_task_check_reads_the_origin_value_compared(rebuild_review):
+    """Verify 7: the task check reads exactly the origin tip the rebuild check compared — no
+    second resolve of origin (a task open there: execute)."""
+    asked, compared = [], []
+
+    def spy_origin(real):
+        def tip(*a, **k):
+            compared.append(real(*a, **k))
+            return compared[-1]
+        return tip
+
+    def spy_tasks(real):
+        def done(root, tip):
+            asked.append(tip)
+            return real(root, tip)
+        return done
+    got = rebuild_review(True, False, patch={"_tip_on_origin": spy_origin, "_tasks_done_at": spy_tasks})
+    assert got == (["execute"], [("execute", False)], False)
+    assert asked and asked[-1] in compared and asked[-1]

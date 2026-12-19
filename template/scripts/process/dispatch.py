@@ -6690,8 +6690,21 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
         return ("launch-held", f"the source worktree is on {on or 'a detached or unreadable HEAD'}, not {branch}",
                 None)
     oq = _owner_questions()
+    probe = {"branch": branch, "worktree": wt, "phase": e["phase"], "issue": e["issue"],
+             "plan_review": bool(e.get("plan_review"))}
     pin = e.get("train_fix")
     if isinstance(pin, dict):
+        # U1.4: an owner veto over a queued train-fix is never turned into rework past the pin —
+        # it holds visibly (a real veto commit also moves the checkout: read the veto first)
+        try:
+            vetoed = oq.veto_state(root, probe, None, _this())
+        except Exception as exc:  # noqa: BLE001 — unreadable is a veto (fail closed)
+            vetoed = f"the veto cannot be read: {type(exc).__name__}: {exc}"
+        if vetoed is not False:
+            ids = ",".join(v.id for v in vetoed.vetoes) if isinstance(vetoed, oq.VetoState) else ""
+            return ("owner-veto-held", f"an owner veto{f' q={ids}' if ids else ''} stands over the queued "
+                                       f"train-fix of {branch} — nothing launched, the steward decides",
+                    vetoed if isinstance(vetoed, str) else ids)
         if moved := _train_fix_pin(root, branch, pin.get("oid"), checkout=Path(wt)):
             return ("repair-moved", moved, pin.get("oid"))
     drop = e.get("drop_report")
@@ -6722,8 +6735,6 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
                                    "source started", rep.get("epoch"))
         if why := _unresolved_decision(root, branch, head):
             return ("launch-held", f"{branch} waits on the owner: {why}", head)
-    probe = {"branch": branch, "worktree": wt, "phase": e["phase"], "issue": e["issue"],
-             "plan_review": bool(e.get("plan_review"))}
     try:
         state = oq.veto_state(root, probe, None, _this())
     except Exception as exc:  # noqa: BLE001 — unreadable is a veto (fail closed)
@@ -6811,10 +6822,7 @@ def _launch_gate(root: Path, entries: list[dict], e: dict) -> bool:
         fresh = {"issue": e["issue"], "phase": state.target, "tier": e.get("tier"), "branch": branch,
                  **({"cls": e["cls"]} if e.get("cls") else {}),
                  **({"track": e["track"]} if e.get("track") else {}),
-                 "brief": oq.return_brief(state.vetoes), "launch_id": uuid.uuid4().hex, "source": dict(src),
-                 # U1.4: the train's drop report stays read past for the veto's rework (the OID pin
-                 # was the repair's: the rework is the owner's word on this branch, not a train-fix)
-                 **({"drop_report": dict(e["drop_report"])} if isinstance(e.get("drop_report"), dict) else {})}
+                 "brief": oq.return_brief(state.vetoes), "launch_id": uuid.uuid4().hex, "source": dict(src)}
         twin = [x for x in entries if x is not e and "intent" not in x and x.get("source") == src
                 and x["phase"] == fresh["phase"] and x.get("brief") == fresh["brief"]]
         if twin:  # the veto's rework is already staged for this source: this row only goes
@@ -7042,14 +7050,18 @@ def _offer_append(root: Path, row: dict) -> None:
 
 
 def _offer_states(rows: list[dict]) -> dict[str, dict]:
-    """offer id → {offered: row, state: offered|open|stopped|consumed, consumed: row?}. A stop
-    is final; `consumed` follows only an `open` (the consumer checks it under the lock)."""
+    """offer id → {offered: row, state: offered|open|stopped|consumed|landed, consumed: row?}. A
+    stop is final, and so is `landed` (a `disposed` row, why `landed`: the offered tip reached the
+    integration branch); `consumed` follows only an `open` (the consumer checks it under the lock)."""
     out: dict[str, dict] = {}
     for r in rows:
         o = r.get("offer_id")
         if r["kind"] == "offered" and o not in out:
             out[o] = {"offered": r, "state": "offered"}
-        elif o in out and out[o]["state"] != "stopped":
+        elif o in out and r["kind"] == "disposed" and r.get("why") == "landed":
+            if out[o]["state"] in ("offered", "open"):
+                out[o]["state"] = "landed"
+        elif o in out and out[o]["state"] not in ("stopped", "landed"):
             if r["kind"] == "open" and out[o]["state"] == "offered":
                 out[o].update(state="open", open=r)
             elif r["kind"] == "stopped" and out[o]["state"] != "consumed":
@@ -7061,7 +7073,9 @@ def _offer_states(rows: list[dict]) -> dict[str, dict]:
 
 def _offer_snapshot(root: Path, branch: str) -> list[list[str]]:
     """The branch's offers as [id, state] (and its branch stops), read-only; raises when unreadable."""
-    if not (_records_dir(root) / "queue" / OFFERS_FILE).is_file():
+    if (history := _offer_history(root)) != "file":
+        if history == "damaged":
+            raise _QueueReadError(f"{_records_dir(root) / 'queue' / OFFERS_FILE} is not a regular readable file")
         return []
     states = _offer_states(_offers_load(root))
     stops = (_records_dir(root) / "queue" / OFFER_STOPS_FILE)
@@ -7071,11 +7085,26 @@ def _offer_snapshot(root: Path, branch: str) -> list[list[str]]:
         [["branch-stop", str(n)]] if n else [])
 
 
+def _offer_history(root: Path) -> str:
+    """Read-only: `none` (neither the offers file in any form nor the generation counter — a
+    never-armed repo, a damaged queue path included), `file` (a regular offers file), else
+    `damaged` (offer history was written, its file is not a regular readable one)."""
+    q = _records_dir(root) / "queue"
+    try:
+        offers, gen = q / OFFERS_FILE, q / OFFER_GEN_FILE
+        if offers.is_file():
+            return "file"
+        return "damaged" if os.path.lexists(offers) or os.path.lexists(gen) else "none"
+    except OSError:
+        return "none" if not q.is_dir() else "damaged"
+
+
 def _offers_peek(root: Path, branch: str) -> bool:
-    """A staged or open offer of the branch, or an unreadable store (it may hold one). Read-only:
-    no offer history (no regular offers file) is the base — a damaged queue path included."""
-    if not (_records_dir(root) / "queue" / OFFERS_FILE).is_file():
-        return False
+    """A staged or open offer of the branch, or a damaged store (it may hold one). Read-only:
+    no offer history is the base."""
+    history = _offer_history(root)
+    if history != "file":
+        return history == "damaged"
     try:
         states = _offer_states(_offers_load(root))
     except (_QueueReadError, OSError):
@@ -7112,8 +7141,10 @@ def _offer_stop_all(root: Path, branch: str) -> list[str]:
     An unreadable offer history never blocks the stop: a branch-scoped stop row goes to its own
     file, and the consumer treats every offer of the branch staged before it as stopped."""
     try:
+        if _offer_history(root) == "damaged":
+            raise _QueueReadError("not a regular readable file")
         states = _offer_states(_offers_load(root))
-    except _QueueReadError as exc:
+    except (_QueueReadError, OSError) as exc:
         path = _queue_dir(root) / OFFER_STOPS_FILE
         gen = _offer_gen(root)
         with open(path, "a", encoding="utf-8") as fh:
@@ -7281,6 +7312,9 @@ def _repair_one(root: Path, rc: dict, states: dict, rows: list[dict], entries: l
             return None  # staged, its source stands: the next tick redoes the handoff
         hold("offer-unconfirmed", "a staged offer whose retirement is not recorded")
         return dispose("unconfirmed")
+    if st["state"] == "landed":
+        hold("drop-landed", "the offered tip is in the integration branch already — nothing to repair")
+        return dispose("landed")
     if st["state"] == "stopped":
         hold("drop-stopped", "the offer was stopped — a stopped passenger is never repaired")
         return dispose("stopped")
@@ -9112,6 +9146,14 @@ def _autopilot_dwell(root: Path, *, dry_run: bool = False) -> int:
     for o, st in _offer_states(offer_rows).items():
         scope, key = f"offered:{o}", hold_id("offer", o, "open")
         landed = st["state"] == "open" and _landed(root, st["offered"].get("oid"))  # unreadable: not landed
+        if landed and not dry_run:  # terminal: the offer is no longer open, its clock cannot restart
+            try:
+                with _QueueLock(root):
+                    if _offer_states(_offers_load(root)).get(o, {}).get("state") == "open":
+                        _offer_append(root, {"kind": "disposed", "receipt": f"landed:{o}", "offer_id": o,
+                                             "why": "landed"})
+            except (_QueueReadError, OSError, SystemExit) as exc:
+                print(f"dispatch: the landed offer {o[:12]} stays open — {exc}", file=sys.stderr)
         if st["state"] == "open" and o in opened and not landed:
             branch = st["offered"].get("branch")
             clock(scope, key, opened[o], "review-pass", None, {"branch": branch, "state": "offered",
@@ -9926,8 +9968,10 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
         # the artifact the final lens cleared (the worktree's tip); one that differs from origin's, or a
         # state that cannot be read, holds too
         local, origin = _out(wt_rec, "rev-parse", "HEAD"), _tip_on_origin(root, branch, fetch=False)
-        if any(_rebuild_reviewed(root, branch, t) for t in {local, origin} if t) and (
-                not local or local != origin or work_complete_on_origin(root, branch) is not False):
+        seen = [_rebuild_reviewed(root, branch, t) for t in {local, origin} if t]
+        # the task check reads the one origin value compared above (no second resolve)
+        if any(v is not False for v in seen) and (
+                not local or local != origin or None in seen or _tasks_done_at(root, origin) is not False):
             return Hold(f"dispatch: {branch} passed its rebuild plan review with every task done, an unpublished "
                         "or unreadable tip; the rebuild route is not in this release — nothing launched, the "
                         "steward decides", "stderr", reason="rebuild-held")
@@ -9935,14 +9979,26 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
                    note=f"dispatch: {branch} — {why}" if why else None)
 
 
-def _rebuild_reviewed(root: Path, branch: str, tip: str) -> bool:
-    """U1.4: the branch's own plans at `tip` carry a `REPLAN … rebuild` line."""
-    for rel in own_plans_at(root, tip, branch, include_base=bool(branch)):
+def _rebuild_reviewed(root: Path, branch: str, tip: str) -> bool | None:
+    """U1.4: the branch's own plans at `tip` carry a `REPLAN … rebuild` line. None: the plans
+    at `tip` cannot be read (the caller holds, never executes)."""
+    plans = _own_plan_texts_at(root, tip, branch, include_base=bool(branch), strict=True)
+    if plans is None:
+        return None
+    for rel, text in plans.items():
         if rel.endswith("/tasks.md"):
-            rel = rel[: -len("tasks.md")] + "plan.md"
-        if _rebuild_lines(_out(root, "show", f"{tip}:{rel}") or ""):
+            text = _out(root, "show", f"{tip}:{rel[: -len('tasks.md')] + 'plan.md'}") or ""
+        if _rebuild_lines(text):
             return True
     return False
+
+
+def _tasks_done_at(root: Path, tip: str | None) -> bool | None:
+    """Every task of the own plans at exactly `tip` ticked (fenced examples aside); None unreadable."""
+    plans = _own_plan_texts_at(root, tip, strict=True) if tip and _review.GIT_SHA.fullmatch(tip) else None
+    if not plans:
+        return None
+    return not any(_OPEN_TASK.search(_FENCE.sub("", text)) for text in plans.values())
 
 
 def judge_plan_gates(ctx: ChainContext, run_gate) -> GateResult:
