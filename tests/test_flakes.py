@@ -1203,3 +1203,90 @@ def test_red_again_is_empty_for_a_failed_id_outside_keep_or_beyond_the_first_run
     assert f.red_again(plan, [None]) == []
     whole = _narrow_plan(f, [None])  # a session that ran whole is no narrowed proof
     assert f.red_again(whole, [_again(whole, 0, ["t.py::a"])]) == []
+
+
+# --- v2.136 Q: the quarantine store, its CLI and its findings (#490, AC-8) ----------------
+
+Q_TID = "tu/test_u.py::test_flaky"
+
+
+def _q_repo(tmp_path):
+    root = tmp_path / "q"
+    root.mkdir()
+    for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                 ["config", "commit.gpgsign", "false"]):
+        subprocess.run(["git", "-C", str(root), *args], check=True)
+    (root / "tu").mkdir()
+    (root / "tu/test_u.py").write_text("def test_flaky(): pass\n")
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "base"], check=True)
+    return root
+
+
+def _q_cli(root, *args):
+    return subprocess.run([sys.executable, str(PROC / "flakes.py"), "quarantine", *args], cwd=root,
+                          capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+
+
+def _q_entries(root):
+    p = root / ".git/process-quarantine.json"
+    return json.loads(p.read_text())["entries"] if p.exists() else None
+
+
+def test_quarantine_add_refuses_incomplete_entries(tmp_path):
+    root = _q_repo(tmp_path)
+    assert _q_entries(root) is None  # the base control: no store until an entry is added
+    r = _q_cli(root, "add", Q_TID, "--issue", "#7")
+    assert r.returncode == 0, r.stdout + r.stderr
+    (entry,) = _q_entries(root)
+    assert entry["id"] == Q_TID and entry["file"] == "tu/test_u.py" and entry["issue"] == "#7"
+    assert entry["from"] == "main", entry  # the checkout it was added from
+    import datetime as dt
+    span = dt.datetime.fromisoformat(entry["until"].replace("Z", "+00:00")) \
+        - dt.datetime.fromisoformat(entry["added"].replace("Z", "+00:00"))
+    assert span == dt.timedelta(days=14), entry
+    refusals = [
+        (("add", Q_TID), "an issue"),                                      # no issue
+        (("add", Q_TID, "--issue", " "), "an issue"),
+        (("add", Q_TID, "--issue", "#7", "--days", "15"), "at most 14 days"),
+        (("add", Q_TID, "--issue", "#7", "--days", "0"), "at most 14 days"),
+        (("add", "test_flaky", "--issue", "#7"), "names no file"),        # no file
+        (("add", "tu/test_gone.py::test_x", "--issue", "#7"), "not a tracked file"),
+    ]
+    for args, why in refusals:
+        r = _q_cli(root, *args)
+        assert r.returncode == 1 and why in r.stdout + r.stderr, (args, r.stdout + r.stderr)
+    subprocess.run(["git", "-C", str(root), "checkout", "-q", "-b", "feature"], check=True)
+    r = _q_cli(root, "add", "tu/test_u.py::test_other", "--issue", "#8")
+    assert r.returncode == 1 and "only from the integration branch" in r.stdout + r.stderr, r.stdout + r.stderr
+    assert [e["id"] for e in _q_entries(root)] == [Q_TID]  # nothing refused was written
+    r = _q_cli(root, "list")
+    assert r.returncode == 0 and Q_TID in r.stdout and "valid" in r.stdout, r.stdout + r.stderr
+    subprocess.run(["git", "-C", str(root), "checkout", "-q", "main"], check=True)
+    r = _q_cli(root, "drop", Q_TID)
+    assert r.returncode == 0 and _q_entries(root) == [], r.stdout + r.stderr
+
+
+def _q_armed(root, flags):
+    (root / "docs/process").mkdir(parents=True, exist_ok=True)
+    (root / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {}, **flags}))
+
+
+def test_quarantine_entries_are_tower_findings(tmp_path):
+    root = _q_repo(tmp_path)
+    f = _flakes()
+    assert _q_cli(root, "add", Q_TID, "--issue", "#7").returncode == 0
+    entries = _q_entries(root)
+    entries.append({**entries[0], "id": "tu/test_u.py::test_old", "until": "2020-01-02T00:00:00Z",
+                    "added": "2020-01-01T00:00:00Z"})
+    (root / ".git/process-quarantine.json").write_text(json.dumps({"entries": entries}))
+    _q_armed(root, {})  # the base control: the flag off, no quarantine finding
+    assert [x for x in f.flaky_findings(root) if x["kind"].startswith("quarantine")] == []
+    _q_armed(root, {"checks": {"quarantine": True}})
+    got = {x["kind"]: x for x in f.flaky_findings(root) if x["kind"].startswith("quarantine")}
+    assert set(got) == {"quarantined", "quarantine-invalid"}, got
+    assert got["quarantined"]["test_id"] == Q_TID and "#7" in got["quarantined"]["what"]
+    assert "expired" in got["quarantine-invalid"]["what"], got
+    for x in got.values():  # the tower's schema (`tower._valid_finding`)
+        assert x["severity"] in ("high", "medium", "low")
+        assert all(isinstance(x[k], str) and x[k].strip() for k in ("kind", "what", "because"))

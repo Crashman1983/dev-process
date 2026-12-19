@@ -296,7 +296,8 @@ def ledger(root: Path) -> list[dict]:
 def flaky_findings(root: Path, now: float | None = None) -> list[dict]:
     """Tower findings (`flaky`, high): a test id healed FLAKY_HITS times within
     FLAKY_DAYS days. A heal in a lane's busy window or after a load wait (v2.119) is
-    recorded, never counted. Also `environment-load` (`load_findings`)."""
+    recorded, never counted. Also `environment-load` (`load_findings`) and, under
+    `checks.quarantine`, `quarantined` / `quarantine-invalid` (`quarantine_findings`)."""
     now = time.time() if now is None else now
     since = now - FLAKY_DAYS * 86400
     hits: dict[str, int] = {}
@@ -312,7 +313,211 @@ def flaky_findings(root: Path, now: float | None = None) -> list[dict]:
              "what": f"{tid} healed {n} times in {FLAKY_DAYS} days",
              "because": "a flaky test is a defect — fix or quarantine it today "
                         "(testing.md, Suite discipline; the ledger is process-flakes.jsonl)"}
-            for tid, n in sorted(hits.items()) if n >= FLAKY_HITS] + load_findings(root, now, entries)
+            for tid, n in sorted(hits.items()) if n >= FLAKY_HITS] + load_findings(root, now, entries) \
+        + quarantine_findings(root, now)
+
+
+# --- the quarantine (v2.136 Q, #490; testing.md, "Suite discipline") ----------------------
+# Data, never a skip marker: `<git-common-dir>/process-quarantine.json`, outside every tree,
+# so no branch carries or inherits an entry. Only the local branch push reads it, and only
+# under `checks.quarantine` (flag off: the file is never opened). An entry names the
+# repository-relative file and test id, the issue, `added`, `until` (at most 14 days after
+# `added`) and `from` (the branch checked out when it was added: the integration branch).
+# Validity is offline: complete, not expired, at most 14 days long, not from the pushing
+# branch. An invalid entry suppresses nothing, and the push says why.
+
+QUARANTINE = "process-quarantine.json"
+QUARANTINE_DAYS = 14
+QUARANTINE_FIELDS = ("file", "id", "issue", "added", "until", "from")
+QUARANTINE_BYTES = 1 << 20
+
+
+def quarantine_armed(cfg: dict | None) -> bool:
+    return ((cfg or {}).get("checks") or {}).get("quarantine") is True
+
+
+def quarantine_path(root: Path) -> Path | None:
+    common = _common(root)
+    return None if common is None else common / QUARANTINE
+
+
+def _iso(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _when(value) -> float | None:
+    import datetime as dt  # noqa: PLC0415
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return None
+    try:
+        t = dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+    return t.timestamp()
+
+
+def quarantine_entries(root: Path) -> tuple[list, str | None]:
+    """The store's entries, or why it cannot be read (then nothing is suppressed). No file:
+    no entries."""
+    path = quarantine_path(root)
+    if path is None:
+        return [], "the git common dir cannot be read"
+    try:
+        raw = _read_bounded(path, limit=QUARANTINE_BYTES)
+    except Unread as exc:
+        return ([], None) if str(exc) == "missing" else ([], f"{QUARANTINE}: {exc}")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return [], f"{QUARANTINE} is not JSON"
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        return [], f"{QUARANTINE} has no `entries` list"
+    return data["entries"], None
+
+
+def quarantine_problem(entry, now: float, pushing=frozenset()) -> str | None:
+    """Why an entry suppresses nothing, or None (valid)."""
+    if not isinstance(entry, dict):
+        return "not an object"
+    for field in QUARANTINE_FIELDS:
+        if not isinstance(entry.get(field), str) or not entry[field].strip():
+            return f"no {field}"
+    path, sep, name = entry["id"].partition("::")
+    if not sep or not path or not name:
+        return "the id names no file (path::name)"
+    if path != entry["file"]:
+        return "the id is not in its file"
+    import posixpath  # noqa: PLC0415
+    if posixpath.normpath(path) != path or path.startswith(("/", "../")):
+        return "the file is not repository-relative"
+    added, until = _when(entry["added"]), _when(entry["until"])
+    if added is None or until is None:
+        return "a date is not YYYY-MM-DDTHH:MM:SSZ"
+    if added > now + 60:
+        return f"added in the future ({entry['added']})"
+    if until <= now:
+        return f"expired {entry['until']}"
+    if until - added > QUARANTINE_DAYS * 86400:
+        return f"longer than {QUARANTINE_DAYS} days"
+    if entry["from"] in pushing:
+        return f"added from the pushing branch {entry['from']}"
+    return None
+
+
+def quarantine_split(root: Path, now: float | None = None, pushing=frozenset()) \
+        -> tuple[list[dict], list[tuple[object, str]], str | None]:
+    """`(valid, [(invalid entry, why)], why the store is unreadable)`."""
+    now = time.time() if now is None else now
+    entries, why = quarantine_entries(root)
+    valid, invalid = [], []
+    for e in entries:
+        problem = quarantine_problem(e, now, pushing)
+        if problem is None:
+            valid.append(e)
+        else:
+            invalid.append((e, problem))
+    return valid, invalid, why
+
+
+def _entry_name(entry) -> str:
+    return entry.get("id") if isinstance(entry, dict) and isinstance(entry.get("id"), str) else "an entry"
+
+
+def quarantine_findings(root: Path, now: float | None = None) -> list[dict]:
+    """Tower findings while `checks.quarantine` is armed: `quarantined` per valid entry and
+    `quarantine-invalid` per invalid one (or an unreadable store). Flag off: the store is
+    never opened."""
+    import testing_config  # noqa: PLC0415
+    try:
+        cfg = testing_config.load(Path(root))
+    except testing_config.ConfigError:
+        return []
+    if not quarantine_armed(cfg):
+        return []
+    valid, invalid, why = quarantine_split(root, now)
+    out = [{"kind": "quarantined", "severity": "medium", "test_id": e["id"],
+            "what": f"{e['id']} quarantined until {e['until']} ({e['issue']})",
+            "because": "a quarantined red passes the branch push only — fix it before the entry expires "
+                       "(testing.md, Suite discipline)"} for e in valid]
+    out += [{"kind": "quarantine-invalid", "severity": "medium",
+             "what": f"{_entry_name(e)}: {problem} — it suppresses nothing",
+             "because": f"fix or drop the entry (flakes.py quarantine list; {QUARANTINE})"} for e, problem in invalid]
+    if why:
+        out.append({"kind": "quarantine-invalid", "severity": "medium", "what": f"{why} — nothing is suppressed",
+                    "because": f"fix or remove {QUARANTINE} (flakes.py quarantine list)"})
+    return out
+
+
+def _git_line(root: Path, *args: str) -> str | None:
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _write_quarantine(path: Path, entries: list) -> None:
+    tmp = path.with_name(f".{QUARANTINE}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"entries": entries}, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def quarantine_main(root: Path, a) -> int:
+    """`flakes.py quarantine add|drop|list` (the CLI writes the store; testing.md)."""
+    path = quarantine_path(root)
+    if path is None:
+        print("quarantine: not a git checkout", file=sys.stderr)
+        return 1
+    entries, why = quarantine_entries(root)
+    if why and a.action != "list":
+        print(f"quarantine: {why} — fix or remove it first", file=sys.stderr)
+        return 1
+    if a.action == "list":
+        if why:
+            print(f"quarantine: {why} — nothing is suppressed")
+        now = time.time()
+        for e in entries:
+            problem = quarantine_problem(e, now)
+            if isinstance(e, dict):
+                print(f"{_entry_name(e)}  {e.get('issue')}  until {e.get('until')}  from {e.get('from')}  "
+                      + ("valid" if problem is None else f"invalid — {problem}"))
+            else:
+                print(f"an entry: invalid — {problem}")
+        return 0
+    if a.action == "drop":
+        kept = [e for e in entries if _entry_name(e) != a.id]
+        if len(kept) == len(entries):
+            print(f"quarantine: no entry for {a.id}", file=sys.stderr)
+            return 1
+        _write_quarantine(path, kept)
+        print(f"quarantine: dropped {a.id}")
+        return 0
+    refuse = None
+    file, sep, name = a.id.partition("::")
+    branch = _git_line(root, "symbolic-ref", "--short", "-q", "HEAD")
+    import check_review  # noqa: PLC0415
+    integration = [t.removeprefix("refs/heads/") for t in check_review.integration_targets(root)]
+    if not a.issue or not a.issue.strip():
+        refuse = "an entry needs an issue (--issue)"
+    elif not 1 <= a.days <= QUARANTINE_DAYS:
+        refuse = f"the expiry is at most {QUARANTINE_DAYS} days out (--days 1..{QUARANTINE_DAYS})"
+    elif not sep or not file or not name:
+        refuse = "the id names no file (path::name, repository-relative)"
+    elif _git_line(root, "ls-files", "--error-unmatch", "--", file) is None:
+        refuse = f"{file} is not a tracked file"
+    elif branch is None or branch not in integration:
+        refuse = (f"an entry is added only from the integration branch checkout "
+                  f"({', '.join(integration)}; here: {branch or 'a detached HEAD'}) — never from the branch it would unblock")
+    if refuse:
+        print(f"quarantine: {refuse} — not added", file=sys.stderr)
+        return 1
+    now = time.time()
+    entry = {"file": file, "id": a.id, "issue": a.issue.strip(), "added": _iso(now),
+             "until": _iso(now + a.days * 86400), "from": branch}
+    _write_quarantine(path, [e for e in entries if _entry_name(e) != a.id] + [entry])
+    print(f"quarantine: {a.id} until {entry['until']} ({entry['issue']}) — honoured by the branch push "
+          "under checks.quarantine only")
+    return 0
 
 
 # --- the environment's causes (one owner: train's `abort_cause` reads them here) ----------
@@ -1506,7 +1711,23 @@ def main(argv: list[str]) -> int:
     t = sub.add_parser("timeouts", help="what the train reads from a red run's output")
     t.add_argument("file", help="the captured output, or - for stdin")
     t.add_argument("--signature", action="append", default=[], help="a literal timeout text (as timeout_signatures)")
+    q = sub.add_parser("quarantine", help="the branch push's quarantine (checks.quarantine; testing.md)",
+                       description=f"Entries live in <git-common-dir>/{QUARANTINE}. `add` works only on the "
+                                   f"integration branch checkout, needs an issue, expires at most "
+                                   f"{QUARANTINE_DAYS} days out. Only the local branch push honours an entry, "
+                                   "and only for a direct pytest step opted in with red_ids narrow.")
+    qs = q.add_subparsers(dest="action", required=True)
+    qa = qs.add_parser("add", help="quarantine one test id (path::name, repository-relative)")
+    qa.add_argument("id")
+    qa.add_argument("--issue", default=None)
+    qa.add_argument("--days", type=int, default=QUARANTINE_DAYS)
+    qd = qs.add_parser("drop", help="remove an entry")
+    qd.add_argument("id")
+    qs.add_parser("list", help="every entry and whether it is valid")
     a = ap.parse_args(argv)
+    if a.command == "quarantine":
+        top = _git_line(Path.cwd(), "rev-parse", "--show-toplevel")
+        return quarantine_main(Path(top) if top else Path.cwd(), a)
     text = sys.stdin.read() if a.file == "-" else Path(a.file).read_text(encoding="utf-8", errors="replace")
     r = scan_text(text, a.signature)
     print(f"records: {r.records}")
