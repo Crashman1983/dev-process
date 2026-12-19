@@ -61,6 +61,7 @@ DECISION 2026-12-19 owner: #378 "Nicht jetzt, weiter messen (Empfohlen)" — rol
 | `process_kpis.py` | M | other streams that need a number name it in M's registry |
 | `docs/process/mechanisms.json` | M creates it | each stream adds the entries for its own new keys in its last task, after M has merged; the completeness test names any missing one |
 | `testing_config.py` parse and `checks`/`train` keys | B | D adds its own key block (`finish`, `d8`, `gates`) after B's |
+| `heal_plugin/pytest_heal.py` | B | quarantine replay deselection only |
 | `testing.md` | B | D adds the content-scoped gate paragraph after B's sections |
 
 ## Integration

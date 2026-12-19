@@ -647,6 +647,23 @@ def test_v2133_q_wording_and_its_protections(render_ro):
     assert "(rules/review-judgment.md)" in flat("docs/process/verification-independence.md")
 
 
+def test_testing_md_names_the_quarantine_mechanism(render_ro):
+    """v2.136 Q (AC-9): Suite discipline names the file, the command, validity and scope, and
+    what a suppressed push leaves; the "closed issue" clause gives way to the tower and the
+    expiry. The paragraph does not grow."""
+    out = render_ro({"project_name": "demo"})
+    testing = " ".join(_read(out, "docs/process/testing.md").split())
+    section = testing.split("## Suite discipline", 1)[1].split(" - A **viewport", 1)[0]
+    for token in ("`<git-common-dir>/process-quarantine.json`", "`flakes.py quarantine add|drop|list`",
+                  "from the integration-branch checkout only", "at most 14 days out", "`checks.quarantine`",
+                  "only the local branch push honours it", "a direct pytest step opted in with `red_ids` `narrow`",
+                  "leaving no stamp, certificate or proof", "from the pushing branch skips nothing and says why",
+                  "Open entries show on the tower; expiry bounds them."):
+        assert token in section, token
+    assert "whose issue is closed" not in section and "the template ships none" not in section
+    assert len(section.split()) <= 134, len(section.split())  # the base's bullet: 134 words
+
+
 # refute.md's whitespace word count at the base of the bundle alternative; the
 # alternative replaces a sentence, so the route document does not grow
 REFUTE_WORDS_AT_BASE = 2202
