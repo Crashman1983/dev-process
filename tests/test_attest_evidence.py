@@ -4954,3 +4954,80 @@ def test_author_models_keeps_implementing_rows_when_armed(repo):
     _row(repo, "claude-opus-5")  # an execute row (no review phase) still counts
     r = _attest(repo, "--with", _report(repo))
     assert r.returncode == 1 and "attest the cross-model lens" in r.stderr, r.stderr
+
+
+# --- C1 (#268): gate code owes cross-model below the tier threshold, armed ---------
+
+def _main_policy(repo, rules):
+    """The project's local policy on main before the fork: the reviewed base reads it."""
+    _git(repo, "checkout", "-q", "main")
+    (repo / "docs/process/model-policy.local.json").write_text(json.dumps({"review_evidence": rules}))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "chore: policy")
+    _git(repo, "checkout", "-q", "7-widget")
+    _git(repo, "rebase", "-q", "main")
+
+
+def _refuted_gate_change(repo):
+    _gate_change(repo)
+    _append(repo, PLAN_FILE, "REFUTE work=widget round=1: survives: one gate constant", commit="docs: refute")
+
+
+OWN_FAMILY = "bundle,non-implementing"
+
+
+def test_gate_code_owes_cross_model_below_the_threshold_when_armed(repo):
+    twin = repo.parent / "twin"
+    shutil.copytree(repo, twin, symlinks=True)
+    for r in (repo, twin):
+        _main_policy(r, {"cross_model_from_tier": 3, "gate_code_cross_model": True})
+    _refuted_gate_change(repo)
+    r = _attest(repo, "--with", _report(repo), independence=OWN_FAMILY)
+    assert r.returncode == 1, r.stderr
+    assert "without 'cross-model'" in r.stderr and "gate code" in r.stderr, r.stderr
+    # the twin without gate code: the threshold of 3 still decides
+    r = _attest(twin, "--with", _report(twin), independence=OWN_FAMILY)
+    assert r.returncode == 0, r.stderr
+
+
+def _git_failing_diff(tmp_path):
+    """A `git` on PATH that fails `git … diff …` alone: both commits still resolve."""
+    real = shutil.which("git")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        "sub=\"\"\n"
+        "skip=0\n"
+        "for x in \"$@\"; do\n"
+        "  if [ $skip = 1 ]; then skip=0; continue; fi\n"
+        "  case \"$x\" in -C|-c) skip=1; continue;; -*) continue;; esac\n"
+        "  sub=\"$x\"; break\n"
+        "done\n"
+        "if [ \"$sub\" = diff ]; then echo 'fatal: injected' >&2; exit 128; fi\n"
+        f"exec {real} \"$@\"\n")
+    wrapper.chmod(0o755)
+    return {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+
+
+def test_unknown_gate_code_owes_cross_model_when_armed(repo, tmp_path):
+    """No gate path changes: only the diff git cannot list owes the second family."""
+    _main_policy(repo, {"cross_model_from_tier": 3, "gate_code_cross_model": True})
+    _append(repo, PLAN_FILE, "REFUTE work=widget round=1: survives: nothing", commit="docs: refute")
+    base, head = _range(repo)
+    env = _git_failing_diff(tmp_path)
+    cmd = [sys.executable, str(repo / "scripts/process/attest.py"), "--work", "widget", "--tier", "2",
+           "--model", "claude-opus-5", "--independence", OWN_FAMILY, "--verdict", "pass",
+           "--base", base, "--head", head, "--with", _report(repo), "."]
+    r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env=env)
+    assert r.returncode == 1, r.stderr
+    assert "without 'cross-model'" in r.stderr, r.stderr
+    assert "cannot be listed" in r.stderr, r.stderr
+
+
+def test_gate_code_cross_model_unset_keeps_the_threshold(repo):
+    _main_policy(repo, {"cross_model_from_tier": 3})
+    _refuted_gate_change(repo)
+    r = _attest(repo, "--with", _report(repo), independence=OWN_FAMILY)
+    assert r.returncode == 0, r.stderr

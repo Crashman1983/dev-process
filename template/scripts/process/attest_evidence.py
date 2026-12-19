@@ -117,6 +117,9 @@ DEFAULTS = {
     # from this tier on only a pass of the ranked (own) family clears a plan and proves
     # its code current — check_review; 4: never (#241)
     "own_family_from_tier": 4,
+    # #268: armed, a range that touches gate code (or cannot be listed) owes the second
+    # family at every tier the duty reads (2+), also below `cross_model_from_tier`
+    "gate_code_cross_model": False,
     "ranks": {"claude-haiku": 0, "claude-sonnet": 1, "claude-opus": 2, "claude-fable": 3},
     "families": ["gpt-", "gemini-", "deepseek-"],  # gpt-/gemini-/deepseek-: cross-model families
     # pytest's own defaults; a project with other `python_files`/`python_classes` names them
@@ -181,6 +184,7 @@ class Evidence:
     head_ok: bool = True
     policy_problem: str = ""
     cross_model_from: int = 2  # DEFAULTS["cross_model_from_tier"] (T8)
+    gate_code_cross_model: bool = False  # #268, armed at the reviewed base
     ranks: dict = field(default_factory=dict)
     families: tuple = ()
     gate_code: bool | None = False  # None: git could not list base..head
@@ -390,6 +394,8 @@ def review_policy(root: Path, ref: str) -> tuple[dict, str]:
     got["ranks"] = {k: v for k, v in ranks.items()
                     if not any(k.startswith(f) for f in fams)
                     or (isinstance(rules.get("ranks"), dict) and k in rules["ranks"])}
+    if not isinstance(got.get("gate_code_cross_model"), bool):
+        return {}, f"{POLICY_KEY}.gate_code_cross_model must be true or false"
     for key in ("python_files", "python_classes", "test_files"):
         if not (isinstance(got.get(key), list) and all(isinstance(g, str) and g for g in got[key])):
             return {}, f"{POLICY_KEY}.{key} must be a list of patterns"
@@ -3163,6 +3169,7 @@ def gather(root: Path, *, work: str, ids: set[str], tier: int, verdict: str, ind
     return Evidence(
         work=work, tier=tier, verdict=verdict, plan_review=plan_review, model=model,
         cross_model_from=policy["cross_model_from_tier"], ranks=dict(policy["ranks"]),
+        gate_code_cross_model=policy["gate_code_cross_model"],
         families=tuple(policy["families"]),
         gate_code=gate_code,
         cross_model="cross-model" in tokens, single_family="single-family" in tokens,
@@ -3485,6 +3492,12 @@ def _decide_code(ev: Evidence) -> list[str]:
     out: list[str] = list(ev.evidence_problems) + list(ev.carry_problems)
     if ev.tier >= ev.cross_model_from:
         out += _cross_model(ev, f"a pass at tier {ev.tier}")
+    elif ev.gate_code_cross_model and ev.gate_code is not False:
+        # #268: the fact the REFUTE row reads; an unlisted diff is no exemption
+        why = "touches gate code" if ev.gate_code else "cannot be listed (gate code unknown)"
+        out += [f"{p} — the reviewed diff {why}, below cross_model_from_tier {ev.cross_model_from} "
+                f"(review_evidence.gate_code_cross_model)"
+                for p in _cross_model(ev, f"a pass at tier {ev.tier}")]
     out += _owed_records(ev)
     out += list(ev.usability)  # before the ac-trace return: that skip waives no verdict (v2.119)
     out += [f"AC-{n}: the report includes another plan's screens and `{other}` also declares AC-{n} — "
