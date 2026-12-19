@@ -20,6 +20,9 @@ def _git(root, *args):
 def dwell_case(render_ro, tmp_path, monkeypatch):
     case = _chain_setup(render_ro, tmp_path, monkeypatch)
     d, root = case[0], case[1]
+    # owner_questions commits through plain git: give the repo an identity (CI runners have none)
+    _git(root, "config", "user.name", "t")
+    _git(root, "config", "user.email", "t@t")
     _git(root, "checkout", "-q", "-b", "main")
     _git(root, "commit", "-q", "--allow-empty", "-m", "base")
     _git(root, "checkout", "-q", "-b", "work")
