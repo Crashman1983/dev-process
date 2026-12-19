@@ -1199,7 +1199,7 @@ def _origin_only(out, branch, *, delete=False):
     _git(other, "checkout", "-q", branch)
     (other / "src/elsewhere.py").write_text("elsewhere\n")
     _git(other, "add", "-A")
-    _git(other, "commit", "-q", "-m", "elsewhere")
+    _git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "elsewhere")
     assert _git(other, "push", "-q", "origin", branch).returncode == 0
 
 
