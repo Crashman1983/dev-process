@@ -481,7 +481,8 @@ def _snapshot(d, root):
 @pytest.fixture
 def fake_gh(tmp_path, monkeypatch):
     """A `gh` on PATH: `issue list` prints issues.json; `api …/issues/<n>/dependencies/blocked_by`
-    prints blockers-<n>.json ([] without one) or fails when blockers-<n>.err exists."""
+    prints blockers-<n>-p<page>.json, else blockers-<n>.json on page 1 ([] otherwise), or fails
+    when blockers-<n>.err exists."""
     import os
     state = tmp_path / "gh-state"
     state.mkdir()
@@ -493,8 +494,10 @@ S={state}
 case "$1" in
   issue) [ -f "$S/issue.err" ] && exit 1; cat "$S/issues.json" ;;
   api) n=$(echo "$2" | sed 's#.*/issues/\\([0-9]*\\)/.*#\\1#')
+       p=$(echo "$2" | sed -n 's#.*[?&]page=\\([0-9]*\\).*#\\1#p'); p=${{p:-1}}
        [ -f "$S/blockers-$n.err" ] && exit 1
-       if [ -f "$S/blockers-$n.json" ]; then cat "$S/blockers-$n.json"; else echo '[]'; fi ;;
+       if [ -f "$S/blockers-$n-p$p.json" ]; then cat "$S/blockers-$n-p$p.json"
+       elif [ "$p" = 1 ] && [ -f "$S/blockers-$n.json" ]; then cat "$S/blockers-$n.json"; else echo '[]'; fi ;;
   *) exit 1 ;;
 esac
 """)
@@ -539,6 +542,22 @@ def test_next_package_shadow_skips_an_issue_with_an_open_blocker(local, monkeypa
     monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
     _arm(root, {"next_package": True})
     assert "next package would be: #9 (" in _tick_line(d, root, capsys)
+
+
+def test_next_package_shadow_reads_every_dependency_page(local, monkeypatch, capsys, fake_gh):
+    """R3-7 verify: an open blocker on a later page still skips the issue; a list longer than
+    the page cap is unknown, never a candidate."""
+    d, root = local
+    fake_gh(8, 9)
+    closed = [{"number": 100 + i, "state": "closed"} for i in range(100)]
+    (fake_gh.state / "blockers-8-p1.json").write_text(json.dumps(closed))
+    (fake_gh.state / "blockers-8-p2.json").write_text(json.dumps([{"number": 2, "state": "open"}]))
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_k: [])
+    _arm(root, {"next_package": True})
+    assert "next package would be: #9 (" in _tick_line(d, root, capsys)
+    monkeypatch.setattr(d, "DEPENDENCY_PAGES", 1)
+    line = _tick_line(d, root, capsys)
+    assert "next package would be: unknown (the dependencies of #8 cannot be read)" in line
 
 
 def test_next_package_shadow_unknown_dependencies_are_no_candidate(local, monkeypatch, capsys, fake_gh):

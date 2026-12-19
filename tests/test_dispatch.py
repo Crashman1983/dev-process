@@ -5945,6 +5945,24 @@ def test_owner_veto_without_a_record_queues_once(q_case, monkeypatch):
     assert len(queued) == 1
 
 
+def test_owner_veto_flags_off_a_tagged_start_does_not_suppress_the_return(q_case, monkeypatch):
+    """Flags off is the base: only a top-level queued row for the branch defers the veto's
+    return; a tagged start (an intent) for the same branch does not."""
+    q = q_case
+    d = q.oq._dispatch()
+    assert q.oq.ask(q.root, Q_PLAN, Q_BLOCK.encode(), now=q.now) == 0
+    qid = _qgit(q.root, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+    (d._records_dir(q.root) / d._record_filename("7-feature")).unlink()
+    d._remember_issue(q.root, 7, "7-feature")
+    queued = []
+    monkeypatch.setattr(d, "queue_add", lambda *_a, **kw: queued.append((kw["phase"], kw["issue"])))
+    intent = {"intent": {"start": {"issue": 7, "phase": "execute", "warm": False, "plan_review": False,
+                                   "branch": "7-feature"}, "state": "pending"}}
+    monkeypatch.setattr(d, "queue_load", lambda *_a, **_kw: [intent])
+    assert q.oq.veto(q.root, qid, b"no", now=q.now) == 0
+    assert queued == [("plan", 7)]
+
+
 def test_owner_veto_spec_kit_returns(q_case):
     q = q_case
     spec_plan = "specs/7-feature/plan.md"

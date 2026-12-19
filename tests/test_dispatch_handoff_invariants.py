@@ -882,22 +882,36 @@ def test_armed_stop_holds_the_queue_lock_over_an_empty_queue(world):
     if not w.armed:
         pytest.skip("armed: the stop takes the queue lock")
     assert _queued(w) == []
-    real = w.d.stop
+    real, qlock = w.d.stop, w.d._QueueLock
+    at_lock, got_lock = threading.Event(), threading.Event()
     seen = {}
+
+    class ObservedQueueLock(qlock):
+        def __enter__(self):
+            if threading.current_thread() is seen.get("tick"):
+                at_lock.set()  # the tick's handoff is at the queue lock now
+                got = super().__enter__()
+                got_lock.set()
+                return got
+            return super().__enter__()
 
     def stop_with_a_handoff_racing(*a, **kw):
         t = threading.Thread(target=w.tick)
+        seen["tick"] = t
         t.start()
-        t.join(3)  # a tick that is not held by the queue lock finishes its handoff and drain here
-        seen["blocked"] = t.is_alive()
+        assert at_lock.wait(60)  # the handoff provably reached the lock
+        # the stop holds the queue lock here: the tick cannot get it until the stop is done
+        seen["blocked"] = not got_lock.wait(3)
         rc = real(*a, **kw)
+        seen["blocked_through_stop"] = not got_lock.is_set()
         w.thread = t
         return rc
+    w.mp.setattr(w.d, "_QueueLock", ObservedQueueLock)
     w.mp.setattr(w.d, "stop", stop_with_a_handoff_racing)
     assert w.owner_stop() == 0
     w.thread.join(60)
     w.mp.undo()
-    assert seen["blocked"] is True
+    assert seen["blocked"] is True and seen["blocked_through_stop"] is True
     assert w.reviews() == 0 and _queued(w) == [] and w.d._load_record(w.out, "b5") is None
 
 
@@ -923,12 +937,15 @@ def test_an_unbound_row_meets_the_owner_veto(world, kind):
                                         "part")}}
         assert w.d._enqueue_start(w.out, payload) == 0
     assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+    if not w.armed:  # base: only a top-level row defers the return; nothing reads the veto at launch
+        assert len(w.d.queue_load(w.out)) == (1 if kind == "row" else 2)
+        w.d.drain(w.out, True)
+        time.sleep(1.0)
+        assert _executes(w) == 2
+        return
     assert len(w.d.queue_load(w.out)) == 1  # deferred to the queued work
     w.d.drain(w.out, True)
     time.sleep(1.0)
-    if not w.armed:  # base: nothing reads the veto at launch
-        assert _executes(w) == 2
-        return
     assert _executes(w) == 1 and w.holds("owner-veto") and len(w.d.queue_load(w.out)) == 1
 
 

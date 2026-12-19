@@ -988,9 +988,12 @@ def _enqueue_return_locked(root: Path, branch: str, wt: Path, qid: str, proceede
         if len(issues) != 1:
             print(f"q={qid}: {branch} maps to {len(issues)} issues — the steward queues the rework")
             return
-        if any(d._queue_entry(e).get("branch") == branch or d._effective_branch(root, e) == branch
-               for e in d.queue_load(root)):
-            return  # a queued phase (a row or a tagged start) returns when it ends
+        # flags off: the base match (top-level rows only); armed: a tagged start counts too —
+        # the drain's veto check holds it
+        queued = d.queue_load(root)
+        if (any(d._queue_entry(e).get("branch") == branch or d._effective_branch(root, e) == branch
+                for e in queued) if locked else any(e.get("branch") == branch for e in queued)):
+            return  # a queued phase returns when it ends
         tier = highest_tier(own_plan_texts(wt, "HEAD", branch) or [])
         # armed (`locked`): the return is marked like every handoff successor — the drain's launch
         # gate and pre-spawn recheck read the veto again, so a later veto replaces it

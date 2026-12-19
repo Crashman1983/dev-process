@@ -8867,21 +8867,32 @@ ISSUE_READER: Callable[[Path, str], list[dict] | None] | None = _gh_issue_reader
 
 def _gh_open_blockers(root: Path, issue: int) -> bool | None:
     """The template's dependency reader: does `issue` have an open `blocked by` issue on
-    GitHub? None when gh is missing or cannot answer (eligibility unknown)."""
+    GitHub? Every page is read; None when gh is missing, cannot answer, or the list runs past
+    the page cap (eligibility unknown)."""
     gh = shutil.which("gh")
     if not gh:
         return None
+    per_page = 100
     try:
-        r = subprocess.run([gh, "api", f"repos/{{owner}}/{{repo}}/issues/{issue}/dependencies/blocked_by"],
-                           capture_output=True, text=True, timeout=60, cwd=str(root))
-        if r.returncode != 0:
-            return None
-        rows = json.loads(r.stdout)
-        if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
-            return None
-        return any(x.get("state") != "closed" for x in rows)
+        for page in range(1, DEPENDENCY_PAGES + 1):
+            r = subprocess.run([gh, "api", f"repos/{{owner}}/{{repo}}/issues/{issue}/dependencies/blocked_by"
+                                f"?per_page={per_page}&page={page}"],
+                               capture_output=True, text=True, timeout=60, cwd=str(root))
+            if r.returncode != 0:
+                return None
+            rows = json.loads(r.stdout)
+            if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+                return None
+            if any(x.get("state") != "closed" for x in rows):
+                return True
+            if len(rows) < per_page:
+                return False
+        return None  # more pages than the cap: not sure, so unknown
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
+
+
+DEPENDENCY_PAGES = 10
 
 
 # U3.4: (root, issue) -> True (an open blocker), False (none), None (cannot tell).
