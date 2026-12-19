@@ -292,3 +292,75 @@ def test_gate_events_resolve_identity_and_cleanliness(render_git, tmp_path):
     assert fact("clarification", "catches") == 1
     assert att("plan-structure")["reasons"] == {"run without a head": 1}
     assert att("product-frame")["reasons"] == {"gate identity unreadable at its head": 1}
+
+
+# --- T4 ------------------------------------------------------------------------------------------
+
+def _review_line(work, rnd: int, verdict: str) -> str:
+    return (f"REVIEW work={work} tier=2 reviewer=r model=m "
+            f"independence=bundle,non-implementing verdict={verdict} round={rnd}\n")
+
+
+def test_class3_beside_recorded_decisions(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    _write(out, ".process-work/journal/2026-12-01.md",
+           _review_line(9, 1, "block") + _review_line(9, 2, "block") + _review_line(9, 3, "pass")
+           + _review_line(10, 1, "pass") + _review_line(11, 1, "block") + _review_line(11, 2, "pass"))
+    _review_report(out, "9-r1.md", "review: widget\nwork: #9\nround: 1",
+                   "FINDING sev=blocker action=fix issue=- at=tests/test_x.py:3 tests/test_x.py::test_y is red\n"
+                   "FINDING sev=blocker action=fix issue=- at=a.py:3 the helper breaks\n"
+                   "FINDING sev=blocker action=fix issue=- at=b.py:1 the other helper breaks\n")
+    _commit(out, "journal: rounds")
+    r = subprocess.run([sys.executable, str(out / "scripts/process/process_kpis.py"), "shadow", "--json"],
+                       cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    shadow = json.loads(r.stdout)
+    c3 = _report(out)["class3"]
+    cap, red = c3["code_cap"], c3["red_test"]
+    assert cap["decided"] == "Decided: cap stays 3, measure keeps running"
+    assert cap["measure"] == shadow["cap2_would_stop"] == {"works": 3, "would_stop": 1, "passed_later": 1}
+    nums = cap["numbers"]
+    assert [nums[k]["value"] for k in ("works", "would_stop", "passed_later")] == [3, 1, 1]
+    assert nums["works"]["confidence"] == "confidence: low (n=3<20)"
+    assert nums["would_stop"]["confidence"] == "confidence: low (n=1<20)"
+    assert red["decided"] == "Decided: required field (test or reason), hard rule next release"
+    assert red["measure"] == shadow["blocker_red_test"] == {"blockers": 3, "with_test": 1, "share": 0.33}
+    assert red["label"] == ("blockers whose title or `at=` matches a test-name pattern "
+                            "(proxy; not proof of a red test)")
+    for fact in red["numbers"].values():
+        assert fact["confidence"].startswith("confidence: low (proxy"), fact
+    assert [red["numbers"][k]["value"] for k in ("blockers", "with_test", "share")] == [3, 1, 0.33]
+    text = json.dumps(c3) + _run(out, "--decisions").stdout
+    assert "?" not in text and "recommend" not in text.lower() and "empfohlen" not in text.lower()
+
+
+def test_decision_list_numbers_only(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    h0 = _git(out, "rev-parse", "HEAD")
+    _write(out, ".process-work/gate-triage.jsonl",
+           json.dumps({"gate": "clarification", "commit": h0[:9], "category": "confirmed-defect"}) + "\n")
+    _commit(out, "chore: triage")
+    _event(out, "clarification", "fail", h0, False)
+    _event(out, "kernel", "pass", h0, False)
+    _event(out, "kernel", "pass", h0, True)
+    r = _run(out, "--decisions")
+    assert r.returncode == 0, r.stderr
+    md = r.stdout
+    parts = ["## 1 · Rows with attributed data", "## 2 · Class 3",
+             "## 3 · Unattributed and missing fields, by missing writer"]
+    at = [md.index(p) for p in parts]
+    assert at == sorted(at), md
+    one, two, three = md[at[0]:at[1]], md[at[1]:at[2]], md[at[2]:]
+    assert "| id | kind | n | catches | cost | escapes | confidence |" in one
+    kernel = one.index("| gate.kernel | gate | 1 | 0 |")
+    clar = one.index("| gate.clarification | gate | 1 | 1 |")
+    assert kernel < clar, one  # zero-catch rows first
+    assert "Decided: cap stays 3, measure keeps running" in two
+    assert "Decided: required field (test or reason), hard rule next release" in two
+    assert "### refute COST phase\n\n- rule.refute (cost)" in three
+    assert "### per-report launch binding" in three and "- rule.cross_model (catch)" in three
+    assert "- gate.kernel: 1 (run on a dirty or unknown tree 1)" in three
+    low = md.lower()
+    assert "prove" not in low and "remove" not in low and "recommend" not in low and "?" not in md
