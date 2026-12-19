@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
-import hashlib
 import json
 import subprocess
 import sys
@@ -64,8 +63,8 @@ def load_registry(root: Path) -> list[dict]:
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise RegistryError(f"{REGISTRY} cannot be read ({exc})") from exc
     entries = data.get("entries") if isinstance(data, dict) else None
-    if not isinstance(entries, list):
-        raise RegistryError(f"{REGISTRY} must be an object with an `entries` list")
+    if not isinstance(entries, list) or not entries:
+        raise RegistryError(f"{REGISTRY} must be an object with a non-empty `entries` list")
     seen: set[str] = set()
     for i, e in enumerate(entries):
         if not isinstance(e, dict) or set(FIELDS) - set(e):
@@ -74,6 +73,14 @@ def load_registry(root: Path) -> list[dict]:
         if not isinstance(eid, str) or not eid or eid in seen:
             raise RegistryError(f"{REGISTRY} entry {i}: id {eid!r} is empty or named twice")
         seen.add(eid)
+        for key in ("kind", "default_mode", "catch", "cost"):
+            if not isinstance(e[key], str) or not e[key]:
+                raise RegistryError(f"{eid}: {key} must be a non-empty string")
+        if "missing" in e and not isinstance(e["missing"], dict):
+            raise RegistryError(f"{eid}: missing must be an object of field → writer")
+        problem = _source_problem(e)
+        if problem:
+            raise RegistryError(f"{eid}: source {problem}")
         if e["kind"] not in KINDS:
             raise RegistryError(f"{eid}: kind {e['kind']!r} is none of {', '.join(KINDS)}")
         if not (isinstance(e["scope"], list) and all(isinstance(g, str) and g for g in e["scope"])):
@@ -86,9 +93,32 @@ def load_registry(root: Path) -> list[dict]:
                     raise RegistryError(f"{eid}: {field} none needs missing.{field} naming its writer")
             elif name not in READERS:
                 raise RegistryError(f"{eid}: {field} {name!r} is no reader ({', '.join(sorted(READERS))})")
-        if "attribution" in e and e["attribution"] not in ATTRIBUTION:
+        if "attribution" in e and (not isinstance(e["attribution"], str) or e["attribution"] not in ATTRIBUTION):
             raise RegistryError(f"{eid}: attribution {e['attribution']!r} is none of {', '.join(sorted(ATTRIBUTION))}")
     return entries
+
+
+_FAMILIES = ("autopilot", "umbrella", "checks", "train", "plan_quality")
+
+
+def _source_problem(e: dict) -> str:
+    """Why an entry's `source` cannot feed its readers, or ""."""
+    src = e["source"]
+    if not isinstance(src, dict) or not src:
+        return "must be a non-empty object"
+    if e["catch"] in ("gate.triaged", "gate.duration") or e["cost"] in ("gate.triaged", "gate.duration") \
+            or e["kind"] == "gate":
+        if not isinstance(src.get("gate"), str) or not src["gate"]:
+            return "of a gate needs `gate`: its name"
+    if "review.blockers" in (e["catch"], e["cost"]) and src.get("phase") not in ("plan", "code"):
+        return "of a review row needs `phase`: plan or code"
+    if "family" in src and (src["family"] not in _FAMILIES or not isinstance(src.get("key"), str) or not src["key"]):
+        return f"family must be one of {', '.join(_FAMILIES)} with a `key`"
+    if "shadow" in src and (not isinstance(src["shadow"], str) or not src["shadow"]):
+        return "`shadow` must name a measure"
+    if e.get("shares") is not None and not isinstance(e["shares"], str):
+        return "`shares` must name a row"
+    return ""
 
 
 # --- the context: one read per source, shared by the rows -----------------------------------
@@ -163,22 +193,32 @@ def _status(attributed: int, reasons: Counter) -> dict:
 
 
 # --- gates: the event log, one event at a time ---------------------------------------------
-def _local_names(ctx: Ctx, head: str) -> set[str] | None:
-    """The gate names `gates.local.json` defines at `head` (empty: no file at a real commit);
-    None when it cannot be read there. Cached per head."""
+_IGNORED_OVERLAY = "gate identity unproven: the local overlay path is ignored"
+_UNREADABLE_IDENTITY = "gate identity unreadable at its head"
+
+
+def _local_names(ctx: Ctx, head: str) -> set[str] | str:
+    """The gate names the overlay `gates.local.json` defined for a clean run at `head`, or
+    why that cannot be proven. Positive evidence only: the file tracked at `head` (a clean
+    tree runs that file), or no such file there (`ls-tree` lists none) while git does not
+    ignore the path — else an ignored overlay could have run unseen. Cached per head."""
     if head not in ctx._heads:
         from gate_runner import LOCAL_GATES  # noqa: PLC0415
 
-        text = _show(ctx.root, head, LOCAL_GATES)
-        names: set[str] | None
-        if text is not None:
+        listed = _git(ctx.root, "ls-tree", "--name-only", f"{head}^{{commit}}", "--", LOCAL_GATES)
+        names: set[str] | str
+        if listed.returncode != 0:
+            names = _UNREADABLE_IDENTITY
+        elif listed.stdout.strip():
+            text = _show(ctx.root, head, LOCAL_GATES)
             try:
-                data = json.loads(text)
+                data = json.loads(text) if text is not None else None
             except ValueError:
                 data = None
-            names = set(data) if isinstance(data, dict) else None
+            names = set(data) if isinstance(data, dict) else _UNREADABLE_IDENTITY
         else:
-            names = set() if _git(ctx.root, "cat-file", "-e", f"{head}^{{commit}}").returncode == 0 else None
+            ignored = _git(ctx.root, "check-ignore", "-q", "--no-index", "--", LOCAL_GATES).returncode
+            names = set() if ignored == 1 else _IGNORED_OVERLAY if ignored == 0 else _UNREADABLE_IDENTITY
         ctx._heads[head] = names
     return ctx._heads[head]
 
@@ -190,6 +230,9 @@ def _gate_data(ctx: Ctx) -> dict:
     registered = {e["source"].get("gate") for e in ctx.entries if e["kind"] == "gate" and isinstance(e["source"], dict)}
     per = {g: {"inputs": set(), "catches": set(), "cost": 0.0, "runs": 0, "reasons": Counter()} for g in registered}
     unregistered: Counter = Counter()
+    from gate_runner import GATES  # noqa: PLC0415
+
+    core = {g for g, (module, _cmd) in GATES.items() if module is None}
     for ev in events:
         name = ev["gate"]
         if name not in per:
@@ -206,9 +249,12 @@ def _gate_data(ctx: Ctx) -> dict:
             cell["reasons"]["run without a head"] += 1
             continue
         local = _local_names(ctx, head)
-        if local is None:
-            cell["reasons"]["gate identity unreadable at its head"] += 1
-            continue
+        if isinstance(local, str):
+            if name in core and local == _IGNORED_OVERLAY:  # a core gate cannot be replaced
+                local = set()  # (gate_runner.with_local_gates refuses): an ignored overlay changes nothing
+            else:
+                cell["reasons"][local] += 1
+                continue
         if name in local:  # the project's own gate of that name ran: no template row's event
             unregistered[f"{name} (local gate at its head)"] += 1
             continue
@@ -250,59 +296,74 @@ def read_gate_duration(ctx: Ctx, entry: dict) -> dict:
 
 
 # --- refute: once per bound (work, round) ---------------------------------------------------
+def _work_plans(ctx: Ctx) -> "callable":
+    """work id → (state, plan rel) through attest's own resolver at HEAD, cached."""
+    from attest_evidence import work_plan  # noqa: PLC0415
+
+    cache = ctx._memo.setdefault("_work_plans", (True, {}))[1]
+
+    def resolve(work: str) -> tuple[str, str]:
+        if work not in cache:
+            try:
+                cache[work] = work_plan(ctx.root, work, "HEAD")
+            except (Exception, SystemExit):  # noqa: BLE001 — unresolved is unattributed, never credit
+                cache[work] = ("unreadable", "")
+        return cache[work]
+    return resolve
+
+
 def _refute_data(ctx: Ctx) -> dict:
     import refute_line  # noqa: PLC0415
     import refute_rated  # noqa: PLC0415
-    from attest_evidence import work_plan  # noqa: PLC0415
 
     root = ctx.root
-    bound_cache: dict[str, bool | None] = {}
+    resolve = _work_plans(ctx)
 
-    def binds(work: str) -> bool | None:
-        if work not in bound_cache:
-            try:
-                state, _rel = work_plan(root, work, "HEAD")
-            except (Exception, SystemExit):  # noqa: BLE001
-                state = "unreadable"
-            bound_cache[work] = True if state == "ok" else None if state == "unreadable" else False
-        return bound_cache[work]
-
-    def scenarios_of(rel: str) -> tuple[list[dict] | None, str]:
+    def plan_of(rel: str) -> tuple[str | None, str]:
         name = Path(rel).name
         work = refute_rated.NAME.match(name).group("work")
         dated = name[:11] if name[:4].isdigit() and name[10:11] == "-" else ""
-        verdicts = [binds(w) for w in dict.fromkeys([work, *([dated + work] if dated else [])])]
-        if True not in verdicts:
-            return None, "binding unreadable" if None in verdicts else "unbound work"
-        raw = _show(root, "HEAD", rel)
-        rated = _show(root, "HEAD", refute_rated.rated_path(rel))
-        if rated is not None and raw is not None:  # the rated file, when it parses and binds
-            hit = refute_rated.RATED_FROM.search(rated)
-            digests = {hashlib.sha256(x.encode("utf-8")).hexdigest() for x in (raw, raw.replace("\r\n", "\n"))}
-            if hit and hit.group("source") == rel and hit.group("digest") in digests:
-                got, problems = refute_line.parse_report(rated)
-                if not problems:
-                    return got, ""
-        if raw is not None:  # else the raw report, in the counted grammar
-            got, problems = refute_line.parse_report(raw)
-            if not problems:
-                return got, ""
-        return None, "malformed report"
+        got = [resolve(w) for w in dict.fromkeys([work, *([dated + work] if dated else [])])]
+        plans = {p for state, p in got if state == "ok" and p}
+        if len(plans) == 1:
+            return plans.pop(), ""
+        if len(plans) > 1:
+            return None, "ambiguous work alias"
+        return None, "binding unreadable" if any(state == "unreadable" for state, _p in got) else "unbound work"
 
-    # one (work, round) is one report, however many names it has (dated, undated)
+    def rated_scenarios(rel: str) -> list[dict] | None:
+        """The rated file of `rel`, only when the existing binding (`refute_rated.bound`) accepts
+        it at HEAD — source, digest and the refuted range — and it parses."""
+        rated = _show(root, "HEAD", refute_rated.rated_path(rel))
+        if rated is None or refute_rated.bound(root, rated, rel, "HEAD", "HEAD"):
+            return None
+        got, problems = refute_line.parse_report(rated)
+        return None if problems else got
+
+    def raw_scenarios(rel: str) -> list[dict] | None:
+        raw = _show(root, "HEAD", rel)
+        if raw is None:
+            return None
+        got, problems = refute_line.parse_report(raw)
+        return None if problems else got
+
+    # one (plan, round) is one report, however many names point at it (slug, issue, dated)
     rounds: dict[tuple[str, int], list[str]] = {}
-    for rnd, rel in refute_rated.reports(root, "HEAD", lambda _w: True):
-        rounds.setdefault((refute_rated.NAME.match(Path(rel).name).group("work"), rnd), []).append(rel)
     reasons: Counter = Counter()
+    for rnd, rel in refute_rated.reports(root, "HEAD", lambda _w: True):
+        plan, why = plan_of(rel)
+        if plan is None:
+            reasons[why] += 1
+        else:
+            rounds.setdefault((plan, rnd), []).append(rel)
     n = catches = 0
     for rels in rounds.values():
-        why = ""
-        for rel in rels:
-            scenarios, why = scenarios_of(rel)
-            if scenarios is not None:
-                break
+        # a valid rating anywhere in the group first; only then a raw report in the counted grammar
+        scenarios = next((x for x in map(rated_scenarios, rels) if x is not None), None)
         if scenarios is None:
-            reasons[why] += 1
+            scenarios = next((x for x in map(raw_scenarios, rels) if x is not None), None)
+        if scenarios is None:
+            reasons["malformed report"] += 1
             continue
         n += 1
         catches += sum(1 for s in scenarios if not s["held"] and s["severity"] in ("BLOCKER", "MAJOR")
@@ -311,8 +372,8 @@ def _refute_data(ctx: Ctx) -> dict:
 
 
 def _refute_facts(ctx: Ctx, d: dict) -> dict:
-    src = "refute_rated.reports at HEAD (rated file when it binds, else refute_line.parse_report)"
-    return {"n": ctx.num(d["n"], src + ": bound (work, round)"),
+    src = "refute_rated.reports at HEAD (rated file when refute_rated.bound accepts it, else refute_line.parse_report)"
+    return {"n": ctx.num(d["n"], src + ": bound (plan, round)"),
             "catches": ctx.num(d["catches"], src + ": CONFIRMED BLOCKER|MAJOR NEW", n=d["n"])}
 
 
@@ -329,6 +390,7 @@ def _review_data(ctx: Ctx, phase: str) -> dict:
         raise LookupError(reports)
     reasons: Counter = Counter()
     bound = []
+    resolve = _work_plans(ctx)
     for r in reports:
         if r.unreadable:
             reasons["unreadable report"] += 1
@@ -336,6 +398,10 @@ def _review_data(ctx: Ctx, phase: str) -> dict:
             reasons["no work: header"] += 1
         elif not r.head:
             reasons["no reviewed head (full SHA)"] += 1
+        elif _git(ctx.root, "cat-file", "-e", f"{r.head}^{{commit}}").returncode != 0:
+            reasons["reviewed head is no commit"] += 1
+        elif not any(resolve(w)[0] == "ok" for w in r.works):
+            reasons["work binds no plan"] += 1
         else:
             bound.append(r)
     catches = sum(1 for r in bound for f in r.findings if f.get("sev") == "blocker" and f.get("action") == "fix")
@@ -345,7 +411,7 @@ def _review_data(ctx: Ctx, phase: str) -> dict:
 def read_review(ctx: Ctx, entry: dict) -> dict:
     phase = entry["source"]["phase"]
     d = ctx.once(f"review.{phase}", lambda: _review_data(ctx, phase))
-    src = f"process_kpis._shadow_reports({phase}): reports bound by work and reviewed head"
+    src = f"process_kpis._shadow_reports({phase}): reports whose reviewed head is a commit and work binds a plan"
     return {"facts": {"n": ctx.num(d["n"], src),
                       "catches": ctx.num(d["catches"], src + ": blockers with action=fix", n=d["n"])},
             "attribution": _status(d["n"], d["reasons"])}
@@ -370,8 +436,11 @@ def read_form(ctx: Ctx, entry: dict) -> dict:
     refused = int(by_entry.get("bundle", 0)) + int(by_entry.get("push", 0))
     src = "process_kpis.attest_table: armed eligible form refusals (bundle, push)"
     k = int(t.get("unattributed") or 0)
-    attribution = ({**_unattributed(Counter({"chain without an issue": k})), "attributed": t["chains"] - k}
-                   if k else _status(t["chains"], Counter()))
+    # attributed chains: the chains less every unattributed observation — a lower bound, never
+    # below zero (an observation without a work is no chain, yet counts as unattributed)
+    attributed = max(0, int(t["chains"]) - k)
+    attribution = ({**_unattributed(Counter({"chain or observation without an issue": k})), "attributed": attributed}
+                   if k else _status(attributed, Counter()))
     return {"facts": {"n": ctx.num(t["chains"], "process_kpis.attest_table: attest chains"),
                       "catches": ctx.num(refused, src, n=t["chains"])},
             "attribution": attribution}
@@ -480,7 +549,23 @@ def _escapes(ctx: Ctx, entry: dict) -> tuple[dict | None, str | None]:
             return r.stdout.decode("utf-8", errors="replace").splitlines()
         return ctx.once(f"files.{sha}", _read)
 
-    hits = [p for p in s["suspected"] if any(fnmatch.fnmatch(f, g) for f in files(p["fix"]) for g in entry["scope"])]
+    def in_scope(sha: str) -> bool:
+        return any(fnmatch.fnmatch(f, g) for f in files(sha) for g in entry["scope"])
+
+    # a fix whose diff or blame git could not read may be an escape here: unknown, never zero
+    unread = []
+    for o in s.get("open") or []:
+        if o.get("why") == "git":
+            try:
+                touches = in_scope(o["fix"])
+            except LookupError:
+                touches = True
+            if touches:
+                unread.append(o["fix"][:12])
+    if unread:
+        return {"value": f"unknown (git could not read the fix history of {', '.join(unread)})", "source": src,
+                "confidence": ctx.conf(None, proxy=True)}, None
+    hits = [p for p in s["suspected"] if in_scope(p["fix"])]
     return {"value": len(hits), "source": src, "confidence": ctx.conf(s["evaluated"], proxy=True)}, None
 
 
@@ -615,6 +700,24 @@ def followups(ctx: Ctx) -> dict:
         return {"missing": f"merged works not read ({works['why']})"}
     merged = works["works"]
     refs: dict[int, set[str]] = {n: set() for n in merged}
+    import check_review  # noqa: PLC0415 — the one plan/issue matcher (`expand_work`)
+
+    aliases: dict[tuple[str, ...], int | str] = {}
+
+    def issues_of(names: tuple[str, ...]) -> int | str:
+        """The one merged issue a report's work names — its number, or a plan slug whose plan
+        declares the issue — or why not: none, or an ambiguous alias (two issues)."""
+        if names not in aliases:
+            try:
+                _ids, (_slugs, keys) = check_review.expand_work(ctx.root, set(names))
+            except (Exception, SystemExit):  # noqa: BLE001
+                aliases[names] = "work alias unreadable"
+                return aliases[names]
+            local = {n for repo, n in keys if repo is None}
+            hit = local & set(merged)
+            aliases[names] = (hit.pop() if len(hit) == 1 and len(local) == 1 else
+                              "ambiguous work alias" if len(local) > 1 else "work is no merged work")
+        return aliases[names]
     reasons: Counter = Counter()
     for r in reports:
         for f in r.findings:
@@ -624,12 +727,11 @@ def followups(ctx: Ctx) -> dict:
             if not ref or ref == "-":
                 reasons["follow-up without an issue= ref"] += 1
                 continue
-            own = [int(w) for w in r.works if w.isdigit() and int(w) in merged]
-            if not own:
-                reasons["work is no merged work"] += 1
+            own = issues_of(tuple(r.works))
+            if isinstance(own, str):
+                reasons[own] += 1
                 continue
-            for n in own:
-                refs[n].add(ref)
+            refs[own].add(ref)
     src = "process_kpis.merged_works + _shadow_reports: distinct issue= of action=follow-up"
     return {"works": [{"issue": n, "follow_up_issues": ctx.num(len(refs[n]), src, n=len(merged)),
                        "refs": sorted(refs[n])} for n in sorted(merged)],
@@ -654,7 +756,16 @@ def _plain(value: object) -> object:
 
 
 def _cell(fact: dict | None) -> str:
-    return "–" if fact is None else str(fact["value"])
+    """One number with its own confidence (an estimated cost or a proxy escape keeps its own)."""
+    if fact is None:
+        return "–"
+    unit = f" {fact['unit']}" if fact.get("unit") else ""
+    return f"{fact['value']}{unit} ({fact['confidence']})"
+
+
+def _fact_line(name: str, fact: dict) -> str:
+    unit = f" {fact['unit']}" if fact.get("unit") else ""
+    return f"    {name} {fact['value']}{unit} — source: {fact['source']} — {fact['confidence']}"
 
 
 def _class3_lines(c3: dict) -> list[str]:
@@ -676,13 +787,14 @@ def decisions(rep: dict) -> str:
     rows = rep["rows"]
     lines = ["# Mechanism decision list (numbers only)", "",
              "## 1 · Rows with attributed data", "",
-             "| id | kind | n | catches | cost | escapes | confidence |", "|---|---|---|---|---|---|---|"]
-    data = [r for r in rows if r["attribution"].get("attributed")]
+             "| id | kind | n | catches | cost | escapes |", "|---|---|---|---|---|---|"]
+    data = [r for r in rows if isinstance(r["attribution"].get("attributed"), int)
+            and r["attribution"]["attributed"] > 0]
     data.sort(key=lambda r: ((r["facts"].get("catches") or {}).get("value") != 0, r["id"]))
     for r in data:
         f = r["facts"]
         lines.append(f"| {r['id']} | {r['kind']} | {_cell(f.get('n'))} | {_cell(f.get('catches'))} | "
-                     f"{_cell(f.get('cost'))} | {_cell(f.get('escapes'))} | {(f.get('n') or {}).get('confidence', '–')} |")
+                     f"{_cell(f.get('cost'))} | {_cell(f.get('escapes'))} |")
     lines += ["", "## 2 · Class 3", "", *_class3_lines(rep["class3"]),
               "## 3 · Unattributed and missing fields, by missing writer", ""]
     by_writer: dict[str, list[str]] = {}
@@ -706,16 +818,34 @@ def text(rep: dict) -> str:
     lines = [f"[mechanisms] {len(rep['rows'])} rows from {rep['registry']} · gate window {rep['days']} days"
              + ("" if rep["telemetry"] else f" · {TELEMETRY_OFF}")]
     for r in rep["rows"]:
-        facts = ", ".join(f"{k} {v['value']}" for k, v in r["facts"].items())
         a = r["attribution"]
-        state = a["status"] + (f" ({a['k']}: {', '.join(a['reasons'])})" if a["status"] == "unattributed" else "")
-        lines.append(f"  {r['id']} [{r['kind']}] {facts or 'no facts'} · {state}")
+        state = a["status"] + (f" ({a['k']}: {', '.join(f'{k} {v}' for k, v in a['reasons'].items())})"
+                               if a["status"] == "unattributed" else "")
+        lines.append(f"  {r['id']} [{r['kind']}] · {state}")
+        lines += [_fact_line(name, fact) for name, fact in r["facts"].items()]
+        if "evidence" in r:
+            ev = r["evidence"]
+            lines.append(f"    evidence shared with {ev['shared_with']} (no catch credit of its own):")
+            lines += ["  " + _fact_line(name, ev[name]) for name in ("n", "catches") if name in ev]
+        if "inputs" in r:
+            inp = r["inputs"]
+            lines.append(f"    inputs: {json.dumps(inp['value'], default=_plain, ensure_ascii=False)} — "
+                         f"source: {inp['source']} — {inp['confidence']}")
         if "flag" in r:
             fl = r["flag"]
             lines.append(f"    configured {fl['configured']!r} · effective {fl['effective']!r} · {fl['reader']} "
                          f"@ {fl['revision']}")
         for m in r["missing"]:
             lines.append(f"    missing {m['field']}: {m['writer']}")
+    unreg = rep["unregistered"]
+    lines += ["", "[unregistered]" + (f" missing: {unreg['missing']}" if isinstance(unreg, dict) else "")]
+    if isinstance(unreg, list):
+        lines += [f"[unregistered] {u['name']}: {u['events']} events — {u['attribution']}" for u in unreg]
+    fu = rep["followups"]
+    lines.append("[follow-ups]" + (f" missing: {fu['missing']}" if "missing" in fu else ""))
+    for w in fu.get("works", []):
+        lines.append(f"  #{w['issue']}: " + _fact_line("follow-up issues", w["follow_up_issues"]).strip()
+                     + (f" ({', '.join('#' + x for x in w['refs'])})" if w["refs"] else ""))
     lines += ["", *_class3_lines(rep["class3"])]
     return "\n".join(lines)
 

@@ -7,6 +7,7 @@ real git history, and asserts on `--json`.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -95,9 +96,10 @@ def _refute_fixture(out: Path) -> None:
 def test_telemetry_off_shows_flags_and_refute(render_git, tmp_path):
     out = _repo(render_git, tmp_path, telemetry=False)
     assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
-    _refute_fixture(out)
+    # armed first: a policy change after the refute is gate code the refuter never saw (no credit)
     _write(out, "docs/process/model-policy.local.json", json.dumps({"autopilot": {"dwell": True}}))
     _commit(out, "chore: arm dwell")
+    _refute_fixture(out)
     r = _run(out, "--json")
     assert r.returncode == 0, r.stderr
     rows = _rows(json.loads(r.stdout))
@@ -157,6 +159,17 @@ def test_refute_once_records_shared_cross_model_missing(render_git, tmp_path):
     shutil.copy(out / ".process-work/reviews/widget-refute-r1.md",
                 out / ".process-work/reviews/2026-10-15-widget-refute-r1.md")
     _commit(out, "review: dated copy")
+    # finding 2: the plan's issue names the same round (a parseable raw alias with no catch),
+    # and round 3's rating lacks its refuted range: no credit, the unrated raw is malformed
+    _write(out, ".process-work/reviews/7-refute-r1.md", "SCENARIO 1 OWNER: HELD\nPATTERN: no common cause\n")
+    _write(out, ".process-work/reviews/widget-refute-r3.md", RAW)
+    _commit(out, "review: aliases")
+    _rate(out, ".process-work/reviews/widget-refute-r3.md", "2 FAIL-OPEN: MAJOR NEW")
+    r3 = out / ".process-work/reviews/widget-refute-r3.rated.md"
+    assert "refuted: base=" in r3.read_text(encoding="utf-8")
+    r3.write_text("".join(ln for ln in r3.read_text(encoding="utf-8").splitlines(keepends=True)
+                          if not ln.startswith("refuted: ")), encoding="utf-8")
+    _commit(out, "review: a rating without its range")
     # one cross-model review launch: the aggregate knows it, no record binds it to a report
     base = _git(out, "rev-parse", "HEAD")
     launch = {"at": datetime.now(timezone.utc).isoformat(), "kind": "review.start", "issue": 7, "work": "7",
@@ -174,8 +187,8 @@ def test_refute_once_records_shared_cross_model_missing(render_git, tmp_path):
     assert refute["facts"]["catches"]["confidence"].startswith("confidence: low"), refute
     assert _missing(refute)["cost"] == "refute COST phase"  # catches show although cost is missing
     att = refute["attribution"]
-    assert att["status"] == "unattributed" and att["k"] == 2, att
-    assert att["reasons"] == {"malformed report": 1, "unbound work": 1}, att
+    assert att["status"] == "unattributed" and att["k"] == 3, att
+    assert att["reasons"] == {"malformed report": 2, "unbound work": 1}, att
     for rid in ("record.refute.gate_code", "record.refute.tier_from"):
         rec = rows[rid]
         assert rec["evidence"]["shared_with"] == "rule.refute", rec
@@ -207,7 +220,8 @@ def _review_report(out: Path, name: str, header: str, body: str) -> None:
 def test_rows_separate_attribution_from_missing_fields(render_git, tmp_path):
     out = _repo(render_git, tmp_path, telemetry=True)
     assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
-    head = _git(out, "rev-parse", "HEAD")
+    _write(out, ".process-work/plans/2026-10-14-widget.md", PLAN)
+    head = _commit(out, "docs: plan")
     _review_report(out, "7-r1.md", f"review: widget\nwork: #7\nround: 1\nartifact: base={head} head={head}",
                    "FINDING sev=blocker action=fix issue=- at=widget.py:1 the widget answers 41\n"
                    "FINDING sev=blocker action=accept issue=- at=widget.py:2 an accepted one\n")
@@ -238,6 +252,12 @@ def test_rows_separate_attribution_from_missing_fields(render_git, tmp_path):
             assert "catches" not in r["facts"] and "n" not in r["facts"], r  # never a 0 for a missing catch
     for text in (json.dumps(rep), decisions.stdout, plain.stdout):
         assert not VERDICT.search(text), VERDICT.search(text)
+    # finding 5: the text views carry each number's source and confidence, and the evidence
+    assert "rule.refute" in plain.stdout and "source: process_kpis._shadow_reports(code)" in plain.stdout
+    assert "confidence: low (n=1<20)" in plain.stdout
+    assert "inputs blocker_red_test" in plain.stdout or "inputs:" in plain.stdout
+    assert "evidence shared with rule.refute" in plain.stdout
+    assert "[follow-ups]" in plain.stdout and "[unregistered] plan-drift: 1 events" in plain.stdout
     rows = _rows(rep)
     code = rows["rule.review.code"]
     assert code["facts"]["n"]["value"] == 1 and code["facts"]["catches"]["value"] == 1, code
@@ -258,6 +278,15 @@ def test_rows_separate_attribution_from_missing_fields(render_git, tmp_path):
     gone = _run(out)
     assert gone.returncode == 2 and "cannot be read" in gone.stderr, gone.stderr
     assert _run(out, "--days", "0").returncode == 2
+    # finding 7: malformed registry input of any shape is the exit-2 diagnostic, never a traceback
+    good = {"id": "x", "kind": "gate", "default_mode": "blocking", "source": {"gate": "kernel"},
+            "catch": "gate.triaged", "cost": "gate.duration", "scope": []}
+    for broken in ({"entries": []}, {"entries": [{**good, "catch": []}]}, {"entries": [{**good, "source": None}]},
+                   {"entries": [{**good, "kind": ["gate"]}]}, {"entries": [{**good, "missing": []}]}):
+        registry.write_text(json.dumps(broken), encoding="utf-8")
+        r = _run(out, "--json")
+        assert r.returncode == 2 and r.stderr.startswith("mechanisms: ") and "Traceback" not in r.stderr, \
+            (broken, r.stderr)
 
 
 def test_gate_events_resolve_identity_and_cleanliness(render_git, tmp_path):
@@ -378,9 +407,10 @@ def test_decision_list_numbers_only(render_git, tmp_path):
     at = [md.index(p) for p in parts]
     assert at == sorted(at), md
     one, two, three = md[at[0]:at[1]], md[at[1]:at[2]], md[at[2]:]
-    assert "| id | kind | n | catches | cost | escapes | confidence |" in one
-    kernel = one.index("| gate.kernel | gate | 1 | 0 |")
-    clar = one.index("| gate.clarification | gate | 1 | 1 |")
+    assert "| id | kind | n | catches | cost | escapes |" in one
+    low = "confidence: low (n=1<20)"
+    kernel = one.index(f"| gate.kernel | gate | 1 ({low}) | 0 ({low}) | 1.0 s ({low}) |")
+    clar = one.index(f"| gate.clarification | gate | 1 ({low}) | 1 ({low}) |")
     assert kernel < clar, one  # zero-catch rows first
     assert "Decided: cap stays 3, measure keeps running" in two
     assert "Decided: required field (test or reason), hard rule next release" in two
@@ -396,11 +426,12 @@ def test_followups_per_merged_work(render_git, tmp_path):
     out = _repo(render_git, tmp_path, telemetry=True)
     assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
     _git(out, "checkout", "-q", "-b", "7-alpha")
+    _write(out, ".process-work/plans/2026-10-14-widget.md", PLAN)  # slug `widget`, issue #7
     _write(out, "src/alpha.py", "A = 1\n")
     _commit(out, "feat: alpha (#7)")
     _git(out, "checkout", "-q", "main")
     _git(out, "merge", "-q", "--no-ff", "-m", "train: merge 7-alpha\n\nCloses #7", "7-alpha")
-    _review_report(out, "7-r1.md", "review: alpha\nwork: #7\nround: 1",
+    _review_report(out, "7-r1.md", "review: alpha\nwork: widget\nround: 1",
                    "FINDING sev=minor action=follow-up issue=#40 at=src/alpha.py:1 name the constant\n"
                    "FINDING sev=minor action=follow-up issue=#40 at=src/alpha.py:1 document the constant\n"
                    "FINDING sev=major action=follow-up issue=#40 at=src/alpha.py:1 test the constant\n")
@@ -412,3 +443,88 @@ def test_followups_per_merged_work(render_git, tmp_path):
     (work,) = [w for w in got["works"] if w["issue"] == 7]
     assert work["follow_up_issues"]["value"] == 1 and work["refs"] == ["40"], work
     assert work["follow_up_issues"]["confidence"].startswith("confidence: low"), work
+
+
+# --- code review round 1 --------------------------------------------------------------------
+
+def test_ignored_local_gate_run_is_not_credited_to_template(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    _write(out, ".gitignore", "docs/process/gates.local.json\n")
+    _write(out, "scripts/ui_ok.py", "raise SystemExit(0)\n")
+    _commit(out, "chore: an ignored overlay path")
+    _write(out, "docs/process/gates.local.json",
+           json.dumps({"ui-check": {"module": None, "command": ["scripts/ui_ok.py"]}}))
+    assert _git(out, "status", "--porcelain") == ""  # the ignored overlay leaves the tree clean
+    env = {k: v for k, v in os.environ.items() if k not in ("CI", "PRE_COMMIT_TO_REF")}
+    subprocess.run([sys.executable, str(out / "scripts/process/gate_runner.py")], cwd=out,
+                   capture_output=True, text=True, env=env)
+    common = Path(_git(out, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    events = [json.loads(x) for x in (common / "process-gate-events.jsonl").read_text().splitlines()]
+    ui = [e for e in events if e["gate"] == "ui-check"]
+    assert ui and all(e["dirty"] is False for e in ui), ui
+    rows = _rows(_report(out))
+    att = rows["gate.ui-check"]["attribution"]
+    assert att["status"] == "unattributed" and att.get("attributed") == 0, att
+    assert att["reasons"] == {"gate identity unproven: the local overlay path is ignored": len(ui)}, att
+    assert rows["gate.ui-check"]["facts"]["n"]["value"] == 0
+    assert rows["gate.kernel"]["attribution"]["status"] == "attributed"  # a core gate cannot be replaced
+
+
+def test_review_with_nonexistent_reviewed_head_is_unattributed(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    _write(out, ".process-work/plans/2026-10-14-widget.md", PLAN)
+    head = _commit(out, "docs: plan")
+    ghost = "0" * 40
+    _review_report(out, "7-r1.md", f"review: widget\nwork: #7\nround: 1\nartifact: base={head} head={ghost}",
+                   "FINDING sev=blocker action=fix issue=- at=widget.py:1 phantom\n")
+    _review_report(out, "99-r1.md", f"review: x\nwork: anything-goes\nround: 1\nartifact: base={head} head={head}",
+                   "FINDING sev=blocker action=fix issue=- at=x.py:1 unbound\n")
+    _review_report(out, "7-r2.md", f"review: widget\nwork: #7\nround: 2\nartifact: base={head} head={head}",
+                   "FINDING sev=blocker action=fix issue=- at=widget.py:1 real\n")
+    _commit(out, "review: reports")
+    code = _rows(_report(out))["rule.review.code"]
+    assert code["facts"]["n"]["value"] == 1 and code["facts"]["catches"]["value"] == 1, code
+    assert code["attribution"]["reasons"] == {"reviewed head is no commit": 1, "work binds no plan": 1}, code
+    md = _run(out, "--decisions").stdout
+    assert "| rule.review.code | review-rule | 1 (" in md
+
+
+def test_unreadable_fix_history_is_not_zero_escapes(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    _write(out, "src/a.py", "X = 1\nY = 2\n")
+    _commit(out, "feat: a")
+    _git(out, "checkout", "-q", "-b", "7-fix")
+    _write(out, "src/a.py", "X = 3\nY = 2\n")
+    _commit(out, "fix: a reads 3 (#7)")
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-ff", "-m", "train: merge 7-fix\n\nCloses #7", "7-fix")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    real = shutil.which("git")
+    (fake / "git").write_text(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = blame ] && exit 128; done\nexec {real} "$@"\n')
+    (fake / "git").chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}"}
+    r = subprocess.run([sys.executable, str(out / SCRIPT), "--json"], cwd=out, capture_output=True, text=True,
+                       env=env)
+    assert r.returncode == 0, r.stderr
+    escapes = _rows(json.loads(r.stdout))["rule.review.code"]["facts"]["escapes"]
+    assert isinstance(escapes["value"], str) and escapes["value"].startswith("unknown ("), escapes
+    assert _rows(_report(out))["rule.review.code"]["facts"]["escapes"]["value"] == 0  # readable: zero
+
+
+def test_form_row_counts_attributed_chains_only(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    head = _git(out, "rev-parse", "HEAD")
+    row = {"at": datetime.now(timezone.utc).isoformat(), "kind": "attest", "outcome": "refused", "mode": "strict", "head": head, "codes": []}
+    code = ("import json, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, 'scripts/process')\n"
+            "import observe_events\nfrom pathlib import Path\n"
+            f"assert observe_events.append(Path('.'), json.loads({json.dumps(json.dumps(row))}))\n")
+    r = subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    form = _rows(_report(out))["rule.form"]
+    assert form["attribution"]["status"] == "unattributed" and form["attribution"]["attributed"] == 0, form
+    assert "| rule.form |" not in _run(out, "--decisions").stdout
