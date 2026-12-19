@@ -836,16 +836,16 @@ def test_owner_proceed_bound_epoch_does_not_accept_a_steward_block(world):
     rep = {"state": "blocked", "epoch": entry["source"]["report"], "by": "steward", "branch": "b5",
            "phase": "execute", "class": "decision"}
     assert not w.d._resolved_block(entry["source"]["worktree"], "b5", entry["source"], rep,
-                                   _git(entry["source"]["worktree"], "rev-parse", "HEAD"))
+                                   _git(entry["source"]["worktree"], "rev-parse", "HEAD"), [rep])
 
 
-def test_stop_in_a_never_armed_project_reads_no_policy(world, monkeypatch):
-    """R2-13: never armed, no queue — `dispatch stop` is the base stop; the model policy is not
-    read (an OS error on it cannot stop the stop)."""
+def test_stop_in_a_never_armed_project_with_an_unreadable_policy_is_the_base(world, monkeypatch):
+    """R2-13 (with R3-1: an armed stop locks even over an empty queue, so the flag is read): never
+    armed, no queue, an OS error on the policy — the read is swallowed and the stop is the base
+    stop."""
     w = world
     if w.armed:
         pytest.skip("never armed")
-
     reads = []
 
     def unreadable(*_a, **_k):
@@ -853,7 +853,7 @@ def test_stop_in_a_never_armed_project_reads_no_policy(world, monkeypatch):
         raise PermissionError("model-policy.json: permission denied (fixture)")
     monkeypatch.setattr(w.d, "autopilot_settings", unreadable)
     assert w.owner_stop() == 0
-    assert w.d._load_record(w.out, "b5") is None and reads == []
+    assert w.d._load_record(w.out, "b5") is None and reads
 
 
 def test_stop_in_a_never_armed_project_with_queued_work_is_the_base(world, monkeypatch):
@@ -870,3 +870,140 @@ def test_stop_in_a_never_armed_project_with_queued_work_is_the_base(world, monke
     monkeypatch.setattr(w.d, "autopilot_settings", unreadable)
     assert w.owner_stop() == 0
     assert w.d._queue_path(w.out).read_bytes() == before
+
+
+# --- B2 code review round 3 ------------------------------------------------------------------
+
+def test_armed_stop_holds_the_queue_lock_over_an_empty_queue(world):
+    """R3-1: the queue reads empty when the owner's stop begins; a tick's handoff runs while the
+    stop retires the session. Armed, the stop holds the queue lock throughout: the handoff waits
+    and then finds its source gone — nothing launches after the stop."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the stop takes the queue lock")
+    assert _queued(w) == []
+    real = w.d.stop
+    seen = {}
+
+    def stop_with_a_handoff_racing(*a, **kw):
+        t = threading.Thread(target=w.tick)
+        t.start()
+        t.join(3)  # a tick that is not held by the queue lock finishes its handoff and drain here
+        seen["blocked"] = t.is_alive()
+        rc = real(*a, **kw)
+        w.thread = t
+        return rc
+    w.mp.setattr(w.d, "stop", stop_with_a_handoff_racing)
+    assert w.owner_stop() == 0
+    w.thread.join(60)
+    w.mp.undo()
+    assert seen["blocked"] is True
+    assert w.reviews() == 0 and _queued(w) == [] and w.d._load_record(w.out, "b5") is None
+
+
+def _ended_without_record(w):
+    w.kill_workers()
+    assert w.d.stop(w.out, "b5", force=True) == 0  # the base stop: the record goes, the queue stays
+
+
+@pytest.mark.parametrize("kind", ["row", "intent"])
+def test_an_unbound_row_meets_the_owner_veto(world, kind):
+    """R3-2: an `execute` queued by hand (a plain row, or a tagged intent) before the owner
+    vetoes: the veto defers to that queued work, and the drain holds it on the veto instead of
+    launching it."""
+    w = world
+    oq, _wt, qid = _ask_in_b5(w)
+    _ended_without_record(w)
+    if kind == "row":
+        w.d.queue_add(w.out, issue=5, phase="execute", tier=2, branch="b5")
+    else:
+        payload = {"issue": 5, "phase": "execute", "tier": 2, "refs": [], "branch": "b5",
+                   **{k: False for k in ("owner_approved", "plan_review", "stale_plan_ok", "warm", "fix")},
+                   **{k: None for k in ("title", "harness", "cls", "track", "over_wip", "brief", "umbrella",
+                                        "part")}}
+        assert w.d._enqueue_start(w.out, payload) == 0
+    assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+    assert len(w.d.queue_load(w.out)) == 1  # deferred to the queued work
+    w.d.drain(w.out, True)
+    time.sleep(1.0)
+    if not w.armed:  # base: nothing reads the veto at launch
+        assert _executes(w) == 2
+        return
+    assert _executes(w) == 1 and w.holds("owner-veto") and len(w.d.queue_load(w.out)) == 1
+
+
+def test_owner_proceed_same_second_second_block_holds(world):
+    """R3-3: the proceed binds the exact report it resolved; a second decision block of the same
+    worker and phase in the same second (the later row wins a tie) holds the launch."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the launch gate")
+    _decision_block_in_b5(w)
+    w.mp.setattr(w.d, "drain", lambda *_a, **_k: 0)
+    w.tick()
+    w.mp.undo()
+    [entry] = _queued(w)
+    [first] = [r for r in w.d._report.read_reports(w.out) if r.get("worker") == "b5" and r["state"] == "blocked"]
+    second = {k: v for k, v in first.items() if k != "host"}
+    second["note"] = "a second question, same second"
+    w.d._report._append_report(w.d._report.reports_path(w.out), second)
+    assert entry["source"]["report"] == w.d.report_identity(first)
+    w.tick()
+    assert _executes(w) == 1 and w.holds("launch-held") and len(_queued(w)) == 1
+
+
+def test_the_launch_gate_reads_a_published_steward_hold(world):
+    """R3-4: a steward hold another host published (a fetched report ref) holds the launch."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the launch gate")
+    _stage_review(w)
+    row = {"worker": "b5", "state": "blocked", "epoch": int(time.time()) + 1, "by": "steward",
+           "note": "hold: wait for the owner", "branch": "main", "phase": ""}
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=w.out, input=json.dumps(row) + "\n",
+                          capture_output=True, text=True, check=True).stdout.strip()
+    _git(w.out, "update-ref", "refs/process/reports/otherhost", blob)
+    w.tick()
+    assert w.reviews() == 0 and w.holds("launch-held") and len(_queued(w)) == 1
+
+
+def test_a_veto_refuses_when_the_plan_changed_while_it_waited(world):
+    """R3-5: the plan changes while the veto waits for the branch lock: the veto refuses and the
+    plan keeps the change (no stale copy is committed over it)."""
+    w = world
+    if not w.armed:
+        pytest.skip("armed: the veto takes the branch lock")
+    oq, wt, qid = _ask_in_b5(w)
+    done = []
+    with w.d._review_slot_lock(w.out, "b5"):
+        t = threading.Thread(target=lambda: done.append(oq.veto(w.out, qid, b"no, by name", now=VETOED)))
+        t.start()
+        t.join(2)
+        assert t.is_alive()  # waiting for the lock
+        path = wt / B5_PLAN
+        path.write_text(path.read_text() + "\n- worker note written meanwhile\n")
+        _git(wt, "add", "-A")
+        _git(wt, "commit", "-qm", "worker: a note")
+    t.join(60)
+    text = (wt / B5_PLAN).read_text()
+    assert done == [2] and "worker note written meanwhile" in text
+    assert oq.find(oq.q_lines(text), qid).get("owner") is None
+    assert _git(wt, "log", "-1", "--format=%s") == "worker: a note"
+
+
+def test_a_never_armed_veto_with_an_unreadable_policy_is_recorded(world, monkeypatch):
+    """R3-6: never armed, the policy cannot be read: the owner's veto is still recorded; the
+    automatic return, whose authorization is unknown, is held, never queued."""
+    w = world
+    if w.armed:
+        pytest.skip("never armed")
+    oq, wt, qid = _ask_in_b5(w)
+    _ended_without_record(w)
+
+    def unreadable(*_a, **_k):
+        raise PermissionError("model-policy.json: permission denied (fixture)")
+    monkeypatch.setattr(oq._dispatch(), "autopilot_settings", unreadable)  # the module `veto` uses
+    assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+    assert _git(wt, "log", "-1", "--format=%s") == f"decision: veto q={qid}"
+    monkeypatch.undo()
+    assert w.d.queue_load(w.out) == [] and w.holds("owner-veto-held")

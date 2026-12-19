@@ -111,6 +111,7 @@ import contextlib
 import datetime as _dt
 import fnmatch
 import glob
+import hashlib
 import json
 import math
 import os
@@ -5947,7 +5948,8 @@ def _handoff_fields(e: dict, entry: dict) -> bool:
         if not (isinstance(src, dict) and set(src) <= {"started", "invocation", "worktree", "phase", "report",
                                                         "commit"}
                 and _is_strict_int(src.get("started"))
-                and ("report" not in src or isinstance(src["report"], (int, float)))
+                and ("report" not in src or (isinstance(src["report"], str)
+                                             and re.fullmatch(r"[0-9a-f]{64}", src["report"])))
                 and ("commit" not in src or (isinstance(src["commit"], str)
                                              and re.fullmatch(r"[0-9a-f]{40,64}", src["commit"])))):
             return False
@@ -6260,19 +6262,27 @@ def _hold_conflicting_intents(entries: list[dict]) -> bool:
     return changed
 
 
-def _attempt_intent(root: Path, entries: list[dict], entry: dict) -> bool:
+def _attempt_intent(root: Path, entries: list[dict], entry: dict,
+                    check: Callable[[], str | None] | None = None) -> bool:
     import io  # noqa: PLC0415
 
     intent = entry["intent"]
     intent["state"] = "attempting"
     _queue_save(root, entries)
     said, reason, exit_reason = io.StringIO(), "", ""
+    token = _LAUNCH_CHECK.set(check)
     try:
         with contextlib.redirect_stderr(said):
             rc = start(root, dry_run=False, _queued_intent=True, **intent["start"],
                        # armed: the intent's id is its launch id — the record that carries it
                        # proves the launch of an attempt that never returned (`_recover_intents`)
                        **({"_launch_id": intent["id"]} if autopilot_flag(root, "repair") else {}))
+    except _LaunchVetoed as exc:
+        # U1.3: a veto seen under the branch lock before the spawn — nothing started
+        intent["state"] = "pending"
+        _queue_save(root, entries)
+        _veto_hold(root, entry, str(exc))
+        return False
     except SystemExit as exc:
         # Only a returned zero confirms launch. SystemExit always holds.
         rc = 1
@@ -6281,6 +6291,7 @@ def _attempt_intent(root: Path, entries: list[dict], entry: dict) -> bool:
         elif isinstance(exc.code, int):
             exit_reason = f"start exited {exc.code} without confirming a launch"
     finally:
+        _LAUNCH_CHECK.reset(token)
         sys.stderr.write(said.getvalue())
     if rc == 0:
         entries.remove(entry)
@@ -6391,13 +6402,17 @@ def _drain(root: Path, queued_starts: bool) -> int:
                           if "intent" in e and e["intent"]["state"] == "pending"}
         has_legacy = any("intent" not in entry for entry in entries)
         repair = has_legacy and autopilot_flag(root, "repair")
-        if queued_starts and autopilot_flag(root, "repair"):
+        armed = autopilot_flag(root, "repair")
+        if queued_starts and armed:
             _recover_intents(root, entries)
         net = report_network(root, dry_run=False) if has_legacy and _holds_wip(steering_settings(root)) else None
         for e in list(entries):
             if intent := e.get("intent"):
                 if queued_starts and intent["state"] == "pending":
-                    started += _attempt_intent(root, entries, e)
+                    if armed and (why := _unbound_veto(root, e)):
+                        _veto_hold(root, e, why)  # U1.3: an owner veto stands against this start
+                        continue
+                    started += _attempt_intent(root, entries, e, check=_unbound_check(root, e) if armed else None)
                 if e in entries:
                     _queue_disposition(root, e)
                 continue
@@ -6408,6 +6423,9 @@ def _drain(root: Path, queued_starts: bool) -> int:
                 _unarmed_hold(root, e)  # B2 rollback: an armed handoff's successor never launches as legacy
                 continue
             bound = repair and bool(e.get("launch_id"))
+            if repair and not bound and (why := _unbound_veto(root, e)):
+                _veto_hold(root, e, why)  # U1.3: a row queued before arming, or by hand, meets the veto too
+                continue
             if bound and _launch_gate(root, entries, e):
                 # first: an `attempt` is recovered or held before any check below can drop or
                 # replace the entry (a transient report fetch never erases launch evidence)
@@ -6429,7 +6447,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
                 e["attempt"] = int(time.time())  # from here on, no record of this id = ambiguous
                 _queue_save(root, entries)
             spawned: list = []
-            tokens = (_SPAWNED.set(spawned), _LAUNCH_CHECK.set(_veto_check(root, e) if bound else None))
+            tokens = (_SPAWNED.set(spawned), _LAUNCH_CHECK.set(
+                _veto_check(root, e) if bound else _unbound_check(root, e) if repair else None))
             said = io.StringIO()
             try:
                 with contextlib.redirect_stderr(said):
@@ -6458,7 +6477,10 @@ def _drain(root: Path, queued_starts: bool) -> int:
                 _queue_save(root, entries)
                 sys.stderr.write(said.getvalue())
                 print(f"dispatch: queued #{e['issue']} {e['phase']} not started — {exc}", file=sys.stderr)
-                _launch_gate(root, entries, e)
+                if bound:
+                    _launch_gate(root, entries, e)
+                else:
+                    _veto_hold(root, e, str(exc))
                 continue
             except SystemExit as exc:
                 print(f"dispatch: queued #{e['issue']} {e['phase']} could not start: {exc}", file=said)
@@ -6552,6 +6574,51 @@ class _LaunchVetoed(ValueError):
 _LAUNCH_CHECK: ContextVar[Callable[[], str | None] | None] = ContextVar("dispatch_launch_check", default=None)
 
 
+def _unbound_veto(root: Path, e: dict) -> str | None:
+    """U1.3 (`autopilot.repair`) for a queued start that is no handoff successor — a row queued
+    by hand or before arming, or a tagged intent: the owner veto of the branch it would run on
+    (`_effective_branch`), read from that branch's worktree. None: nothing stands against it.
+    A branch that cannot be told, or whose plans exist but cannot be read here, holds."""
+    start_ = _queue_entry(e)
+    branch = _effective_branch(root, e)
+    if branch is None:
+        return "the branch this start runs on cannot be told — its owner veto cannot be read"
+    try:
+        wt = _worktrees(root).get(branch)
+    except Exception as exc:  # noqa: BLE001
+        return f"the worktrees cannot be listed ({exc}) — the veto of {branch} cannot be read"
+    if wt is None:
+        if not _out(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
+            return None  # a branch not made yet carries no plan and no veto
+        return f"{branch} has no worktree here — its owner veto cannot be read"
+    oq = _owner_questions()
+    probe = {"branch": branch, "worktree": str(wt), "phase": start_["phase"], "issue": start_["issue"]}
+    try:
+        state = oq.veto_state(root, probe, None, _this())
+    except Exception as exc:  # noqa: BLE001 — unreadable is a veto (fail closed)
+        return f"the veto cannot be read: {type(exc).__name__}: {exc}"
+    if state is False:
+        return None
+    if isinstance(state, oq.VetoState):
+        if state.target == start_["phase"] and start_.get("brief") == oq.return_brief(state.vetoes):
+            return None  # the rework this veto asks for
+        return f"owner veto q={','.join(v.id for v in state.vetoes)} returns {branch} to {state.target}"
+    return state if isinstance(state, str) and state else "the veto cannot be read"
+
+
+def _unbound_check(root: Path, e: dict) -> Callable[[], str | None]:
+    return lambda: _unbound_veto(root, e)
+
+
+def _veto_hold(root: Path, e: dict, why: str) -> None:
+    start_ = _queue_entry(e)
+    scope = _queue_scope(e)
+    deliver_hold(root, scope, "owner-veto", {"issue": start_["issue"], "phase": start_["phase"],
+                                             "branch": start_.get("branch"), "why": why},
+                 stamp=["owner-veto", why], source="drain", subject={"queue": scope})
+    print(f"dispatch: queued #{start_['issue']} {start_['phase']} held — {why}", file=sys.stderr)
+
+
 def _veto_check(root: Path, e: dict) -> Callable[[], str | None]:
     def check() -> str | None:
         verdict = _launch_verdict(root, e)
@@ -6604,12 +6671,13 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
     oq = _owner_questions()
     if not e.get("resume"):
         try:
-            rep = session_report({"branch": branch, "started": src.get("started")},
-                                 _report.read_reports(root, strict=True))
+            # the strict local and published view: a hold another host published counts
+            reports = _report.read_reports(root, remote=True, strict=True)
+            rep = session_report({"branch": branch, "started": src.get("started")}, reports)
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
         head = _out(Path(wt), "rev-parse", "HEAD")
-        if rep is not None and rep.get("state") == "blocked" and not _resolved_block(wt, branch, src, rep, head) and (
+        if rep is not None and rep.get("state") == "blocked" and not _resolved_block(wt, branch, src, rep, head, reports) and (
                 not oq.worker_wrote({"branch": branch, "phase": src.get("phase")}, rep)
                 or _report.blocked_class(rep) in ("decision", "infra")):
             who = "the steward" if rep.get("by") == "steward" or not oq.worker_wrote(
@@ -6634,12 +6702,22 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
     return ("owner-veto", state if isinstance(state, str) and state else "the veto cannot be read", None)
 
 
-def _resolved_block(wt: str, branch: str, src: dict, rep: dict, head: str) -> bool:
-    """The successor was queued for this very block: an owner-proceed binds the blocked report
-    it resolved and its conversion commit. That report, with the conversion still in the
-    worktree, does not hold the launch; a newer report does."""
-    commit, epoch = src.get("commit"), src.get("report")
-    if not (isinstance(commit, str) and epoch is not None and rep.get("epoch") == epoch and head):
+def report_identity(rep: dict) -> str:
+    """One report row's exact identity: the digest of its fields (not the host the reader
+    adds) — two rows in one second differ by it."""
+    body = {k: v for k, v in rep.items() if k != "host"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _resolved_block(wt: str, branch: str, src: dict, rep: dict, head: str, reports: list[dict]) -> bool:
+    """The successor was queued for this very block: an owner-proceed binds the exact blocked
+    report it resolved (`report_identity`) and its conversion commit. That report — the
+    newest, and the only row with that identity — does not hold the launch; any other does,
+    and an ambiguous match holds."""
+    commit, ident = src.get("commit"), src.get("report")
+    if not (isinstance(commit, str) and isinstance(ident, str) and head and report_identity(rep) == ident):
+        return False
+    if sum(1 for r in reports if report_identity(r) == ident) != 1:
         return False
     # only the worker's own decision block is the one resolved — a steward or infra block in
     # the same second is not
@@ -6770,16 +6848,12 @@ def stop_branch(root: Path, branch: str, *, force: bool) -> int:
     row (staged by an armed handoff — a later disarm does not unstage it), or queued work in a
     project armed with `autopilot.repair`. Then the stop also cancels the branch's queued work,
     under the queue lock the drain holds around every start — a successor either launched
-    before this stop (and is stopped here) or never launches. With an empty queue at the peek
-    the base stop runs unlocked; a successor a handoff staged meanwhile is cancelled after it."""
-    peek = _queue_peek(root)
-    if peek == "marked" or (peek != "empty" and _repair_armed_quiet(root)):
+    before this stop (and is stopped here) or never launches. Armed, the lock is taken even
+    when the queue reads empty: a handoff cannot stage between the read and the retirement.
+    An unreadable policy is the base (never armed)."""
+    if _queue_peek(root) == "marked" or _repair_armed_quiet(root):
         return _stop_cancelling(root, branch, force=force)
-    rc = stop(root, branch, force=force)
-    if _queue_peek(root) == "marked":  # a handoff staged a successor while this stop ran
-        again = _stop_cancelling(root, branch, force=force)
-        return again if again not in (0, 2) else rc
-    return rc
+    return stop(root, branch, force=force)
 
 
 def _stop_cancelling(root: Path, branch: str, *, force: bool) -> int:
@@ -8791,6 +8865,29 @@ def _gh_issue_reader(root: Path, label: str) -> list[dict] | None:
 ISSUE_READER: Callable[[Path, str], list[dict] | None] | None = _gh_issue_reader
 
 
+def _gh_open_blockers(root: Path, issue: int) -> bool | None:
+    """The template's dependency reader: does `issue` have an open `blocked by` issue on
+    GitHub? None when gh is missing or cannot answer (eligibility unknown)."""
+    gh = shutil.which("gh")
+    if not gh:
+        return None
+    try:
+        r = subprocess.run([gh, "api", f"repos/{{owner}}/{{repo}}/issues/{issue}/dependencies/blocked_by"],
+                           capture_output=True, text=True, timeout=60, cwd=str(root))
+        if r.returncode != 0:
+            return None
+        rows = json.loads(r.stdout)
+        if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+            return None
+        return any(x.get("state") != "closed" for x in rows)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+# U3.4: (root, issue) -> True (an open blocker), False (none), None (cannot tell).
+DEPENDENCY_READER: Callable[[Path, int], bool | None] | None = _gh_open_blockers
+
+
 def _next_package_settings(root: Path) -> tuple[str, int]:
     block = autopilot_settings(root)
     return str(block.get("ready_label") or "ready-for-agent"), int(block.get("max_parallel") or 2)
@@ -8824,13 +8921,6 @@ def _next_package_order(root: Path) -> dict[int, tuple[int, bool]] | None:
     return {p.issue: (i, bool(p.waiting) or p.state != "open") for i, p in enumerate(parts)}
 
 
-def _active_count(root: Path, entries: list[dict]) -> int:
-    """Work items in flight: a live (or unknown) session's issue, and every queued issue — a
-    successor between two phases keeps its slot."""
-    issues = {r.get("issue") for r in records(root) if r.get("state") in ("live", "remote", "unknown")}
-    return len(issues | {_queue_entry(e)["issue"] for e in entries})
-
-
 def _autopilot_next_package(root: Path, *, dry_run: bool = False) -> int:
     """U3.4 shadow (`autopilot.next_package`): shows which labelled, unblocked issue with no
     queue entry, record, branch or dispatch history would be next, in umbrella order. It claims,
@@ -8845,25 +8935,46 @@ def _next_package_line(root: Path) -> str:
     label, cap = _next_package_settings(root)
     ready = _ready_issues(root, label)
     if ready is None:
-        return "none (no issue reader, or the issues cannot be read)"
+        return "unknown (no issue reader, or the issues cannot be read)"
     order = _next_package_order(root)
     if order is None:
-        return "none (the umbrella order cannot be read)"
+        return "unknown (the umbrella order cannot be read)"
     try:
-        entries = queue_load(root, read_only=True)
-        known = {e["issue"] for e in entries} | {r.get("issue") for r in records(root)}
-        if _active_count(root, entries) >= cap:
+        entries = [_queue_entry(e) for e in queue_load(root)]  # strict, and it writes nothing
+        with _strict_record_reads():
+            snapshot = records(root)
+        if getattr(snapshot, "scan_error", None) or getattr(snapshot, "invalid", None):
+            return "unknown (the records cannot be read)"
+        recs = list(snapshot)
+        known = {e["issue"] for e in entries} | {r.get("issue") for r in recs}
+        live = {r.get("issue") for r in recs if r.get("state") in ("live", "remote", "unknown")}
+        if len(live | {e["issue"] for e in entries}) >= cap:
             return f"none (active work is at max_parallel {cap})"
         for issue in sorted(ready, key=lambda i: (order.get(i["number"], (len(order), False))[0], i["number"])):
             n = issue["number"]
             if (n in known or order.get(n, (0, False))[1] or find_branch(root, n)
                     or history_starts(issue_history(root, n))):
                 continue
+            blocked = _open_blockers(root, n)
+            if blocked is None:
+                return f"unknown (the dependencies of #{n} cannot be read)"
+            if blocked:
+                continue
             why = "next umbrella part" if n in order else "lowest ready issue"
-            return f"#{n} ({why}, `{label}`, unblocked)"
+            return f"#{n} ({why}, `{label}`, no open blocker)"
     except (OSError, ValueError, _QueueReadError) as exc:
-        return f"none ({exc})"
+        return f"unknown ({exc})"
     return f"none (no `{label}` issue without work)"
+
+
+def _open_blockers(root: Path, issue: int) -> bool | None:
+    if DEPENDENCY_READER is None:
+        return None
+    try:
+        got = DEPENDENCY_READER(root, issue)
+    except Exception:  # noqa: BLE001 — unreadable is unknown
+        return None
+    return got if isinstance(got, bool) else None
 
 
 def _budget_lines(root: Path) -> list[str]:

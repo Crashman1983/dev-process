@@ -929,8 +929,11 @@ def _return_snapshot(root: Path, branch: str) -> str | None:
     """U1.2 (`autopilot.repair`): what the veto's own return is authorized against — the
     branch's record and its queued work, read before the veto commits. None: disarmed."""
     d = _dispatch()
-    if not d.autopilot_flag(root, "repair"):
-        return None
+    try:
+        if not d.autopilot_flag(root, "repair"):
+            return None
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — authorization unknown: the return holds
+        return f"unknown: the policy cannot be read ({exc})"
     try:
         rec = _record(root, branch)
         mine = [e for e in d.queue_load(root, read_only=True) if d._effective_branch(root, e) in (branch, None)]
@@ -947,9 +950,21 @@ def _enqueue_return(root: Path, branch: str, wt: Path, qid: str, proceeded: QLin
     d = _dispatch()
     if snapshot is None:
         return _enqueue_return_locked(root, branch, wt, qid, proceeded, words, plan, date, locked=False)
+    if snapshot.startswith("unknown"):
+        try:
+            recorded = _record(root, branch) is not None
+        except ValueError:
+            recorded = False
+        if not recorded:  # with a record, the controller's veto row returns it
+            why = f"the automatic return's authorization is unknown ({snapshot.removeprefix('unknown: ')})"
+            print(f"q={qid}: the veto is committed; {why} — nothing queued, held for the steward")
+            d.deliver_hold(root, f"record:{branch}", "owner-veto-held",
+                           {"branch": branch, "q": qid, "phase": proceeded.phase, "why": why},
+                           stamp=[qid, why], source="owner-veto")
+        return None
     try:
         with d._QueueLock(root):
-            if _return_snapshot(root, branch) != snapshot or snapshot.startswith("unknown"):
+            if _return_snapshot(root, branch) != snapshot:
                 print(f"q={qid}: the veto is committed; {branch}'s session or queued work changed since (a stop "
                       "or a successor) — nothing queued here, the controller or the steward returns it")
                 return None
@@ -973,8 +988,9 @@ def _enqueue_return_locked(root: Path, branch: str, wt: Path, qid: str, proceede
         if len(issues) != 1:
             print(f"q={qid}: {branch} maps to {len(issues)} issues — the steward queues the rework")
             return
-        if any(e.get("branch") == branch for e in d.queue_load(root)):
-            return  # a queued phase returns when it ends
+        if any(d._queue_entry(e).get("branch") == branch or d._effective_branch(root, e) == branch
+               for e in d.queue_load(root)):
+            return  # a queued phase (a row or a tagged start) returns when it ends
         tier = highest_tier(own_plan_texts(wt, "HEAD", branch) or [])
         # armed (`locked`): the return is marked like every handoff successor — the drain's launch
         # gate and pre-spawn recheck read the veto again, so a later veto replaces it
@@ -1137,6 +1153,12 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
         return EXIT_REFUSED
     snapshot = _return_snapshot(root, hit.branch) if action == "veto" else None
     with _veto_lock(root, hit.branch, action):
+        # the last word is read under the lock: a plan, branch or worktree that moved while the
+        # owner's line was prepared is never overwritten with the stale copy
+        if moved := _plan_moved(wt, rel, before, hit.branch):
+            _say(f"the {action} of q={qid} was NOT recorded: {moved} while it was prepared — nothing written; "
+                 "run it again")
+            return EXIT_REFUSED
         committed = _commit_plan(wt, rel, before, after, f"decision: {action} q={qid}", _commit_body(raw, via))
     if not committed:
         print("\n".join(new))
@@ -1147,6 +1169,22 @@ def _w1(root: Path, hit: Hit, qid: str, words: str, raw: str, action: str, optio
     return 0
 
 
+def _plan_moved(wt: Path, rel: str, before: bytes, branch: str) -> str | None:
+    """What changed since the plan was read: the worktree's branch, uncommitted edits to the
+    plan, or its bytes. None: unchanged."""
+    if _current_branch(wt) != branch:
+        return f"{wt} is no longer on {branch}"
+    status = _git(wt, "--no-optional-locks", "status", "--porcelain", "-z", "--", rel)
+    if status.returncode != 0 or status.stdout.strip(b"\0"):
+        return f"{rel} has uncommitted edits"
+    try:
+        if (wt / rel).read_bytes() != before:
+            return f"{rel} changed"
+    except OSError as exc:
+        return f"{rel} cannot be read ({exc})"
+    return None
+
+
 def _veto_lock(root: Path, branch: str, action: str):
     """U1.3: a veto commits under the branch lock whenever `autopilot.repair` or
     `autopilot.execute_publish` is armed — the lock a launch's last veto recheck and a
@@ -1155,9 +1193,11 @@ def _veto_lock(root: Path, branch: str, action: str):
     if action != "veto":
         return contextlib.nullcontext()
     d = _dispatch()
-    if not (d.autopilot_flag(root, "repair") or d.autopilot_flag(root, "execute_publish")):
-        return contextlib.nullcontext()
-    return d._review_slot_lock(root, branch)
+    try:
+        armed = d.autopilot_flag(root, "repair") or d.autopilot_flag(root, "execute_publish")
+    except (Exception, SystemExit):  # noqa: BLE001 — the policy cannot be read: lock anyway (harmless)
+        armed = True
+    return d._review_slot_lock(root, branch) if armed else contextlib.nullcontext()
 
 
 def veto(root: Path, qid: str, data: bytes, *, via: str | None = None, now: _dt.datetime | None = None) -> int:
@@ -1932,12 +1972,10 @@ def proceed_resume(ctx, d, *, now: _dt.datetime | None = None) -> dict | None:
             return
     else:
         option = _proceeded_option(ctx.worktree, state.id, branch, d)
-    # U1.2: the successor is bound to the block it resolves — that report and the conversion
-    # commit (the worktree's HEAD now); the launch gate still holds on a newer report
+    # U1.2: the successor is bound to the exact block it resolves — that report's identity and
+    # the conversion commit (the worktree's HEAD now); the launch gate holds on any other report
     head = d._out(ctx.worktree, "rev-parse", "HEAD") if ctx.worktree is not None else ""
-    epoch = (ctx.report or {}).get("epoch")
-    bind = ({"report": epoch, "commit": head}
-            if head and isinstance(epoch, (int, float)) and not isinstance(epoch, bool) else None)
+    bind = {"report": d.report_identity(ctx.report), "commit": head} if head and ctx.report else None
     return _requeue(ctx, d, phase, proceed_brief(state.id, option, phase), bind)
 
 
