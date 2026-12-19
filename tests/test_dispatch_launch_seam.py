@@ -807,3 +807,20 @@ def test_launch_fields_only_when_known(lab, capsys, tmp_path):
         spy.reap()
         d._record_path(out, "7-seam").unlink()
     capsys.readouterr()
+
+
+def test_named_remote_run_omits_unknown_handle(lab, capsys, tmp_path):
+    """L2 (code review round 1): the synchronous remote arm knows no handle. Its hand-over
+    output, empty or a status line, is never recorded as `handle`, even for a named launcher."""
+    out, d, _codex, _spy, _norm = lab()
+    for text in ("", "handed over, see origin"):
+        script = tmp_path / "hand.py"
+        script.write_text(f"#!{sys.executable}\nprint({text!r})\n")
+        script.chmod(0o755)
+        spec = _seam_spec(d, out, tmp_path, remote=True, launcher="claude", argv=[str(script)],
+                          names=())
+        assert d.launch(out, spec) == 0
+        rec = _record(d, out, "7-seam")
+        assert rec["launcher"] == "claude" and "handle" not in rec, rec
+        d._record_path(out, "7-seam").unlink()
+    capsys.readouterr()

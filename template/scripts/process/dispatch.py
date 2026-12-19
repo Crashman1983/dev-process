@@ -3846,7 +3846,8 @@ def _launch_fields(spec: LaunchSpec) -> None:
 
 
 def _launch_handle(spec: LaunchSpec, handle) -> None:
-    """L2: the arm's own handle (pid, tmux window, supervisor invocation, hand-over output),
+    """L2: the arm's own handle (pid, tmux window, supervisor invocation; the synchronous remote
+    arm knows none),
     recorded only for a named launcher."""
     if spec.launcher is not None:
         spec.rec["handle"] = handle
@@ -3930,8 +3931,7 @@ def _launch_remote_run(root: Path, spec: LaunchSpec) -> int:
               file=sys.stderr)
         return 1
     spec.observe(root, rec, head=spec.remote_head)
-    rec["handover"] = r.stdout.strip()[-400:]
-    _launch_handle(spec, rec["handover"])
+    rec["handover"] = r.stdout.strip()[-400:]  # no handle: the output is a message, not an id
     _write_record(root, branch, rec)
     _remember_issue(root, spec.issue, branch)
     if spec.claim:
