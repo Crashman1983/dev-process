@@ -430,29 +430,45 @@ def model_class(model: str, ranks: dict, families) -> tuple[str, int | None] | N
 
 # --- the trusted policy (C2 #267, C6, C3 #538) -----------------------------------
 # A flag a branch must not disarm is read where the branch does not write: the reviewed
-# base (when the call names a range) and the integration ref's own tip — the first of
-# `integration_refs` that resolves, no fork point needed. Either arms it; checkout HEAD is
-# never read.
+# base (when the call names a range) and the integration target the gate takes
+# (`check_review.integration_ref`). Either arms it; checkout HEAD is never read. The
+# policy is read raw: arming is decided before any of the evidence rules are validated,
+# so with every flag off the decision is the base's.
 
-def integration_tip(root: Path) -> str | None:
-    """The first integration ref that resolves to a commit (`check_review.integration_refs`
-    order); None: none does."""
-    for ref in integration_refs(root):
-        if _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0:
-            return ref
-    return None
+def integration_tip(root: Path, head: str | None = None) -> tuple[str | None, str]:
+    """(the integration target of `head`, problem): the gate's ref (`integration_ref`);
+    without a fork point the first ref `forkless_refs` names; on a head an integration ref
+    already holds, that ref. (None, "") when none resolves; a problem when git cannot tell."""
+    from check_review import forkless_refs, integration_candidates  # noqa: PLC0415
+    from process_git import GitUnavailable  # noqa: PLC0415
+    tip = head or "HEAD"
+    try:
+        found = integration_ref(root, tip)
+        if found:
+            return found, ""
+        forkless = forkless_refs(root, tip)
+        if forkless:
+            return forkless[0], ""
+        for ref in integration_candidates(root):
+            if (_git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
+                    and _git(root, "merge-base", "--is-ancestor", tip, ref).returncode == 0):
+                return ref, ""
+    except (GitReadError, GitUnavailable) as exc:
+        return None, f"the integration target cannot be told ({exc})"
+    return None, ""
 
 
 @dataclass(frozen=True)
 class Trusted:
-    """The whole policy (`_policy_layers`, no harness variant) at the trusted refs."""
-    refs: tuple[str, ...] = ()  # (ref, …): the reviewed base first, then the integration tip
+    """The whole policy (both files, no harness variant) at the trusted refs, read raw."""
+    refs: tuple[str, ...] = ()  # (ref, …): the reviewed base first, then the integration target
     layers: tuple[dict, ...] = ()  # the merged policy at each ref, in `refs` order
-    problem: str = ""  # a layer at a trusted ref cannot be read: nothing is decided from it
+    problem: str = ""  # git failed to read a tracked policy file at a trusted ref
+    notes: tuple[str, ...] = ()  # a policy file that is no JSON object: it arms nothing
 
     @property
     def cells(self) -> dict:
-        """The policy the cells come from: the reviewed base, else the integration tip."""
+        """The policy the cells come from: the reviewed base, else the integration target."""
         return self.layers[0] if self.layers else {}
 
     def rules(self, i: int) -> dict:
@@ -464,18 +480,49 @@ class Trusted:
         return [self.rules(i).get(key, DEFAULTS.get(key)) for i in range(len(self.layers))]
 
 
-def trusted_policy(root: Path, base: str | None) -> Trusted:
+def _raw_layer(root: Path, ref: str, rel: str) -> tuple[dict | None, str, str]:
+    """(layer, read problem, note) of one policy file at `ref`: an absent path is no layer;
+    a tracked file git cannot read is a problem; content that is no JSON object a note."""
+    listing = _git(root, "--literal-pathspecs", "ls-tree", "-z", ref, "--", rel)
+    if listing.returncode:
+        return None, f"{rel} at {ref[:12]} cannot be read (git ls-tree failed)", ""
+    entry = _entries(listing.stdout).get(rel)
+    if entry is None:
+        return None, "", ""
+    mode, oid = entry
+    if mode not in ("100644", "100755"):
+        return None, "", f"{rel} at {ref[:12]} is no regular file — it arms nothing"
+    blob = _git(root, "cat-file", "blob", oid)
+    if blob.returncode:
+        return None, f"{rel} at {ref[:12]} cannot be read (git cat-file failed)", ""
+    try:
+        layer = json.loads(blob.stdout)
+    except ValueError:
+        return None, "", f"{rel} at {ref[:12]} is not valid JSON — it arms nothing"
+    if not isinstance(layer, dict):
+        return None, "", f"{rel} at {ref[:12]} is no JSON object — it arms nothing"
+    return layer, "", ""
+
+
+def trusted_policy(root: Path, base: str | None, head: str | None = None) -> Trusted:
     from dispatch import _merged  # late: dispatch is large
-    refs = [r for r in (base if base and _resolvable(root, base) else None, integration_tip(root)) if r]
-    layers = []
+    # a target git cannot tell is no read of a tracked file: a note, the base ref alone (the
+    # gate reds that repository itself — `_integration_base` raises)
+    target, unknown = integration_tip(root, head)
+    refs = [r for r in (base if base and _resolvable(root, base) else None, target) if r]
+    layers, notes = [], [unknown] if unknown else []
     for ref in refs:
-        data, problem = _policy_layers(root, ref, _merged)
-        if problem:
-            return Trusted(tuple(refs), (), problem)
-        if not isinstance(data.get(POLICY_KEY, {}), dict):
-            return Trusted(tuple(refs), (), f"{POLICY_KEY} at {ref[:12]} must be an object")
+        data: dict = {}
+        for rel in (POLICY, LOCAL_POLICY):
+            layer, problem, note = _raw_layer(root, ref, rel)
+            if problem:
+                return Trusted(tuple(refs), (), problem)
+            if note:
+                notes.append(note)
+            if layer is not None:
+                data = _merged(data, layer)
         layers.append(data)
-    return Trusted(tuple(refs), tuple(layers))
+    return Trusted(tuple(refs), tuple(layers), "", tuple(notes))
 
 
 def _floor_value(value) -> tuple[bool, list[str]] | None:
@@ -523,13 +570,13 @@ def review_floor_problems(root: Path, *, tier: int, verdict: str, model: str, ba
         return [], ["review_floor: neither a reviewed range nor an integration ref to read the "
                     "policy at — the review floor is not checked"]
     if trusted.problem:
-        return [f"review_floor: {trusted.problem}"], []
+        return [f"review_floor: {trusted.problem} — whether the review floor is armed cannot be told"], []
     values = [_floor_value(v) for v in trusted.flag("review_floor")]
     if any(v is None for v in values):
         return [f"{POLICY_KEY}.review_floor must be {{\"armed\": true|false, \"accept\": [<model-id "
                 f"prefix>, …]}}"], []
     if not any(armed for armed, _accept in values):
-        return [], []
+        return [], list(trusted.notes)  # unarmed: no rule of the policy is validated here (the base's decision)
     from dispatch import cell_for  # late: dispatch is large
     policy = trusted.cells
     classes, problem = review_policy(root, trusted.refs[0])  # validated ranks and families
@@ -552,7 +599,7 @@ def review_floor_problems(root: Path, *, tier: int, verdict: str, model: str, ba
             out.append(f"review_floor: the reviewer {model!r} does not meet {label} = {cell} — review "
                        f"with a model of at least that class, or list an accepted other-family id "
                        f"under {POLICY_KEY}.review_floor.accept")
-    return list(dict.fromkeys(out)), []
+    return list(dict.fromkeys(out)), list(trusted.notes)
 
 
 # --- C6: a blocker names its red test, or says why there is none ----------------
@@ -561,8 +608,12 @@ def review_floor_problems(root: Path, *, tier: int, verdict: str, model: str, ba
 # text, so the FINDING grammar and its readers stay as they are.
 _BLOCKER_FINDING = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?[*_]*FINDING[ \t]+(?P<body>\S+=.*)$", re.MULTILINE)
 _FINDING_KEYS = {"sev", "action", "issue", "gate", "origin", "kind", "by", "class", "rule", "at"}
-# an item, not the rubric's prose (`**BLOCKER** is a regression`, `**BLOCKER**: a …`)
-_BLOCKER_ITEM = re.compile(r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*BLOCKER(?!\*)(?P<body>.*)$", re.MULTILINE)
+# an item, not the rubric's prose (`**BLOCKER** is a regression`, `- **BLOCKER** is …`): a
+# title in the bold (`**BLOCKER — …**`), or a list item whose bold label stands alone and is
+# followed by a separator (`1. **BLOCKER**: …`, `1. **BLOCKER** · …`)
+_BLOCKER_ITEM = re.compile(
+    r"^[ \t]*(?:(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*BLOCKER(?!\*)(?P<body>.*)"
+    r"|(?:[-*+]|\d+[.)])[ \t]+\*\*BLOCKER\*\*[ \t]*(?::|·|—|–|\||-(?=\s))(?P<label>.*))$", re.MULTILINE)
 # the last clause marker of the title; its text runs to the line's end (a dash in a reason stays)
 _BLOCKER_CLAUSE = re.compile(r"(?:—|–|--)[ \t]*(?P<kind>red|no red test)[ \t]*:", re.IGNORECASE)
 _TEST_PATH = re.compile(r"(?:\btests?/|[\w./-]+\.\w+::\w|\btest_\w+\.\w+)")
@@ -585,7 +636,8 @@ def blockers(text: str) -> list[str]:
             fields[name] = value
         if fields.get("sev", "").lower() == "blocker":
             out.append(" ".join(tokens[i:]))
-    out += [m.group("body").strip() for m in _BLOCKER_ITEM.finditer(shown)]
+    out += [(m.group("body") if m.group("body") is not None else m.group("label")).strip()
+            for m in _BLOCKER_ITEM.finditer(shown)]
     return out
 
 
@@ -631,22 +683,35 @@ def blocker_field_armed(trusted: Trusted) -> bool | None:
     return any(v is True for v in trusted.flag("blocker_red_field"))
 
 
-def blocker_hold_problems(root: Path, *, keys: set, blocks: list[tuple[int, str]] | None, round_: int,
-                          head: str | None, base: str | None, carried, jrel: str = "",
-                          old: str | None = None) -> list[str]:
-    """C6 armed: a later round of the work is held while the standing block's report — the
-    review reports the commit adding the highest earlier block line adds or changes
-    (`_pass_commits(any_review=True)`), else the reports in that commit's tree whose header
-    names the work and the round (one committed before it rode) — still lacks the field.
-    The commits are those of the reviewed head and of the checkout (`old`), as
-    `spent_reports` lists them. The report is read at E: as this attestation carries it,
-    else at head. A block with no report found has none to hold on (a note says so); a
-    block outside the branch's commits is not the branch's."""
-    earlier = [r for r, _line in blocks or [] if r < round_]
+def _artifact_line(text: str) -> str | None:
+    """The `artifact:` value of a report's header block (to the first blank line)."""
+    for line in _unfenced(text).splitlines():
+        if not line.strip():
+            break
+        m = re.match(r"^\s*artifact\s*:\s*(.*)$", line, re.IGNORECASE)
+        if m:
+            return " ".join(m.group(1).split())
+    return None
+
+
+def standing_block_reports(root: Path, *, keys: set, blocks: list[tuple[int, str]] | None,
+                           round_: int | None, head: str | None, base: str | None, jrel: str = "",
+                           old: str | None = None) -> tuple[int | None, list[tuple[str, str]], list[str]]:
+    """(the standing block's round, its reports as (commit, path), problems) — the block below
+    `round_` (None: the last block) and the review reports the commit adding its line adds
+    or changes (`_pass_commits(any_review=True)`), else the reports in that commit's tree
+    whose header names the work and the round (one committed before it rode). The commits
+    are those of the reviewed head and of the checkout (`old`), as `spent_reports` lists
+    them, bounded by the gate's integration target. A block outside them is not the
+    branch's: none."""
+    earlier = [r for r, _line in blocks or [] if round_ is None or r < round_]
     if not earlier or not head:
-        return []
+        return None, [], []
     standing = max(earlier)
-    tip = integration_tip(root)
+    tip, problem = integration_tip(root, head)
+    if problem:
+        return standing, [], [f"the commits of block round {standing} cannot be listed ({problem}) — the "
+                              f"blocker field of its report cannot be checked"]
     commits: list[str] = []
     for at in dict.fromkeys(t for t in (head, old) if t and not t.startswith("-")):
         spec = [at, "--not", tip] if tip else [f"{base}..{at}"] if base else None
@@ -654,14 +719,14 @@ def blocker_hold_problems(root: Path, *, keys: set, blocks: list[tuple[int, str]
             continue
         listed = _git(root, "rev-list", *spec)
         if listed.returncode:
-            return [f"the commits of block round {standing} cannot be listed — the blocker field of its "
-                    f"report cannot be checked"]
+            return standing, [], [f"the commits of block round {standing} cannot be listed — the blocker "
+                                  f"field of its report cannot be checked"]
         commits += [c for c in listed.stdout.split() if c not in commits]
     found = [(c, touched) for c, f, touched in _pass_commits(root, commits, keys, jrel=jrel, any_review=True,
                                                               all_passes=True)
              if f.get("verdict") == "block" and f.get("round") == str(standing)]
-    rels = sorted({p for _c, touched in found for p in touched if _is_report_path(p)})
-    if found and not rels:
+    pairs = sorted({(c, p) for c, touched in found for p in touched if _is_report_path(p)})
+    if found and not pairs:
         from check_review import report_header  # noqa: PLC0415
         for c, _touched in found:
             listing = _git(root, "ls-tree", "-r", "-z", "--name-only", c, "--", REVIEW_REPORTS + "/")
@@ -669,22 +734,78 @@ def blocker_hold_problems(root: Path, *, keys: set, blocks: list[tuple[int, str]
                 header = report_header(_show(root, c, p) or "") if _is_report_path(p) else {}
                 if ({work_key(w.lstrip("#")) for w in header.get("work", [])} & keys
                         and str(standing) in header.get("round", [])):
-                    rels.append(p)
-        rels = sorted(set(rels))
-    if found and not rels:
+                    pairs.append((c, p))
+        pairs = sorted(set(pairs))
+    if found and not pairs:
         print(f"attest: note — block round {standing} has no review report this attestation can find; "
               f"its blockers' field is not checked", file=sys.stderr)
+    return standing, pairs, []
+
+
+def amendment_rels(root: Path, *, carried, keys: set, blocks, head: str | None, base: str | None,
+                   jrel: str = "", old: str | None = None) -> set[str]:
+    """C6 armed: the riding reports that amend the standing block's report — its path, its
+    `artifact:` header unchanged and no other round in its header. The hold reads them; the
+    current round's range, rounds, bundle and evidence do not (they name the block's round)."""
+    from check_review import report_header  # noqa: PLC0415
+    standing, pairs, _problems = standing_block_reports(root, keys=keys, blocks=blocks, round_=None,
+                                                        head=head, base=base, jrel=jrel, old=old)
+    out: set[str] = set()
+    for rel, data in carried:
+        if data is None or standing is None:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        rounds = report_header(text).get("round", [])
+        if rounds and rounds != [str(standing)]:
+            continue
+        for c, p in pairs:
+            original = _show(root, c, p) if p == rel else None
+            if original is not None and _artifact_line(original) == _artifact_line(text):
+                out.add(rel)
+    return out
+
+
+def _bare_title(title: str) -> str:
+    """A blocker title without its clause, `*` and spacing: what an amendment keeps."""
+    m = None
+    for m in _BLOCKER_CLAUSE.finditer(title):
+        pass
+    kept = title[:m.start()] if m else title
+    return " ".join(kept.replace("*", " ").split())
+
+
+def blocker_hold_problems(root: Path, *, keys: set, blocks: list[tuple[int, str]] | None, round_: int,
+                          head: str | None, base: str | None, carried, jrel: str = "",
+                          old: str | None = None) -> list[str]:
+    """C6 armed: a later round of the work is held while the standing block's report
+    (`standing_block_reports`) lacks the field. The report is read at E — as this
+    attestation carries it, else at head — and compared with the blockers the blocking
+    commit recorded in it: each of them must still be there with a valid clause."""
+    standing, pairs, out = standing_block_reports(root, keys=keys, blocks=blocks, round_=round_, head=head,
+                                                  base=base, jrel=jrel, old=old)
+    if standing is None or out:
+        return out
     riding = {rel: data for rel, data in carried if data is not None}
-    out: list[str] = []
-    for rel in rels:
+    for rel in sorted({p for _c, p in pairs}):
         text = riding[rel].decode("utf-8", errors="replace") if rel in riding else _show(root, head, rel)
         if text is None:
             out.append(f"{rel}, the report of block round {standing}, is not at head — carry it, "
                        f"amended, with --with")
             continue
+        kept = {_bare_title(t) for t in blockers(text)}
+        for c, p in pairs:
+            if p != rel:
+                continue
+            for title in blockers(_show(root, c, p) or ""):
+                if _bare_title(title) not in kept:
+                    short = title if len(title) <= 80 else title[:77] + "…"
+                    out.append(f"{rel} (block round {standing}): blocker `{short}`, recorded at the block, "
+                               f"is gone from the report — keep its title and end it with `— red: "
+                               f"<path>::<test>` or `— no red test: <one sentence>`, then carry it with "
+                               f"--with before round {round_} is attested")
         out += [f"{rel} (block round {standing}): {p} — amend the report and carry it with --with "
                 f"before round {round_} is attested" for p in blocker_field_problems(text)]
-    return out
+    return list(dict.fromkeys(out))
 
 
 # --- the measured families (T7, #478) ---------------------------------------------

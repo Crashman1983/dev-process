@@ -45,7 +45,9 @@ def _fix(root: Path, blocked: str, report: Path):
 def test_fix_requires_the_blocker_field(tmp_path):
     root, blocked = _repo(tmp_path)
     report = tmp_path / "review.md"
-    for body in (TITLE + "\n", "1. **BLOCKER — the cursor is lost.** Save drops it.\n"):
+    for body in (TITLE + "\n", "1. **BLOCKER — the cursor is lost.** Save drops it.\n",
+                 "1. **BLOCKER**: Cursor position is lost.\n",
+                 "1. **BLOCKER** · [src/editor.py:1](src/editor.py) the cursor is lost.\n"):
         report.write_text("# Review\n\n" + body)
         r = _fix(root, blocked, report)
         assert r.returncode == 1 and "names no red test" in r.stdout, r.stdout + r.stderr
@@ -54,3 +56,8 @@ def test_fix_requires_the_blocker_field(tmp_path):
     r = _fix(root, blocked, report)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "blockers 1, naming a test 0" in r.stderr, r.stderr
+    # the rubric's prose, an item or not, is no blocker
+    report.write_text("# Review\n\n**BLOCKER** is a regression, a false green or data loss.\n\n"
+                      "- **BLOCKER** is a regression, a false green or data loss.\n")
+    r = _fix(root, blocked, report)
+    assert "blockers 0, naming a test 0" in r.stderr, r.stderr
