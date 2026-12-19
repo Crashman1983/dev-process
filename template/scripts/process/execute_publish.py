@@ -65,8 +65,9 @@ MAX_ATTEMPTS = 2  # the first transport and one fresh guarded attempt
 BUSY = 75  # the frame's "lane busy" exit: retried without counting
 PROMPT = (" Publication (this overrides every push and `pushed` duty above): the controller "
           "publishes this run. Do not push and do not run `report.py pushed`. When the last task is "
-          "committed and the tree is clean, write `{\"head\": \"<git rev-parse HEAD>\"}` to the file "
-          "named by $" + COMPLETION_ENV + " and stop.")
+          "committed, `gate_runner.py` is green and the tree is clean, write "
+          "`{\"head\": \"<git rev-parse HEAD>\"}` to the file named by $" + COMPLETION_ENV
+          + " and stop (docs/process/autopilot.md, \"Controller publication\").")
 # the frame's green routes `pre_push._run` names (`ran["green"]`); anything else is unknown
 REUSE_ROUTES = ("sha-stamp", "tree-stamp", "delta-stamp", "certificate")
 FRESH_ROUTES = ("run", "no-tests")

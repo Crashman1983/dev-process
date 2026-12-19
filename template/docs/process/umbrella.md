@@ -80,21 +80,10 @@ A dry run for a new part checks the committed integration target that would
 start its branch.
 Remote starts require a part without this cap. To resume a capped part, first
 land a lead edit that raises the cap above the count or removes it. A drop
-closes the part instead; with `umbrella.cap_roll` in the policy the
-controller names that drop line in a `cap-roll` hold at the cap, and the drop
-lands through a lead edit as any other (docs/process/tower.md, "Umbrella flag"). Review clearance still follows the normal gates,
+closes the part instead. Review clearance still follows the normal gates,
 including any standing block. A ruling or waiver by itself leaves the local
 cap in effect. The tower shows recorded rounds and local runtime history.
 Use finish to judge clearance.
-
-An optional `after=<part>[,<part>…]` names the parts of the same umbrella that
-must land first; the order must not form a cycle. Until every predecessor has
-landed the part is `waiting`: the tower shows it, no dwell clock runs on it, and
-finish refuses to land it. The train does not board it either (the reason is
-on the board) and checks the order again before its push. A dropped predecessor never lands. The controller
-then holds its dependents once with an owner question: roll them too
-(recommended) or drop the dependency, each a lead edit. An umbrella without
-`after=` lands in any order, as before.
 
 Complete the tasks in each part's plan and run finish in its branch. Follow
 the preview's suite guidance, using `--apply --tests` for the configured full
@@ -106,13 +95,6 @@ When the tower reports `umbrella-closed`, use a separate lead branch and
 `git mv` to move the umbrella file to `.process-work/umbrellas/archive/`.
 Preserve the exact file bytes and mode, commit the move alone, and land it
 with `finish.py --apply`.
-With `umbrella.authoritative_integration` in the policy the tower reports
-`umbrella-integration-due` instead once every part is closed: make the same
-archive move on a lead branch and land it with
-`uv run scripts/process/finish.py --apply --tests`. Every closing landing (this
-archive move, or the drop of the last open part) runs the configured suite
-fresh on the closing commit; bare `--apply` is refused (docs/process/tower.md,
-"Umbrella flag").
 
 ## Scope
 

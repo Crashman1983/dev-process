@@ -503,21 +503,6 @@ a day downstream, with five reviewed candidates waiting.
 `--force` departs with whatever boarded. Environment:
 `PROCESS_TRAIN_MIN`, `PROCESS_TRAIN_MAX_WAIT_H`.
 
-**Adaptive size (opt-in).** With `"train": {"adaptive": true}` in
-`docs/process/testing.local.json`, at most k passengers board a batched
-train. k starts at `train.max_aboard`, an integer from 1 to 20, default 4.
-The first attempt's verdict and riders are recorded when it ends. A green
-first attempt with k aboard that lands as it ran raises k by one, up to the
-ceiling. A red first attempt that the train attributes to a passenger halves
-k, down to 1. Everything else keeps k: a red caused by the environment, the
-lane, the load, the disk or the base, a drop left unattributed, and a green
-attempt rebuilt because a passenger was held during the run. The train departs at the lower of
-`--min-candidates` and k. `plan` prints k. Passengers that did not fit board
-first next time, in the order they were first offered. Each run's phases row
-keeps k, the next k, the passengers, the first run's verdict, the red cause
-and the overflow under `adaptive`. The armed single-passenger route is
-unchanged, and so is every run with the flag off.
-
 **Who stays behind, and why (#399).** Every `run` prints, for each candidate
 that does not board, its reasons in the words `plan` uses, and one line
 counting the branches with nothing ahead of the base. It does so whether

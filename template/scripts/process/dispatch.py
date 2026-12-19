@@ -8081,7 +8081,7 @@ def _autopilot_host_tidy(root: Path, *, dry_run: bool = False, tidy_hours: float
 
 # --- holds, the board and the tick's dispositions (v2.135 A2) -------------------------------
 # Visibility only: a hold is written and shown, it never changes a decision. With every
-# `autopilot.*` flag off, every decision is the base's (docs/process/tower.md, "Holds").
+# `autopilot.*` flag off, every decision is the base's (docs/process/autopilot.md, "Holds and the board").
 
 HOLDS_FILE = "holds.jsonl"  # in the queue folder: `hold`, `delivery` and `close` rows
 TICKS_FILE = "ticks.jsonl"  # one observation row per tick (U4.3)
@@ -8785,7 +8785,7 @@ def _autopilot_umbrella(root: Path, *, dry_run: bool = False) -> int:
                                                    f"the after= of {names})"}],
                 "recommendation": "A",
                 "command": "a lead branch with the one policy edit, landed with finish.py --apply "
-                           "(docs/process/umbrella.md)",
+                           "(docs/process/autopilot.md, \"Umbrella order\")",
             }, stamp=[pred, dependents], source="umbrella-order", dry_run=dry_run)
     for held in open_holds(root):
         if held.get("source") == "umbrella-order" and held.get("scope") not in current:
@@ -8847,7 +8847,7 @@ def _umbrella_cap_rolls(root: Path, policies: dict, *, dry_run: bool) -> None:
                    f"on origin, the last one standing) and rolls to the next release — nothing to decide",
             "command": f"on a lead branch from origin's integration branch, append `{line}` to "
                        f"{_umbrella.DIRECTORY}/{part.umbrella}.md, commit, and land it with "
-                       f"`uv run scripts/process/finish.py --apply` (docs/process/umbrella.md)"},
+                       f"`uv run scripts/process/finish.py --apply` (docs/process/autopilot.md, \"Umbrella flag\")"},
             stamp=[phase, blocking, part.rounds, tip], source="umbrella-cap", dry_run=dry_run)
     for held in open_holds(root):
         if held.get("source") == "umbrella-cap" and held.get("scope") not in keep:
