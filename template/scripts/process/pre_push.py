@@ -665,6 +665,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     owed: list[str] = []
     selected = False  # this push ran its own selection, green, with no certificate hit
     healed = False  # v2.135 I4: that run was green only through a heal
+    repeated = False  # B4 verify #4: ... or only on the repeat of an aborted attempt
     hits: list[str] = []
     wants_tests = testable and scope == "code" and "tests" not in skips
     delta = (_delta_hit(root, head, stamps, scope, reach)
@@ -695,6 +696,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             return rc
         selected = not hits
         healed = bool(getattr(rc, "healed", False))
+        repeated = bool(getattr(rc, "repeated", False))
     if "merge-select" in hits:
         _say("no stamp — a selection certificate is no full pass")
     elif owed:
@@ -703,6 +705,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     elif binding and healed:
         # I4: a green only through a heal is no reusable green — the next push tests again
         _say("no stamp — the tests were green only through a heal (checks.receipt_binding)")
+    elif binding and repeated:
+        _say("no stamp — the tests were green only on a repeated run (checks.receipt_binding)")
     elif binding and hits:
         # review B4-r3 #3: the green came from a certificate this push did not revalidate
         # against a stamp — the stamp would outlive it; the next push reads the certificate

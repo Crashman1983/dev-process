@@ -748,15 +748,17 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
         # reuses only its own runs
         route = {"mode": mode_label, "merge_route": env.get("PROCESS_MERGE_ROUTE", "")}
         station = env.get(receipts.STATION_ENV, "")
-        # every destination the gates are told (review B4-r3 #2) — a local gate reads them
-        # all; a caller that names none (the review preflight) is the same-branch push
-        destinations = sorted(check_review.push_targets(env)) or [f"refs/heads/{branch}"]
-        # a gate interpreter by its environment's directory, not its alias: the push hook
-        # launches `…/bin/python`, the review preflight `…/bin/python3` — one environment,
-        # one key; another environment (another directory) stays another key (B4-r2 #7, r3)
-        active_env = [(n, [os.path.join(os.path.dirname(w), "python")
-                           if i == 0 and os.path.isabs(w) and _PY_ALIAS.fullmatch(os.path.basename(w)) else w
-                           for i, w in enumerate(cmd)], meta) for n, cmd, meta in payload["active"]]
+        # the push targets exactly as the gates receive them (review B4-r3 #2, verify): the
+        # literal values, so a targetless run keys apart from an explicit same-branch push
+        destinations = {name: env.get(name, "") for name in (check_review.PUSH_TARGETS_ENV,
+                                                               check_review.PRE_COMMIT_TARGET_ENV)}
+        # the runner's own interpreter by identity, not by its path's spelling (verify #1):
+        # the real binary, the environment (`sys.prefix`) and the full version — `…/bin/python`
+        # and `…/bin/python3` of one venv share a key; a venv and its base, or two venvs over
+        # one binary, never do
+        me = f"python:{os.path.realpath(sys.executable)}|{sys.prefix}|{sys.version}"
+        active_env = [(n, [me if i == 0 and w == sys.executable else w for i, w in enumerate(cmd)], meta)
+                      for n, cmd, meta in payload["active"]]
         payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route, "active": active_env,
                    "destinations": destinations, **({} if reuse else {"station": station})}
         bound = {"route": route, "station": station, "destinations": destinations, "head": head,
@@ -765,7 +767,6 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
     return common / STAMP_STORE, key, head, branch, mode_label, bound
 
 
-_PY_ALIAS = re.compile(r"python(?:\d+(?:\.\d+)*)?")
 
 
 def _stamp_hit(store: Path, key: str, bound: dict | None = None) -> tuple[bool, list[str]]:

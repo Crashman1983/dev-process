@@ -927,3 +927,16 @@ def test_finish_writes_no_certificate_for_the_green_repeat_of_a_killed_run(rende
     assert r.returncode == 0 and "killed for memory" in r.stdout + r.stderr, r.stdout + r.stderr
     assert _merge_certificate(out, suite) is None, r.stdout
     assert "the green came on a repeated run" in r.stdout, r.stdout
+
+
+def test_a_narrowed_heal_after_a_memory_repeat_keeps_the_repeated_mark(heal):  # noqa: F811
+    """B4 verify #4: the first attempt is killed for memory before any test runs; the repeat
+    fails the flaky test once and heals it by the narrowed re-run. The healed green still
+    says `repeated`, so a bound writer certifies nothing."""
+    once = heal.state / "KILL"
+    once.write_text("x")
+    kill = ["!", sys.executable, "-c", f"import pathlib, sys; k = pathlib.Path({str(once)!r}); "
+                                       "sys.exit(137 if k.exists() and (k.unlink() or True) else 0)"]
+    r = heal.go({"unit": [kill, ["tu/test_u.py"], ["tu/test_v.py"]]}, flake=["FLAKE"])
+    assert r.state == "green" and r.retried == (FLAKY_ID,), (r, heal.said[-4:])
+    assert r.repeated, r

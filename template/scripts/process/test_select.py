@@ -465,10 +465,12 @@ class Outcome(int):
     proof) reads it: under `checks.receipt_binding` a healed run leaves none."""
 
     healed: bool
+    repeated: bool  # B4 verify #4: green only on the repeat of an aborted attempt
 
-    def __new__(cls, rc: int, healed: bool = False):
+    def __new__(cls, rc: int, healed: bool = False, repeated: bool = False):
         obj = super().__new__(cls, int(rc))
         obj.healed = bool(healed)
+        obj.repeated = bool(repeated)
         return obj
 
     @property
@@ -491,7 +493,7 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
               push_range=push_range, lookup=lookup, certified=certified, timeout=timeout,
               full_head=full_head, touched_range=touched_range,
               seen=seen)
-    return Outcome(rc, bool(seen.get("healed")) and int(rc) == 0)
+    return Outcome(rc, bool(seen.get("healed")) and int(rc) == 0, bool(seen.get("repeated")) and int(rc) == 0)
 
 
 def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
@@ -646,6 +648,7 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
             if isinstance(healed, int):
                 return healed
             seen["healed"] = bool(healed.retried)
+            seen["repeated"] = healed.repeated
             if full_head is not None:
                 # The current markers belong to this attempt while it still holds the lane.
                 return _certify(root, cfg, certify, before, klass=klass, healed=healed,

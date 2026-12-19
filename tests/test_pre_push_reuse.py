@@ -778,3 +778,30 @@ def test_a_bound_certificate_hit_writes_no_push_stamp(project, tmp_path, armed):
         assert "no stamp — the tests' green came from a certificate" in r.stderr, r.stderr
     else:
         assert mine, _stamps(out, git)
+
+
+# --- B4 verify #4: a green memory retry is no bound push stamp --------------------------------
+
+@pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
+def test_a_green_memory_retry_writes_no_bound_push_stamp(project, tmp_path, armed):
+    """The branch push's runner is killed for memory (137) once; the repeat is green and the
+    push goes through. Flags off: the base stamps the head. Bound: the killed attempt's
+    failures are not known — no stamp of that head."""
+    out, bare, git = project
+    once = tmp_path / "KILL"
+    once.write_text("x")
+    code = (f"k = __import__('pathlib').Path({str(once)!r})\n"
+            "if k.exists():\n    k.unlink()\n    sys.exit(137)\n")
+    _write(out, CFG, json.dumps(_cfg(out, stacks={"app": _runner(code)},
+                                     **({"checks": {"receipt_binding": True}} if armed else {}))))
+    git("commit", "-qam", "a runner killed once")
+    head = _head(git)
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and not once.exists(), r.stdout + r.stderr
+    assert "killed for memory" in r.stdout + r.stderr, r.stdout + r.stderr
+    mine = [line for line in _stamps(out, git) if head in line]
+    if armed:
+        assert not mine, _stamps(out, git)
+        assert "no stamp — the tests were green only on a repeated run" in r.stderr, r.stderr
+    else:
+        assert mine, _stamps(out, git)

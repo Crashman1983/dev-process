@@ -1205,7 +1205,7 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
     if not record_heal:  # the caller records once every step is green (N-M2)
         return RunResult("green", "healed", tuple(plan.retried), complete=complete, busy=any(busy.values()),
                          before_suffix=suffix0, pending=tuple(entries), first_text=first.text,
-                         rootkeys=dict(plan.rootkeys))
+                         rootkeys=dict(plan.rootkeys), repeated=repeated)
     if not record(root, entries):  # a heal nobody can count is no heal (refute hardening)
         restore_markers(root, folder / "markers", folder.name)
         out("flakes: the narrowed re-run is green, but the flake ledger cannot be written — red")
@@ -1214,7 +1214,8 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
         out(f"flakes: {tid} — {FLAKY_SAYS}")
     log, log_error = certificate.store_log(root, attempt, first.text) if certify else (None, None)
     return RunResult("green", "healed", tuple(plan.retried), log, log_error, complete=complete,
-                     busy=any(busy.values()), before_suffix=suffix0, rootkeys=dict(plan.rootkeys))
+                     busy=any(busy.values()), before_suffix=suffix0, rootkeys=dict(plan.rootkeys),
+                     repeated=repeated)
 
 
 # --- a timeout under host load is the environment (v2.119 T, #501) -----------------------

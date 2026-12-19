@@ -635,7 +635,8 @@ def test_reuse_reruns_on_a_red_malformed_or_old_stamp(render, tmp_path):
     assert push().returncode == 0 and runs() == 2  # the flag-off (v2) stamp is another key
     stamp = _gate_stamps(out)[-1]
     good = json.loads(stamp.read_text())
-    assert good["destinations"] == ["refs/heads/feature"] and "env" not in good["attribution"], good
+    assert good["destinations"] == {"PROCESS_PUSH_TARGETS": "refs/heads/feature", "PRE_COMMIT_REMOTE_BRANCH": ""} \
+        and "env" not in good["attribution"], good
     assert push().returncode == 0 and runs() == 2  # the warm hit
     att = good["attribution"]
     minimal = {"v": good["v"], "result": "green", "attribution": att}  # no head, branch, route, destinations
@@ -643,7 +644,7 @@ def test_reuse_reruns_on_a_red_malformed_or_old_stamp(render, tmp_path):
                  {**good, "v": 2}, minimal, {**minimal, "shadow_failed": []},
                  {**good, "head": "0" * 40}, {**good, "branch": "other"},
                  {**good, "route": {**good["route"], "merge_route": "train"}},
-                 {**good, "destinations": ["refs/heads/other"]}, {k: v for k, v in good.items() if k != "station"},
+                 {**good, "destinations": {**good["destinations"], "PROCESS_PUSH_TARGETS": "refs/heads/other"}}, {k: v for k, v in good.items() if k != "station"},
                  {**good, "attribution": {**att, "healed": ["t.py::x"]}},
                  {**good, "attribution": {**att, "heal_policy": 0}}):
         before = runs()
@@ -716,3 +717,53 @@ def test_reuse_binding_alone_governs_gate_stamps(render, tmp_path):
     assert body["v"] == 3 and body["result"] == "green" and "env" not in body["attribution"], body
     assert push().returncode == 0 and runs() == 1  # the same station: its own receipt
     assert preflight().returncode == 0 and runs() == 2  # another station: no cross-station reuse
+
+
+_KEYS = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, "scripts/process")
+import gate_runner as g
+d = Path(sys.argv[1])
+real = (sys.executable, sys.prefix)
+
+def key(exe, prefix, env):
+    sys.executable, sys.prefix = exe, prefix
+    try:
+        ctx = g._stamp_context(Path("."), ["probe"], {"probe": (None, [exe, "scripts/probe.py"])},
+                               {"probe": {"command": ["scripts/probe.py"]}}, {}, env, None)
+    finally:
+        sys.executable, sys.prefix = real
+    return ctx[1]
+
+push = {"PROCESS_PUSH_TARGETS": "refs/heads/feature"}
+print(json.dumps({
+    "py399": key(str(d / "python3.99"), "/venv", push),
+    "alias": key(str(d / "python"), "/venv", push),
+    "py398": key(str(d / "python3.98"), "/venv", push),
+    "base": key(str(d / "python3.99"), "/base", push),
+    "targetless": key(str(d / "python3.99"), "/venv", {}),
+}))
+"""
+
+
+def test_the_bound_gate_key_names_the_interpreter_and_the_literal_targets(render, tmp_path):
+    """B4 verify #1/#2: the bound gate key names the runner's interpreter by its real binary,
+    its environment (`sys.prefix`) and its version — `python` and `python3.99` of one venv
+    (one binary) share a key; another binary in the same directory or the same binary under
+    another prefix (a venv and its base) do not. The push targets enter literally: a
+    targetless run keys apart from an explicit same-branch push."""
+    import os
+    out, push, preflight, runs = _reuse_project(render, tmp_path, armed=True)
+    d = tmp_path / "bin"
+    d.mkdir()
+    for name in ("python3.99", "python3.98"):
+        (d / name).write_text(f"#!/bin/sh\n# {name}\n")
+    (d / "python").symlink_to("python3.99")
+    clean = {k: v for k, v in os.environ.items()
+             if not k.startswith(("CI", "GITHUB_", "PROCESS_", "PRE_COMMIT_")) and k != "SKIP_SBOM"}
+    r = subprocess.run([sys.executable, "-c", _KEYS, str(d)], cwd=out, capture_output=True, text=True, env=clean)
+    assert r.returncode == 0, r.stderr
+    keys = json.loads(r.stdout)
+    assert keys["py399"] and keys["alias"] == keys["py399"], keys
+    assert len({keys["py399"], keys["py398"], keys["base"], keys["targetless"]}) == 4, keys

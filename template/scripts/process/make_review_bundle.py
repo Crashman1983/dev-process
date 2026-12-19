@@ -162,6 +162,29 @@ def _fork(root: Path, base_ref: str) -> str:
         raise SystemExit(f"make_review_bundle: cannot bound {base_ref}...HEAD — {exc}") from None
 
 
+def _same_branch_targets(root: Path) -> dict[str, str]:
+    """v2.135 U6.2 (verify #2): armed gate reuse, the preflight tells its gates what an
+    ordinary push of this branch tells them (`refs/heads/<branch>`), so both read one
+    receipt; flags off, a detached HEAD, an integration branch or a caller that names
+    targets itself — nothing added (the base)."""
+    if os.environ.get(_review_gate.PUSH_TARGETS_ENV):
+        return {}
+    try:
+        import receipts  # noqa: PLC0415
+        import testing_config  # noqa: PLC0415
+        armed = receipts.flags(testing_config.load(root))
+    except Exception:  # noqa: BLE001 — unreadable: the base
+        return {}
+    if not (armed["reuse_gates"] or armed["receipt_binding"]):
+        return {}
+    r = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=root, capture_output=True, text=True,
+                       env=git_environment())
+    ref = r.stdout.strip()
+    if r.returncode or not ref.startswith("refs/heads/") or ref in set(_review_gate.integration_targets(root)):
+        return {}
+    return {_review_gate.PUSH_TARGETS_ENV: ref}
+
+
 def _preflight(root: Path) -> tuple[bool, int, str]:
     """Run the authoritative gate runner before dispatching a review."""
     argv = _launch.gate_runner_argv(root)
@@ -174,7 +197,7 @@ def _preflight(root: Path) -> tuple[bool, int, str]:
         result = subprocess.run(
             argv, cwd=root, capture_output=True, text=True,
             timeout=PREFLIGHT_TIMEOUT_S, encoding="utf-8", errors="replace",
-            env=git_environment({**os.environ, "PROCESS_GATE_STATION": "review"}),
+            env=git_environment({**os.environ, "PROCESS_GATE_STATION": "review", **_same_branch_targets(root)}),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, 2, (
