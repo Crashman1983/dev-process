@@ -132,6 +132,14 @@ Der bestehende Weg, unverändert:
    (`template/docs/process/rules/phase-repair.md`). Ein Plan, der einen
    Regelsatz hinzufügt, sagt, warum Stufen 1–4 nicht greifen; das Plan-Review
    fragt danach. Ein Gate gibt es dafür nicht.
+   **Planqualität, blockierend.** Auf eigenen Plänen laufen die
+   Planqualitäts-Prüfungen des Templates scharf (`tools/plan_quality.py`):
+   `facts <plan> --base <Fork-Commit>` vor dem Plan-Review, `fix <plan> --blocked
+   <geprüfter Commit> --report <Review-Bericht>` vor jeder Runde nach einem Block,
+   `ac-base <plan> --base main` vor dem
+   Code-Review. Ein Befund hält die Runde. Projekte bekommen dieselben
+   Prüfungen im Schatten und schalten sie einzeln scharf (`plan_quality.*` in
+   `plan-structure.local.json`).
 4. `uv run ruff check .` und `uv run pytest -n 4 --dist loadfile`.
 5. CHANGELOG-Eintrag auf Englisch (`CHANGELOG.md`) und Deutsch (`CHANGELOG-DE.md`),
    oben eingefügt, in fester Form (englisch: Why, What changes, Effect, Update,

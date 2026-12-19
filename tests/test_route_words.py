@@ -2,7 +2,7 @@
 
 `tools/route_words.py` renders this working tree, seeds `tests/fixtures/route-words/`
 and builds every bundle, prompt and adapter input with the render's own scripts. The
-previous release (v2.133.1) is pinned in `tests/fixtures/route-words/previous.json` (measured by the
+previous release (v2.134.0) is pinned in `tests/fixtures/route-words/previous.json` (measured by the
 same tool from a `git archive` of its tag), so a shallow clone without the tag can run it."""
 from __future__ import annotations
 
@@ -16,16 +16,14 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 PIN = REPO / "tests/fixtures/route-words/previous.json"
-# the groups whose rows must drop (T1: the review rows; T4: every group — every row strict)
+# the groups whose rows must not grow (lead decision T9: every group, with every flag off)
 ENFORCED = {"review", "phase", "refute"}
-# the previous release's pinned return variants (it had no return: each is one or two first-turn
-# calls); the cut return (owner 2026-12-16) leaves only the schema retry, pinned as `major-only-retry`
-PIN_RETURN = ("major-only", "major-only-retry", "major-only-return-retry", "major-only-both-retry",
-              "major-cap", "major-cap-retry", "major-cap-return-retry", "major-cap-both-retry")
-# T3: the phase rows whose adapters and prompts carry the phase questions
-# AC-2 exception (owner decision "Supervised input = previous release"): only these rows may
-# equal the pin; every other row stays strict (`route_words.drops`)
+# owner decision "Supervised input = previous release": these rows deliver exactly the pin's words
 SUPERVISED_AT_PIN = ("*/supervised:*",)
+# lead decision T9: the one always-on growth, the review bundle's plan-quality shadow section on
+# the non-supervised review and refuter rows (words only, at most this many per call)
+PLAN_QUALITY_WORDS = 32
+# T3: the phase rows whose adapters and prompts carry the phase questions
 PHASE_ROWS = re.compile(r"/(adapter:(claude|antigravity|copilot|agents_md):(brainstorm|plan|execute|quick)"
                         r"|prompt/(claude|antigravity)/(brainstorm|plan|execute|execute-fix|execute-quick"
                         r"|execute-warm-t1|execute-warm-t2))$")
@@ -68,56 +66,67 @@ def test_each_standalone_harness_selection_is_rendered(measured):
 
 
 def test_the_pin_measures_the_same_rows_and_nothing_failed(measured):
-    """Every row has its pinned row; the pin's rows this render does not compare with are
-    exactly its return variants other than the schema retry's `major-only-retry` (the gate
-    route with its refuter's report compares with the pin's own `gate-refuted` row)."""
+    """Every row has its pinned row of the same ID and the pin has no row this render lacks
+    (the pin is the previous release, v2.134.0, which already measured the schema retry and
+    the gate route with its refuter's report under these IDs)."""
     tool = _tool()
     values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
-    assert {tool.pinned(rid) for rid in values} <= set(old)
-    unused = {f"{project}/supervised:{harness}:{kind}{tail}" for project in tool.PROJECTS
-              for harness in tool.SUPERVISED_HARNESSES for kind in tool.SUPERVISED_KINDS
-              for tail in ["", *(f"/{v}" for v in PIN_RETURN)]
-              if tail and tail != "/major-only-retry"}
-    assert set(old) - {tool.pinned(rid) for rid in values} == unused
+    assert tool.PINNED_AS == {}
+    assert set(values) == set(old)
     assert [rid for rid, v in {**old, **values}.items() if v.get("failed")] == []
 
 
-def test_every_row_drops_strictly_against_the_previous_release(measured):
-    """AC-2: per row, summed per call, delivered words and reads are strictly lower where
-    non-zero; equality only at zero reads; no row offsets another. The supervised rows only
-    (owner decision "Supervised input = previous release") stay at most at the pin."""
+def test_no_row_grows_against_the_previous_release(measured):
+    """AC-2 (lead decision T9): with every flag off, per row, summed per call, delivered words
+    and reads are at most the previous release's; no row offsets another. The supervised rows
+    (owner decision "Supervised input = previous release") deliver exactly the pin's words (their
+    reads may only fall, as a shared rule file shrinks); the only
+    growth is the plan-quality shadow section on a non-supervised review or refuter row
+    (words only, `PLAN_QUALITY_WORDS` per call)."""
     tool = _tool()
     values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     assert {v["group"] for v in values.values()} == ENFORCED
     assert tool.SUPERVISED_AT_PIN == SUPERVISED_AT_PIN
+    assert tool.PLAN_QUALITY_WORDS == PLAN_QUALITY_WORDS
     worse = []
     for rid, new in sorted(values.items()):
         was = old[tool.pinned(rid)]
-        if not tool.drops(rid, was, new):
+        if not tool.no_growth(rid, was, new):
             worse.append(f"{rid}: {was['words']}/{was['reads']} -> {new['words']}/{new['reads']}")
-        if "/supervised:" not in rid:  # strict, spelled out: the exception reaches no other row
-            assert new["words"] < was["words"], rid
-            assert new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0, rid
+        # spelled out: reads never grow; words grow only by the plan-quality section of a review row
+        assert new["reads"] <= was["reads"], rid
+        if "/supervised:" in rid:
+            assert (new["words"], new["calls"]) == (was["words"], was["calls"]), rid  # reads: at most, above
+        elif new["group"] == "phase":
+            assert new["words"] <= was["words"], rid
     assert worse == []
 
 
-def test_the_supervised_exception_is_narrow():
-    """The exception covers the supervised rows and nothing else: at the pin a supervised row
-    passes, any other row fails; above the pin's words (beyond the schema key) or reads,
-    every row fails."""
+def test_the_allowances_are_narrow():
+    """At the pin every row passes; above the pin's reads every row fails; above its words a
+    supervised or phase row fails, a review or refuter row only beyond the plan-quality
+    section's words per call."""
     tool = _tool()
     pin = {"words": 100, "reads": 50, "calls": 1}
-    same = dict(pin)
-    for rid in ("module-off/supervised:codex:code", "all/supervised:antigravity:plan/schema-retry"):
-        assert tool.drops(rid, pin, same), rid
-        assert not tool.drops(rid, pin, {**pin, "reads": 51}), rid
-        assert not tool.drops(rid, pin, {**pin, "words": 100 + tool.SCHEMA_KEY_WORDS + 1}), rid
-    for rid in ("module-off/bundle-only:codex-exec/code-non-ui", "module-off/adapter:claude:review/plan",
-                "module-off/refuter/code", "module-off/prompt/claude/execute"):
-        assert not tool.drops(rid, pin, same), rid
-        assert tool.drops(rid, pin, {**pin, "words": 99, "reads": 49}), rid
+    for rid, group in (("module-off/supervised:codex:code", "review"),
+                       ("all/supervised:antigravity:plan/schema-retry", "review"),
+                       ("module-off/prompt/claude/execute", "phase"),
+                       ("module-off/adapter:claude:plan", "phase")):
+        row = {**pin, "group": group}
+        assert tool.no_growth(rid, pin, row), rid
+        assert tool.no_growth(rid, pin, {**row, "words": 99, "reads": 49}), rid
+        assert not tool.no_growth(rid, pin, {**row, "reads": 51}), rid
+        assert not tool.no_growth(rid, pin, {**row, "words": 101}), rid
+    for rid, group in (("module-off/bundle-only:codex-exec/code-non-ui", "review"),
+                       ("module-off/adapter:claude:review/plan", "review"),
+                       ("module-off/refuter/code", "refute")):
+        row = {**pin, "group": group}
+        assert tool.no_growth(rid, pin, row), rid
+        assert tool.no_growth(rid, pin, {**row, "words": 100 + PLAN_QUALITY_WORDS}), rid
+        assert not tool.no_growth(rid, pin, {**row, "words": 100 + PLAN_QUALITY_WORDS + 1}), rid
+        assert not tool.no_growth(rid, pin, {**row, "reads": 51}), rid
 
 
 def test_reads_follow_obligations_once_per_call(tmp_path):
@@ -176,10 +185,11 @@ def test_r2_the_antigravity_execute_skill_counts_its_rule_read(measured):
     assert values["antigravity/adapter:antigravity:execute"]["reads"] > 0
 
 
-def test_phase_rows_drop_strictly_against_the_previous_release(measured):
-    """AC-2 for T3: every brainstorm, plan, execute and quick adapter and every non-review
-    start prompt delivers strictly fewer words and reads than the previous release (T4:
-    strict; equality only at zero reads)."""
+def test_phase_rows_do_not_grow_against_the_previous_release(measured):
+    """AC-2 (lead decision T9): every brainstorm, plan, execute and quick adapter and every
+    non-review start prompt delivers at most the previous release's words and reads — the
+    controller publication's worker duty is the dispatcher's prompt suffix, appended only when
+    the controller publishes (`execute_publish.PROMPT`), not an adapter line."""
     values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     rows = sorted(rid for rid in values if PHASE_ROWS.search(rid))
@@ -189,16 +199,16 @@ def test_phase_rows_drop_strictly_against_the_previous_release(measured):
     worse = []
     for rid in rows:
         was, new = old[rid], values[rid]
-        if not new["words"] < was["words"]:
+        if not new["words"] <= was["words"]:
             worse.append(f"{rid}: words {was['words']} -> {new['words']}")
-        if not (new["reads"] < was["reads"] or new["reads"] == was["reads"] == 0):
+        if not new["reads"] <= was["reads"]:
             worse.append(f"{rid}: reads {was['reads']} -> {new['reads']}")
     assert worse == []
 
 
-def test_t5_the_supervised_gate_review_with_its_refuter_report_drops_too(measured):
+def test_t5_the_supervised_gate_review_with_its_refuter_report_stays_at_the_pin(measured):
     """Lead ruling (T5): the real supervised gate route — a separate refuter's report bound, the
-    reviewer told to rate it — counted per call, at most the previous release's row of the same
+    reviewer told to rate it — counted per call, the previous release's words of the same
     fixture (supervised input = previous release: its own `gate-refuted` row)."""
     values, _rows, _found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
@@ -207,7 +217,7 @@ def test_t5_the_supervised_gate_review_with_its_refuter_report_drops_too(measure
     for rid in rows:
         assert _tool().pinned(rid) == rid
         was, new = old[rid], values[rid]
-        assert new["words"] <= was["words"] and new["reads"] <= was["reads"], (rid, was, new)
+        assert new["words"] == was["words"] and new["reads"] <= was["reads"], (rid, was, new)
         assert new["words"] > values[rid.replace(":gate-refuted", ":gate")]["words"], rid  # the rating duty
 
 
@@ -231,23 +241,19 @@ def test_r1_an_agents_md_phase_follows_only_its_own_bullet(tmp_path):
 def test_every_supervised_route_has_its_schema_retry_and_no_return(measured):
     """Return cut (owner 2026-12-16): no supervised route gets a return turn, in the rows and in
     the discovered routes alike; each gets its first turn's schema retry (two first-turn calls)
-    on both providers, at most the previous release's same two calls (`major-only-retry`; AC-2's
-    supervised exception), which also measured every other pinned variant as one or two
-    first-turn calls."""
+    on both providers, the previous release's words for the same two calls (its `schema-retry` row;
+    supervised input = previous release)."""
     tool = _tool()
     values, rows, found, _missed = measured
     old = json.loads(PIN.read_text())["rows"]
     assert not hasattr(tool, "RETURN_VARIANTS")
-    assert not [rid for rid in rows | found if "/major-" in rid]
+    assert not [rid for rid in rows | found | set(old) if "/major-" in rid]
     for project in tool.PROJECTS:
         for harness in tool.SUPERVISED_HARNESSES:
             for kind in tool.SUPERVISED_KINDS:
                 base = f"{project}/supervised:{harness}:{kind}"
                 retry = values[f"{base}/{tool.SCHEMA_RETRY}"]
                 assert retry["calls"] == 2 and retry["words"] == 2 * values[base]["words"], base
-                was = old[tool.pinned(f"{base}/{tool.SCHEMA_RETRY}")]
-                assert was["calls"] == 2 and tool.drops(f"{base}/{tool.SCHEMA_RETRY}", was, retry), base
-                pinned = old[tool.pinned(base)]
-                for variant in PIN_RETURN:
-                    v = old[f"{tool.pinned(base)}/{variant}"]
-                    assert (v["calls"], v["words"]) in {(1, pinned["words"]), (2, was["words"])}, (base, variant)
+                was = old[f"{base}/{tool.SCHEMA_RETRY}"]
+                assert was["calls"] == 2 and tool.no_growth(f"{base}/{tool.SCHEMA_RETRY}", was, retry), base
+                assert retry["words"] == was["words"] and retry["reads"] <= was["reads"], base

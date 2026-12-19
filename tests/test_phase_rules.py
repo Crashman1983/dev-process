@@ -274,3 +274,21 @@ def test_r1_quick_asks_ownership_and_untrusted_input_on_the_finished_diff(render
     out = render(tmp_path, ALL)
     for harness in CARRIES:
         assert QUICK_FINAL in _delivered(out, harness, "quick", "phase-quick"), harness
+
+
+# --- U8 (AC-16/18): the plan-quality questions ride the rules without more words -------------
+# the bodies' word counts before U8; the questions replaced words, they did not add any
+U8_WORDS = {"phase-repair": 139, "phase-plan": 46}
+U8_QUESTIONS = {
+    "phase-repair": ("Which test reproduces it red first?", "Its other sites (search: command, hits)?",
+                     "ACs and tasks intact?"),
+    "phase-plan": ("which test fails on the base?", "`[assumption]` naming a spike/DECISION?",
+                   "Which `DECISION`/`DECISION NEEDED` does it rest on?"),
+}
+
+
+@pytest.mark.parametrize("rule", sorted(U8_WORDS))
+def test_u8_the_plan_quality_questions_stand_and_the_rule_does_not_grow(rule):
+    body = _body(rule)
+    assert all(q in body for q in U8_QUESTIONS[rule]), body
+    assert len(body.split()) <= U8_WORDS[rule], len(body.split())

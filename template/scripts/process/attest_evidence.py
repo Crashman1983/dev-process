@@ -435,6 +435,30 @@ def _commit_time(root: Path, rev: str | None) -> int | None:
     return int(out) if r.returncode == 0 and out.isdigit() else None
 
 
+def attest_fixes_armed(root: Path) -> bool:
+    """v2.135 U1.7: `plan_quality.attest_fixes`, read where the plan-quality checks are
+    (`check_plan_structure.check_armed`: at the integration target, so a branch cannot arm
+    its own relief). Off unless it reads `true`; a read that fails is off."""
+    try:
+        import check_plan_structure  # noqa: PLC0415
+        return check_plan_structure.check_armed(root, "attest_fixes")[0] is True
+    except Exception:  # noqa: BLE001 — an unreadable flag is no flag
+        return False
+
+
+# a review session's own rows (#563): it reports `pushed` after its attest push; armed
+# (`attest_fixes`), such a row names no author of the reviewed work
+REVIEW_PHASES = frozenset({"review", "plan_review", "plan-review"})
+
+
+def review_row(armed: bool, row: dict) -> bool:
+    """U1.7 (#563), the one filter of attest, dispatch routing and the supervised handoff:
+    armed, a row whose `phase` is a recognized review phase is a review session's own and
+    names no author; a missing or non-string phase is no phase, as on the base."""
+    phase = row.get("phase")
+    return armed and isinstance(phase, str) and phase in REVIEW_PHASES
+
+
 def author_models(root: Path, issues: set[int], branch: str, plan_review: bool,
                   since: int | None) -> list[str | None]:
     """The models of what is reviewed, one per qualifying report row (None: the row
@@ -448,11 +472,14 @@ def author_models(root: Path, issues: set[int], branch: str, plan_review: bool,
         return []
     from report import UNMEASURED, read_reports  # late: report imports dispatch lazily
     state = "planned" if plan_review else "pushed"
+    reviewers_out = attest_fixes_armed(root)  # U1.7: a row without a phase stays counted
     out: list[str | None] = []
     for r in read_reports(root, remote=True):
         epoch = r.get("epoch")
         if (r.get("issue") in issues and r.get("state") == state and r.get("branch") == branch
                 and isinstance(epoch, (int, float)) and not isinstance(epoch, bool) and epoch >= since):
+            if review_row(reviewers_out, r):
+                continue
             model = str(r.get("model") or "")
             out.append(None if model in ("", UNMEASURED) else model)
     return out

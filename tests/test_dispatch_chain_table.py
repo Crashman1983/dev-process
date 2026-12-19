@@ -1,3 +1,4 @@
+import json
 import subprocess
 import time
 from itertools import product
@@ -10,6 +11,10 @@ from test_dispatch import _git, _load_dispatch
 
 @pytest.fixture
 def chain_case(render_ro, tmp_path, monkeypatch):
+    return _chain_setup(render_ro, tmp_path, monkeypatch)
+
+
+def _chain_setup(render_ro, tmp_path, monkeypatch, *, real_drain=False):
     d = _load_dispatch(render_ro({"project_name": "chain-table", "modules": {}}))
     _git(tmp_path, "init", "-q")
     now = int(time.time())
@@ -22,7 +27,8 @@ def chain_case(render_ro, tmp_path, monkeypatch):
     monkeypatch.setattr(d, "stop", lambda *_a, **_kw: events.append(("stop",)) or 0)
     monkeypatch.setattr(d, "queue_add", lambda *_a, **kw: events.append(
         ("queue", kw["issue"], kw["phase"], kw["plan_review"])))
-    monkeypatch.setattr(d, "drain", lambda *_a: events.append(("drain",)) or 0)
+    if not real_drain:
+        monkeypatch.setattr(d, "drain", lambda *_a: events.append(("drain",)) or 0)
     monkeypatch.setattr(d, "_attested_origin_tip", lambda *_a: events.append(("tip",)) or "tip")
     monkeypatch.setattr(d, "_train_offer_hold", lambda *_a: events.append(("offer",)))
     monkeypatch.setattr(d, "work_complete_on_origin", lambda *_a: events.append(("tasks",)) or True)
@@ -260,13 +266,14 @@ def test_remote_review_hold_names_the_rows_actor(chain_case):
 
 def test_tick_steps_order_and_exit_code(chain_case, monkeypatch):
     d, root, *_, events = chain_case
-    names = ("review_handoffs", "watch_prompts", "chain", "tidy")
+    names = ("exit_holds", "execute_publish", "review_handoffs", "watch_prompts", "next_package", "budget",
+             "chain", "umbrella", "dwell", "tidy")
     assert tuple(step[0] for step in d.TICK_STEPS) == names
     for name, run, _ in d.TICK_STEPS:
         monkeypatch.setattr(d, run, lambda *_a, name=name, **kw: events.append(name) or 7)
     assert d.autopilot(root, tidy=True) == 7
     assert events == list(names)
-    monkeypatch.setattr(d, "watch_prompts", lambda *_a, **kw: pytest.fail("tick step failed"))
+    monkeypatch.setattr(d, "_autopilot_prompts", lambda *_a, **kw: pytest.fail("tick step failed"))
     with pytest.raises(pytest.fail.Exception, match="tick step failed"):
         d.autopilot(root, tidy=True)
 
@@ -334,3 +341,332 @@ def test_damaged_queue_holds_before_stopping_session(chain_case, capsys):
     assert events == [("drain",)]
     assert "queue unknown" in capsys.readouterr().err
     assert path.read_bytes() == b"["
+
+
+# --- v2.135 A2: every tick exit has a disposition; holds are visibility only (AC-1, AC-5) ---------
+
+@pytest.fixture
+def tick_case(render_ro, tmp_path, monkeypatch):
+    """The chain case driven through the real `autopilot` tick and the real drain."""
+    case = _chain_setup(render_ro, tmp_path, monkeypatch, real_drain=True)
+    d = case[0]
+    monkeypatch.setattr(d, "watch_prompts", lambda *_a, **_kw: [])
+    monkeypatch.setattr(d, "auto_reap_worktrees", lambda *_a, **_kw: None)
+    monkeypatch.setattr(d, "start", lambda *_a, **_kw: 3)
+    seen = []
+    real = getattr(d, "_record_tick", None)
+
+    def capture(root):
+        seen.append(list(d._TICK.dispositions))
+        real(root)
+
+    # on the base there is no tick log: nothing is captured and the assertions below fail
+    monkeypatch.setattr(d, "_record_tick", capture, raising=False)
+    return (*case, seen)
+
+
+def _hold_lines(d, root):
+    path = d.common_dir(root) / d.DISPATCH_DIR / "queue" / "holds.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.is_file() else []
+
+
+def _open(d, root):
+    return d.open_holds(root) if hasattr(d, "open_holds") else []
+
+
+def _intent_payload(**kw):
+    payload = {"issue": 43, "phase": "plan", "tier": None, "refs": [],
+               **{k: False for k in ("owner_approved", "plan_review", "stale_plan_ok", "warm", "fix")},
+               **{k: None for k in ("branch", "title", "harness", "cls", "track", "over_wip", "brief",
+                                    "umbrella", "part")}}
+    return {**payload, **kw}
+
+
+def test_every_tick_exit_has_a_disposition(tick_case, monkeypatch):
+    """AC-1 (without the transition cases): every report state of every phase, an existing
+    launch refusal, a damaged queue, `attempting` with and without a live worker, an
+    owner-resume drop and a failed handoff step each advance, idle, complete or hold once;
+    a repeated tick adds nothing, a dry run writes nothing."""
+    import report
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    allowed = {"advance", "idle", "completed", "hold"}
+    for phase in ("plan", "execute", "review"):
+        for state in (*report.STATES, "no-report"):
+            rec.update(phase=phase, issue=42)
+            rec.pop("launch_refusal", None)
+            rep["state"] = state
+            reports[:] = [] if state == "no-report" else [rep]
+            seen.clear()
+            d.autopilot(root)
+            mine = [x for x in seen[-1] if x["scope"] == "record:work" and x["source"] == "chain"]
+            assert len(mine) == 1 and mine[0]["kind"] in allowed, (phase, state, seen)
+            if mine[0]["kind"] == "hold":
+                before = _hold_lines(d, root)
+                assert any(h["id"] == mine[0]["hold"] for h in _open(d, root))
+                d.autopilot(root)  # the same inputs: the same hold, no new row
+                assert _hold_lines(d, root) == before, (phase, state)
+    # the catch-all names itself: a blocked worker the chain cannot move holds as `unmatched`
+    rec.update(phase="execute")
+    rep.update(state="blocked", blocked_class="red")
+    reports[:] = [rep]
+    d.autopilot(root)
+    assert [h["reason"] for h in _open(d, root) if h["scope"] == "record:work"] == ["unmatched"]
+    # a session that goes on idles, and its hold closes on that evidence
+    rep.update(state="started", epoch=rep["epoch"] + 1)
+    d.autopilot(root)
+    assert not [h for h in _open(d, root) if h["scope"] == "record:work"]
+
+    # an existing launch refusal: one hold each, not advanced
+    rec["launch_refusal"] = "the lane is held"
+    events.clear()
+    d.autopilot(root)
+    d.autopilot(root)
+    assert [h["reason"] for h in _open(d, root) if h["scope"] == "record:work"] == ["launch-refusal"]
+    assert ("stop",) not in events and ("queue", 42, "execute", False) not in events
+    del rec["launch_refusal"]
+
+    # a damaged queue: the advance waits (as on the base) and the queue holds at repo scope
+    rec.update(phase="plan")
+    rep.update(state="planned")
+    path = d._queue_path(root)
+    path.write_bytes(b"[")
+    events.clear()
+    d.autopilot(root)
+    assert events == [] and path.read_bytes() == b"["
+    assert {h["scope"] for h in _open(d, root)} >= {"repo:queue", "record:work"}
+    path.unlink()
+    d.autopilot(root)
+    assert "repo:queue" not in {h["scope"] for h in _open(d, root)}
+
+    # `attempting` left behind: held, also while a worker is live on the branch (that record
+    # names no intent: no proof of this launch); never relaunched
+    records.clear()
+    assert d._enqueue_start(root, _intent_payload(branch="43-x")) == 0
+    entries = d.queue_load(root)
+    entries[0]["intent"]["state"] = "attempting"
+    d._queue_save(root, entries)
+    monkeypatch.setattr(d, "start", lambda *_a, **_kw: pytest.fail("an attempting entry was relaunched"))
+    monkeypatch.setattr(d, "_load_record", lambda *_a: None)
+    d.autopilot(root)
+    held = [h for h in _open(d, root) if h["scope"].startswith("queue:")]
+    assert [h["reason"] for h in held] == ["attempting"]
+    monkeypatch.setattr(d, "_load_record", lambda *_a: (root, {"branch": "43-x"}))
+    monkeypatch.setattr(d, "_probe_liveness", lambda r: {**r, "state": "live"})
+    d.autopilot(root)
+    assert [h["reason"] for h in _open(d, root) if h["scope"].startswith("queue:")] == ["attempting"]
+    d._queue_save(root, [])  # the entry is gone: its hold closes
+    d.autopilot(root)
+    assert not [h for h in _open(d, root) if h["scope"].startswith("queue:")]
+
+    # an owner-resume drop: the entry is gone, the hold stays
+    entry = {"issue": 44, "phase": "plan", "branch": "44-x", "resume": {"answer": "a" * 40, "blocked": [], "q": "q1"}}
+    d._drop_answer_resume(root, [entry], entry, "answer commit changed")
+    d.autopilot(root)
+    assert [h["reason"] for h in _open(d, root) if h["scope"] == "record:44-x"] == ["owner-resume-dropped"]
+
+    # a failed review handoff step: one hold, re-derived from its marker each tick
+    evidence = root / "ev"
+    evidence.mkdir()
+    (evidence / "autopilot-failed.marker").write_text("exit 3\n")
+    records[:] = [{"branch": "9-r", "phase": "review", "issue": 9, "started": 1, "harness": "codex",
+                   "invocation": "inv9", "evidence": str(evidence), "state": "gone"}]
+    reports.clear()
+    d.autopilot(root)
+    before = _hold_lines(d, root)
+    d.autopilot(root)
+    assert _hold_lines(d, root) == before
+    assert [h["reason"] for h in _open(d, root) if h["source"] == "handoff"] == ["handoff-failed"]
+
+    # a dry run writes nothing, not even its tick row
+    ticks = d.common_dir(root) / d.DISPATCH_DIR / "queue" / "ticks.jsonl"
+    rows = ticks.read_text()
+    assert d.autopilot(root, dry_run=True) == 0
+    assert _hold_lines(d, root) == before and ticks.read_text() == rows
+    tick = json.loads(rows.splitlines()[-1])
+    assert set(tick) >= {"rows", "model_calls", "holds"} and tick["model_calls"] == 0
+
+
+def test_snapshot_failure_holds_at_repo_scope(tick_case, monkeypatch):
+    """AC-1: an unreadable report stream holds once at `repo:reports` and decides nothing; the
+    hold closes once the stream reads again."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+
+    def broken(*_a, **_kw):
+        raise d._report.ReportReadError("line 3 is not JSON")
+
+    monkeypatch.setattr(d._report, "read_reports", broken)
+    assert d.autopilot(root) == 1
+    assert d.autopilot(root) == 1
+    held = [h for h in _hold_lines(d, root) if h.get("kind") == "hold"]
+    assert [(h["scope"], h["reason"]) for h in held] == [("repo:reports", "snapshot")]
+    assert events == []  # nothing stopped, nothing queued
+    monkeypatch.setattr(d._report, "read_reports", lambda *_a, **_kw: reports)
+    assert d.autopilot(root) == 0
+    assert "repo:reports" not in {h["scope"] for h in _open(d, root)}
+
+
+@pytest.mark.parametrize("armed", [False, True])
+@pytest.mark.parametrize("tier, cleared", [(2, False), (2, True), (3, False)])
+def test_tier2_plan_review_dispatched(chain_case, monkeypatch, capsys, armed, tier, cleared):
+    """AC-5: armed (`autopilot.tier2_review`), an uncleared Tier 2 plan goes to a dispatched plan
+    review as Tier 3 does [R]; Tier-2-Light (cleared), Tier 3 and the flag-off case are
+    unchanged [P]."""
+    d, root, rec, rep, *_, events = chain_case
+    rec.update(worktree=str(root))
+    monkeypatch.setattr(d, "plan_review_state", lambda *_a, **kw: (tier, cleared))
+    monkeypatch.setattr(d, "plan_gates", lambda *_a: None)
+    monkeypatch.setattr(d, "autopilot_settings", lambda *_a: {"tier2_review": armed}, raising=False)
+    assert d._chain(root) == 0
+    if cleared:
+        expected = [("stop",), ("queue", 42, "execute", False)]
+    elif tier == 3 or armed:
+        expected = [("stop",), ("queue", 42, "review", True)]
+    else:
+        expected = []
+        assert "reported planned without a plan review" in capsys.readouterr().err
+    assert events == [*expected, ("drain",)]
+
+
+def test_flags_off_chain_decisions_unchanged(chain_case, monkeypatch, capsys):
+    """With every `autopilot.*` flag off the chain decides as the base: the characterisation
+    grid holds unchanged while holds are written beside it (visibility only)."""
+    d = chain_case[0]
+    assert d.autopilot_settings(chain_case[1]) == {}
+    test_chain_characterisation_grid(chain_case, capsys)
+    assert d.open_holds(chain_case[1])  # the grid's holds are on the board, not in its decisions
+
+
+def test_a_torn_journal_row_changes_no_decision(chain_case, capsys):
+    """A tick interrupted mid-character leaves invalid UTF-8 in `holds.jsonl`: with every flag
+    off the chain still decides as the base (the grid), the torn row costs only itself, and
+    the next hold is readable after it."""
+    d, root = chain_case[0], chain_case[1]
+    path = d.common_dir(root) / d.DISPATCH_DIR / "queue" / "holds.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torn = json.dumps({"kind": "hold", "id": "torn", "scope": "repo:x", "reason": "ä", "source": "x"},
+                      ensure_ascii=False).encode()
+    path.write_bytes(torn[:torn.index("ä".encode()) + 1])  # cut inside the two-byte character
+    assert d.autopilot_settings(root) == {}
+    test_chain_characterisation_grid(chain_case, capsys)
+    assert d.open_holds(root) and "torn" not in {h["id"] for h in d.open_holds(root)}
+
+
+def test_a_failed_successor_enqueue_holds_until_the_successor_exists(tick_case, monkeypatch):
+    """The chain stopped the worker, then could not queue its successor: the hold is the failed
+    handoff's (not the removed record's), survives the tick that removed the record, names the
+    manual `queue add` command, and closes only once the successor is queued."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    rec.update(phase="plan")
+    rep.update(state="planned")
+
+    def stop(*_a, **_kw):
+        records.clear()  # the worker is gone
+        return 0
+
+    def refuse(*_a, **_kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(d, "stop", stop)
+    monkeypatch.setattr(d, "queue_add", refuse)
+    d.autopilot(root)
+    [held] = [h for h in _open(d, root) if h["source"] == "handoff"]
+    assert held["scope"] == "handoff:work" and held["reason"] == "successor-not-queued"
+    assert held["detail"]["command"].startswith("dispatch.py queue add --issue 42 --phase execute")
+    d.autopilot(root)  # no record, nothing queued: still held
+    assert [h["id"] for h in _open(d, root) if h["source"] == "handoff"] == [held["id"]]
+    monkeypatch.setattr(d, "start", lambda *_a, **_kw: 3)
+    # another phase on the branch is not the expected successor: a plan session leaves it held
+    assert d._enqueue_start(root, _intent_payload(issue=42, phase="plan", branch="work")) == 0
+    d.autopilot(root)
+    assert [h["id"] for h in _open(d, root) if h["source"] == "handoff"] == [held["id"]]
+    d._queue_save(root, [])  # one queued item per issue: the plan entry makes way
+    assert d._enqueue_start(root, _intent_payload(issue=42, phase="execute", branch="work")) == 0
+    d.autopilot(root)
+    assert not [h for h in _open(d, root) if h["source"] == "handoff"]
+
+
+@pytest.mark.parametrize("flags", [{}, {"dwell": True, "tier2_review": True}], ids=["off", "on"])
+def test_a_dry_run_on_a_fresh_checkout_creates_nothing(render_ro, tmp_path, monkeypatch, flags):
+    """AC-1: `autopilot --dry-run` before any dispatch state exists is a read-only preview —
+    no dispatch folder, no queue folder, no `chain.lock` — with the flags off and on."""
+    d = _load_dispatch(render_ro({"project_name": "chain-table", "modules": {}}))
+    monkeypatch.setattr(d, "autopilot_settings", lambda *_a: flags)
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+    assert d.autopilot(tmp_path, dry_run=True) == 0
+    assert not (tmp_path / ".git" / d.DISPATCH_DIR).exists()
+    assert sorted(p.name for p in (tmp_path / ".git").iterdir() if "process" in p.name or p.suffix == ".lock") == []
+
+
+def test_a_push_retry_without_its_marker_holds(tick_case, monkeypatch):
+    """AC-1: an attested review whose push failed gets one retry, guarded by a marker; when the
+    marker cannot be written the retry is not run and the review holds (not only a stderr line)."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "attest")
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    evidence = root / "ev"
+    evidence.mkdir()
+    import _dispatch_codex as codex_run
+    (evidence / codex_run.HANDOFF).write_text(json.dumps({"state": "attested", "pushed": False,
+                                                          "attest_commit": head}))
+    records[:] = [{"branch": "9-r", "phase": "review", "issue": 9, "started": 1, "harness": "codex",
+                   "invocation": "inv9", "evidence": str(evidence), "worktree": str(root), "state": "gone"}]
+    reports.clear()
+    monkeypatch.setattr(d, "handoff", lambda *_a, **_kw: pytest.fail("the retry ran without its marker"))
+    evidence.chmod(0o500)
+    try:
+        d.autopilot(root)
+        d.autopilot(root)
+    finally:
+        evidence.chmod(0o700)
+    held = [h for h in _open(d, root) if h["source"] == "handoff"]
+    assert [(h["reason"], h["detail"]["step"]) for h in held] == [("handoff-failed", "push")]
+    assert "cannot write its marker" in held[0]["detail"]["why"]
+
+
+def test_a_malformed_exit_receipt_never_stops_the_chain(tick_case):
+    """The exit scan runs before the chain: a receipt it cannot read holds (`exit-unknown`) and
+    the chain still decides as the base, flags off."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    evidence = root / "ev8"
+    evidence.mkdir()
+    run = {"branch": "8-x", "phase": "execute", "issue": 8, "started": 1, "harness": "codex",
+           "invocation": "inv8", "pid": 1, "pid_start": "1", "evidence": str(evidence), "state": "gone"}
+    (evidence / "terminal.json").write_text(json.dumps({"invocation": "inv8", "pid": 1, "pid_start": "1",
+                                                        "outcome": "completed", "exit_code": 0,
+                                                        "dirty_at_exit": 5}))
+    records.append(run)
+    d.autopilot(root)
+    assert ("stop",) in events and ("queue", 42, "execute", False) in events  # plan.planned, as the base
+    assert [(h["scope"], h["reason"]) for h in _open(d, root) if h["source"] == "exit"] == [
+        ("exit:8-x", "exit-unknown")]
+
+
+def test_a_torn_handoff_marker_never_stops_the_tick(tick_case):
+    """Flags off: an `autopilot-failed.marker` cut mid-character holds that invocation's
+    handoff, and the chain still decides as the base for the other work."""
+    d, root, rec, rep, records, reports, events, seen = tick_case
+    evidence = root / "ev"
+    evidence.mkdir()
+    (evidence / "autopilot-failed.marker").write_bytes("exit 3 — ä".encode()[:-1])
+    records.append({"branch": "9-r", "phase": "review", "issue": 9, "started": 1, "harness": "codex",
+                    "invocation": "inv9", "evidence": str(evidence), "state": "gone"})
+    assert d.autopilot_settings(root) == {}
+    d.autopilot(root)
+    assert ("stop",) in events and ("queue", 42, "execute", False) in events  # plan.planned, as the base
+    [held] = [h for h in _open(d, root) if h["source"] == "handoff"]
+    assert held["scope"] == "record:9-r" and held["subject"] == {"record": "9-r", "invocation": "inv9"}
+
+
+def test_git_text_with_surrogates_holds_like_any_other(tick_case):
+    """Dispatch decodes Git text with `surrogateescape`: such a stamp and detail hash, store and
+    read back; a repeated hold adds nothing and the tick goes on."""
+    d, root, *_ = tick_case
+    odd = b"branch-\xff".decode("utf-8", "surrogateescape")
+    hid = d.deliver_hold(root, f"record:{odd}", "probe", {"why": odd}, stamp=[odd])
+    lines = _hold_lines(d, root)
+    assert d.deliver_hold(root, f"record:{odd}", "probe", {"why": odd}, stamp=[odd]) == hid
+    assert _hold_lines(d, root) == lines
+    [held] = [h for h in _open(d, root) if h["id"] == hid]
+    assert held["detail"]["why"] == odd
+    assert d.autopilot(root) == 0

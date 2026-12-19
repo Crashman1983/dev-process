@@ -1932,6 +1932,10 @@ def test_old_code_blocks_are_judged_by_the_tree_not_by_ancestry(render, tmp_path
     assert "old-code blocks (rounds >= 2): 4/9 (44 %) unchanged since round 1; not measured: " \
            "no-at 1, no-place 1, no-line 1, not-code 1, outside 2" in text, text
     assert "    round 2: 4/9 (44 %)" in text
+    shadow = _kpis(out, "shadow", "--json")  # U9.5 reads the same counts
+    assert shadow.returncode == 0, shadow.stderr
+    assert json.loads(shadow.stdout)["changed_only_would_drop"] == {
+        "code_unchanged": 4, "code_changed": 5, "code_unmeasured": 6, "plan_late": 0}
 
 
 def test_old_code_survives_a_rebase_and_names_a_missing_commit(render, tmp_path):
@@ -5319,3 +5323,111 @@ def test_f_independence_counts_explicit_fallbacks_without_launch_join(render_git
     table = json.loads(result.stdout)
     assert table["fallbacks"] == 1
     assert table["launches"] == 0
+
+
+# --- shadow (U9): nine measures, none in an exit code -------------------------
+
+_SHADOW = ("blocker_red_test", "cap2_would_stop", "size_vs_rounds", "approval_lead",
+           "changed_only_would_drop", "rejected_repeat", "two_axes", "vertical_slices",
+           "i2_matched_repair")
+
+
+def test_shadow_measures_compute_on_fixtures(render, tmp_path):
+    """Each measure on a synthetic fixture: blockers naming a test, a cap of two, size steps,
+    rejected points raised again, kind × origin, plan tasks naming their test."""
+    from datetime import datetime, timedelta, timezone
+
+    out = _merges_repo(render, tmp_path, github_issues=True)
+    k = _flow_module(out)
+    rep = k.Report
+    reports = [
+        rep(["9"], 1, [{"sev": "blocker", "action": "fix", "title": "tests/test_x.py::test_y is red",
+                        "kind": "test-gap", "origin": "draft"},
+                       {"sev": "minor", "action": "accept", "title": "Rename the helper", "at": "a.py:3"}], None),
+        rep(["9"], 2, [{"sev": "blocker", "action": "fix", "title": "rename  the helper!"},
+                       {"sev": "major", "action": "fix", "title": "other", "at": "b.py:1"}], None),
+        rep(["7"], 3, [{"sev": "minor", "action": "accept", "title": "x", "at": "c.py:9"}], None),
+    ]
+    assert k._shadow_blocker_red_test(reports) == {"blockers": 2, "with_test": 1, "share": 0.5}
+    assert k._shadow_rejected_repeat(reports) == {"rejected": 2, "repeated": 1, "share": 0.5}
+    axes = k._shadow_two_axes(reports)
+    assert axes["cells"] == {"-×-": 1, "test-gap×draft": 1} and axes["both_share"] == 0.5
+    rounds = {"9": {"blocked": {1, 2}, "pass_round": 3}, "8": {"blocked": {1, 2}, "pass_round": None},
+              "7": {"blocked": {1}, "pass_round": 2}, "9-plan": {"blocked": {1, 2}, "pass_round": 3}}
+    assert k._shadow_cap2(rounds) == {"works": 3, "would_stop": 2, "passed_later": 1}
+    size = k._shadow_size([{"product_lines": 120, "code_rounds": 1}, {"product_lines": 150, "code_rounds": 3},
+                           {"product_lines": 900, "code_rounds": 4}, {"product_lines": None, "code_rounds": 2}])
+    assert size["by_size"]["<200"] == {"works": 2, "code_rounds_median": 2}
+    assert size["by_size"]["500-1500"] == {"works": 1, "code_rounds_median": 4} and size["unsized"] == 1
+    plans = [("p.md", "## Tasks\n- [ ] T1 · parser, `tests/test_p.py::test_a`\n- [x] T2 · docs only\n"
+                      "- plain bullet\n")]
+    assert k._shadow_slices(plans) == {"plans": 1, "tasks": 2, "with_test": 1, "share": 0.5}
+    t0 = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    k._plan_approvals = lambda _root: {"widget-plan": t0, "9-plan": t0 + timedelta(hours=1)}
+    item = {"issue": 9, "merged": {"value": t0 + timedelta(hours=10)},
+            "idle_spans": [(t0 - timedelta(hours=5), t0 + timedelta(hours=2)), (t0 + timedelta(hours=6),
+                                                                                t0 + timedelta(hours=8))]}
+    lead = k._shadow_approval_lead(out, [item], [("plans/2026-07-01-widget.md", _plan_text(9))])
+    assert lead == {"works": 1, "lead_h_median": 10.0, "wait_share_median": 0.4, "unmeasured": {}}
+
+
+def test_shadow_i2_credits_only_a_matched_repair(capture_kpis):
+    """#553 I2: an old failure and a later new pass of one id count only on one owner, check, route
+    and environment with related revisions and no later failure; an aggregate pair gets no credit."""
+    from datetime import datetime, timedelta, timezone
+
+    root, kpis, obs = capture_kpis
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old = _capture_commit(root, "a.txt", "1\n", now - timedelta(days=3))
+    new = _capture_commit(root, "a.txt", "2\n", now - timedelta(days=2))
+    n = iter(range(100))
+
+    def row(inv, result, replay, head, days, **over):
+        base = {"attempt": f"a{next(n)}", "at": (now - timedelta(days=days)).isoformat(), "head": head,
+                "id": inv, "owner": "o", "check": "c", "route": "r", "env": "e",
+                "result": result, "replay": replay}
+        obs.record_row(root, "invariant", {**base, **over})
+
+    row("same-path", "fail", "old", old, 3)
+    row("same-path", "pass", "new", new, 2)
+    row("other-route", "fail", "old", old, 3)
+    row("other-route", "pass", "new", new, 2, route="r2")
+    row("fails-again", "fail", "old", old, 3)
+    row("fails-again", "pass", "new", new, 2)
+    row("fails-again", "fail", None, new, 1)
+    row("backwards", "fail", "old", new, 3)
+    row("backwards", "pass", "new", old, 2)
+    row("conflicted", "fail", "old", old, 3)
+    row("conflicted", "pass", "new", new, 2)
+    row("conflicted", "pass", None, new, 1, attempt="twice")  # one attempt, two contradictory records
+    row("conflicted", "fail", None, new, 1, attempt="twice")
+    got = kpis._shadow_i2(root, now)
+    assert got["conflicting"] == 1
+    assert got["matched"] == 1 and got["aggregate_pairs"] == 5 and got["no_credit"] == 4
+
+
+def test_shadow_command_exits_0_and_counts_without_the_issue_checker(render, tmp_path):
+    """Without the github-issues FINDING checker the finding measures read the reports directly;
+    the command exits 0 and the existing commands keep their exit codes."""
+    out = _render(render, tmp_path)  # telemetry on, github_issues off
+    assert not (out / "scripts/process/check_issues.py").exists()
+    reviews = out / ".process-work/reviews"
+    reviews.mkdir(parents=True)
+    (reviews / "9-r1.md").write_text(_old_report("#9", 1, (
+        "FINDING sev=blocker action=fix issue=- kind=test-gap origin=draft tests/test_x.py::test_y is red\n"
+        "FINDING sev=minor action=accept issue=- at=a.py:3 Rename the helper\n"
+        "FINDING sev=bogus action=fix issue=- not a finding\n")))
+    (reviews / "9-r2.md").write_text(_old_report("#9", 2, "FINDING sev=blocker action=fix issue=- rename the helper\n"))
+    got = _kpis(out, "shadow", "--json")
+    assert got.returncode == 0, got.stderr
+    table = json.loads(got.stdout)
+    assert tuple(table) == _SHADOW
+    assert table["blocker_red_test"] == {"blockers": 2, "with_test": 1, "share": 0.5}
+    assert table["rejected_repeat"] == {"rejected": 1, "repeated": 1, "share": 1.0}
+    assert table["two_axes"]["cells"] == {"-×-": 1, "test-gap×draft": 1}
+    assert table["vertical_slices"]["tasks"] == 0
+    # the changed-only measure reads the same core reader: computed, not "unavailable"
+    assert table["changed_only_would_drop"] == {
+        "code_unchanged": 0, "code_changed": 0, "code_unmeasured": 1, "plan_late": 0}, table["changed_only_would_drop"]
+    assert _kpis(out, "shadow").returncode == 0
+    assert _kpis(out, "no-such-command").returncode == 2

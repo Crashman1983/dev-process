@@ -1,6 +1,7 @@
 import argparse
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -3371,3 +3372,160 @@ def test_t5_a_committed_refuter_report_waits_for_ratings_not_a_warning(render, t
     _git(out, "commit", "-qam", "not a refuter report")
     r = _run(out, "--base", "main")
     assert "REFUTE TO RATE" not in r.stdout and "REFUTE WARNING" in r.stdout
+
+
+# --- U8 at review admission: the plan-quality sections, shadow vs armed (AC-16–AC-18) ---------
+
+QUALITY_PLAN = ("# Plan\n\ntier: 2\nissue: #9\n\n## Acceptance criteria\n\n"
+                "- AC-1: When the widget renders, it shall show 42. [no-base: ]\n"
+                "- AC-1: `tests/test_widget.py::test_widget`\n\n"
+                "## Consumers\n\n```consumers\nremove widget\n```\n")
+
+
+def _quality_repo(out: Path, *, armed: bool) -> None:
+    _seed_repo(out)
+    _git(out, "checkout", "-q", "main", check=True)
+    (out / "util.py").write_text("def helper():\n    return 1\n")
+    (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"plan_quality": {"ac_base": armed}}))
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-q", "-m", "util and checks", check=True)
+    _git(out, "checkout", "-q", "feat", check=True)
+    _git(out, "rebase", "-q", "main", check=True)
+    _git(out, "mv", "util.py", "helpers.py", check=True)
+    (out / ".process-work/plans/2026-07-09-widget.md").write_text(QUALITY_PLAN)
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-q", "-m", "plan", check=True)
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_u8_the_plan_review_bundle_shows_the_plan_quality_sections_and_holds_only_armed(render, tmp_path, armed):
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _quality_repo(out, armed=armed)
+    r = _run(out, "--base", "main", "--plan", "widget", "--plan-review", "--skip-preflight")
+    if armed:  # no bundle: the held findings show on stderr
+        assert r.returncode == 1 and not r.stdout and "blocked by an armed plan-quality check" in r.stderr, r
+        assert "AC-BASE HOLD:" in r.stderr and "AC-1" in r.stderr.split("AC-BASE HOLD", 1)[1], r.stderr
+        return
+    text = r.stdout
+    assert r.returncode == 0 and "**AC-BASE NOTE (shadow):**" in text, r.stderr
+    assert "AC-1" in text.split("AC-BASE", 1)[1][:600]
+    assert "**CONSUMERS**" in text and "remove widget:" in text, text[:3000]
+    assert "advisory: renamed util.py -> helpers.py — not declared" in text, text[:3000]
+
+
+def _measure_repo(out: Path, tmp_path: Path, *, armed: bool) -> dict:
+    """A code-review branch whose plan names one runnable criterion; the env breaks
+    `tempfile.mkdtemp` in the bundle's process, so a measure that runs says so."""
+    _seed_repo(out)
+    if armed:  # read at the integration ref
+        _git(out, "checkout", "-q", "main", check=True)
+        (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"plan_quality": {"ac_base": True}}))
+        _git(out, "add", "-A", check=True)
+        _git(out, "commit", "-qm", "arm ac_base", check=True)
+        _git(out, "checkout", "-q", "feat", check=True)
+        _git(out, "rebase", "-q", "main", check=True)
+    (out / ".process-work/plans/2026-07-09-widget.md").write_text(
+        "# Plan\n\ntier: 2\nissue: #9\n\n## Acceptance criteria\n\n- AC-1: When x, y shall z.\n"
+        "- AC-1: `tests/test_widget.py::test_widget`\n")
+    write = out / "tests/test_widget.py"
+    write.parent.mkdir(parents=True, exist_ok=True)
+    write.write_text("import widget\n\n\ndef test_widget():\n    assert widget.widget() == 42\n")
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {"py": {
+        "paths": ["**"], "runner": [sys.executable, "-m", "pytest", "-q", "{paths}"], "full": None,
+        "tests": ["tests/test_*.py"], "unmapped": "skip"}}}))
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-q", "-m", "criteria", check=True)
+    inject = tmp_path / "inject"  # no temporary folder can be made in the bundle's process
+    inject.mkdir()
+    (inject / "sitecustomize.py").write_text(
+        "import tempfile\n\n\ndef _none(*_a, **_k):\n    raise OSError('no temporary folder')\n\n\n"
+        "tempfile.mkdtemp = _none\n")
+    return {**os.environ, "PYTHONPATH": str(inject)}
+
+
+def _spec_quality_repo(out: Path, spec_md: str) -> None:
+    """Armed ac_base at main; the work planned the Spec Kit way, its criteria in spec.md
+    only; the named test already passes at the base."""
+    init_repo(out)
+    (out / "tests").mkdir(exist_ok=True)
+    (out / "tests/test_widget.py").write_text("def test_widget():\n    assert True\n")
+    (out / "docs/process/plan-structure.local.json").write_text(json.dumps({"plan_quality": {"ac_base": True}}))
+    (out / "docs/process/testing.local.json").write_text(json.dumps({"stacks": {"py": {
+        "paths": ["**"], "runner": [sys.executable, "-m", "pytest", "-q", "{paths}"], "full": None,
+        "tests": ["tests/test_*.py"], "unmapped": "skip"}}}))
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-qm", "arm ac_base", check=True)
+    _git(out, "checkout", "-qb", "feat", check=True)
+    spec = out / "specs/001-widget"
+    spec.mkdir(parents=True)
+    (spec / "plan.md").write_text("# Plan\n\ntier: 2\nissue: #9\n\nBuild the widget.\n")
+    (spec / "spec.md").write_text(spec_md)
+    (out / "widget.py").write_text("def widget():\n    return 42\n")
+    _git(out, "add", "-A", check=True)
+    _git(out, "commit", "-qm", "feat: widget", check=True)
+
+
+@pytest.mark.parametrize("plan_review", [False, True])
+def test_r3_an_armed_spec_kit_criterion_in_spec_md_is_measured_and_none_at_all_holds(render, tmp_path, plan_review):
+    """Code review r3, finding 4: the criteria of a Spec Kit plan include its spec.md; a
+    spec criterion whose test passes at the base holds the armed code review, and an
+    armed work item with no criterion in plan or spec holds at either admission."""
+    out = render(tmp_path / "a", {"project_name": "d", "modules": {}})
+    _spec_quality_repo(out, "# Spec\n\n## Acceptance criteria\n\n- AC-1: When x, y shall z.\n"
+                            "- AC-1: `tests/test_widget.py::test_widget`\n")
+    review = ["--plan-review"] if plan_review else []
+    r = _run(out, "--base", "main", "--plan", "001-widget", "--skip-preflight", *review)
+    if plan_review:  # declarations only: the spec's criterion counts, nothing holds
+        assert r.returncode == 0 and "AC-BASE HOLD" not in r.stdout + r.stderr, r.stderr
+    else:
+        assert r.returncode == 1 and "AC-1: base-pass" in r.stderr, r.stderr
+    bare = render(tmp_path / "b", {"project_name": "d", "modules": {}})
+    _spec_quality_repo(bare, "# Spec\n\nNo criteria here.\n")
+    r = _run(bare, "--base", "main", "--plan", "001-widget", "--skip-preflight", *review)
+    assert r.returncode == 1 and "AC-BASE HOLD" in r.stderr and "no " in r.stderr.split("AC-BASE HOLD", 1)[1], r.stderr
+
+
+def test_r1_an_armed_measure_that_fails_is_a_visible_unknown_not_an_abort(render, tmp_path):
+    """Code review r1, finding 2: no temporary folder for the measure — the armed bundle
+    names the outcome unknown and holds; it never aborts with an exception."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    env = _measure_repo(out, tmp_path, armed=True)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--base", "main",
+                        "--skip-preflight"], cwd=out, capture_output=True, text=True, env=env)
+    assert r.returncode == 1 and "AC-1: unknown — the measurement failed" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+def test_r2_with_all_flags_off_the_code_review_bundle_measures_nothing(render, tmp_path, supervised):
+    """Code review r2, finding 1: in shadow the bundle reads the declarations only — the
+    supervised code-review path included; no measure runs, so none can fail or time out."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    env = _measure_repo(out, tmp_path, armed=False)
+    r = subprocess.run([sys.executable, str(out / "scripts/process/make_review_bundle.py"), "--base", "main",
+                        "--skip-preflight", *(["--supervised"] if supervised else [])],
+                       cwd=out, capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert "measurement failed" not in r.stdout + r.stderr and "AC-BASE" not in r.stdout + r.stderr
+
+
+def test_r2_the_plan_review_bundle_shows_the_plan_facts_verdict_and_its_signals(render, tmp_path):
+    """Code review r2, finding 10: a plan without `Base:` is unchecked — said in the bundle."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _quality_repo(out, armed=False)
+    text = _run(out, "--base", "main", "--plan", "widget", "--plan-review", "--skip-preflight").stdout
+    assert "**PLAN-FACTS** (.process-work/plans/2026-07-09-widget.md): anchors unchecked" in text, text[:3000]
+    assert "no `Base:` line with a commit in backticks" in text
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_r1_the_supervised_bundle_runs_admission_and_keeps_its_bytes(render, tmp_path, armed):
+    """Code review r1, finding 3: `--supervised` runs the same admission; an armed hold
+    stops it, a note goes to stderr, the bundle text carries no new section."""
+    out = render(tmp_path, {"project_name": "d", "modules": {}})
+    _quality_repo(out, armed=armed)
+    r = _run(out, "--base", "main", "--plan", "widget", "--plan-review", "--skip-preflight", "--supervised")
+    if armed:
+        assert r.returncode == 1 and not r.stdout and "AC-BASE HOLD:" in r.stderr, r
+    else:
+        assert r.returncode == 0 and "AC-BASE NOTE (shadow):" in r.stderr, r.stderr
+        assert "AC-BASE" not in r.stdout and "CONSUMERS" not in r.stdout

@@ -504,6 +504,21 @@ def _rows_file(out: Path) -> Path:
     return path
 
 
+def test_adaptive_unattributed_drop_keeps_k(render, tmp_path, monkeypatch):
+    """U7.1: the unattributed path ends its round `dropped:<b>` with rule `unattributed` — no
+    passenger is proven to have broken the batch, so k stays."""
+    from test_train import _adaptive_config
+    out, train, cfg, suite = _blame_world(render, tmp_path, monkeypatch,
+                                          [("alpha", {A: "a\n"}), ("beta", {B: "b\n"})], red_test=BOTH)
+    _adaptive_config(out, {"adaptive": True, "max_aboard": 2})
+    rc, row, _notes, log = _go(out, train, monkeypatch, ["alpha", "beta"], cfg, suite)
+    assert rc == 0, log
+    assert row["rounds"][0]["offender"]["rule"] == "unattributed", row["rounds"]
+    got = row["adaptive"]
+    assert (got["k"], got["passengers"], got["first_run"], got["red_cause"], got["next_k"]) == (
+        2, 2, "red", "unattributed", 2), got
+
+
 def test_second_unattributed_drop_of_same_tip_is_blamed(render, tmp_path, monkeypatch):
     """AC-9: an earlier train left beta's tip unattributed — blamed as today, no solo run."""
     import json

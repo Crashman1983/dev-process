@@ -644,9 +644,13 @@ def _modes_cacheable(active: list[str], modes: dict[str, dict]) -> bool:
 
 def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
                    modes: dict[str, dict], env: dict[str, str],
-                   base_name: str | None) -> tuple[Path, str, str, str, str] | None:
-    """Compute `(store, key, head, branch, mode_label)` for the clean-HEAD gate
-    stamp, or None whenever the run is ineligible for caching (fail-closed)."""
+                   base_name: str | None) -> tuple[Path, str, str, str, str, dict | None] | None:
+    """Compute `(store, key, head, branch, mode_label, bound)` for the clean-HEAD gate
+    stamp, or None whenever the run is ineligible for caching (fail-closed).
+
+    `bound` (v2.135 U6.2, `checks.reuse_gates`; None when off — the base): the key is
+    versioned and names the route, the stamp is an affirmative receipt (`result: green`,
+    its attribution) read through `receipts.reusable`; the station is provenance only."""
     if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
         return None
     if env.get("SKIP_SBOM") == "1":
@@ -667,6 +671,12 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
         return None
     cert_env = cfg.get("certificate_env", ()) if cfg else ()
     if certificate.env_problem(cert_env) is not None:
+        return None
+    try:
+        import receipts  # noqa: PLC0415
+        armed = receipts.flags(cfg)
+        reuse = armed["reuse_gates"]
+    except Exception:  # noqa: BLE001
         return None
     hb = _head_and_branch(root)
     if hb is None:
@@ -729,12 +739,37 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
         "anchor_budget": env.get("ANCHOR_LINE_BUDGET", ""),
         "arch_bins": arch_bins,
     }
-    key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     mode_label = "merge" if is_integration else "branch"
-    return common / STAMP_STORE, key, head, branch, mode_label
+    bound = None
+    if reuse or armed["receipt_binding"]:
+        # bound: the versioned, affirmative receipt. `checks.receipt_binding` governs every
+        # gate stamp (no legacy stamp is read or written); `checks.reuse_gates` governs
+        # only cross-station reuse: without it the station is in the key, so each station
+        # reuses only its own runs
+        route = {"mode": mode_label, "merge_route": env.get("PROCESS_MERGE_ROUTE", "")}
+        station = env.get(receipts.STATION_ENV, "")
+        # the push targets exactly as the gates receive them (review B4-r3 #2, verify): the
+        # literal values, so a targetless run keys apart from an explicit same-branch push
+        destinations = {name: env.get(name, "") for name in (check_review.PUSH_TARGETS_ENV,
+                                                               check_review.PRE_COMMIT_TARGET_ENV)}
+        # the runner's own interpreter by identity, not by its path's spelling (verify #1):
+        # the real binary, the environment (`sys.prefix`) and the full version — `…/bin/python`
+        # and `…/bin/python3` of one venv share a key; a venv and its base, or two venvs over
+        # one binary, never do
+        me = f"python:{os.path.realpath(sys.executable)}|{sys.prefix}|{sys.version}"
+        active_env = [(n, [me if i == 0 and w == sys.executable else w for i, w in enumerate(cmd)], meta)
+                      for n, cmd, meta in payload["active"]]
+        payload = {**payload, "v": receipts.GATE_STAMP_VERSION, "route": route, "active": active_env,
+                   "destinations": destinations, **({} if reuse else {"station": station})}
+        bound = {"route": route, "station": station, "destinations": destinations, "head": head,
+                 "branch": branch}
+    key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return common / STAMP_STORE, key, head, branch, mode_label, bound
 
 
-def _stamp_hit(store: Path, key: str) -> tuple[bool, list[str]]:
+
+
+def _stamp_hit(store: Path, key: str, bound: dict | None = None) -> tuple[bool, list[str]]:
     path = store / key
     try:
         st = path.stat()
@@ -744,6 +779,29 @@ def _stamp_hit(store: Path, key: str) -> tuple[bool, list[str]]:
     except OSError:
         return False, []
     shadow: list[str] = []
+    if bound is not None:
+        # U6.2: only an affirmative receipt of this version, through the one predicate
+        import receipts  # noqa: PLC0415
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        # the complete bound schema, its context checked against this lookup (B4-r3 #6)
+        att = data.get("attribution") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("v") != receipts.GATE_STAMP_VERSION \
+                or data.get("result") != "green" or not isinstance(data.get("shadow_failed"), list) \
+                or data.get("head") != bound["head"] or data.get("branch") != bound["branch"] \
+                or data.get("route") != bound["route"] or data.get("destinations") != bound["destinations"] \
+                or not isinstance(data.get("station"), str) or not isinstance(att, dict) \
+                or att.get("healed") != []:
+            print("gate-runner: the gate stamp is no complete green receipt of this version and "
+                  "context — gates run", file=sys.stderr)
+            return False, []
+        ok, why = receipts.reusable(data, {})
+        if not ok:
+            print(f"gate-runner: gate stamp {why}", file=sys.stderr)
+            return False, []
+        return True, [str(x) for x in data.get("shadow_failed", []) if isinstance(x, str)]
     if raw.startswith("{"):
         try:
             data = json.loads(raw)
@@ -755,17 +813,26 @@ def _stamp_hit(store: Path, key: str) -> tuple[bool, list[str]]:
 
 
 def _stamp_write(store: Path, key: str, head: str, branch: str, mode_label: str,
-                 shadow_failed: list[str] | None = None) -> None:
+                 shadow_failed: list[str] | None = None, bound: dict | None = None) -> None:
+    record = {
+        "head": head,
+        "branch": branch,
+        "mode": mode_label,
+        "shadow_failed": list(shadow_failed or []),
+    }
+    if bound is not None:
+        # U6.2: the affirmative receipt — its version, an explicit green, the route and
+        # destinations it was keyed by, the station as provenance and the attribution
+        # (nothing healed)
+        import receipts  # noqa: PLC0415
+        record.update({"v": receipts.GATE_STAMP_VERSION, "result": "green", "route": bound["route"],
+                       "destinations": bound["destinations"], "station": bound["station"],
+                       "attribution": receipts.attribution(None)})
     try:
         store.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".stamp-", dir=str(store))
         try:
-            body = json.dumps({
-                "head": head,
-                "branch": branch,
-                "mode": mode_label,
-                "shadow_failed": list(shadow_failed or []),
-            }) + "\n"
+            body = json.dumps(record) + "\n"
             os.write(fd, body.encode("utf-8"))
         finally:
             os.close(fd)
@@ -824,6 +891,14 @@ def _run_gate_process(argv: list[str], root: Path,
 
 def main() -> int:
     root = Path(__file__).resolve().parents[2]
+    if "--root" in sys.argv:
+        # v2.135 U2: a controller publication's frame runs THIS runner (the controller
+        # checkout's orchestration) against the candidate checkout it names
+        index = sys.argv.index("--root")
+        if sys.argv.count("--root") != 1 or index + 1 >= len(sys.argv):
+            print("gate-runner: --root needs one checkout path", file=sys.stderr)
+            return 2
+        root = Path(sys.argv[index + 1]).resolve()
     dispatch_verdict = "--dispatch-verdict" in sys.argv
     lane_pins = []
     if "--frontend-lane" in sys.argv:
@@ -1029,9 +1104,9 @@ def main() -> int:
                           or (FORM_GATE in active and not form_base and not form_missing_in_shadow))
                  else _stamp_context(root, runnable_names, gates, local, modes, env, gm_base))
     if stamp_ctx is not None:
-        hit, cached_shadow = _stamp_hit(stamp_ctx[0], stamp_ctx[1])
+        hit, cached_shadow = _stamp_hit(stamp_ctx[0], stamp_ctx[1], stamp_ctx[5])
         if hit:
-            _store, _key, s_head, _s_branch, s_mode = stamp_ctx
+            _store, _key, s_head, _s_branch, s_mode, _bound = stamp_ctx
             if _read_red(red_path):
                 _write_red(red_path, {}, {})
             print(f"gate-runner: {s_head[:10]} passed gates on this clean tree ({s_mode}) "
@@ -1204,10 +1279,10 @@ def main() -> int:
     if stamp_ctx is not None and not aborted and (FORM_GATE not in shadow_failed or form_missing_in_shadow):
         try:
             import certificate  # noqa: PLC0415
-            store, key, s_head, s_branch, s_mode = stamp_ctx
+            store, key, s_head, s_branch, s_mode, s_bound = stamp_ctx
             if (certificate.clean_tree_problem(root) is None
                     and _head_and_branch(root) == (s_head, s_branch)):
-                _stamp_write(store, key, s_head, s_branch, s_mode, shadow_failed=shadow_failed)
+                _stamp_write(store, key, s_head, s_branch, s_mode, shadow_failed=shadow_failed, bound=s_bound)
         except Exception:  # noqa: BLE001
             pass
     # never claim a check that did not run, or did not pass, as passed

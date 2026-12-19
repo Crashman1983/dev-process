@@ -45,6 +45,11 @@ class Part:
     rounds: int | None
     state: str = "open"
     grants: list[str] = field(default_factory=list)
+    # U3.5: the parts that must land first (`after=`); `waiting` is set by `authority` to
+    # the open part's predecessors not landed yet — `dropped` names the dropped ones
+    after: tuple[str, ...] = ()
+    waiting: tuple[str, ...] = ()
+    dropped: tuple[str, ...] = ()
 
     @property
     def plans(self) -> tuple[str, str]:
@@ -240,7 +245,7 @@ def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
                 ident, *tokens = body.split()
                 fields = _fields(tokens)
                 if (not PART_ID.fullmatch(ident) or ident in policy.parts
-                        or fields.keys() - {"issue", "branch", "plan", "owns", "rounds"}
+                        or fields.keys() - {"issue", "branch", "plan", "owns", "rounds", "after"}
                         or not {"issue", "branch", "plan", "owns"} <= fields.keys()):
                     raise PolicyError("invalid or duplicate part declaration")
                 value = fields["issue"].removeprefix("#")
@@ -259,7 +264,11 @@ def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
                     value = fields["rounds"]
                     if not re.fullmatch(r"[0-9]+", value) or not 1 <= (rounds := int(value)) <= 20:
                         raise PolicyError("rounds must be an integer from 1 to 20")
-                policy.parts[ident] = Part(stem, ident, issue, branch, plan, owns, rounds)
+                after = tuple(fields["after"].split(",")) if "after" in fields else ()
+                if (any(not PART_ID.fullmatch(name) for name in after) or len(set(after)) != len(after)
+                        or ident in after):
+                    raise PolicyError("after= names other part ids, each once")
+                policy.parts[ident] = Part(stem, ident, issue, branch, plan, owns, rounds, after=after)
             elif kind == "umbrella-drop":
                 ident, reason = _reason(body)
                 if not PART_ID.fullmatch(ident) or ident in policy.drops:
@@ -284,6 +293,7 @@ def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
             raise PolicyError(f"{stem}.md:{number}: {exc or 'invalid declaration'}") from exc
     if not policy.parts or policy.drops.keys() - policy.parts.keys():
         raise PolicyError(f"{stem}.md: expected at least one part and known drop recipients")
+    _check_order(stem, policy)
     for (key, path) in grants:
         kind, recipient = key
         if kind == "branch":
@@ -293,6 +303,37 @@ def _parse(root: Path, stem: str, text: str, forbidden: set[str]) -> Policy:
         else:
             raise PolicyError(f"{stem}.md: unknown part grant recipient {recipient!r}")
     return policy
+
+
+def _check_order(stem: str, policy: Policy) -> None:
+    """U3.5: every `after=` names a part of the same umbrella, and the order has no cycle."""
+    for part in policy.parts.values():
+        if unknown := [name for name in part.after if name not in policy.parts]:
+            raise PolicyError(f"{stem}.md: part {part.id!r} is after unknown part(s) {', '.join(unknown)}")
+    done: set[str] = set()
+
+    def visit(ident: str, path: list[str]) -> None:
+        if ident in path:
+            cycle = " -> ".join([*path[path.index(ident):], ident])
+            raise PolicyError(f"{stem}.md: the after= order is cyclic ({cycle})")
+        if ident in done:
+            return
+        for name in policy.parts[ident].after:
+            visit(name, [*path, ident])
+        done.add(ident)
+
+    for ident in policy.parts:
+        visit(ident, [])
+
+
+def _order_states(policy: Policy) -> None:
+    """An open part waits while a predecessor has not landed; a dropped predecessor never
+    lands, so its dependents wait until a lead edit drops them too or removes the `after=`."""
+    for part in policy.parts.values():
+        if part.state != "open" or not part.after:
+            continue
+        part.waiting = tuple(n for n in part.after if policy.parts[n].state != "landed")
+        part.dropped = tuple(n for n in part.after if policy.parts[n].state == "dropped")
 
 
 def _regular(entry: Entry, path: str) -> None:
@@ -385,6 +426,8 @@ def authority(root: Path, snapshot: Snapshot, *, errors: dict | None = None) -> 
         for part in parts:
             part.state = "unknown"
             errors[part.branch] = str(exc)
+        for policy in policies.values():
+            _order_states(policy)
         return policies
     for part in parts:
         active, archive = part.plans
@@ -399,6 +442,8 @@ def authority(root: Path, snapshot: Snapshot, *, errors: dict | None = None) -> 
                 raise review.GitReadError(str(exc)) from exc
             part.state = "unknown"
             errors[part.branch] = str(exc)
+    for policy in policies.values():
+        _order_states(policy)
     return policies
 
 
@@ -461,6 +506,47 @@ def _lead_change(root: Path, snapshot: Snapshot, policies: dict[str, Policy], pa
         raise PolicyError("fresh parts must have no active or archived plan on integration")
 
 
+_DECLARES_AFTER = re.compile(r"^[^\n]*umbrella-part:[^\n]*\safter=", re.MULTILINE)
+
+
+def _declares_after_bytes(root: Path, oid: str) -> bool:
+    try:
+        raw = subprocess.run(["git", "cat-file", "blob", oid], cwd=root, capture_output=True,
+                             check=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True  # unknown is a declaration: fail closed
+    return re.search(rb"(?m)^[^\n]*umbrella-part:[^\n]*\safter=", raw) is not None
+
+
+def order_refusals(root: Path, target: str, branches) -> dict[str, str]:
+    """U3.5 on the train route: each branch that is an umbrella part waiting on the pinned
+    `target` commit for an `after=` predecessor, and why. A strict no-op (the base's train)
+    unless a policy there declares `after=`: no refusal, no read failure. With one, an
+    unreadable policy raises `review.GitReadError` / `PolicyError`."""
+    entries = None
+    try:
+        entries = _direct_markdown(root, target)
+        texts = review._blob_texts(root, [e.oid for e in entries.values()], strict=True) if entries else {}
+    except review.GitReadError:
+        # the base's train never read the policies here — unless one of them, read as bytes,
+        # declares `after=`: then an unreadable policy refuses (verify A4b)
+        if any(_declares_after_bytes(root, e.oid) for e in (entries or {}).values()):
+            raise PolicyError("an umbrella policy declares after= but cannot be read as UTF-8") from None
+        return {}
+    if not any(_DECLARES_AFTER.search(text) for text in texts.values()):
+        return {}
+    for path, entry in entries.items():
+        _regular(entry, path)
+    parts = {p.branch: p for p in all_parts(authority(root, Snapshot("", "", target, None, entries, {})))}
+    out: dict[str, str] = {}
+    for branch in branches:
+        part = parts.get(branch)
+        if part is not None and part.state == "open" and part.waiting:
+            out[branch] = (f"{part.umbrella}/{part.id} lands after {', '.join(part.waiting)}, "
+                           f"which has not landed on {target[:12]} (umbrella order)")
+    return out
+
+
 class CheckedRange(NamedTuple):
     paths: set[str]
     claims: set[int]
@@ -474,6 +560,11 @@ def check_range(root: Path, snapshot: Snapshot, branch: str, fork: str, *, landi
     bound = next((p for p in parts if p.branch == branch), None)
     if landing and bound and bound.state != "open":
         raise PolicyError(f"{branch} belongs to a {bound.state} part")
+    if landing and bound and bound.waiting:
+        dropped = f" ({', '.join(bound.dropped)} dropped: drop this part too or remove the after=)" \
+            if bound.dropped else ""
+        raise PolicyError(f"{bound.umbrella}/{bound.id} lands after {', '.join(bound.waiting)}, "
+                          f"which has not landed{dropped}")
     if fork == snapshot.tip:
         return CheckedRange(set(), set())
     paths = review.paths_in_flight(root, snapshot.tip, base=fork, strict=True, no_renames=True)
@@ -533,9 +624,10 @@ def _check_part(root: Path, snapshot: Snapshot, part: Part, open_parts: list[Par
 
 
 class Rounds(NamedTuple):
-    blocking: int
+    blocking: int  # distinct blocking code rounds (the local cap of `dispatch start`)
     plan: dict | None
     code: dict | None
+    plan_blocking: int = 0  # distinct blocking plan rounds (`<work>-plan`; the cap roll reads both)
 
 
 def round_state(root: Path, tip: str, part: Part) -> Rounds:
@@ -571,5 +663,189 @@ def round_state(root: Path, tip: str, part: Part) -> Rounds:
         row = latest.get(phase)
         return {"round": int(row["round"]), "verdict": row["verdict"]} if row else None
 
-    blocks = {int(row["round"]) for row in phases["code"] if row["verdict"] == "block"}
-    return Rounds(len(blocks), observation("plan"), observation("code"))
+    def blocks(phase: str) -> int:
+        return len({int(row["round"]) for row in phases[phase] if row["verdict"] == "block"})
+
+    return Rounds(blocks("code"), observation("plan"), observation("code"), blocks("plan"))
+
+
+# --- U3.6: a part at its `rounds=` cap rolls to the next release (flag `umbrella.cap_roll`) ---
+
+ROLL_REASON = "round cap, rolls to next release"
+
+
+def roll_line(part: Part) -> str:
+    return f"umbrella-drop: {part.id} — {ROLL_REASON}"
+
+
+# --- U3.7: authoritative integration (flag `umbrella.authoritative_integration`) ---
+
+INTEGRATE = "uv run scripts/process/finish.py --apply --tests"
+INTEGRATION_FLAG = "authoritative_integration"
+
+
+def policy_root(root: Path) -> Path | None:
+    """The checkout whose model policy (with its local overlay) decides the U3.7 flag for every
+    worktree of the repository: the main worktree, which owns the common git dir. None when it
+    cannot be established — git cannot list the worktrees, or the common repository is bare
+    (no checkout owns it) — and the flag is then unreadable (review r2 #3)."""
+    try:
+        out = _read(root, "worktree", "list", "--porcelain", "-z")
+    except review.GitReadError:
+        return None
+    fields = out.decode("utf-8", errors="surrogateescape").split("\0")
+    first = next((f for f in fields if f.startswith("worktree ")), None)
+    if first is None or "bare" in fields[fields.index(first) + 1:fields.index(first) + 3]:
+        return None
+    return Path(first.removeprefix("worktree "))
+
+
+def guard_installed(root: Path) -> bool:
+    """The standalone process pre-push guard is the effective, executable `pre-push` hook,
+    byte for byte as `install_hooks.py` writes it — the one direct-push enforcement point of
+    U3.7, so arming the flag needs it (review r2 #4). The pre-commit chain (`pre-push.legacy`
+    behind pre-commit's hook) counts as no guard while armed (B5 code cap decision)."""
+    import test_select  # noqa: PLC0415
+
+    return test_select.standalone_guard(root) is not None
+
+
+POLICY_FILES = ("docs/process/model-policy.json", "docs/process/model-policy.local.json")
+_UNREAD = object()
+
+
+def _raw_flag(source: Path) -> tuple[object, str]:
+    """The flag as the two policy files say it, the local file laid over the base one —
+    read from the raw JSON, independent of the dispatch validation (review r3 #6): an
+    invalid dispatch-only setting does not hide an explicit `false`. (value, why unread);
+    the value is `_UNREAD` when the flag cannot be established."""
+    import json  # noqa: PLC0415
+
+    block: object = None
+    for name in POLICY_FILES:
+        path = source / name
+        try:
+            if not path.is_file():  # as `dispatch.load_policy`: the base must be a file, the overlay is optional
+                if name == POLICY_FILES[0]:
+                    return _UNREAD, f"the model policy of {source} is missing ({name})"
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            return _UNREAD, f"the model policy of {source} cannot be read ({name})"
+        if not isinstance(data, dict):
+            return _UNREAD, f"the model policy of {source} cannot be read ({name} is no object)"
+        if "umbrella" in data:
+            over = data["umbrella"]
+            # mappings merge key by key (`dispatch._merged`), anything else replaces whole
+            block = {**block, **over} if isinstance(over, dict) and isinstance(block, dict) else over
+    if not isinstance(block, dict):
+        return False, ""  # `_check_umbrella_flags` judges only a mapping: anything else carries no flag
+    return block.get(INTEGRATION_FLAG, False), ""
+
+
+
+def integration_state(root: Path) -> tuple[bool | None, str]:
+    """`umbrella.authoritative_integration` of the model policy of `policy_root` — the same
+    source for every worktree — with why it is unreadable: True, False (absent, or an
+    `umbrella` value that is no mapping, as the validator reads it: the base), or None when
+    the source cannot be established, a policy file cannot be read, the flag is no boolean,
+    or it is armed without the standalone pre-push guard. Only this flag is judged; unlike
+    `dispatch.umbrella_flag` the read fails closed: a caller treats None as armed and
+    refuses the closing landing."""
+    source = policy_root(root)
+    if source is None:
+        return None, ("the policy source cannot be established (git cannot list the worktrees, or the "
+                      "repository is bare)")
+    value, why = _raw_flag(source)
+    if value is _UNREAD:
+        return None, why
+    if not isinstance(value, bool):
+        return None, f"`umbrella.{INTEGRATION_FLAG}` must be true or false"
+    if value and not guard_installed(root):
+        return None, (f"`umbrella.{INTEGRATION_FLAG}` is armed, but the standalone process pre-push guard is "
+                      f"not the effective hook (python3 scripts/process/install_hooks.py; the pre-commit "
+                      f"chain is not supported while armed)")
+    return value, ""
+
+
+def integration_flag(root: Path) -> bool | None:
+    return integration_state(root)[0]
+
+
+def close_check(root: Path, target: str | None, tip: str | None, *, direct: bool = False) -> list[str]:
+    """`closing`, failing closed (U3.7 review r1 #4): when the closing status cannot be read,
+    the range may continue only if it provably touches no umbrella policy file; otherwise
+    `PolicyError` (the caller refuses or holds). `direct` (a publication) compares the
+    advertised old tree with the pushed tree, the fallback's diff too (review r3 #4)."""
+    try:
+        return closing(root, target, tip, direct=direct)
+    except (review.GitReadError, PolicyError) as exc:
+        span = (target or "", tip or "") if direct else (f"{target}...{tip}",)
+        try:
+            touched = _read(root, "diff", "--name-only", "-z", "--no-renames", *span, "--", DIRECTORY)
+        except review.GitReadError:
+            touched = b"?"
+        if touched.strip(b"\0"):
+            raise PolicyError(f"cannot tell whether this range closes an umbrella ({exc})") from exc
+        return []
+
+
+def _open(policy: Policy) -> bool:
+    return any(part.state != "landed" and part.state != "dropped" for part in policy.parts.values())
+
+
+def closing(root: Path, target: str | None, tip: str | None, *, direct: bool = False) -> list[str]:
+    """U3.7: the umbrellas the range from `target` to `tip` closes — an active policy on
+    `target` the range removes from the active directory (its archive move), or edits so that
+    no part is open at `tip` while one was open on `target` (the drop of its last open part).
+    A part's own landing edits no policy and closes nothing here. A passenger preview judges
+    from the fork (a policy the target registered after it is no removal of the range's);
+    `direct`, for a publication that replaces `target` by `tip` (the hook, a non-fast-forward
+    included), compares the two trees themselves (review r3 #4). Raises
+    `review.GitReadError` / `PolicyError` when the policies cannot be read: callers refuse."""
+    before = _direct_markdown(root, target)
+    if not before or not tip or tip == target:
+        return []
+    try:
+        fork = target if direct else fork_point(root, target, tip)
+    except (GitUnavailable, ValueError) as exc:
+        raise review.GitReadError(str(exc)) from exc
+    base = before if fork == target else _direct_markdown(root, fork)
+    after = _direct_markdown(root, tip)
+    out, edited = [], []
+    for path, entry in before.items():
+        if path not in after:
+            if path in base:
+                out.append(Path(path).stem)
+        elif after[path].oid not in (entry.oid, base.get(path, entry).oid):
+            edited.append(path)
+    if edited:
+        for path, entry in after.items():
+            _regular(entry, path)
+        old = authority(root, Snapshot("", "", target, None, before, {}))
+        new = authority(root, Snapshot("", "", tip, None, after, {}))
+        out += [Path(p).stem for p in edited if _open(old[Path(p).stem]) and not _open(new[Path(p).stem])]
+    return sorted(out)
+
+
+def closed_on_target(root: Path, snapshot: Snapshot, stem: str) -> bool:
+    """U3.7: a recorded green closing run (`certificate.closes`) of a commit that is on the
+    target and carries the target's exact policy for `stem` — a closing landing with a green
+    run reached the target. Any doubt is False (the tower then reports the run due)."""
+    import certificate  # noqa: PLC0415
+
+    entry = snapshot.target_entries.get(f"{DIRECTORY}/{stem}.md")
+    if entry is None or not snapshot.target:
+        return False
+    for record in certificate.closes(root):
+        commit = record.get("commit")
+        if stem not in (record.get("stems") or ()) or not isinstance(commit, str):
+            continue
+        path = f"{DIRECTORY}/{stem}.md"
+        try:
+            if (_entries(root, commit, path).get(path) == entry and
+                    _git(root, "merge-base", "--is-ancestor", commit, snapshot.target).returncode == 0):
+                return True
+        except review.GitReadError:
+            continue
+    return False

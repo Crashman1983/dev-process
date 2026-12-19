@@ -485,3 +485,65 @@ def test_full_coverage_requires_unique_declared_stages(repo, names):
     for name in set(names.split()):
         (folder / f"{name}.time").write_text(f"{now} {now} 0\n")
     assert c.healed_complete(repo, now, expected={"unit", "lint"}) == (names == "unit lint")
+
+
+def test_heal_policy_in_key(repo, monkeypatch):
+    """v2.135 AC-14 (U6.1; `env` rolled to the next release, B4 code cap): armed binding, a
+    certificate carries its attribution with `heal_policy`; an unbound record, a record
+    without attribution or with an old `heal_policy` misses a bound reader. Unbound (flags
+    off) the record carries nothing and is read as before."""
+    import json
+
+    monkeypatch.syspath_prepend(str(PROC))
+    import certificate
+    import receipts
+    suite = "python3 -m pytest -q"
+    cfg = {"stacks": {}, "merge_suite": suite}
+    (repo / "docs/process").mkdir(parents=True)
+    (repo / "docs/process/testing.local.json").write_text(json.dumps(cfg))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "config")
+
+    def find():
+        return certificate.find(repo, ("merge",), {"merge": suite})
+
+    # flags off: the base — no attribution written, none required
+    assert receipts.line_suffix(False) == ""
+    ok, why = certificate.write(repo, "merge", suite, before_tree=certificate.evidence_tree(repo), writer="t")
+    assert ok, why
+    assert find() is not None and "attribution" not in find()
+    (repo / "docs/process/testing.local.json").write_text(json.dumps({**cfg, "checks": {"receipt_binding": True}}))
+    _git(repo, "commit", "-qam", "arm")
+    assert find() is None  # an unbound record misses a bound reader
+    assert receipts.line_suffix(True) == receipts.HP_SUFFIX and "env" not in receipts.line_suffix(True)
+    ok, why = certificate.write(repo, "merge", suite, before_tree=certificate.evidence_tree(repo), writer="t",
+                                attribution=receipts.attribution(frozenset()))
+    assert ok, why
+    rec = find()
+    assert rec is not None and rec["attribution"]["heal_policy"] == receipts.HEAL_POLICY
+    assert "env" not in rec["attribution"], rec  # not bound in this release
+
+    # a record without attribution, an old heal_policy: a miss
+    path = certificate._store(repo, "merge") / f"{certificate.evidence_tree(repo)}-{certificate.evidence_hash(suite)}"
+    good = json.loads(path.read_text())
+    for bad in ({k: v for k, v in good.items() if k != "attribution"},
+                {**good, "attribution": {**good["attribution"], "heal_policy": receipts.HEAL_POLICY - 1}}):
+        path.write_text(json.dumps(bad))
+        assert find() is None, bad
+    path.write_text(json.dumps(good))
+    assert find() is not None
+
+
+def test_write_close_refuses_when_the_lane_host_changed(repo, monkeypatch):
+    """U3.7 (B5 verify #5): the closing receipt compares the lane fingerprint after the
+    closing run with the one before it, as `write` does for the merge certificate."""
+    c = _cert()
+    head = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    monkeypatch.setattr(c, "lane_suffix", lambda root: "\nlanes=t@vm:2")
+    ok, why = c.write_close(repo, head, stems=["u"], evidence="e", tree=tree, before_suffix="\nlanes=t@vm:1")
+    assert not ok and why == "the lane host changed during the run" and c.closed(repo, head) is None
+    ok, why = c.write_close(repo, head, stems=["u"], evidence="e", tree=tree, before_suffix=None)
+    assert not ok and "unknown" in why
+    ok, _ = c.write_close(repo, head, stems=["u"], evidence="e", tree=tree, before_suffix="\nlanes=t@vm:2")
+    assert ok and c.closed(repo, head) is not None

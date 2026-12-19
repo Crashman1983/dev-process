@@ -3068,3 +3068,354 @@ def test_fallback_check_long_valid_places_are_kept_and_distinct(mods):
     caught = [{"line": "same title", "finding": {**_finding("blocker", "same title"), "at": at}} for at in places]
     carried = codex._carried({**PASS, "verdict": "block", "findings": []}, caught)
     assert [f["at"] for f in carried] == places
+
+
+# --- v2.135 U5.1 (#565): the review delta is navigation, the same for every harness ---------
+
+def _arm_parity(out: Path, **extra) -> None:
+    local = out / "docs/process/model-policy.local.json"
+    with (out / ".git/info/exclude").open("a") as fh:  # the reviewed worktree stays clean
+        fh.write("\n/docs/process/model-policy.local.json\n")
+    data = json.loads(local.read_text()) if local.is_file() else {}
+    data.update({"autopilot": {"harness_parity": True}}, **extra)
+    local.write_text(json.dumps(data))
+
+
+def _blocked_then_fixed(out: Path) -> str:
+    """A standing code block of work 7 at the current head, then a fix commit on top:
+    the blocked (reviewed) OID."""
+    base, blocked = _git(out, "rev-parse", "main"), _git(out, "rev-parse", "HEAD")
+    journal = out / ".process-work/journal/2026-10-16.md"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text(f"REVIEW work=7 tier=2 reviewer=fresh model=gpt-6-sol independence=bundle,non-implementing,"
+                       f"cross-model verdict=block round=1 base={base} head={blocked} diff={'0' * 64}\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "review: block 7")
+    (out / "widget.py").write_text("def widget():\n    return 42  # fixed\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "fix: widget")
+    _git(out, "push", "-q", "origin", "7-widget")
+    return blocked
+
+
+def test_review_delta_navigation(review_repo, tmp_path, monkeypatch):
+    """AC-13 [R]: armed, the standing block's reviewed OID is recorded as `delta` alike for a
+    Codex and a Claude review and named in both prompts; the bundle and its obligations stay
+    full. Flag off: no `delta`, no sentence."""
+    out, d, codex = review_repo(PASS)
+    blocked = _blocked_then_fixed(out)
+    head = _git(out, "rev-parse", "HEAD")
+    choice = {"since": blocked, "why": "standing block"}
+    assert d.review_delta(out, "7-widget", 7, plan_review=False, head=head) == choice
+    # no lineage: the blocked head itself, or no standing block
+    assert d.review_delta(out, "7-widget", 7, plan_review=False, head=blocked)["since"] is None
+    assert d.review_delta(out, "7-widget", 7, plan_review=True, head=head)["since"] is None
+
+    # the bundle is built exactly as without `since`: same diff, gate duty and refute duty
+    plain = codex.prepare_review(out, tmp_path / "a", tier=2, plan_review=False, plan_paths=[], work="7")
+    nav = codex.prepare_review(out, tmp_path / "b", tier=2, plan_review=False, plan_paths=[], work="7",
+                               since=blocked)
+    assert "delta" not in plain and nav["delta"] == choice
+    assert nav["binding"]["diff_sha256"] == plain["binding"]["diff_sha256"]
+    full, navigated = (Path(r["binding"]["bundle"]).read_text() for r in (plain, nav))
+    assert full == navigated and "Delta re-review" not in navigated
+    assert (json.loads(Path(nav["schema"]).read_text()) == json.loads(Path(plain["schema"]).read_text()))
+    note = codex.delta_note(blocked)
+    assert note in codex.review_prompt(nav) and note not in codex.review_prompt(plain)
+    claude_prompt = d.prompt_for("review", 7, 2, "7-widget", "claude-opus-5", delta=blocked)
+    assert note in claude_prompt and note not in d.prompt_for("review", 7, 2, "7-widget", "claude-opus-5")
+
+    # through `start`: a Codex run and a Claude run record the same choice
+    launched: list[list[str]] = []
+
+    def fake_launch(parent, argv, cwd, env, metadata, **_k):
+        launched.append(argv)
+        return {**metadata, "pid": os.getpid(), "invocation": uuid_hex(), "evidence": str(tmp_path)}
+    monkeypatch.setattr(codex, "launch", fake_launch)
+    monkeypatch.setattr(codex, "activate", lambda rec: None)
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "claude").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def start(**k) -> dict:
+        d._record_path(out, "7-widget").unlink(missing_ok=True)
+        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False, **k) == 0
+        return d._load_record(out, "7-widget")[1]
+    off_codex = start(harness="codex")
+    assert "delta" not in off_codex and note not in launched[-1][-1]  # flag off: the base's start
+    assert "delta" not in start()
+    _arm_parity(out)
+    armed = start(harness="codex")
+    assert armed["delta"] == choice and note in launched[-1][-1]
+    claude = start()
+    assert claude["delta"] == choice and claude.get("harness") is None
+
+
+def uuid_hex() -> str:
+    import uuid
+    return uuid.uuid4().hex
+
+
+def test_review_delta_drops_since_when_the_head_moves_during_start(review_repo, tmp_path, monkeypatch):
+    """U5.1 [R], code review r1-4: the branch moves between the delta choice and the worktree
+    sync — neither the Claude nor the Codex run gets the stale hint, and both records say so."""
+    out, d, codex = review_repo(PASS)
+    blocked = _blocked_then_fixed(out)
+    note = codex.delta_note(blocked)
+    _arm_parity(out)
+    moved = {"n": 0, "on": False}
+
+    def sync(*_a, **_k):  # the worktree sync lands one more commit (once `on`)
+        if not moved["on"]:
+            return None
+        moved["n"] += 1
+        (out / "widget.py").write_text(f"def widget():\n    return 42  # moved {moved['n']}\n")
+        _git(out, "commit", "-qam", f"fix: moved {moved['n']}")
+        return None
+    monkeypatch.setattr(d, "sync_worktree", sync)
+    launched: list[list[str]] = []
+
+    def fake_launch(parent, argv, cwd, env, metadata, **_k):
+        launched.append(argv)
+        return {**metadata, "pid": os.getpid(), "invocation": uuid_hex(), "evidence": str(tmp_path)}
+    monkeypatch.setattr(codex, "launch", fake_launch)
+    monkeypatch.setattr(codex, "activate", lambda rec: None)
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    bin_dir = tmp_path / "bin"
+    (bin_dir / "claude").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    real_popen = subprocess.Popen
+
+    def popen(argv, *a, **k):
+        if any(Path(str(x)).name == "claude" for x in argv[:6]):
+            launched.append(list(argv))
+        return real_popen(argv, *a, **k)
+    monkeypatch.setattr(d.subprocess, "Popen", popen)
+    for kw in ({"harness": "codex"}, {}):  # the control: an unmoved head keeps the hint in both
+        d._record_path(out, "7-widget").unlink(missing_ok=True)
+        n = len(launched)
+        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
+                       **kw) == 0
+        assert d._load_record(out, "7-widget")[1]["delta"]["since"] == blocked, kw
+        assert len(launched) == n + 1 and any(note in str(a) for a in launched[-1]), kw
+    moved["on"] = True
+    gone = {"since": None, "why": "the reviewed head moved during start"}
+    for kw in ({"harness": "codex"}, {}):
+        d._record_path(out, "7-widget").unlink(missing_ok=True)
+        _git(out, "push", "-q", "-f", "origin", "7-widget")
+        assert d.review_delta(out, "7-widget", 7, plan_review=False,
+                              head=_git(out, "rev-parse", "HEAD"))["since"]  # the choice before the sync
+        n = len(launched)
+        assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=False,
+                       **kw) == 0
+        rec = d._load_record(out, "7-widget")[1]
+        assert rec["delta"] == gone, kw
+        assert len(launched) == n + 1 and not any(note in str(a) for a in launched[-1]), kw
+
+
+
+@pytest.mark.parametrize("case", ["dirty", "no-result", "clean"])
+def test_exit_without_result_holds_once(mods, monkeypatch, case):
+    """AC-7 (U2.4): a supervised execute that exits 0 with a dirty tree, or without a
+    completion result its record requires, holds once — bound to the invocation, its start
+    and exit heads and the dirty paths — and nothing is pushed or reported [R]; a clean exit
+    that needs no result is unchanged [P]."""
+    mod, out = mods
+    d, codex = mod("dispatch"), mod("_dispatch_codex")
+    init_repo(out)
+    head = _git(out, "rev-parse", "HEAD")
+    script = "open('stray.txt', 'w').write('x')" if case == "dirty" else "pass"
+    meta = {"phase": "execute", "model": "m", "harness": "codex", "branch": "7-x", "issue": 7}
+    if case == "no-result":
+        meta["result"] = str(out.parent / "result.json")
+    rec = codex.launch(out.parent / "ev", [sys.executable, "-c", script], out, os.environ.copy(), meta,
+                       deadline_s=60)
+    codex.activate(rec)
+    _wait(codex, d, rec, "completed")
+    monkeypatch.setattr(d, "records", lambda *_a, **_kw: [{**rec, "state": "gone"}])
+    monkeypatch.setattr(d, "_chain", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(d, "drain", lambda *_a, **_kw: 0)
+    reports = len(d._report.read_reports(out))
+    holds = out / ".git/process-dispatch/queue/holds.jsonl"
+    d.autopilot(out)
+    d.autopilot(out)
+    rows = [json.loads(line) for line in holds.read_text().splitlines()] if holds.is_file() else []
+    opened = [r for r in rows if r.get("kind") == "hold"]
+    if case == "clean":
+        assert opened == []
+    else:
+        assert len(opened) == 1
+        hold = opened[0]
+        assert hold["scope"] == "exit:7-x" and hold["stamp"][0] == rec["invocation"]
+        assert hold["reason"] == ("dirty-exit" if case == "dirty" else "exit-without-result")
+        detail = hold["detail"]
+        assert detail["invocation"] == rec["invocation"]
+        assert detail["start_head"] == head and detail["exit_head"] == head
+        assert detail["dirty"] == (["stray.txt"] if case == "dirty" else [])
+    assert len(d._report.read_reports(out)) == reports  # nothing reported
+    assert _git(out, "rev-parse", "HEAD") == head  # nothing committed or pushed
+
+
+
+@pytest.mark.parametrize("released", ["before the tick", "between scan and retirement"])
+def test_a_dirty_exit_hold_survives_the_chain_retiring_its_record(mods, monkeypatch, released):
+    """AC-7 (U2.4): a supervised execute exits 0 dirty and reports `pushed`; the real chain
+    retires its record in the same tick (`execute.pushed`: stop, queue review). The exit
+    receipt is read before the chain runs and again under the lock right before the record
+    goes — so a worker that exits between the scan and the retirement holds too — and the
+    hold outlives the record; a later clean exit of the branch closes it. Only origin facts
+    are stubbed."""
+    mod, out = mods
+    d, codex = mod("dispatch"), mod("_dispatch_codex")
+    init_repo(out)
+    meta = {"phase": "execute", "model": "m", "harness": "codex", "branch": "7-x", "issue": 7}
+
+    def run(script, wait=True):
+        rec = codex.launch(out.parent / f"ev-{len(script)}", [sys.executable, "-c", script], out,
+                           os.environ.copy(), meta, deadline_s=60)
+        codex.activate(rec)
+        if wait:
+            _wait(codex, d, rec, "completed")
+        d._write_record(out, "7-x", {**rec, "worktree": str(out), "tier": 2})
+        return rec
+
+    for name, value in (("work_complete_on_origin", True), ("new_code_on_origin", True),
+                        ("rebuild_needs_plan_review", []), ("review_conflict", None),
+                        ("auto_reap_worktrees", [])):
+        monkeypatch.setattr(d, name, lambda *_a, value=value, **_kw: value)
+    monkeypatch.setattr(d, "_tip_on_origin", lambda *_a, **_kw: _git(out, "rev-parse", "HEAD"))
+    monkeypatch.setattr(d, "drain", lambda *_a, **_kw: 0)
+    gate = out.parent / "release"
+    dirty = (f"import os, time\nwhile not os.path.exists({str(gate)!r}): time.sleep(0.05)\n"
+             "open('stray.txt', 'w').write('x')")
+    rec = run(dirty, wait=False)
+    real_scan = d._autopilot_exit_holds
+
+    def scan_then_release(root, **kw):
+        result = real_scan(root, **kw)
+        if not gate.exists():  # the worker exits after the scan, before the chain retires it
+            gate.touch()
+            _wait(codex, d, rec, "completed")
+            (out / "stray.txt").unlink()
+        return result
+
+    monkeypatch.setattr(d, "_autopilot_exit_holds", scan_then_release)
+    if released == "before the tick":
+        gate.touch()
+        _wait(codex, d, rec, "completed")
+        (out / "stray.txt").unlink()  # the tree is clean again when the chain looks: only the receipt knows
+    d._report.write_report(out, "pushed", issue=7, note="", worker="7-x", model="m")
+    d.autopilot(out)
+    assert d._load_record(out, "7-x") is None  # the chain retired it
+    assert [e.get("phase") for e in d.queue_load(out)] == ["review"]
+    d.autopilot(out)
+    [held] = d.open_holds(out)
+    assert held["reason"] == "dirty-exit" and held["detail"]["invocation"] == rec["invocation"]
+    # a later clean exit of the same branch is the hold's own input changing: it closes
+    d._queue_save(out, [])
+    run("pass")
+    d.autopilot(out)
+    assert d.open_holds(out) == []
+
+
+
+def test_a_refused_review_handoff_holds_through_the_tick(review_repo, monkeypatch):
+    """AC-1: attest refuses the review's verdict (the real handoff, run by the tick): the
+    refusal holds once — the tick that ran it and every later tick read the same receipt."""
+    out, d, codex = review_repo({**PASS, "criteria": []})  # no line for AC-1: attest refuses
+    rec = _run_review(out, d, codex)
+    monkeypatch.setattr(d, "_run_chain_unlocked", lambda *_a, **_kw: 0)
+    d.autopilot(out)
+    done = json.loads((Path(rec["evidence"]) / codex.HANDOFF).read_text())
+    assert done["state"] == "refused"
+    holds = d.common_dir(out) / d.DISPATCH_DIR / "queue" / "holds.jsonl"
+    before = holds.read_text()
+    d.autopilot(out)
+    assert holds.read_text() == before
+    [held] = d.open_holds(out)
+    assert (held["reason"], held["source"], held["detail"]["step"]) == ("handoff-failed", "handoff", "attest")
+
+
+
+def test_a_git_timeout_at_start_never_stops_the_supervised_worker(mods, tmp_path, monkeypatch):
+    """B1: the start head comes from the record; a fallback lookup that times out costs only
+    the field — the worker still runs and the exit receipt is written."""
+    mod, out = mods
+    codex = mod("_dispatch_codex")
+    init_repo(out)
+    evidence = tmp_path / "timeout-evidence"
+    evidence.mkdir()
+    marker = tmp_path / "ran"
+    codex.atomic_json(evidence / "launch.json", {
+        "cwd": str(out), "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"],
+        "deadline_s": 60, "record": {"invocation": "slow-git", "phase": "execute", "harness": "codex"}})
+    (evidence / "go").touch()
+    real, calls = codex._head, []
+
+    def head(wt):
+        calls.append(wt)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(["git", "rev-parse", "HEAD"], 30)
+        return real(wt)
+
+    monkeypatch.setattr(codex, "_head", head)
+    monkeypatch.setattr(codex.signal, "signal", lambda *_a: None)
+    assert codex.supervise(evidence) == 0
+    assert marker.is_file()
+    row = json.loads((evidence / "terminal.json").read_text())
+    assert row["outcome"] == "completed" and row["head_at_start"] is None
+
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_handoff_ignores_a_review_phase_push_when_armed(review_repo, monkeypatch, capsys, armed):
+    """Code review r3-2 [R]: a Claude implementation push, then a Codex review session's own
+    push (`phase: review`), then `dispatch handoff`: armed `plan_quality.attest_fixes`, the review
+    row names no author and the handoff declares `cross-model`; flag off, the base's
+    `single-family`."""
+    out, d, codex = review_repo(PASS)
+    if armed:
+        _git(out, "checkout", "-q", "main")
+        (out / "docs/process/plan-structure.local.json").write_text(
+            json.dumps({"plan_quality": {"attest_fixes": True}}))
+        _git(out, "add", "-A")
+        _git(out, "commit", "-q", "-m", "arm attest_fixes")
+        _git(out, "push", "-q", "origin", "main")
+        _git(out, "checkout", "-q", "7-widget")
+        _git(out, "merge", "-q", "--no-edit", "main")
+        _git(out, "push", "-q", "origin", "7-widget")
+    rec_model = d.cell_for(d.load_policy(out, harness="codex"), 2, "review").model
+    monkeypatch.setenv("PROCESS_PHASE", "review")  # the Codex review session's own attest push
+    d._report.write_report(out, "pushed", issue=7, note="", worker="7-widget", model=rec_model)
+    monkeypatch.setenv("PROCESS_PHASE", "execute")
+    rec = _run_review(out, d, codex)
+    assert rec["model"] == rec_model
+    rc = d.handoff(out, "7-widget")
+    err = "".join(capsys.readouterr())
+    journal = "\n".join(p.read_text() for p in (out / ".process-work/journal").glob("**/*.md"))
+    lines = [ln for ln in journal.splitlines() if ln.startswith("REVIEW work=7")]
+    if armed:
+        assert rc == 0 and lines and "cross-model" in lines[-1], err
+    else:  # the base: the review push counts as an author, so single-family without a skip
+        assert rc != 0 and not lines and "declares single-family without a reason" in err, err
+
+
+
+def test_a_remote_review_gets_no_delta(review_repo, monkeypatch):
+    """Code review r3-5: a remote runner checks out the tip it finds, not a pinned commit — armed,
+    a remote review hand-over chooses no `since` and its prompt names none (fail closed)."""
+    out, d, _codex = review_repo(PASS)
+    _blocked_then_fixed(out)
+    _arm_parity(out)
+    real_pp = d.phase_policy
+    monkeypatch.setattr(d, "phase_policy", lambda policy, phase: {**real_pp(policy, phase), "remote": True})
+    monkeypatch.setattr(d, "route_review", lambda *a, **k: None)
+    monkeypatch.setattr(d, "review_delta", lambda *a, **k: pytest.fail("a remote start chose a delta"))
+    prompts = []
+    real_prompt = d.prompt_for
+    monkeypatch.setattr(d, "prompt_for", lambda *a, **k: prompts.append(k) or real_prompt(*a, **k))
+    assert d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=True) == 0
+    assert prompts and all("delta" not in k for k in prompts)

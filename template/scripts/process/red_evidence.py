@@ -258,6 +258,39 @@ def junit_cases(path: Path, root: Path | None = None) -> dict[Case, str] | None:
     return seen
 
 
+class Outcome(NamedTuple):
+    """One occurrence of a JUnit case: its state and, for a failure or an error, the
+    element's `type` and `message` as the runner wrote them (either may be empty)."""
+    state: str
+    type: str
+    message: str
+
+
+def junit_outcomes(path: Path, root: Path | None = None) -> dict[Case, list[Outcome]] | None:
+    """`Case` -> every occurrence of it in a JUnit XML file, with what failed — the
+    identity `junit_cases` reads (`_junit_case`), the failure detail it drops. None when
+    there is no report or it does not parse. `ac_base.py` tells an assertion from any
+    other exception by it."""
+    import xml.etree.ElementTree as ET  # noqa: PLC0415
+    if not path.is_file() or not path.stat().st_size:
+        return None
+    try:
+        tree = ET.parse(path)
+    except (ET.ParseError, OSError):
+        return None
+    seen: dict[Case, list[Outcome]] = {}
+    for case in tree.getroot().iter("testcase"):
+        if not case.get("name"):
+            continue
+        hit = next((case.find(t) for t in ("skipped", "error", "failure") if case.find(t) is not None), None)
+        state = {"skipped": SKIPPED, "error": ERROR, "failure": FAILED}.get(hit.tag if hit is not None else "",
+                                                                           PASSED)
+        seen.setdefault(_junit_case(case, root), []).append(
+            Outcome(state, (hit.get("type") or "") if hit is not None else "",
+                    (hit.get("message") or "") if hit is not None else ""))
+    return seen
+
+
 def _worktree_files(root: Path) -> list[str] | None:
     """The files of the working tree as the gate would find them (tracked, untracked but
     not ignored), or None when git cannot list them — the reference check fails closed."""

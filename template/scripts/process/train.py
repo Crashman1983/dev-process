@@ -140,6 +140,7 @@ import check_review as _review  # noqa: E402
 from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: E402
 import report as _report  # noqa: E402
 import tower as _tower  # noqa: E402
+import umbrella as _umbrella  # noqa: E402
 
 import process_git  # noqa: E402
 from process_git import REGRESSION_LINE, git_environment  # noqa: E402
@@ -1362,6 +1363,13 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
                 c["by"] = ORIGIN_PASS + tip[:12]
         out.append(c)
     lap("main_loop")
+    refused = _umbrella_order(root, base_sha, [c["branch"] for c in out if c["eligible"]])
+    refused.update(_umbrella_closing(root, base_sha, {c["branch"]: c["sha"] for c in out
+                                                      if c["eligible"] and c["branch"] not in refused}))
+    for c in out:
+        if c["branch"] in refused:
+            c["eligible"] = False
+            c["reasons"].append(refused[c["branch"]])
     if os.environ.get(PROFILE_ENV):
         print(json.dumps({"train_plan_profile": {**profile, "branches": len(branches), "read": read_in_full,
                                                  "skipped": sum(1 for c in out if c.get("skipped"))}}),
@@ -1370,6 +1378,42 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         snapshot["no_lead"] = no_lead
         if origin_reports is not None and any((c["by"] or "").startswith(ORIGIN_PASS) for c in out):
             snapshot["origin_reports_seen"] = origin_reports
+    return out
+
+
+def _umbrella_order(root: Path, target: str, branches: list[str]) -> dict[str, str]:
+    """U3.5 (AC-12): the passengers that are umbrella parts and may not land on the pinned
+    `target` yet, with the reason. An unreadable policy refuses every one of them."""
+    if not branches:
+        return {}
+    try:
+        return _umbrella.order_refusals(root, target, branches)
+    except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError) as exc:
+        return {b: f"umbrella order unknown — {exc}" for b in branches}
+
+
+def _umbrella_closing(root: Path, target: str, tips: dict[str, str]) -> dict[str, str]:
+    """U3.7 (`umbrella.authoritative_integration`): the passengers whose range would close an
+    umbrella on the pinned `target` — its archive move or the drop of its last open part, a
+    quiet range the train would merge without a run — with the reason: the closing landing runs
+    through `finish --apply --tests`. Flag off: nothing is read (the base). An unreadable flag
+    refuses a closing passenger; a range that touches a policy and cannot be told refuses."""
+    if not tips:
+        return {}
+    armed, unread = _umbrella.integration_state(root)
+    if armed is False:
+        return {}
+    out: dict[str, str] = {}
+    for branch, tip in tips.items():
+        try:
+            stems = _umbrella.close_check(root, target, tip)
+        except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError) as exc:
+            out[branch] = f"umbrella close unknown — {exc}"
+            continue
+        if stems:
+            why = f" ({unread}: the flag fails closed)" if armed is None else ""
+            out[branch] = (f"closes umbrella {', '.join(stems)}{why} — the closing landing runs the configured "
+                           f"suite through `{_umbrella.INTEGRATE}`, not the train (authoritative integration)")
     return out
 
 
@@ -1541,6 +1585,124 @@ def departure(cands: list[dict], root: Path, *, min_candidates: int, max_wait_ho
     return False, f"{len(aboard)} aboard, oldest {oldest} h — waiting for {min_candidates} or {max_wait_hours} h"
 
 
+# --- U7.1: the adaptive train (`train.adaptive` in the testing config, off) ---------------------
+# Additive increase, multiplicative decrease over the batched boarding selection: k starts at
+# `train.max_aboard`; a first-run green round with k aboard raises it by one, a first-run red
+# the batch is blamed for (not the environment, lane, load, disk or base) halves it, anything
+# else keeps it. k and why are kept in the phases row (`adaptive`); who did not fit boards
+# first next time, by first offer time. The armed single-passenger route is not touched.
+_NOT_BATCH = {"lane-held": "lane", "load": "load", "load-stop": "load", "disk-full": "disk",
+              "environment": "environment", "suite-aborted": "environment", "base-red": "base"}
+
+
+def adaptive_settings(root: Path) -> dict | None:
+    """{"max_aboard"} when `train.adaptive` is on in the checkout's testing config, else None.
+    Only the `train` block is read here: without it (or without a readable file) the train is
+    the base's, whatever else the file holds — the base's readers judge the rest. An invalid
+    `train` block raises `testing_config.ConfigError` (the caller refuses)."""
+    import testing_config  # noqa: PLC0415
+
+    try:
+        data = json.loads((root / testing_config.CONFIG).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or "train" not in data:
+        return None
+    block = testing_config._train_block(data["train"])
+    return {"max_aboard": block["max_aboard"]} if block["adaptive"] else None
+
+
+def _last_adaptive(root: Path) -> dict | None:
+    """The newest phases row's `adaptive` block; None when there is none or the rows cannot be
+    read (k then starts at the ceiling)."""
+    try:
+        lines = (_train_dir(root) / PHASES_FILE).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("adaptive"), dict):
+            return row["adaptive"]
+    return None
+
+
+def adaptive_state(root: Path, settings: dict) -> dict:
+    """{k, max_aboard, overflow}: k from the newest row's `next_k` within the ceiling."""
+    ceiling = settings["max_aboard"]
+    last = _last_adaptive(root) or {}
+    k = last.get("next_k")
+    k = min(k, ceiling) if type(k) is int and k >= 1 else ceiling
+    overflow = [o for o in last.get("overflow") or [] if isinstance(o, dict) and isinstance(o.get("branch"), str)]
+    return {"k": k, "max_aboard": ceiling, "overflow": overflow}
+
+
+def _adaptive_history(root: Path) -> dict | None:
+    """What a plan's boarding read ({k, overflow}), read again; None when adaptive is off now or
+    its config cannot be read (never equal to a plan's)."""
+    try:
+        settings = adaptive_settings(root)
+    except Exception:  # noqa: BLE001 — unreadable: the plan's boarding is not confirmed
+        return None
+    if settings is None:
+        return None
+    state = adaptive_state(root, settings)
+    return {"k": state["k"], "overflow": state["overflow"]}
+
+
+def _adaptive_board(cands: list[dict], state: dict, now: float | None = None) -> None:
+    """Seat at most k: last train's overflow first (by first offer time), then the oldest.
+    Who does not fit stays behind with a reason and its first offer time."""
+    now = time.time() if now is None else now
+    offered = {o["branch"]: o.get("first_offered") or now for o in state["overflow"]}
+    eligible = sorted((c for c in cands if c["eligible"]),
+                      key=lambda c: (c["branch"] not in offered, offered.get(c["branch"], 0),
+                                     -(c.get("hours_waiting") or 0), c["branch"]))
+    state["overflow"] = []
+    for rank, c in enumerate(eligible[:state["k"]]):
+        c["board_rank"] = rank  # staging and the conflict preview merge in this order
+    for c in eligible[state["k"]:]:
+        c["eligible"] = False
+        c["reasons"].append(f"the adaptive train takes {state['k']} this time — boards first on the next one")
+        state["overflow"].append({"branch": c["branch"], "first_offered": offered.get(c["branch"], now)})
+
+
+def _adaptive_row(state: dict, stamp: str, first: dict | None, rounds: list[dict]) -> dict:
+    """The phases row's `adaptive` block: k this round, the first attempt's verdict (recorded at
+    its boundary, with the passengers that rode it) and the cause of a red, and the k the next
+    train starts from. Only a clean green first attempt that rode at least k raises k; only a
+    red the train attributed to a passenger (an offender rule other than `unattributed`)
+    halves it; everything else — an aborted or conflicted first attempt, an unattributed
+    drop, an environment stop, a rebuild after a passenger hold, no attempt — keeps it."""
+    first = first or {}
+    head = rounds[0] if rounds else {}
+    path = str(head.get("red_path") or "")
+    offender = head.get("offender") if isinstance(head.get("offender"), dict) else {}
+    rule = offender.get("rule")
+    verdict = first.get("verdict") or "none"
+    passengers = int(first.get("passengers") or 0)
+    k = state["k"]
+    nxt, cause = k, None
+    if verdict in ("green", "red") and passengers < int(first.get("boarded", passengers)):
+        cause = "conflicts"  # who rode is not who boarded: no signal on the size
+    elif verdict not in ("green", "red", "none"):
+        cause = verdict  # aborted (or another run state): no signal on the size
+    elif verdict == "green":
+        if path == "green" and len(rounds) == 1:
+            nxt = min(k + 1, state["max_aboard"]) if passengers >= k else k
+        else:
+            cause = "rebuilt"  # green, then rebuilt (a passenger held during the run): no signal
+    elif verdict != "none":
+        if rule and rule != "unattributed":
+            nxt, cause = max(1, k // 2), "batch"
+        else:
+            cause = "unattributed" if rule == "unattributed" else _NOT_BATCH.get(path, "unknown")
+    return {"round": stamp, "k": k, "next_k": nxt, "max_aboard": state["max_aboard"], "passengers": passengers,
+            "first_run": verdict, "red_cause": cause, "overflow": state["overflow"]}
+
+
 def plan(root: Path, *, min_candidates: int, max_wait_hours: float, frontend_lane: bool = False) -> dict:
     local = local_integration(root)
     if local is None:
@@ -1577,9 +1739,15 @@ def plan(root: Path, *, min_candidates: int, max_wait_hours: float, frontend_lan
                 print(f"train: published review pointer unavailable — {exc}", file=sys.stderr)
                 origin_reports = None
         cands = candidates(root, local, base, snapshot, pinned=pinned, origin_reports=origin_reports)
+    adaptive = None
+    if not frontend_lane and (settings := adaptive_settings(root)) is not None:
+        adaptive = adaptive_state(root, settings)
+        adaptive["history"] = {"k": adaptive["k"], "overflow": list(adaptive["overflow"])}  # rechecked under the lock
+        _adaptive_board(cands, adaptive)
+        min_candidates = min(min_candidates, adaptive["k"])
     ready, why = departure(cands, root, min_candidates=min_candidates, max_wait_hours=max_wait_hours)
     return {"integration": local, "base": base, **snapshot, "candidates": cands, "ready": ready, "why": why,
-            "fetch_problem": fetch_problem}
+            "fetch_problem": fetch_problem, **({"adaptive": adaptive} if adaptive else {})}
 
 
 # --- the run -------------------------------------------------------------------------------
@@ -2577,7 +2745,7 @@ GATE_RUNNER_REL = "scripts/process/gate_runner.py"
 
 
 def _run_gates(wt: Path, log, target: str | None = None, *,
-               lane_pins: tuple[str, str] | None = None) -> bool:
+               lane_pins: tuple[str, str] | None = None, no_cache: bool = False) -> bool:
     """Process gates on the tree in `wt`. No runner in the checkout means no
     gates; the start path is gate_invoke's decision, as in finish.py — a bare
     `sys.executable` cannot resolve the runner's PEP-723 dependencies, and the
@@ -2593,6 +2761,8 @@ def _run_gates(wt: Path, log, target: str | None = None, *,
         return False
     if lane_pins is not None:
         argv = [*argv, "--frontend-lane", *lane_pins]
+    if no_cache:  # v2.135 I4: a head whose gates went red in this train writes no gate stamp
+        argv = [*argv, "--no-cache"]
     state = _sh(wt, shlex.join(argv), log, env=env)
     if state == "aborted":
         raise SuiteAborted("the process gates aborted")
@@ -3538,6 +3708,8 @@ def _record_phases(root: Path, stamp: str, phases: dict[str, float], result: str
         row.update(shadow=True, departure_id=departure_id)
     if "preboard_checks" in outcome:
         row["preboard_checks"] = outcome["preboard_checks"]
+    if isinstance(outcome.get("adaptive"), dict):  # U7.1: only with `train.adaptive` on
+        row["adaptive"] = _adaptive_row(outcome["adaptive"], stamp, outcome.get("first_attempt"), row["rounds"])
     if outcome.get("unattributed"):
         # #535 T3: who left unblamed — the next train's cap reads it (`_unattributed_before`)
         row["unattributed"] = [dict(e) for e in outcome["unattributed"]]
@@ -4043,10 +4215,14 @@ def _preflight_command(cfg: dict | None, override: str | None) -> str | None:
 def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str], log,
                    scope_argv: list[str] | None = None, sel=None, *,
                    full_attempt: tuple[str, float] | None = None,
-                   full_proof: list[str] | None = None, require_full: bool = False, **record) -> tuple[bool, str | None]:
+                   full_proof: list[str] | None = None, require_full: bool = False,
+                   attribution: dict | bool | None = None, **record) -> tuple[bool, str | None]:
     """The `merge` certificate of the tree the suite just ran green on — only
     when the run left the worktree as it found it (S6). `(written, evidence)`. Under a
-    Selection (v2.120 I-1) the evidence is its writer form over what ran; none → none."""
+    Selection (v2.120 I-1) the evidence is its writer form over what ran; none → none.
+    `attribution` (v2.135 I4, `checks.receipt_binding`): a dict — written with the green;
+    False — no reusable green (the full proof is still taken: the obligation stands);
+    None — the base."""
     if not before:
         return False, None
     if _changed_by_run(wt):
@@ -4083,6 +4259,12 @@ def _certify_merge(wt: Path, suite: str, before: str | None, env_names: list[str
         if evidence is None:
             log("selected suite green, but the selection has no evidence here — no merge certificate")
             return False, None
+    if attribution is False:
+        log("suite green, but a failure of this tree is touched or not positively attributed — "
+            "no merge certificate (I4)")
+        return False, None
+    if attribution:
+        record["attribution"] = attribution
     ok, why = certificate.write(wt, "merge", evidence, before_tree=before, writer="train",
                                 env_names=env_names, **record)
     log(f"merge certificate {'written' if ok else 'not written — ' + why}"
@@ -5104,6 +5286,8 @@ def _compare_departure(caller: str | os.PathLike[str], *, pin: tuple[str, str] |
                         return 2, f"train armed: departure refused before any attempt — {exc}"
                 return 0, _armed_offer(root, common, local, state, pin, review)
             minimum, hours = _comparison_thresholds()
+            if (settings := adaptive_settings(root)) is not None:  # U7.1: the same threshold as `run`
+                minimum = min(minimum, adaptive_state(root, settings)["k"])
             sha, board = _comparison_board(root, local, pin)
             lanes = (testing_config.lane_status(root, env=git_environment(), checked=True)
                      if any(c["eligible"] for c in board) else [])
@@ -5430,6 +5614,7 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
     with _hold_full(root, stamp, log):
         before = certificate.evidence_tree(wt)
         before_suffix = certificate.lane_suffix(wt)
+        import receipts  # noqa: PLC0415
         if not certificate.clear_run(wt):
             raise _ArmedRefusal("cannot clear the last run's stage markers", 1)
         timeout = _timeout_from_env(SUITE_TIMEOUT_ENV, cfg.get("merge_suite_timeout") or DEFAULT_SUITE_TIMEOUT)
@@ -5439,8 +5624,12 @@ def _armed_publish(root: Path, local: str, cfg: dict, state: dict, endpoint: str
             raise _ArmedRefusal(f"the merge suite is {suite_state}; no retry", 1)
         if problem := certificate.noop_problem():
             raise _ArmedRefusal(f"the suite ran no recipe ({problem})", 1)
+        # v2.135 I4: one first run, no retry — bound, its certificate carries the attribution
+        # the hook's bound reader (old...new) asks for
+        bound = ({"attribution": receipts.attribution(receipts.touched(wt, sha), base=sha)}
+                 if receipts.flags(cfg)["receipt_binding"] else {})
         ok, evidence = _certify_merge(wt, suite, before, env_names, log, cfg.get("merge_scope"),
-                                      before_suffix=before_suffix)
+                                      before_suffix=before_suffix, **bound)
         if not ok or evidence is None:
             raise _ArmedRefusal("no full merge certificate for the staged tree — use the manual train", 1)
     checked("after the suite")
@@ -5512,6 +5701,8 @@ def _armed_authorize(context: dict) -> str | None:
         _, critical_blocked = _check_critical_hold(home, staged, context["old"], "armed.authorize")
         if critical_blocked:
             return "; ".join(critical_blocked)
+        if refused := _umbrella_order(home, context["old"], [branch]):  # U3.5 against the pinned target
+            return refused[branch]
         state = arm_state(home)
         if (state["state"] != "armed" or state.get("generation") != context["generation"]
                 or state.get("endpoint_digest") != context["endpoint_digest"]):
@@ -5776,10 +5967,12 @@ def pre_board(root: Path, base: str, aboard: list[str], stamp: str, cmd: str, ti
         print(f"train: {b} did not board — the preboard check `{cmd}` is red on {base}+{b} twice; "
               "its worker owes a fix (report: blocked)", file=sys.stderr)
         note = f"{_tower.TRAIN_DROP_NOTE} {stamp}: preboard red — {cmd}"
+        receipt = (root, b, (shas or {}).get(b), "preboard-red", stamp, [cmd])
         if notes is None:
-            _write(root, "blocked", note, b)
-        else:  # the run writes it after its final report check (v2.128 O, code review r2)
-            notes.append((b, note))
+            _drop_receipt(*receipt, report=_write(root, "blocked", note, b))
+        else:  # the run writes it after its final report check (v2.128 O, code review r2); the
+            # U1.4 receipt too — a repair started mid-run would change that snapshot as well
+            notes.append((b, note, receipt))
     return kept, checks
 
 
@@ -5858,6 +6051,7 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
     planned = time.monotonic() - started  # a departing run logs it as `plan`, the others print it
     aboard = [c["branch"] for c in p["candidates"] if c["eligible"]]
     behind = left_behind(p)
+    adaptive = p.get("adaptive")
     if not aboard:
         _stay(root, f"train: {p['why']} — nothing to do (planning took {planned:.1f} s)", behind)
         return 0
@@ -5935,11 +6129,18 @@ def run(root: Path, *, suite: str | None, deploy: str | None, push: bool, min_ca
               file=sys.stderr)
         return 75
     outcome["started"] = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    if adaptive:
+        outcome["adaptive"] = adaptive
     ready = False
     try:
         if config_check and cfg_sha and _out(root, "rev-parse", "HEAD") != cfg_sha:
             # Refute r2-1: compare with the commit whose config the train loaded.
             print("train: the checkout moved while the train planned (another train or a fast-forward) — "
+                  "run it again; nothing boarded", file=sys.stderr)
+            return 2
+        if adaptive and _adaptive_history(root) != adaptive.get("history"):
+            # U7.1: another run recorded k or overflow after this plan read them
+            print("train: the adaptive history changed while the train planned (another train ran) — "
                   "run it again; nothing boarded", file=sys.stderr)
             return 2
         paths = [_train_worktree(root)]
@@ -6067,12 +6268,14 @@ def _run_batch(root: Path, *args, **kwargs) -> int:
     """`_run_batch_body`, and the preboard's drop notes after it, on every way out: the
     train's own `blocked` written mid-run would change the report snapshot an origin
     passenger's recheck compares, and abort every batch (v2.128 O, code review r2)."""
-    notes: list[tuple[str, str]] = []
+    notes: list[tuple] = []  # (worker, note[, drop receipt])
     try:
         return _run_batch_body(root, *args, preboard_notes=notes, **kwargs)
     finally:
-        for worker, note in notes:
-            _write(root, "blocked", note, worker)
+        for worker, note, *receipt in notes:
+            written = _write(root, "blocked", note, worker)
+            if receipt:
+                _drop_receipt(*receipt[0], report=written)
 
 
 def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: str, logfile: Path, *,
@@ -6143,6 +6346,71 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     # folder, its lane suffix before the run (refute 4) and its kept lane lines
     suite_heal: dict[Path, dict] = {}
     narrowing = bool(flakes.narrow_units(red_ids or []))
+    # v2.135 I4 / U7.2: the receipt binding and the touched-test rule, both off by default
+    import receipts  # noqa: PLC0415
+    armed = receipts.flags(cfg)
+    binding, never_heal = armed["receipt_binding"], armed["touched_never_heal"]
+
+    def _line(wt: Path) -> str:
+        """The memo key's binding suffix (`hp=…`); "" unbound."""
+        return receipts.line_suffix(binding)
+    tainted: set[str] = set()  # evidence trees a suite run of this invocation saw red
+    # the committed tree (HEAD^{tree}) of each worktree's last suite run, and every committed
+    # tree a run of this invocation saw red — dirty start or not (review B4-r2 #3)
+    suite_head: dict[Path, str] = {}
+    red_heads: set[str] = set()
+    gate_red: set[str] = set()  # heads whose gates this invocation saw red
+    repeated_trees: set[str] = set()  # B4-r3 #4: trees whose suite run was repeated (abort, plugin)
+
+    def _receipt(wt: Path, retried=(), rootkeys=None):
+        """The one writer decision: None — not bound (the base); False — no reusable green;
+        else the attribution the receipt carries (same atomic write). A tree this invocation
+        saw red is reusable only through the narrowed heal of named, untouched ids."""
+        if not binding:
+            return None
+        tree, head_tree = suite_before.get(wt), suite_head.get(wt)
+        if tree is None or not head_tree or ((tree in tainted or head_tree in red_heads) and not retried):
+            return False
+        if tree in repeated_trees or head_tree in repeated_trees:
+            return False  # B4-r3 #4: a repeated run's first failures are not all known
+        att = receipts.attribution(receipts.touched(wt, base), retried, base=base, root=wt, rootkeys=rootkeys)
+        return False if att is None else att
+
+    def _touched_red(wt: Path | None) -> list[str]:
+        """U7.2 (`train.touched_never_heal`): the known touched ids of `wt`'s last suite run,
+        read before any path retries that red — only from the sidecars this attempt wrote
+        (the finished sessions of a partial set too; review B4-r3 #5: never a `lastfailed`,
+        which an earlier run may have left); [] when unarmed or none is known (unknown ids
+        follow the base decision, and no receipt)."""
+        if not never_heal or wt is None or wt not in suite_started:
+            return []
+        started = suite_started[wt][0]
+        ids: list[str] = []
+        rootkeys: dict = {}
+        h = suite_heal.get(wt) or {}
+        if h.get("folder") is not None:
+            known = flakes.failed_ids(h["folder"], h["attempt"], started)
+            if known:
+                ids += known[0]
+                for i, keys in known[1].items():
+                    rootkeys[i] = (*rootkeys.get(i, ()), *keys)
+        if not ids:
+            return []
+        return receipts.classify(list(dict.fromkeys(ids)), receipts.touched(wt, base), wt, rootkeys)[0]
+
+    def _reader(wt: Path, bare: bool) -> dict | None:
+        """The reader's range: base...tree; the bare base is the empty range."""
+        if not binding:
+            return None
+        return receipts.reader_of(frozenset() if bare else receipts.touched(wt, base))
+
+    def _gates_of(wt: Path, target: str | None) -> bool:
+        """The process gates; bound, a head that went red here never writes a gate stamp."""
+        head = _out(wt, "rev-parse", "HEAD") if binding else ""
+        green = _run_gates(wt, log, target, no_cache=bool(head) and head in gate_red)
+        if not green and head:
+            gate_red.add(head)
+        return green
     suite_started: dict[Path, tuple[float, bool]] = {}  # each suite run's start, and a clean clear_run
     last_abort = ""  # the reason of the last suite run that aborted (its marker's first line)
     abort_causes: list[str | None] = []  # the cause of every aborted suite run, in order (#490)
@@ -6318,6 +6586,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             log(f"no merge certificate for this run: {dirty} before the suite")
         before = certificate.evidence_tree(wt) if dirty is None else None
         suite_before[wt] = before
+        if binding:
+            suite_head[wt] = _out(wt, "rev-parse", "HEAD^{tree}")
         attempt = flakes.new_attempt()
         folder = flakes.heal_folder(wt, attempt) if narrowing and not fresh_full and not flakes.unloadable(wt) else None
         # the `stages` file the certificate reads is this run's; a heal (#490) needs it whole
@@ -6346,9 +6616,30 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             log("the pytest_heal plugin cannot load in this suite — the run once more without it")
             flakes.mark_unloadable(wt)
             narrowing = False
+            if binding:  # B4-r3 #4: the repeat's green is no receipt
+                repeated_trees.update(t for t in (before, suite_head.get(wt)) if t)
             return full_suite(wt, key, kind, sel, rebound, board=board)
         if state == "aborted":
+            # B4-r3 #4: the finished sessions of the aborted run are classified before any
+            # repeat — a known touched failure is red now; under binding no repeat of this
+            # tree writes a receipt
+            if binding:
+                repeated_trees.update(t for t in (before, suite_head.get(wt)) if t)
+            if (hit := _touched_red(wt)):
+                log(f"{kind}: {hit[0]} is in a file the change touches — a touched test never heals; "
+                    "the aborted run counts red, no repeat")
+                last_suite.update(wt=wt, kind=kind, state="red", sel=sel, started=suite_started[wt][0])
+                return "red"  # no memo, no certificate, no stage times — as aborted
             return state
+        if state == "red" and binding:
+            if before:
+                tainted.add(before)
+            if suite_head.get(wt):
+                red_heads.add(suite_head[wt])
+            # r2 #4: a tree that went red keeps no in-memory green either
+            green_here.discard(key)
+            load_greens.pop(key, None)
+        receipt = _receipt(wt) if state == "green" else None
         _collect_stage_times(wt, stages, stage_seen, log)
         if state == "green" and (noop := certificate.noop_problem()):
             # `make -n` exits 0 having run nothing: no green to merge on (#265)
@@ -6356,9 +6647,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         # the memo names what ran: a run whose scope differs from the predicted one
         # (the key's) is no green of that key (plan review)
         ran = certificate.run_evidence(wt, suite, merge_scope) if state == "green" and cleared and not fresh_full else None
-        if state == "green" and key and ran is not None and sel is None \
+        if state == "green" and key and ran is not None and sel is None and receipt is not False \
                 and key.rsplit(" ", 1)[-1] == certificate.evidence_hash(ran):
-            _remember_green_suite(root, key)
+            _remember_green_suite(root, key + _line(wt))
             green_here.add(key)
             if load_ctx is not None:
                 load_greens[key] = load_ctx
@@ -6374,7 +6665,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             attempt_fields = ({"full_attempt": (head, started), "full_proof": proof, "require_full": fresh_full}
                               if prove_full else {})
             ok, evidence = _certify_merge(wt, suite, before, certificate_env or [], log, merge_scope, sel=sel,
-                                          before_suffix=suite_heal[wt]["suffix"], **attempt_fields, **_ctx_fields(wt))
+                                          before_suffix=suite_heal[wt]["suffix"], attribution=receipt,
+                                          **attempt_fields, **_ctx_fields(wt))
             if ok and proof:
                 certified_full = (before, head, evidence, started, proof)
         if state == "green" and fresh_full and not proof:
@@ -6383,7 +6675,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             selected_verdict = sel is not None
         return state
 
-    def _heal_units(wt: Path, plan) -> tuple[str, str, bool, list]:
+    def _heal_units(wt: Path, plan, *, localize: bool = False) -> tuple[str, str, bool, list]:
         """`how == "unit"` (#490, REPLAN v2): the suite once more on the same tree, each
         first-run pytest session narrowed to its failed ids (`plan`, `flakes.plan_narrow`),
         everything else whole. `("green" | "red" | "aborted", abort reason, failed again,
@@ -6391,7 +6683,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         green only on the tool's proof (`flakes.rerun_proves`), the tree unchanged, every
         stage freshly green and each remote unit bound to its first run (A7) — then
         certified with `retried` and the ledger written. A rejection puts the first
-        run's markers back (Neon B2): a later `--retry` reads the first run."""
+        run's markers back (Neon B2): a later `--retry` reads the first run.
+        `localize` (v2.135 U7.2): a touched id failed — the re-run only localizes (#378's
+        rule 1 reads a repeat failure); its green is never accepted: red, no ledger, no
+        certificate."""
         nonlocal heal_v
         heal_v = None  # an early red return carries no observation (round 2, F1)
         heal = suite_heal[wt]
@@ -6451,6 +6746,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             flakes.restore_markers(wt, folder / "markers", folder.name)
             log(f"narrowed re-run: red — {rejected}")
             return "red", "", again, proof_sidecars
+        if localize:
+            flakes.restore_markers(wt, folder / "markers", folder.name)
+            log("narrowed re-run: green, but a touched test never heals — red (U7.2)")
+            return "red", "", False, []
         tree = certificate.evidence_tree(wt)
         if not flakes.record(root, [{"event": "healed", "id": tid, "unit": plan.unit_of.get(tid), "tree": tree,
                                      "run": "train", "narrowed": True,
@@ -6471,7 +6770,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         loaded = {"reason": "load", "load": dict(load_ctx["load"])} if load_ctx is not None else {}
         _certify_merge(wt, suite, suite_before.get(wt), certificate_env or [], log, merge_scope, sel=sel,
                        retried=list(plan.retried), first_log=first_log, first_log_error=log_error,
-                       before_suffix=heal["suffix"], **loaded)
+                       before_suffix=heal["suffix"],
+                       attribution=(False if binding and load_ctx is not None
+                                    else _receipt(wt, plan.retried, plan.rootkeys)),
+                       **loaded)
         return "green", "", False, []
 
     # what boarding judged (#391): every run builds the SHAs on the base's SHA, so a
@@ -6488,7 +6790,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     # oldest first: boarding order is waiting order, and the bisection below
     # blames by position, so the order must mean something
     waiting = {c["branch"]: c.get("hours_waiting") or 0 for c in p["candidates"]}
-    aboard.sort(key=lambda b: -waiting[b])
+    # U7.1: the adaptive train's seat order (overflow first) comes first; without it, as before
+    rank = {c["branch"]: c["board_rank"] for c in p["candidates"] if type(c.get("board_rank")) is int}
+    aboard.sort(key=lambda b: (rank.get(b, len(rank)), -waiting[b]))
     if preboard:
         # before the first round, in boarding order; the preflight stays where it is, in
         # the first combined tree's judge — pre_board runs it on the base only before it
@@ -6683,7 +6987,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             preflight_done = True
         red_in = "gates"
         # the bare base runs without a target: it is never pushed (v2.94 C2)
-        if not gates_done and not timed("gates", _run_gates, wt, log, None if bare_base else merge_target(wt)):
+        if not gates_done and not timed("gates", _gates_of, wt, None if bare_base else merge_target(wt)):
             return "red"
         red_in = "suite"
         if not suite:
@@ -6746,7 +7050,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             import test_select as _select  # noqa: PLC0415
             ev = _select.merge_certificate_evidence(wt, {"merge_suite": suite, "merge_scope": merge_scope})
             if ev is not None:
-                hit = certificate.find(wt, ("merge",), {"merge": ev})
+                hit = certificate.find(wt, ("merge",), {"merge": ev}, reader=_reader(wt, bare_base))
                 if hit is not None:
                     log(f"{kind}: {certificate.describe(hit)} — not run again")
                     if bare_base:
@@ -6755,13 +7059,14 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     return "green"
             if sel is not None and sel.evidence is not None:
                 # LQ2: the full certificate above covers a selection; this one only the selection
-                hit = certificate.find(wt, ("merge",), {"merge": sel.evidence})
+                hit = certificate.find(wt, ("merge",), {"merge": sel.evidence}, reader=_reader(wt, bare_base))
                 if hit is not None:
                     log(f"{kind}: {certificate.describe(hit)} (selected tests only) — not run again")
                     green_how = "certificate"
                     selected_verdict = True
                     return "green"
-        if bare_base and memo and not fresh and _suite_seen_green(root, key):
+        line = _line(wt) if bare_base and memo and not fresh and key else ""
+        if bare_base and memo and not fresh and line is not None and _suite_seen_green(root, key + line if key else key):
             log(f"base tree {key.split()[0][:12]}: suite green on an earlier train — not run again")
             base_from_memo = True
             green_how = "memo"
@@ -6846,6 +7151,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     conflicted.append(d)
             if not merged and subset:
                 return "red", merged, br  # everybody conflicted: nothing to judge
+            # U3.7 (review r3 #1): a staged tree that closes an umbrella runs no gate or suite
+            # and leaves no memo or certificate — checked before judge reads or writes either
+            if merged and (closed := _umbrella_closing(root, base, {"the staged train": _out(wt, "rev-parse", "HEAD")})):
+                _report_dropped(conflicts=False)
+                raise EnvironmentRed(f"the staged train ({', '.join(merged)}) {closed['the staged train']}")
             return judge(wt, kind=kind, bare_base=not subset, memo=memo, fresh=fresh,
                          board=bool(subset) and list(subset) == list(aboard)), merged, br
 
@@ -6987,6 +7297,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         or more — `LoadRed`, never a blame and never "fix main first"."""
         nonlocal load_ctx
         state, merged, br = run_judged(subset, kind=kind, memo=memo, fresh=fresh)
+        if state == "red" and last_suite.get("state") == "red" and (hit := _touched_red(last_suite.get("wt"))):
+            # U7.2 (review B4-r1 #5): a known touched red gets no quiet repeat either
+            log(f"{kind}: {hit[0]} is in a file the change touches — a touched test never heals; no quiet repeat")
+            return state, merged, br
         v = _load_after_red(kind, quiet=False) if state == "red" else None
         if v is None or not v.load:
             return state, merged, br
@@ -7012,11 +7326,13 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         for b in conflicted if conflicts else []:
             print(f"train: {b} did not board — merge conflict with the batch; its worker rebases "
                   f"(report: blocked){unfetched}")
-            _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: merge conflict — rebase onto {local}"
-                   + (" (origin's branches were not fetched)" if unfetched else ""), b)
+            written = _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: merge conflict — rebase onto "
+                             f"{local}" + (" (origin's branches were not fetched)" if unfetched else ""), b)
+            _drop_receipt(root, b, shas.get(b), "conflict", stamp, report=written)
         for b in blamed:
             print(f"train: {b} was dropped as the offender — its worker owes a fix (report: blocked)")
-            _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: red with it aboard", b)
+            written = _write(root, "blocked", f"{_tower.TRAIN_DROP_NOTE} {stamp}: red with it aboard", b)
+            _drop_receipt(root, b, shas.get(b), "red", stamp, blame_sig.get(b), report=written)
 
     base_state = ""  # the base's verdict, checked once ("": not yet)
     retried = told = False
@@ -7027,6 +7343,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     unattributed: list[dict] = outcome.setdefault("unattributed", []) if outcome is not None else []
     # the files of this round's red tests, read at rule 1 (#535 T2); None: unknown
     red_files: set[str] | None = None
+    # U1.4: each blamed passenger's failure signature (its round's red tests' files), kept at blame
+    # time — `red_files` is this round's only and is gone by the report
+    blame_sig: dict[str, list[str] | None] = {}
     seen = p.get("reports_seen")  # the report identities at boarding; None: no check
     origin_sources = p.get("origin_reports_seen")
     origin_passengers = {c["branch"] for c in p["candidates"] if (c.get("by") or "").startswith(ORIGIN_PASS)}
@@ -7040,6 +7359,17 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         smaller board is a new combination and runs as a new round. Known rest: a
         hold that arrives while the push's own pre-push gates run."""
         nonlocal aboard, retried
+        order = _umbrella_order(root, p.get("base_sha") or base, aboard)  # U3.5, again before the push
+        order.update(_umbrella_closing(root, p.get("base_sha") or base,  # U3.7, again before the push
+                                       {b: shas[b] for b in aboard if b not in order and shas.get(b)}))
+        if order:
+            for b in (b for b in aboard if b in order):
+                held.append(b)
+                log(f"{b} left before the push — {order[b]}; the rest is rebuilt without it")
+                print(f"train: {b} left before the push — {order[b]}", file=sys.stderr)
+            aboard = [b for b in aboard if b not in order]
+            retried = False
+            return True
         try:
             if origin_passengers.intersection(aboard):
                 if origin_sources is None:
@@ -7224,7 +7554,12 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     _cleanup(root, stamp)
                     return 1
             else:
-                state, merged, branch = run_judged(aboard, kind="first")
+                state, merged, branch = attempt(aboard, kind="first")
+                if outcome is not None and outcome.get("adaptive") and "first_attempt" not in outcome:
+                    # U7.1: the first attempt as it ran, before the abort rule retries it
+                    outcome["first_attempt"] = {"verdict": state, "boarded": len(aboard),
+                                                "passengers": len(merged)}
+                state, merged, branch = abort_rule(aboard, state, merged, branch, kind="first")
             aboard = merged
             with contextlib.suppress(Exception):
                 _shadow_note(shadow_t0)
@@ -7280,8 +7615,14 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 # 5 s lock wait and a 5.1 s UI test under load 10 on 6 CPUs), not
                 # an offender — bisecting a flake blames whoever sits in the prefix
                 retried = True
+                # v2.135 U7.2 (`train.touched_never_heal`): decided on the first red, before the
+                # load wait and the whole ladder (review B4-r2 #1) — refusing only the narrowed
+                # heal would fall through to `--retry` or a whole re-run that heals blind. Only
+                # known ids: unknown ones follow the base
+                touched_stop: list[str] = (_touched_red(last_wt)
+                                           if never_heal and red_in == "suite" and state == "red" else [])
                 # v2.119 T: red under host load waits first; that retry is the quiet re-run
-                first_v = _load_after_red("first", quiet=False) if state == "red" else None
+                first_v = _load_after_red("first", quiet=False) if state == "red" and not touched_stop else None
                 quiet = first_v is not None and first_v.load
                 if quiet:
                     _load_wait(first_v, "first")
@@ -7297,6 +7638,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                                               make_failed=flakes.make_failed_targets("\n".join(h["keep"])))
                     if heal.no:
                         log(f"no narrowed re-run: {heal.no}")
+                if never_heal and red_in == "suite" and last_wt is not None and heal is not None \
+                        and heal.no is None:
+                    hit, _unknown = receipts.classify(list(heal.retried), receipts.touched(last_wt, base),
+                                                      last_wt, heal.rootkeys)
+                    touched_stop = list(dict.fromkeys([*touched_stop, *hit]))
                 # under a Selection no `--retry`: it re-runs what failed of the whole suite (T5)
                 how, why = retry_plan(red_in, None if round_sel is not None or needs_full else retry,
                                       healable=heal is not None and heal.no is None)
@@ -7309,6 +7655,10 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     # generated, a lockfile): the worktree is no longer the judged
                     # tree, and a retry there could pass on that residue (refutation)
                     how, why = "full", "the first run changed the worktree — rebuild and run the whole suite"
+                if touched_stop:
+                    how = "unit" if how == "unit" else "none"
+                    why = (f"{touched_stop[0]} is in a file the change touches — a touched test never heals"
+                           + ("; the narrowed re-run only localizes" if how == "unit" else "; no retry"))
                 log(f"red — retry of the same combined tree: {how} — {why} ({_load()})")
                 # what the retry really ran decides what a green may claim (#263): only the
                 # same suite on the same tree is a flake; a narrower command is a subset
@@ -7318,7 +7668,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     if quiet:
                         load_ctx = _ctx(first_v, list(heal.retried))
                     with counted("retry_unit"):
-                        state, unit_abort, again, rerun = _heal_units(last_wt, heal)
+                        state, unit_abort, again, rerun = _heal_units(last_wt, heal, localize=bool(touched_stop))
+                    if state == "aborted" and touched_stop:
+                        # no whole re-run behind a touched red: the first red stands
+                        log(f"narrowed re-run aborted ({unit_abort}) — a touched red stands, no retry")
+                        state = "red"
                     if state == "green":
                         selected_verdict = suite_sel.get(last_wt) is not None
                     if state == "aborted":
@@ -7330,7 +7684,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                         aboard = merged
                     elif state == "red" and quiet and heal_v is not None and heal_v.load:
                         pass  # red again at LOAD_AGAIN or more: decided below, whatever `again` says (B2)
-                    elif state == "red" and not again:
+                    elif state == "red" and not again and not touched_stop:
                         # code review B1: a re-run that proved nothing is no verdict on the tree —
                         # the retry it replaced runs (the first run's markers are back)
                         how, why = retry_plan(red_in, None if round_sel is not None or needs_full else retry)
@@ -7338,7 +7692,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                             how, why = "full", "the re-run changed the worktree — rebuild and run the whole suite"
                         log(f"narrowed re-run proved nothing — retry: {how} — {why}")
                         ran = "full"
-                    elif state == "red":
+                    elif state == "red" and (again or not touched_stop):
                         log("a retried test failed again on the identical tree — a deterministic red")
                 if how == "load":
                     ran = "full"
@@ -7350,7 +7704,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     # the same tree, no judge before it: its own check point (v2.98 B1)
                     _halt_if_disk_full(last_wt, log)
                     with counted("retry_gates"):
-                        state = "green" if timed("gates", _run_gates, last_wt, log, merge_target(last_wt)) else "red"
+                        state = "green" if timed("gates", _gates_of, last_wt, merge_target(last_wt)) else "red"
                     if state == "green" and suite:
                         red_in = "suite"
                         # the suite never ran behind the red gates
@@ -7359,6 +7713,13 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                                 state = judge(last_wt, kind="retry_full", board=True, memo=False, gates_done=True)
                             else:
                                 state = full_suite(last_wt, _suite_key(last_wt, suite, merge_scope), "retry_full")
+                        # U7.2 (review B4-r1 #5): the suite's first red behind a gate retry is
+                        # classified before the load rule below can retry it
+                        if state == "red":
+                            touched_stop = _touched_red(last_wt)
+                            if touched_stop:
+                                log(f"{touched_stop[0]} is in a file the change touches — "
+                                    "a touched test never heals; no retry")
                         # the rule outside the `counted` block: its repeat counts as a run of its own.
                         # A green repeat stays a gate flake, the suite ran green for the first time
                         if state == "aborted":
@@ -7368,6 +7729,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                                 ran = "full"
                 elif how == "unit":
                     pass  # ran above
+                elif how == "none":
+                    ran = "none"  # U7.2: no retry — the red stands, the search runs
                 elif how == "failed" and last_wt is not None:
                     ran = "retry"
                     if quiet:  # the red stages, before `--retry` rewrites their markers (B4.3)
@@ -7403,7 +7766,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 # v2.119 T: every red retry passes the load rule (Neon B2). A quiet re-run red at
                 # LOAD_AGAIN or more stops; a retry that was not quiet gets one quiet repeat —
                 # always the whole suite on a rebuilt tree, never a second `--retry` (refute 1)
-                if state == "red":
+                if state == "red" and not touched_stop:
                     v = heal_v if ran == "unit" else _load_after_red(f"retry_{ran}", quiet=quiet)
                     if v is not None and v.load and quiet:
                         if not _backstop():
@@ -7425,6 +7788,9 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     if state == "red":
                         with contextlib.suppress(Exception):
                             _shadow_note_retry(ran)
+                elif state == "red":
+                    with contextlib.suppress(Exception):
+                        _shadow_note_retry(ran)
                 searching = ""
                 if state == "green" and quiet:
                     _end_round(measure, "load")
@@ -7434,7 +7800,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                                 and certificate.healed_complete(last_wt, started):
                             _certify_merge(last_wt, suite, suite_before.get(last_wt), certificate_env or [], log,
                                            merge_scope, before_suffix=(suite_heal.get(last_wt) or {}).get("suffix"),
-                                           **_ctx_fields(last_wt))
+                                           attribution=_receipt(last_wt), **_ctx_fields(last_wt))
                         else:
                             log("retry green, but not every stage of the scope ran green on this tree — "
                                 "no merge certificate; the push runs the suite")
@@ -7463,7 +7829,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                                 and certificate.healed_complete(last_wt, started):
                             _certify_merge(last_wt, suite, suite_before.get(last_wt), certificate_env or [], log,
                                            merge_scope,
-                                           before_suffix=(suite_heal.get(last_wt) or {}).get("suffix"))
+                                           before_suffix=(suite_heal.get(last_wt) or {}).get("suffix"),
+                                           attribution=_receipt(last_wt))
                         else:
                             log("retry green, but not every stage of the scope ran green on this tree — "
                                 "no merge certificate; the push runs the suite")
@@ -7492,6 +7859,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             if new is not None:
                 offender, ids = new
                 blamed.append(offender)
+                blame_sig[offender] = sorted(red_files) if red_files else None
                 retried = False
                 searching = ""
                 rounds[-1]["offender"] = {"rule": "new-test", "candidate": offender, "ids": ids}
@@ -7584,6 +7952,7 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                 _end_round(measure, f"dropped:{offender}")
                 continue
             blamed.append(offender)
+            blame_sig[offender] = sorted(red_files) if red_files else None
             rounds[-1]["offender"] = {"rule": rule, "candidate": offender}
             # the rest is a new combination: it earns its own flake re-run (the
             # base does not change — its verdict is kept)
@@ -7641,6 +8010,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     if critical_blocked:
         _report_dropped(conflicts=False)
         raise EnvironmentRed("; ".join(critical_blocked))
+    # U3.7 (review r1 #3): the staged combination itself, before the push or the local
+    # fast-forward — passengers that close nothing alone may close an umbrella together
+    if closed := _umbrella_closing(root, base, {"the staged train": staged}):
+        _report_dropped(conflicts=False)
+        raise EnvironmentRed(f"the staged train {staged[:12]} {closed['the staged train']}")
     if push:
         # origin first, local second: a rejected push (branch protection, a
         # race with another push) must leave local main untouched and the
@@ -7659,8 +8033,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
             if hook is None or not hook.is_file() or not os.access(hook, os.X_OK):
                 raise EnvironmentRed("frontend lane publication requires the project's executable pre-push hook")
             push_args = ["--no-follow-tags", f"{staged}:refs/heads/{local}"]
+        # v2.135 I4 (review B4-r2 #5): the heads whose gates went red here ride on the push;
+        # the hook then writes no reusable gate or push stamp of them
+        taint = {receipts.GATE_TAINT_ENV: " ".join(sorted(gate_red))} if binding and gate_red else {}
         r = timed("push", lambda: _git(push_wt, "push", "origin", *push_args,
-                                       env={MERGE_ROUTE_ENV: MERGE_ROUTE}))
+                                       env={MERGE_ROUTE_ENV: MERGE_ROUTE, **taint}))
         if r.returncode != 0:
             _end_round(measure, "push-rejected")
             log(f"push of {branch} to origin/{local} rejected: {r.stderr.strip()}")
@@ -7956,12 +8333,30 @@ def _checked_out(root: Path, b: str) -> bool:
     return r.returncode != 0 or f"branch refs/heads/{b}" in r.stdout.splitlines()
 
 
-def _write(root: Path, state: str, note: str, worker: str) -> None:
+def _drop_receipt(root: Path, branch: str, oid: str | None, cause: str, stamp: str,
+                  signature: list[str] | None = None, *, report: dict | None = None) -> None:
+    """v2.135 U1.4 (`autopilot.repair`): the drop receipt next to the prose `blocked` — only with
+    the exact boarded OID (dispatch derives the offer id from branch and OID; no OID, no receipt:
+    the prose stands). `signature`: the red tests' files, or the preboard command. `report`: the
+    train's own `blocked` record just written — the receipt names it, so the launch gate reads
+    past exactly that report and no other."""
+    if not oid:
+        return
     try:
-        _report.write_report(root, state, issue=None, note=note, worker=worker,
-                             blocked_class="red" if state == "blocked" else None)
+        import dispatch as _dispatch  # noqa: PLC0415
+        if _dispatch._repair_armed_quiet(root):
+            _dispatch.write_drop_receipt(root, branch=branch, oid=oid, cause=cause, round_=stamp,
+                                         signature=signature, report=report)
+    except Exception as exc:  # noqa: BLE001 — a lost receipt is no repair; the prose report stands
+        print(f"train: drop receipt for {branch} not written — {exc}", file=sys.stderr)
+
+
+def _write(root: Path, state: str, note: str, worker: str) -> dict | None:
+    try:
+        return _report.write_report(root, state, issue=None, note=note, worker=worker,
+                                    blocked_class="red" if state == "blocked" else None)
     except SystemExit:
-        pass
+        return None
 
 
 def _cleanup(root: Path, stamp: str) -> bool:
@@ -7982,8 +8377,10 @@ def conflict_hints(root: Path, cands: list[dict]) -> list[dict]:
     come in boarding order — oldest first, the order `_run_batch` sorts by — so
     "the later" is the one the run drops (refute v2.87: listing order named the
     wrong branch)."""
-    aboard = [c["branch"] for c in sorted((c for c in cands if c["eligible"]),
-                                          key=lambda c: -(c.get("hours_waiting") or 0))]
+    seated = [c for c in cands if c["eligible"]]
+    rank = {c["branch"]: c["board_rank"] for c in seated if type(c.get("board_rank")) is int}
+    aboard = [c["branch"] for c in sorted(seated, key=lambda c: (rank.get(c["branch"], len(rank)),
+                                                                 -(c.get("hours_waiting") or 0)))]
     tip = {c["branch"]: c.get("sha") or c["branch"] for c in cands}  # as boarding judged them (#391)
     pairs = [(first, second) for i, first in enumerate(aboard) for second in aboard[i + 1:]]
     _review._auto_merges(root, [(tip[first], tip[second]) for first, second in pairs])  # one git for all (#398)
@@ -8043,6 +8440,9 @@ def left_behind(p: dict) -> list[str]:
 
 def render_plan(p: dict) -> str:
     lines = [f"train plan — base {p['base']}: {'READY' if p['ready'] else 'hold'} ({p['why']})"]
+    if a := p.get("adaptive"):
+        lines.append(f"  adaptive train: k={a['k']} (max {a['max_aboard']})"
+                     + (f"; next time first: {', '.join(o['branch'] for o in a['overflow'])}" if a["overflow"] else ""))
     for c in p["candidates"]:
         lines += _candidate_lines(c)
     lines += _no_lead_lines(p)
@@ -8199,7 +8599,13 @@ def main(argv: list[str]) -> int:
             # a fresh repo without commits: nothing can board yet — a state, not an error
             print("train plan: hold — no local main/master branch yet (no commits)")
             return 0
-        result = plan(root, min_candidates=min_candidates, max_wait_hours=a.max_wait_hours)
+        import testing_config  # noqa: PLC0415
+
+        try:
+            result = plan(root, min_candidates=min_candidates, max_wait_hours=a.max_wait_hours)
+        except testing_config.ConfigError as exc:
+            print(f"train: {exc} — fix it first", file=sys.stderr)
+            return 2
         # computed here, not in plan(): `run` calls plan() and must not pay for the hint (#379)
         result["conflicts"] = conflict_hints(root, result["candidates"])
         from risks import Snapshot, collect, deploy_result, is_object_id  # noqa: PLC0415

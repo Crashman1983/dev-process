@@ -677,3 +677,131 @@ raise SystemExit(pre_push.run(Path.cwd(), line, {**os.environ, "PROCESS_MERGE_RO
     assert result.returncode == 0, result.stderr
     assert "a selection certificate is no full pass" in result.stderr
     assert not _stamps(out, git)
+
+
+# --- v2.135 U6.2 (`checks.reuse_gates`): the exact-SHA push asks the gate runner ------------
+
+@pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
+def test_gate_lookup_on_exact_sha(project, tmp_path, armed):
+    """AC-14: armed, the exact-SHA hit no longer returns early — it reuses the tests and
+    launches the gate runner. The gate receipt is bound to the push destinations the gates
+    are told (review B4-r3 #2): a push of the same head to another ref runs the gates; the
+    same destination again reuses its receipt; without that receipt the gates run and the
+    tests stay reused. Flags off: the base early return."""
+    import shutil
+    out, bare, git = project
+    # a cacheable probe gate (`exec` local gates never stamp)
+    _write(out, "scripts/probe_gate.py", "import os; open(os.environ['PROBE'], 'a').write('g\\n')\n")
+    _write(out, "docs/process/gates.local.json",
+           json.dumps({"probe": {"module": None, "command": ["scripts/probe_gate.py"]}}))
+    if armed:
+        _write(out, CFG, json.dumps(_cfg(out, checks={"reuse_gates": True})))
+    git("add", "-A")
+    git("commit", "-qm", "a cacheable probe gate")
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0, r.stderr
+    assert _probe(tmp_path) == ["g", "t app_tests"]
+    r = _push(git, "origin", "feature:refs/heads/copy")
+    assert r.returncode == 0 and "passed this push before" in r.stderr, r.stderr
+    if not armed:
+        assert _probe(tmp_path) == []
+        assert "nothing to run" in r.stderr, r.stderr
+        return
+    assert "tests not run again" in r.stderr and "nothing to run" not in r.stderr, r.stderr
+    # another destination: the first push's receipt does not answer — the gates run
+    assert "— cached" not in r.stdout + r.stderr, r.stdout + r.stderr
+    assert _probe(tmp_path) == ["g"]
+    git("push", "-q", "--no-verify", "origin", ":refs/heads/copy")
+    r = _push(git, "origin", "feature:refs/heads/copy")  # the same destination again
+    assert r.returncode == 0 and "tests not run again" in r.stderr, r.stderr
+    assert "— cached" in r.stdout + r.stderr, r.stdout + r.stderr  # the runner's receipt answered
+    assert _probe(tmp_path) == []
+    shutil.rmtree(out / ".git/process-gates-ok")  # no receipt: the runner runs the gates
+    r = _push(git, "origin", "feature:refs/heads/copy2")
+    assert r.returncode == 0 and "tests not run again" in r.stderr, r.stderr
+    assert _probe(tmp_path) == ["g"]
+
+
+# --- review B4-r1 #7: a bound stamp names the selection's own range -------------------------
+
+@pytest.mark.parametrize("flags", [
+    pytest.param(None, marks=pytest.mark.xfail(strict=True, reason="base: the tree stamp ignores the range"),
+                 id="off"),
+    pytest.param({"checks": {"receipt_binding": True}}, id="armed")])
+def test_a_bound_stamp_is_not_reused_under_another_selection_range(project, tmp_path, flags):
+    """No integration ref: the selector falls back to the advertised old ref, while the form
+    gate's base is `none`. The same tree pushed over two different old refs selects from two
+    ranges; bound, the second push tests again."""
+    out, bare, git = project
+    if flags:
+        _write(out, CFG, json.dumps(_cfg(out, **flags)))
+        git("commit", "-qam", "arm")
+    c1 = _head(git)
+    main = git("rev-parse", "main").stdout.strip()
+    git("push", "-q", "--no-verify", "origin", f"{main}:refs/heads/x", f"{c1}:refs/heads/y")
+    c2 = _commit(out, git, {"app/more.py": "y = 1\n"})
+    git("branch", "-q", "-D", "main")
+    git("update-ref", "-d", "refs/remotes/origin/main")
+    git("update-ref", "-d", "refs/remotes/origin/feature")
+    r = _push(git, "origin", "feature:refs/heads/x")  # old ref = main: the range main..c2
+    assert r.returncode == 0, r.stderr
+    assert any(line.startswith("t") for line in _probe(tmp_path)), r.stderr
+    r = _push(git, "origin", "feature:refs/heads/y")  # the same tree, old ref c1: the range c1..c2
+    assert r.returncode == 0 and _head(git) == c2, r.stderr
+    assert any(line.startswith("t") for line in _probe(tmp_path)), r.stderr
+
+
+# --- review B4-r3 #3: under binding, a certificate's green leaves no push stamp --------------
+
+@pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
+def test_a_bound_certificate_hit_writes_no_push_stamp(project, tmp_path, armed):
+    """A branch push whose tests are spared by a push certificate. Flags off: the base
+    stamps the head (SHA/tree/reach). Bound: the green came from a certificate, so no stamp
+    of that head is written — a later push reads the certificate again, never a stamp."""
+    out, bare, git = project
+    if armed:
+        _write(out, CFG, json.dumps(_cfg(out, checks={"receipt_binding": True})))
+        git("commit", "-qam", "arm")
+    code = ("import sys; sys.path.insert(0, 'scripts/process'); import certificate, receipts, test_select, "
+            "testing_config; from pathlib import Path; "
+            "ok, why = certificate.write(Path('.'), 'push', test_select.push_evidence(testing_config.load(Path('.'))), "
+            "before_tree=certificate.evidence_tree(Path('.')), writer='test', "
+            f"attribution={'receipts.attribution(frozenset())' if armed else 'None'}); assert ok, why")
+    subprocess.run([sys.executable, "-c", code], cwd=out, check=True, env=_env(tmp_path))
+    head = _head(git)
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and "push certificate of tree" in r.stdout + r.stderr, r.stderr
+    assert _probe(tmp_path) == ["g"]
+    mine = [line for line in _stamps(out, git) if head in line]
+    if armed:
+        assert not mine, _stamps(out, git)
+        assert "no stamp — the tests' green came from a certificate" in r.stderr, r.stderr
+    else:
+        assert mine, _stamps(out, git)
+
+
+# --- B4 verify #4: a green memory retry is no bound push stamp --------------------------------
+
+@pytest.mark.parametrize("armed", [False, True], ids=["flags-off", "armed"])
+def test_a_green_memory_retry_writes_no_bound_push_stamp(project, tmp_path, armed):
+    """The branch push's runner is killed for memory (137) once; the repeat is green and the
+    push goes through. Flags off: the base stamps the head. Bound: the killed attempt's
+    failures are not known — no stamp of that head."""
+    out, bare, git = project
+    once = tmp_path / "KILL"
+    once.write_text("x")
+    code = (f"k = __import__('pathlib').Path({str(once)!r})\n"
+            "if k.exists():\n    k.unlink()\n    sys.exit(137)\n")
+    _write(out, CFG, json.dumps(_cfg(out, stacks={"app": _runner(code)},
+                                     **({"checks": {"receipt_binding": True}} if armed else {}))))
+    git("commit", "-qam", "a runner killed once")
+    head = _head(git)
+    r = _push(git, "origin", "feature")
+    assert r.returncode == 0 and not once.exists(), r.stdout + r.stderr
+    assert "killed for memory" in r.stdout + r.stderr, r.stdout + r.stderr
+    mine = [line for line in _stamps(out, git) if head in line]
+    if armed:
+        assert not mine, _stamps(out, git)
+        assert "no stamp — the tests were green only on a repeated run" in r.stderr, r.stderr
+    else:
+        assert mine, _stamps(out, git)

@@ -1044,3 +1044,195 @@ def test_ac1_unborn_head_keeps_dispatch_and_tower_inert(render, tmp_path):
     assert "umbrellas" not in result and not any(f["kind"].startswith("umbrella-") for f in result["findings"])
     r = start(repo, tmp_path, "41", "--dry-run")
     assert r.returncode == 0 and "on issue-41 " in r.stdout, r.stdout + r.stderr
+
+
+# --- U3.5 umbrella order (`after=`) ------------------------------------------------------
+
+B_PLAN = "# Beta\n\ntier: 1\nissue: #42\n\n- [x] Implement\n"
+ORDERED = POLICY_TEXT.replace("owns=frontend/", "owns=frontend/ after=a")
+
+
+def _land(repo, tmp_path, branch, plan_path, plan, product):
+    root, _, git = repo
+    git("checkout", "-q", "-B", branch, "origin/main")
+    write(root, plan_path, plan)
+    write(root, product, "x = 1\n")
+    commit(git, f"work on {branch}")
+    return cli(repo, tmp_path, "finish", "--apply", "--tests")
+
+
+@pytest.mark.parametrize("order", ["cyclic", "acyclic"])
+def test_after_order_cyclic_refused(repo, order):
+    root, _, git = repo
+    register(repo, following="lead")
+    after = " after=b" if order == "cyclic" else ""
+    write(root, POLICY, ORDERED.replace("rounds=2", "rounds=2" + after))
+    commit(git, "order the parts")
+    r = _push(git, "origin", "HEAD")
+    if order == "cyclic":
+        assert r.returncode != 0 and "after= order is cyclic" in r.stderr, r.stderr
+    else:
+        assert r.returncode == 0, r.stderr
+
+
+def test_after_order_landing_before_predecessor_refused(repo, tmp_path):
+    root, origin, git = repo
+    register(repo, ORDERED, following="lead")
+    shown = tower(repo, tmp_path, "--section", "umbrellas")["umbrellas"][0]["parts"]
+    assert shown[1]["after"] == ["a"] and shown[1]["waiting"] == ["a"] and "waiting" not in shown[0]
+    early = _land(repo, tmp_path, "42-beta", B, B_PLAN, "frontend/app.py")
+    assert early.returncode != 0 and "lands after a, which has not landed" in early.stdout, (
+        early.stdout + early.stderr)
+    bare = cli(repo, tmp_path, "finish", "--apply")
+    assert bare.returncode != 0 and "lands after a" in bare.stdout, bare.stdout + bare.stderr
+    first = _land(repo, tmp_path, "41-alpha", A, PLAN, "app/code.py")
+    assert first.returncode == 0, first.stdout + first.stderr
+    git("checkout", "-q", "42-beta")
+    later = cli(repo, tmp_path, "finish", "--apply", "--tests")
+    assert later.returncode == 0, later.stdout + later.stderr
+    assert git("show", f"origin/main:{P}/archive/2026-07-04-beta.md").stdout == B_PLAN
+
+
+def test_after_order_absent_keeps_landing_unchanged(repo, tmp_path):
+    register(repo, following="lead")
+    shown = tower(repo, tmp_path, "--section", "umbrellas")["umbrellas"][0]["parts"]
+    assert all("waiting" not in part and "after" not in part for part in shown)
+    r = _land(repo, tmp_path, "42-beta", B, B_PLAN, "frontend/app.py")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("order", [True, False])
+def test_after_order_dropped_predecessor_holds_once(repo, tmp_path, order):
+    root, _, git = repo
+    policy = (ORDERED if order else POLICY_TEXT) + "umbrella-drop: a — superseded\n"
+    register(repo, policy, following="lead")
+    git("checkout", "-q", "main")
+    for _ in range(2):
+        r = cli(repo, tmp_path, "dispatch", "autopilot")
+        assert r.returncode == 0, r.stdout + r.stderr
+    board = tower(repo, tmp_path, "--section", "board")["board"]
+    held = [h for h in board if h.get("reason") == "dropped-predecessor"]
+    if not order:
+        assert held == []
+        return
+    assert len(held) == 1, board
+    detail = held[0]["detail"]
+    assert detail["dependents"] == ["b"] and detail["recommendation"] == "A"
+    assert "roll b too" in detail["options"][0]["text"] and "drop the dependency" in detail["options"][1]["text"]
+    rows = (root / ".git/process-dispatch/queue/holds.jsonl").read_text().splitlines()
+    assert sum('"dropped-predecessor"' in row and '"kind": "hold"' in row for row in rows) == 1
+    asked = json.loads(cli(repo, tmp_path, "owner_questions", "digest", "--umbrella", STEM, "--json").stdout)
+    assert [i["kind"] for i in asked["items"]] == ["hold"] and asked["items"][0]["recommendation"] == "A"
+    landing = _land(repo, tmp_path, "42-beta", B, B_PLAN, "frontend/app.py")
+    assert landing.returncode != 0 and "a dropped" in landing.stdout, landing.stdout + landing.stderr
+
+
+# --- U3.6 cap roll (`umbrella.cap_roll`, off by default) --------------------------------------
+
+ROLL_LINE = "umbrella-drop: a — round cap, rolls to next release"
+
+
+def _ticks(repo, tmp_path, n=2):
+    for _ in range(n):
+        r = cli(repo, tmp_path, "dispatch", "autopilot")
+        assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _rolled(repo, tmp_path):
+    board = tower(repo, tmp_path, "--section", "board")["board"]
+    return [h for h in board if h.get("reason", "").startswith("cap-roll")]
+
+
+def _bound(work, round_, verdict, base, head):
+    return review(work, round_, verdict).strip() + f" base={base} head={head}\n"
+
+
+@pytest.mark.parametrize("mode", ["code", "plan", "off", "legacy"])
+def test_cap_rolls_part_without_owner_decision(repo, tmp_path, mode):
+    """At the plan or the code cap the tick raises one `cap-roll` hold naming the drop line —
+    only on origin's standing block, never a local-only one; nothing is written but the hold.
+    Off (and a policy with other `umbrella` metadata) the tick and dispatch stay the base's."""
+    root, origin, git = repo
+    register(repo, following="41-alpha")
+    base = git("rev-parse", "origin/main").stdout.strip()
+    write(root, A, PLAN)
+    commit(git, "plan (#41)")
+    head = git("rev-parse", "HEAD").stdout.strip()
+    work = "alpha-plan" if mode == "plan" else "alpha"
+    write(root, J + "/2026-07-04.md", _bound(work, 1, "block", base, head) + _bound(work, 2, "block", base, head))
+    commit(git, "two blocking rounds")  # 2/2 at the cap — local only
+    git("checkout", "-q", "main")
+    target = _remote(origin, "main")
+    local = root / "docs/process/model-policy.local.json"
+    local.write_text(json.dumps({"umbrella": {"cap_roll": True} if mode in ("code", "plan")
+                                 else {"lead": "release"} if mode == "legacy" else {"cap_roll": False}}))
+    _ticks(repo, tmp_path)
+    assert _rolled(repo, tmp_path) == []  # a local-only block counts for nothing
+    git("push", "-q", "--no-verify", "origin", "41-alpha")
+    dry = cli(repo, tmp_path, "dispatch", "autopilot", "--dry-run")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    branches = git("branch", "--list").stdout
+    _ticks(repo, tmp_path)
+    rolled = _rolled(repo, tmp_path)
+    assert git("branch", "--list").stdout == branches and _remote(origin, "main") == target  # writes nothing
+    if mode in ("off", "legacy"):
+        assert rolled == []
+        status = cli(repo, tmp_path, "dispatch", "policy")
+        assert status.returncode == 0, status.stdout + status.stderr
+        return
+    assert [h["reason"] for h in rolled] == ["cap-roll"], rolled
+    detail = rolled[0]["detail"]
+    assert detail["phase"] == mode and detail["line"] == ROLL_LINE and ROLL_LINE in detail["command"]
+    holds = (root / ".git/process-dispatch/queue/holds.jsonl").read_text()
+    assert "DECISION" not in holds and "round-cap" not in holds
+    assert detail["command"].startswith("on a lead branch") and "finish.py --apply" in detail["command"]
+    assert POLICY in detail["command"]  # the lead route is named; the controller lands nothing itself
+    if mode == "plan":
+        return
+    # the trigger clears from another clone: the cached origin/41-alpha stays stale, the tick
+    # reads origin itself (and fetches the new tip), so the newer pass closes the hold
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", "-b", "41-alpha", str(origin), str(other)], check=True)
+
+    def og(*args):
+        return subprocess.run(["git", "-C", str(other), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                              capture_output=True, text=True, check=True)
+
+    write(other, A, PLAN + "- [x] Fix the blocks\n")
+    og("commit", "-qam", "fix (#41)")
+    fixed = og("rev-parse", "HEAD").stdout.strip()
+    write(other, J + "/2026-07-04.md", _bound(work, 1, "block", base, head) + _bound(work, 2, "block", base, head)
+          + _bound(work, 3, "pass", base, fixed))
+    og("commit", "-qam", "round 3 passes")
+    og("push", "-q", "--no-verify", "origin", "41-alpha")
+    stale = git("rev-parse", "origin/41-alpha").stdout.strip()
+    d = load_script(root / "scripts/process/dispatch.py")
+    d._umbrella_cap_rolls(root, d._umbrella_policies(root), dry_run=False)  # the step alone: no fetch first
+    assert git("rev-parse", "origin/41-alpha").stdout.strip() == stale  # the cached ref is still the old tip
+    assert [h for h in d.open_holds(root) if h.get("source") == "umbrella-cap"] == []
+    _ticks(repo, tmp_path, 1)
+    assert _rolled(repo, tmp_path) == []
+
+
+def test_cap_roll_waits_for_an_owner_veto(repo, tmp_path, monkeypatch):
+    """A part whose veto window is open gets no roll."""
+    root, origin, git = repo
+    register(repo, following="41-alpha")
+    base = git("rev-parse", "origin/main").stdout.strip()
+    head = git("rev-parse", "HEAD").stdout.strip()
+    write(root, J + "/2026-07-04.md", _bound("alpha", 1, "block", base, head) + _bound("alpha", 2, "block", base, head))
+    commit(git, "two blocking rounds")
+    git("push", "-q", "--no-verify", "origin", "41-alpha")
+    git("checkout", "-q", "main")
+    (root / "docs/process/model-policy.local.json").write_text(json.dumps({"umbrella": {"cap_roll": True}}))
+    d = load_script(root / "scripts/process/dispatch.py")
+    monkeypatch.setattr(d, "_veto_windows", lambda _root: {"41-alpha": "open"})
+    policies = d._umbrella_policies(root)
+    d._umbrella_cap_rolls(root, policies, dry_run=False)
+    assert [h for h in d.open_holds(root) if h.get("source") == "umbrella-cap"] == []
+    monkeypatch.setattr(d, "_veto_windows", lambda _root: {})
+    d._umbrella_cap_rolls(root, policies, dry_run=False)
+    assert [h["reason"] for h in d.open_holds(root) if h.get("source") == "umbrella-cap"] == ["cap-roll"]
+    monkeypatch.setattr(d, "_remote_head_or_none", lambda _root, _branch: None)  # origin unreadable
+    d._umbrella_cap_rolls(root, policies, dry_run=False)
+    assert [h["reason"] for h in d.open_holds(root) if h.get("source") == "umbrella-cap"] == ["cap-roll"]  # kept

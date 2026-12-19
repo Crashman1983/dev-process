@@ -361,6 +361,14 @@ def _git(cwd: Path, *args: str) -> bytes:
     return r.stdout
 
 
+def _git_ok(cwd: Path, *args: str) -> bool:
+    try:
+        _git(cwd, *args)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return False
+    return True
+
+
 def binding(cwd: Path, bundle: Path) -> dict:
     """What the review is about: the bundle's one REVIEW_ARTIFACT, which must be the
     worktree's clean HEAD and its fork point, with the diff's and the bundle's digests."""
@@ -533,6 +541,7 @@ def supervise(evidence: Path) -> int:
     used = 0
     status = "failed"
     observation: threading.Thread | None = None
+    start_head = rec.get("start_head")  # the exit hold names where the run began (U2.4)
     # what any readable attempt stated before a retry reuses the result: no later attempt
     # drops it (code review round 1, ruling 4; owner 2026-12-15 for a BLOCKER)
     signals: dict = {"vetoes": [], "blockers": []}
@@ -558,6 +567,11 @@ def supervise(evidence: Path) -> int:
                 continue
 
     try:
+        if not start_head:  # best effort, never before the worker: a slow git costs the field only
+            try:
+                start_head = _head(Path(config["cwd"]))
+            except Exception:  # noqa: BLE001
+                start_head = None
         barrier = time.monotonic() + 10
         while not (evidence / "go").exists():
             if interrupted or time.monotonic() >= barrier:
@@ -631,7 +645,8 @@ def supervise(evidence: Path) -> int:
         cwd = Path(config["cwd"])
         import publish_guard  # noqa: PLC0415  (every untracked file, hidden edits too)
         seen = publish_guard.unclean(cwd)
-        at_exit = {"head_at_exit": _head(cwd), "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
+        at_exit = {"head_at_start": start_head, "head_at_exit": _head(cwd),
+                   "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
         atomic_json(evidence / "terminal.json", {
             **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
@@ -688,10 +703,21 @@ def _schema(*, plan_review: bool, gate: bool, refute: dict | None = None) -> dic
             "x-refute": refute}
 
 
+def delta_note(since: str) -> str:
+    """U5.1 (#565): the navigation sentence every harness's review prompt carries when a
+    standing block gives a `since` (`dispatch.review_delta`) — never a narrower review."""
+    return (f"Navigation only: the last blocked round reviewed `{since}`; `git diff {since}..HEAD` "
+            "shows what changed since. The bundle stays the full review: judge the whole branch and "
+            "meet every obligation it names.")
+
+
 def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bool,
-                   plan_paths: list[str], work: str | None = None) -> dict:
+                   plan_paths: list[str], work: str | None = None, since: str | None = None) -> dict:
     """A fresh bundle of what is due (the plan by its own name for a plan review, #204),
-    its binding, whether it is gate code, and the output schema."""
+    its binding, whether it is gate code, and the output schema. `since` (U5.1, armed
+    `autopilot.harness_parity`): the standing block's reviewed OID, kept in `delta` only while
+    it is a strict ancestor of the bound head and no gate code changed — navigation for the
+    prompt; the bundle is built exactly as without it."""
     import check_review  # noqa: PLC0415
 
     if not plan_review and work is not None and (not work or work.startswith("-")):
@@ -728,9 +754,16 @@ def prepare_review(cwd: Path, parent: Path, *, tier: int | None, plan_review: bo
         refute = refuter_report(cwd, artifact["head"], plan, artifact["base"]) if plan else None
         schema = directory / "schema.json"
         atomic_json(schema, _schema(plan_review=plan_review, gate=gate, refute=refute))
-        return {"binding": artifact, "schema": str(schema), "result": str(directory / "result.json"),
-                "gate_code": gate, "plan_paths": list(plan_paths), "work": work, "plan": plan,
-                "refute_report": refute}
+        out = {"binding": artifact, "schema": str(schema), "result": str(directory / "result.json"),
+               "gate_code": gate, "plan_paths": list(plan_paths), "work": work, "plan": plan,
+               "refute_report": refute}
+        if since:
+            head = artifact["head"]
+            kept = (since != head and not gate and _git_ok(cwd, "merge-base", "--is-ancestor", since, head)
+                    and not gate_code(cwd, since, head))
+            out["delta"] = ({"since": since, "why": "standing block"} if kept else
+                            {"since": None, "why": "no lineage to the bound head, or gate code changed"})
+        return out
     except BaseException:
         shutil.rmtree(directory, ignore_errors=True)
         raise
@@ -786,6 +819,9 @@ def review_prompt(review: dict) -> str:
             text += ("`refute`: this diff touches gate code — attack it per docs/process/refute.md and give each "
                      "attempt as one line (`survives: <attack>` or the defect it found). " if review.get("gate_code")
                      else "`refute` empty. ")
+    since = (review.get("delta") or {}).get("since")
+    if since:  # U5.1: the same choice `prompt_for` gives every other harness
+        text += delta_note(since) + " "
     return text + ("Do not modify files, commit, push, run report.py or attest.py, or write REVIEW lines: "
                    "dispatch.py handoff verifies your result and attests it.")
 
@@ -951,11 +987,16 @@ def _carried(result: dict, blockers: list[dict]) -> list[dict]:
 def implementer_models(root: Path, issue: int, branch: str, plan_review: bool) -> tuple[list[str], int]:
     """(the measured models, the count of reports that measured none) of what is
     reviewed: each `pushed` report of the issue on this branch (the plan session's
-    `planned` ones for a plan review), other hosts' reports included."""
+    `planned` ones for a plan review), other hosts' reports included. Armed
+    `plan_quality.attest_fixes`, a review session's own row is none (`attest_evidence.review_row`,
+    the filter attest applies)."""
+    from attest_evidence import attest_fixes_armed, review_row  # noqa: PLC0415
     from report import UNMEASURED, read_reports  # noqa: PLC0415
     state = "planned" if plan_review else "pushed"
     rows = [r for r in read_reports(root, remote=True)
             if r.get("issue") == issue and r.get("state") == state and r.get("branch") in (branch, None, "")]
+    armed = bool(rows) and attest_fixes_armed(root)
+    rows = [r for r in rows if not review_row(armed, r)]
     models = [str(r.get("model") or "") for r in rows]
     unmeasured = sum(m in ("", UNMEASURED) for m in models)
     return sorted({m for m in models if m not in ("", UNMEASURED)}), unmeasured

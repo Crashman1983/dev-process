@@ -1726,7 +1726,7 @@ def test_b():
 '''
 
 
-def _heal_repo(render, tmp_path, *, red_ids=True, flake=True, extra=None):
+def _heal_repo(render, tmp_path, *, red_ids=True, flake=True, extra=None, cfg_extra=None, argv=None):
     import json
     out, _bare = _repo_with_origin(render, tmp_path)
     (out / "suite.py").write_text(_HEAL_SUITE)
@@ -1735,6 +1735,7 @@ def _heal_repo(render, tmp_path, *, red_ids=True, flake=True, extra=None):
     cfg = {"merge_suite": f"{sys.executable} suite.py"}
     if red_ids:
         cfg["red_ids"] = [{"stage": "unit", "narrow": True}]
+    cfg.update(cfg_extra or {})
     (out / "docs/process/testing.local.json").write_text(json.dumps(cfg))
     _git(out, "add", "-A")
     _git(out, "commit", "-q", "-m", "heal suite")
@@ -1744,7 +1745,7 @@ def _heal_repo(render, tmp_path, *, red_ids=True, flake=True, extra=None):
         (state / "FLAKE").write_text("x")
     env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTHONPATH")}
     env.update({"STATE": str(state), "PYTHONDONTWRITEBYTECODE": "1", **(extra or {})})
-    r = subprocess.run([sys.executable, str(out / "scripts/process/finish.py"), "--tests", "--apply"],
+    r = subprocess.run([sys.executable, *(argv or [str(out / "scripts/process/finish.py"), "--tests", "--apply"])],
                        cwd=out, capture_output=True, text=True, env=env)
     return out, cfg["merge_suite"], r
 

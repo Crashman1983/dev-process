@@ -1191,3 +1191,227 @@ def test_289_mixed_list_and_table_declarations_cannot_hide_a_requirement(monkeyp
     findings = criteria_findings("plan.md", plan, ["shall"], need_tests=True)
     assert any("AC-1 is named twice" in finding for finding in findings)
     assert required_criteria(plan, "") == {"1"}
+
+
+# --- plan facts (U8.3, AC-18): anchors against `Base:`, named assumptions, open decisions ---
+
+def _cps():
+    from _helpers import TEMPLATE_SCRIPTS
+    sys.path.insert(0, str(TEMPLATE_SCRIPTS))
+    import check_plan_structure
+    return check_plan_structure
+
+
+def _facts_repo(tmp_path):
+    root = tmp_path / "facts"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "src").mkdir()
+    (root / "src/app.py").write_text("".join(f"x{n} = {n}\n" for n in range(1, 11)))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "base")
+    sha = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    return root, sha
+
+
+def _facts_plan(sha, current, rest=""):
+    return f"# Plan\n\nBase: main at `{sha[:12]}`\n\n## Current state\n\n{current}\n## Tasks\n\n{rest}"
+
+
+def test_plan_facts_anchors_read_the_base_line_and_their_range_endpoints(tmp_path):
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    good = cps.plan_facts(root, "p.md", _facts_plan(sha, "- `src/app.py:3` and `src/app.py:1–10` and `src/app.py:2-4`\n"))
+    assert good == cps.Facts("checked", [], []), good
+    bad = cps.plan_facts(root, "p.md", _facts_plan(sha, "- `src/app.py:9–11`\n- `src/gone.py:1`\n- `src/app.py:0`\n"))
+    assert bad.verdict == "failed" and len(bad.findings) == 3, bad
+    assert "outside the 10 lines" in bad.findings[0] and "does not exist" in bad.findings[1], bad
+
+
+def test_plan_facts_an_anchor_outside_current_state_is_not_read(tmp_path):
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    plan = _facts_plan(sha, "- `src/app.py:3`\n", rest="- [ ] **T1 · new** writes `src/new.py:40`\n")
+    assert cps.plan_facts(root, "p.md", plan).findings == []
+
+
+def test_plan_facts_a_missing_base_is_a_signal_and_an_unknown_base_fails(tmp_path):
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    none = cps.plan_facts(root, "p.md", "# Plan\n\n## Current state\n\n- `src/app.py:99`\n")
+    assert none.verdict == "unchecked" and not none.findings and "no `Base:` line" in none.signals[0], none
+    unknown = cps.plan_facts(root, "p.md", _facts_plan("f" * 40, "- `src/app.py:1`\n"))
+    assert unknown.verdict == "failed" and "no commit" in unknown.findings[0], unknown
+    other = cps.plan_facts(root, "p.md", _facts_plan(sha, "- `src/app.py:1`\n"), admission="0" * 40)
+    assert other.verdict == "failed" and "plan admission compares against" in other.findings[0], other
+
+
+def test_plan_facts_an_assumption_names_its_spike_or_decision(tmp_path):
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    plan = _facts_plan(sha, "- `src/app.py:1`\n- [assumption] the cache is cold\n"
+                            "- [assumption] the cache is warm — spike T3\n"
+                            "- [assumption] one writer — DECISION 2026-12-01 dev-process\n",
+                       "- [ ] **T3 · spike** measure the cache\n\n## Decisions\n\n"
+                       "- DECISION 2026-12-01 dev-process: one writer holds the lock.\n")
+    found = cps.plan_facts(root, "p.md", plan)
+    assert found.verdict == "failed" and len(found.findings) == 1 and "p.md:8" in found.findings[0], found
+
+
+def test_plan_facts_r3_an_assumption_names_a_declared_spike_or_a_recorded_decision(tmp_path):
+    """Code review r3, finding 7: the word "spike" or "decide" names nothing; an
+    undeclared task id and an unrecorded DECISION date name nothing either."""
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    plan = _facts_plan(sha, "- `src/app.py:1`\n"
+                            "- [assumption] We should decide in a spike someday\n"
+                            "- [assumption] the cache is warm — spike T9\n"
+                            "- [assumption] one writer — DECISION 2026-11-30 dev-process\n",
+                       "- [ ] **T3 · spike** measure the cache\n\n## Decisions\n\n"
+                       "- DECISION 2026-12-01 dev-process: one writer holds the lock.\n")
+    found = cps.plan_facts(root, "p.md", plan)
+    assert found.verdict == "failed" and [f.split(":")[1] for f in found.findings] == ["8", "9", "10"], found
+
+
+def test_plan_facts_r3_an_extensionless_repo_anchor_is_read(tmp_path):
+    """Code review r3, finding 7: `Makefile:99999` and `bin/run:3` are anchors."""
+    cps = _cps()
+    root, sha = _facts_repo(tmp_path)
+    (root / "Makefile").write_text("all:\n\ttrue\n")
+    (root / "bin").mkdir()
+    (root / "bin/run").write_text("a\nb\n")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "more")
+    sha = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    good = cps.plan_facts(root, "p.md", _facts_plan(sha, "- `Makefile:2` and `bin/run:1–2`\n"))
+    assert good == cps.Facts("checked", [], []), good
+    bad = cps.plan_facts(root, "p.md", _facts_plan(sha, "- `Makefile:99999`\n- `bin/run:3`\n"))
+    assert bad.verdict == "failed" and len(bad.findings) == 2, bad
+
+
+ANCHORED = ("# Plan\n\ntier: 2\nissue: #7\n\nBase: main at `{sha}`\n\n## Current state\n\n"
+            "- `scripts/process/nowhere.py:4`\n\n## Decisions\n\n"
+            "- AC-1: When the user saves, the editor shall keep the cursor.\n"
+            "- AC-1: `tests/test_editor.py::test_cursor_kept`\n")
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_plan_facts_are_a_shadow_note_unless_armed(render, tmp_path, armed):
+    out = _repo(render(tmp_path, {"project_name": "demo"}), {"plan_quality": {"plan_facts": armed}})
+    sha = subprocess.run(["git", "-C", str(out), "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+    _plan(out, ANCHORED.format(sha=sha))
+    r = _run(out)
+    assert "nowhere.py does not exist" in r.stdout + r.stderr, r.stdout + r.stderr
+    if armed:
+        assert r.returncode == 1, r.stdout + r.stderr
+    else:
+        assert r.returncode == 0 and "plan-facts (shadow)" in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+def test_plan_facts_r3_a_legacy_checks_key_is_ignored_as_before(render, tmp_path):
+    """Code review r3, finding 1: an upgraded project's own `checks` value, whatever it
+    holds, neither breaks the legacy gate nor arms a U8 check."""
+    out = _repo(render(tmp_path, {"project_name": "demo"}),
+                {"checks": {"plan_facts": True, "anything": [1, 2]}})
+    sha = subprocess.run(["git", "-C", str(out), "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+    _plan(out, ANCHORED.format(sha=sha))
+    r = _run(out)
+    assert r.returncode == 0 and "plan-facts (shadow)" in r.stdout + r.stderr, r.stdout + r.stderr
+    _plan(out, GOOD.replace("shall keep", "keeps"))
+    r = _run(out)
+    assert r.returncode == 1 and "AC-1 has 0 ×" in r.stdout, r.stdout  # the legacy gate itself still runs
+
+
+def test_plan_facts_r3_an_invalid_plan_quality_block_is_a_shadow_note(render, tmp_path):
+    """Code review r3, finding 1: an invalid U8 block leaves the legacy gate as it was;
+    the U8 checks stay in shadow with a visible note."""
+    out = _repo(render(tmp_path, {"project_name": "demo"}), {"plan_quality": {"plan_fact": True}})
+    sha = subprocess.run(["git", "-C", str(out), "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+    _plan(out, ANCHORED.format(sha=sha))
+    r = _run(out)
+    assert r.returncode == 0 and "plan_quality must be an object" in r.stdout + r.stderr, r.stdout + r.stderr
+    assert "plan-facts (shadow)" in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+def test_plan_facts_r3_the_policy_is_read_at_the_integration_target_not_a_stale_local_main(tmp_path):
+    """Code review r3, finding 5: armed on origin/main, the local main behind — armed."""
+    cps = _cps()
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "commit", "-q", "--allow-empty", "-m", "base")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    (origin / "docs/process").mkdir(parents=True)
+    (origin / "docs/process/plan-structure.local.json").write_text(json.dumps({"plan_quality": {"ac_base": True}}))
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "arm")
+    _git(clone, "fetch", "-q", "origin")
+    assert cps.check_armed(clone, "ac_base")[0] is True
+    assert cps.check_armed(clone, "fix_check")[0] is False
+
+
+@pytest.mark.parametrize("who", ["owner", "dev-process"])
+@pytest.mark.parametrize("armed", [False, True])
+def test_plan_facts_an_open_decision_stops_planned(render, tmp_path, who, armed):
+    """Owner and non-owner questions alike: armed, `report.py planned` refuses; shadow, a note."""
+    out = _repo(render(tmp_path, {"project_name": "demo"}), {"plan_quality": {"plan_facts": armed}})
+    _git(out, "checkout", "-qb", "7-editor")
+    _plan(out, GOOD + f"\n- DECISION NEEDED 2026-12-09 {who}: Which order does the list use?\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "plan")
+    env = {k: v for k, v in os.environ.items() if k != "PROCESS_WORKER"}
+    r = subprocess.run([sys.executable, str(out / "scripts/process/report.py"), "planned", "--issue", "7"],
+                       cwd=out, capture_output=True, text=True, env=env)
+    if armed:
+        assert r.returncode == 2 and "refusing `planned`" in r.stderr and "Which order" in r.stderr, r.stderr
+    else:
+        assert r.returncode == 0 and "plan facts, shadow" in r.stderr, r.stderr
+
+
+def test_plan_facts_r2_planned_for_another_checkouts_worker_reads_that_branch(render, tmp_path):
+    """Code review r2, finding 6: `report.py planned --worker <branch>` run from a checkout
+    on another branch reads the worker's plans at `refs/heads/<worker>`; armed, the open
+    decision there refuses."""
+    out = _repo(render(tmp_path, {"project_name": "demo"}), {"plan_quality": {"plan_facts": True}})
+    _git(out, "checkout", "-qb", "7-editor")
+    _plan(out, GOOD + "\n- DECISION NEEDED 2026-12-09 owner: Which order does the list use?\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-qm", "plan")
+    _git(out, "checkout", "-q", "feature")
+    env = {k: v for k, v in os.environ.items() if k != "PROCESS_WORKER"}
+    script = str(out / "scripts/process/report.py")
+    r = subprocess.run([sys.executable, script, "planned", "--issue", "7", "--worker", "7-editor"],
+                       cwd=out, capture_output=True, text=True, env=env)
+    assert r.returncode == 2 and "Which order" in r.stderr, r.stderr
+
+
+def test_plan_facts_r2_the_maintainer_facts_route_compares_the_base_with_its_pinned_commit(tmp_path):
+    """Code review r2, finding 10: a `Base:` that is valid but not the comparison commit
+    fails the maintainer route; the matching one passes."""
+    root, sha = _facts_repo(tmp_path)
+    (root / "docs").mkdir()
+    (root / "docs/plan.md").write_text(_facts_plan(sha, "- `src/app.py:3`\n"))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "plan")
+    tool = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools/plan_quality.py"), "facts",
+            str(root / "docs/plan.md"), "--root", str(root)]
+    same = subprocess.run([*tool, "--base", sha], capture_output=True, text=True)
+    stale = subprocess.run([*tool, "--base", "HEAD"], capture_output=True, text=True)
+    assert same.returncode == 0, same.stdout + same.stderr
+    assert stale.returncode == 1 and "plan admission compares against" in stale.stdout, stale.stdout
+
+
+def test_plan_facts_r3v_a_malformed_sibling_flag_never_disarms_an_armed_check(tmp_path):
+    """Verify r3, new finding a: `ac_base: true` stays armed beside a malformed
+    `plan_facts`; only the malformed flag is shadow, with a note."""
+    cps = _cps()
+    root, _sha = _facts_repo(tmp_path)
+    (root / "docs/process").mkdir(parents=True)
+    (root / "docs/process/plan-structure.local.json").write_text(
+        json.dumps({"plan_quality": {"ac_base": True, "plan_facts": "yes"}}))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "policy")
+    assert cps.check_armed(root, "ac_base")[0] is True
+    armed, note = cps.check_armed(root, "plan_facts")
+    assert armed is False and "plan_facts malformed" in note, note

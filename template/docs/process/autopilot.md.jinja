@@ -1,0 +1,273 @@
+# Autopilot — the controller's opt-in mechanisms
+
+What v2.135 added to the dispatcher, the train, the umbrella route and the
+receipts. Every mechanism that changes a decision is off by default, one flag
+per mechanism; with every flag off, every decision is the previous release's.
+The always-on parts only make state visible (holds, the board, the owner
+question digest, the umbrella order). Hold and refusal messages name this
+page; the phase routes do not read it.
+
+## Holds and the board
+
+**Holds and the board (always on, visibility only).** Every exit of a tick
+advances, idles, completes, or holds once: an unreadable report stream,
+record scan or queue (scope `repo:<source>`), a record the chain cannot move
+(`unmatched`, `unknown`, `no-issue`, an owner row's hold, a refused tail
+step), an existing `launch_refusal`, a failed or refused review handoff, a
+successor the chain could not queue after it stopped a worker (`handoff:<branch>`,
+with the `queue add` command; closed once that successor is queued in its
+phase and plan-review mode, or its record runs under a new invocation), an open worker dialog and a worker stopped on one
+(`prompt:<branch>`), a drain launch refusal, an `attempting` queue entry
+(held until the entry itself changes), a dropped owner resume, a code or quick-review pass that
+the attested tip itself records, with no block standing there, and that no active
+train takes (`ready-to-land`, scope `ready:<branch>`, keyed to the attested
+tip and naming the `finish.py --apply --tests` command in the branch worktree —
+with the project's full-suite command in `--tests` when no `merge_suite` is
+configured; landing stays a lead act, and the hold closes once the tip is on
+an integration ref),
+and a supervised execute that exited 0 dirty or without the result its
+record requires (scope `exit:<branch>`, bound to its invocation, start and
+exit heads and dirty paths; read before the chain can retire the record, and
+closed only by a later exit of the same branch; nothing is pushed). A hold is `holds.jsonl` in the dispatch
+queue folder, keyed by scope, reason and input stamp: a repeated tick adds
+nothing, a changed stamp or a later judgement of the same scope closes it, a
+dry run writes nothing (it is a read-only preview: no folder, no lock file).
+A torn journal row is skipped; a journal that cannot be read never reaches a
+decision. The tower's `board` section lists the open holds;
+showing one acknowledges nothing. The `decision_channel` is a worker
+instruction, not a transport: the template delivers holds to the board only,
+and a configured channel is recorded as not reached (an in-process transport
+hook, `dispatch.HOLD_SENDER`, is retried next tick when it fails). Each tick appends rows run, model calls started and holds
+to `ticks.jsonl` beside it. None of this changes a decision.
+
+## Owner questions in one message
+
+`owner_questions.py digest [--umbrella <stem>]` puts every open owner question
+in one message: the proceeded ones with their veto window
+(docs/process/tower.md, "A worker's decision partner"), the waiting ones and
+the holds that ask the owner, each with its recommendation. It only reads; it
+answers nothing.
+
+## Autopilot flags
+
+**Autopilot flags (`autopilot` in the policy, all off by default).** With
+every flag off, every decision is as before; a wrong value is refused.
+`autopilot.dwell` (`true`): a record or queue entry past its limit gets one
+`dwell` hold, nothing else — the limits are `autopilot.dwell_hours` (defaults
+`started` 4, `no-report` 4, `planned`, `pushed`, `review-pass` 2, `blocked` 2
+when no next step is queued, `queued` 2 for a pending or attempting entry).
+A head ages from its first report pinned to it (the report's `head`, any
+state), else from the first tick that sees it, against the current state's
+limit; the clock survives a restart and a state change at the same head, and
+an older head's report never ages a new one. An owner wait
+(`blocked --class decision`, an open `DECISION NEEDED … owner` question in the
+branch's own plans, or a veto window the `vetoable` section reads as open or
+unknown; plans that cannot be read count as a wait) runs no clock and gets one
+`owner-wait` hold, and work queued for that branch runs no clock either. A
+`waiting` umbrella part ("Umbrella order" below) runs no clock either; once its
+predecessor lands, its clock starts at the end of the wait.
+`autopilot.tier2_review` (`true`): a locally routed plan session is told to
+leave the plan review to the controller (commit, report `planned`, stop; a
+remote plan keeps its own review); an uncleared Tier 2 plan goes to a
+dispatched plan review as Tier 3 does; and a warm build is refused ("run the
+plan phase") while the branch's committed Tier 2 plan is not a qualified
+Tier-2-Light plan — whatever `--tier` says, and even with a review pass — or,
+without a plan, when Tier 2 is requested.
+
+## Controller publication
+
+**Controller publication (`autopilot.execute_publish`, off by default).**
+Armed, a local supervised Codex execute (not quick, warm or remote) whose
+clone runs the standalone pre-push guard or no pre-push hook, and which has
+no scoped test lane configured, is published by the controller; otherwise
+the launch says why and keeps the worker route. The worker commits, writes
+`{"head": …}` to the launch's completion file (`$PROCESS_COMPLETION`, kept in
+the record's `result`, `.process-work/publish/completion-*.json`, ignored by
+that exact rule) and exits without pushing. The launch also binds the
+approved hook chain and the execute base (origin's branch commit at the
+phase start). The tick step
+`execute_publish` (before the chain) checks the exit receipt, the completion
+digest and a clean exit head strictly ahead of the execute base (a restarted
+execute with nothing new to commit still publishes) that keeps the launch
+HEAD. A changed hook chain holds, before the push and again at the frame's
+final check. It publishes only to one
+absolute remote origin URL (`ssh://`, `git://`, `http(s)://` or
+`host:path`), the same for fetch and push in both checkouts; a local,
+relative or `file://` URL, a `pushurl` or a `pushInsteadOf` holds before
+anything is pushed. The intent binds that URL; the hook checks it and every
+read of origin uses it. Under the branch lock the step rechecks stop, veto
+and a steward hold and appends an `intent` with a fresh nonce to
+`publish.jsonl` in the dispatch queue folder. A steward hold is a `blocked`
+line of the branch the worker did not write (the report stream read
+strictly: an unreadable stream holds). Holds are judged per source (the
+local stream or one published report ref, never a line's `host` field):
+each source's newest steward block needs a later steward-side line of that
+source that is not `blocked`; a worker's line never releases one. The step pushes
+exactly that commit through a pinned hook (`-c core.hooksPath=<tmp>`) that
+runs the controller checkout's `pre_push.py` and the controller's gate
+runner over the branch (`gate_runner.py --root … --no-cache`), never the
+branch's own. A publication never reuses evidence: the frame reads no stamp
+and looks up no certificate, so its tests run fresh, and its gates run
+uncached; a run that is green only through a heal writes no stamp. After its
+checks the frame takes the branch lock once more, refreshes the published
+reports from the bound URL under it (a failed fetch refuses), and rechecks (stop, veto, steward
+hold, newest intent, the bound URL, the hook chain) and writes the proof
+under `publish-proof/`: `green` only for a frame exit 0 on a fresh route
+(`run`, or `no-tests` where nothing is testable) without a skip, exactly
+the one ref update, no owed lane, no heal and no refused evidence (an
+environment override such as `PYTEST_ADDOPTS` in `certificate_env`, a dirty
+tree). After git exits the controller appends `outcome`. A `pushed`
+report needs outcome 0, a green proof and an exact read of origin equal to
+the commit, with stop, veto and steward hold checked again after that read;
+it names the verified branch and commit, never the worktree's live HEAD.
+The journal's `report` row holds the whole line before the stream gets it,
+and the publication stays open on the board until the line is seen there
+(a `reported` row). A crash in between, or a trimmed stream while the
+session is open, gets that same line again once per invocation, after the
+same checks as the first append; any mismatch holds. Once outcome 0 is recorded
+nothing is pushed again: any other remote state holds. Recovery is simple:
+one fresh attempt only after a recorded failed transport (a rejecting
+remote, a hook that died) against the unchanged old ref whose process group
+is confirmed gone. A transport that hit its deadline (the gate budget, the
+configured suites and a margin), a dead tick that left no outcome, a red,
+unknown or revoked proof (never re-run), an unsupported or changed
+endpoint, an unreadable origin, a ref already at the commit or moved, a stop
+or veto after the hook's final check (git still sends; the report is
+withheld) and a second failed transport all hold once (scope
+`publish:<branch>`). A busy lane waits without counting. The board lists
+the open holds; an open publication whose session was stopped keeps a
+`publication-without-session` hold from the journal. Known limit: the tick
+holds the chain lock while it pushes, so a long frame delays the other tick
+steps. Rollback: unset the flag; a record launched armed then holds
+`flag-disarmed`.
+
+## Umbrella order
+
+An optional `after=<part>[,<part>…]` on an `umbrella-part` line
+(docs/process/umbrella.md) names the parts of the same umbrella that
+must land first; the order must not form a cycle. Until every predecessor has
+landed the part is `waiting`: the tower shows it, no dwell clock runs on it, and
+finish refuses to land it. The train does not board it either (the reason is
+on the board) and checks the order again before its push. A dropped predecessor never lands. The controller
+then holds its dependents once with an owner question: roll them too
+(recommended) or drop the dependency, each a lead edit. An umbrella without
+`after=` lands in any order, as before.
+
+## Umbrella flag
+
+**Umbrella flag (`umbrella` in the policy, off by default).**
+`umbrella.cap_roll` (`true`): at a part's `rounds=` cap the tick raises one
+`cap-roll` hold. It carries the line
+`umbrella-drop: <part> — round cap, rolls to next release` and the command to
+land it through the normal lead route; the tick writes nothing else — no
+branch, no owner `DECISION`, no policy edit. Only origin's evidence counts,
+read from origin's current tip (`git ls-remote`, never the cached `origin/*`):
+the part's branch on origin carries a standing `block` for that phase (plan or code) and at
+least `rounds=` blocking rounds of it, a local-only block counts for nothing.
+A part the owner holds (an open or unknown veto window, a
+`blocked --class decision` report) gets no hold. The hold closes once its
+trigger clears; an unreadable origin keeps it as it is and raises none.
+Single-plan work keeps its owner round-cap question.
+`umbrella.authoritative_integration` (`true`, needs a configured `merge_suite`,
+the standalone process pre-push guard as the effective hook — the pre-commit
+chain is refused while armed — and exactly one push URL for origin):
+no umbrella closes without a green integration run on its closing commit. The
+landing that closes it — the exact archive move, or the drop of its last open
+part — is never quiet and reuses no certificate: `finish.py --apply --tests`
+runs the configured suite fresh, records the green for that commit only (no
+reusable merge certificate), then lands on the leased target at origin's one
+push URL with a one-shot authorization for exactly that push, valid only while
+that finish runs and the testing configuration is the one the run used. The hook
+compares the advertised remote tree with the pushed one, so a non-fast-forward
+removal of an umbrella is a closing landing too. A
+bare `--apply`, `--tests-passed` or another command is refused, as are a
+closing push past finish (the pre-push hook, whatever `PROCESS_SKIP` says), a
+closing train passenger or staged train (checked before any gate, suite memo or
+certificate), and — the read fails closed — any
+closing landing while the flag cannot be read — a policy file is unreadable
+(only the flag is judged), the standalone guard is not installed, or no main worktree owns the repository (a bare one).
+The flag is read from the main worktree's policy and its local overlay, for
+every worktree. Until a closing landing with a green run is on the
+target the tower shows `umbrella-integration-due` instead of `umbrella-closed`.
+
+At the cap, a drop still closes the part; with `umbrella.cap_roll` the
+controller names that drop line in a `cap-roll` hold, and the drop lands
+through a lead edit as any other.
+
+With `umbrella.authoritative_integration` the tower reports
+`umbrella-integration-due` (medium) instead of `umbrella-closed` once every
+part is closed, but no closing landing with a green run of the configured
+`merge_suite` is on the target (or the policy cannot be read): make the same
+archive move on a lead branch and land it with
+`uv run scripts/process/finish.py --apply --tests`. Every closing landing (this
+archive move, or the drop of the last open part) runs the configured suite
+fresh on the closing commit; bare `--apply` is refused.
+
+## Receipts bound to their tests
+
+**Receipt binding and touched tests (opt-in).** With
+`"checks": {"receipt_binding": true}` in `testing.local.json`, every
+reusable green (certificate, train memo, push stamp) carries its
+attribution in the same write: the binding version, the touched files of
+its comparison range and the healed ids. A healed receipt is reused only
+by a reader with the same range. A tree that went red keeps a receipt only
+through the narrowed heal of named tests the change does not touch; a
+`--retry`, whole or load re-run may still merge, but writes no memo or
+certificate. A push green only through a heal or a certificate writes no
+stamp, a green that came on the repeat of an aborted run writes no
+receipt, and a gate
+run that went red then green in one train writes no gate stamp — nor
+does the push hook when `train --push` publishes that head. A commit
+that went red once in a train (a dirty start included) keeps no reusable
+green of that train, in memory or on disk. The test environment is not
+part of the binding in this release. The nightly full-run record carries its certificate's
+attribution and is read the same way; a miss runs the full suite again.
+Binding alone governs the gate runner's stamps (older stamps are neither
+read nor written). Arming it changes the stamp key, so older stamps
+miss once. With
+`"train": {"touched_never_heal": true}`, a failed test whose file the
+change touches stays red on the train, in `finish` and in `test_select`,
+before any retry, repeat or load wait — named only by the narrowing
+sidecars this run wrote (a `lastfailed` report is not read); a test
+that cannot be named follows the old decision and keeps no receipt, so
+a red in a project without `"narrow": true` leaves no receipt, never a
+false one.
+With `"checks": {"reuse_gates": true}`, the gate runner writes an
+affirmative gate receipt (versioned, `result: green`, its route and push
+destinations; the calling station only as provenance),
+and a branch push,
+the review-bundle preflight and `finish` on the same clean head read it
+instead of running the gates again. A red, malformed, incomplete or
+older receipt, a moved comparison base, another route or push
+destination, or an edited local gate script runs them. A push whose exact commit passed before still reuses its tests, but
+asks the gate runner instead of stopping early. Two overlapping callers
+may both run the gates.
+
+## Adaptive train
+
+**Adaptive size (opt-in).** With `"train": {"adaptive": true}` in
+`docs/process/testing.local.json`, at most k passengers board a batched
+train. k starts at `train.max_aboard`, an integer from 1 to 20, default 4.
+The first attempt's verdict and riders are recorded when it ends. A green
+first attempt with k aboard that lands as it ran raises k by one, up to the
+ceiling. A red first attempt that the train attributes to a passenger halves
+k, down to 1. Everything else keeps k: a red caused by the environment, the
+lane, the load, the disk or the base, a drop left unattributed, and a green
+attempt rebuilt because a passenger was held during the run. The train departs at the lower of
+`--min-candidates` and k. `plan` prints k. Passengers that did not fit board
+first next time, in the order they were first offered. Each run's phases row
+keeps k, the next k, the passengers, the first run's verdict, the red cause
+and the overflow under `adaptive`. The armed single-passenger route is
+unchanged, and so is every run with the flag off.
+{% if modules.telemetry %}
+
+## Shadow measures
+
+A telemetry family beside those of docs/process/modules/telemetry.md
+(`uv run scripts/process/process_kpis.py shadow`); it prints per work, like
+`rounds`, `models`, `execution`, `findings` and `train-phases`:
+
+| family | measures | action (threshold → act) |
+|---|---|---|
+| `shadow` | nine shadow measures (`--json`), each computed on demand and never part of an exit code (the command always exits 0, a measure that cannot be read says why): blockers whose title or `at=` names a test; code works a cap of two blocked rounds would have stopped, and how many of them passed later; code rounds by product-line size step (#331); lead time from the first committed plan pass to main, with its idle share; blockers a changed-only review would drop (code blockers on lines unchanged since round 1, late plan blockers, #380); accepted findings that a later round raises again; blockers by `kind=` × `origin=`; plan task lines that name their test; repairs proven as a matched pair (#553 I2: an old failure and a later new pass of one invariant on the same owner, check, route and environment, the old head an ancestor of the new head, no later failure, no conflicting attempt; anything else gets no credit) | shadow; no gate reads it. Compare the numbers before arming a rule they measure |
+{% endif %}

@@ -204,15 +204,66 @@ def _question_class(root: Path, worker: str, checkout: tuple[str, str], cls: str
         return {"class_check": "unread"}
 
 
-def write_report(root: Path, state: str, *, issue: int | None, note: str, worker: str | None,
-                 model: str | None = None, effort: str | None = None, execution: str | None = None,
-                 usage: dict | None = None, track: str | None = None, by: str | None = None,
-                 blocked_class: str | None = None, class_given: str | None = None,
-                 class_check: str | None = None, question: str | None = None,
-                 _checkout: tuple[str, str] | None = None) -> dict:
-    """One report line into this host's file. `track` (or PROCESS_TRACK, which dispatch sets from the
+def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -> str | None:
+    """Plan facts (U8.3 c): `planned` needs no open `DECISION NEEDED` in the branch's own plans,
+    owner and non-owner questions alike (`check_review.open_questions`, the classification
+    `blocked --class decision` reads). Shadow unless `plan_quality.plan_facts` is armed: then a note
+    only. Another checkout's worker (`--worker <branch>`) is read at its branch tip
+    (`refs/heads/<worker>`). Plans that cannot be read refuse only when armed (fail closed)."""
+    branch, head = checkout
+    try:
+        import check_plan_structure as cps
+        import check_review as review
+        import owner_questions as oq
+
+        armed, problem = cps.check_armed(root, "plan_facts")
+        if branch != worker:
+            head = _git(root, "rev-parse", "--verify", "-q", f"refs/heads/{worker}^{{commit}}") if worker else ""
+        plans = oq.own_plan_texts(root, head, worker) if worker and review.GIT_SHA.fullmatch(head or "") else None
+    except (Exception, SystemExit) as exc:
+        armed, problem, plans = True, f"plan facts unreadable ({type(exc).__name__})", None
+    if problem and not armed:
+        print(f"report: note — plan-quality policy: {problem}", file=sys.stderr)
+    if plans is None:
+        return (f"the plans of {worker or 'this worker'} cannot be read for open decisions"
+                f"{f' ({problem})' if problem else ''}" if armed else None)
+    found = cps.open_decisions(plans)
+    if not found:
+        return None
+    if not armed:
+        print(f"report: note (plan facts, shadow) — open decision before `planned`: {found[0]}",
+              file=sys.stderr)
+        return None
+    return (f"an open decision stands: {found[0]} — answer it, or report `blocked --class decision`"
+            + (f" (armed: {problem})" if problem else ""))
+
+
+def write_report(root: Path, state: str, **kw) -> dict:
+    """One report line into this host's file (`make_report`, then appended)."""
+    record = make_report(root, state, **kw)
+    append_report(root, record)
+    return record
+
+
+def append_report(root: Path, record: dict) -> None:
+    """Append one finished report line (v2.135 U2: the controller re-appends the line its
+    journal holds, by invocation, when the stream no longer shows it)."""
+    p = reports_path(root)
+    if p is None:
+        raise SystemExit("report: not a git clone — nowhere shared to write")
+    _append_report(p, record)
+
+
+def make_report(root: Path, state: str, *, issue: int | None, note: str, worker: str | None,
+                model: str | None = None, effort: str | None = None, execution: str | None = None,
+                usage: dict | None = None, track: str | None = None, by: str | None = None,
+                blocked_class: str | None = None, class_given: str | None = None,
+                class_check: str | None = None, question: str | None = None,
+                _checkout: tuple[str, str] | None = None, extra: dict | None = None) -> dict:
+    """One report line, not yet written. `track` (or PROCESS_TRACK, which dispatch sets from the
     issue's phase history) names the issue's track of the mandate's `steering` block; absent when
-    neither says one (v2.97)."""
+    neither says one (v2.97). `extra` (v2.135 U2): the controller's `pushed` carries its
+    invocation, nonce, phase and publisher; these keys win over the defaults."""
     checkout = _capture_checkout(root) if _checkout is None else _checkout
     branch, head = checkout
     worker = worker or os.environ.get("PROCESS_WORKER") or branch or default_worker(root)
@@ -256,13 +307,10 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
         **({"blocked_class": blocked_class} if blocked_class is not None else {}),
         **({"class_given": class_given} if class_given is not None else {}),
         **({"class_check": class_check} if class_check is not None else {}),
+        **(extra or {}),
     }
-    p = reports_path(root)
-    if p is None:
-        raise SystemExit("report: not a git clone — nowhere shared to write")
     if pins and record["branch"] == branch and _capture_checkout(root) == checkout:
         record.update(pins)
-    _append_report(p, record)
     return record
 
 
@@ -575,6 +623,11 @@ def main(argv: list[str]) -> int:
             return 2
         if why:
             note = f"[unverified: {why}] {note}".strip()
+    if a.state == "planned":
+        why = _open_decision_refusal(root, worker, checkout)
+        if why:
+            print(f"report: refusing `planned` — {why}", file=sys.stderr)
+            return 2
     fields = {"blocked_class": a.cls}
     if a.state == "blocked":
         fields.update(_question_class(root, worker, checkout, a.cls))
