@@ -153,6 +153,28 @@ class Project:
         return f"ep.hook_script = lambda home: {body!r}\n"
 
 
+FAKE_SSH = """#!/bin/sh
+# a stand-in ssh for `ssh://testhost/<abs path>` (ssh.variant simple: `host command`): the
+# command runs locally, so origin is an absolute remote URL backed by a bare repository here
+for a; do last=$a; done
+PATH="$(git --exec-path):$PATH" exec sh -c "$last"
+"""
+
+
+def ssh_origin(repo: Path, bare: Path, tmp: Path) -> str:
+    """Point `repo`'s origin at `bare` through an absolute remote URL (r2 F4: a local or
+    relative URL is unsupported for a controller publication)."""
+    ssh = tmp / "fake-ssh"
+    if not ssh.exists():
+        ssh.write_text(FAKE_SSH)
+        ssh.chmod(0o755)
+    url = f"ssh://testhost{bare}"
+    for args in (("remote", "set-url", "origin", url), ("config", "core.sshCommand", str(ssh)),
+                 ("config", "ssh.variant", "simple")):
+        _git(repo, *args)
+    return url
+
+
 def _setup(render, tmp_path: Path, *, hooks: bool = True, flag: bool = True) -> Project:
     home = render(tmp_path / "home", {"project_name": "d", "modules": {"git_hooks": hooks}})
     pol = home / "docs/process/model-policy.json"
@@ -171,6 +193,7 @@ def _setup(render, tmp_path: Path, *, hooks: bool = True, flag: bool = True) -> 
         r = subprocess.run([sys.executable, "scripts/process/install_hooks.py"], cwd=home, capture_output=True,
                            text=True, env=_env())
         assert r.returncode == 0, r.stderr
+    ssh_origin(home, bare, tmp_path)
     wt = tmp_path / "wt"
     _git(home, "worktree", "add", "-q", str(wt), BRANCH)
     return Project(home, bare, wt, tmp_path)
@@ -248,6 +271,7 @@ def test_happy_path_publishes_once_with_proof_and_exact_read(project):
     assert _remote(p.bare) == oid
     assert [x["state"] for x in p.pushed()] == ["pushed"] and p.pushed()[0]["invocation"] == p.rec["invocation"]
     assert p.pushed()[0]["phase"] == "execute" and p.pushed()[0]["publisher"] == "controller"
+    assert (p.pushed()[0]["branch"], p.pushed()[0]["head"]) == (BRANCH, oid)  # r2 F5: the verified identity
     assert [x["kind"] for x in p.journal()] == ["intent", "outcome", "report"]
     assert p.holds() == []  # no publish hold and no U2.4 exit hold
     _assert_i3(p)
@@ -256,11 +280,11 @@ def test_happy_path_publishes_once_with_proof_and_exact_read(project):
 
 
 @pytest.mark.parametrize("fault, first, then", [
-    ("after-intent", "start", "reported"),       # intent only, ref unchanged: one fresh attempt
+    ("after-intent", "start", "transport-outcome-missing"),  # no outcome: unknown, hold (r2 F7)
     ("after-proof", "start", "reported"),        # the hook died after its proof: git refused, retry
     ("after-outcome", "oid", "reported"),        # transport recorded: recover the report once
     ("after-report", "oid", "reported"),         # reported: nothing more
-    ("after-transport", "oid", "hold"),          # green proof, remote == OID, no outcome: hold (I3)
+    ("after-transport", "oid", "transport-unrecorded"),  # green proof, remote == OID, no outcome (I3)
 ])
 def test_kill_after_each_write(project, fault, first, then):
     """[R]"""
@@ -274,31 +298,37 @@ def test_kill_after_each_write(project, fault, first, then):
     if then == "reported":
         assert len(p.pushed()) == 1 and _remote(p.bare) == oid
     else:
-        assert p.pushed() == [] and "transport-unrecorded" in p.hold_reasons()
+        assert p.pushed() == [] and then in p.hold_reasons()
+        assert len([r for r in p.journal() if r["kind"] == "intent"]) == 1  # never a second transport
     p.tick()
     assert len(p.pushed()) == (1 if then == "reported" else 0)
     _assert_i3(p)
 
 
-def test_kill_after_the_report_claim_never_reports_twice(project):
-    """[R] The claim row is the once-only key: a crash between it and the report line holds."""
+def test_kill_after_the_report_claim_recovers_the_journals_line_once(project):
+    """[R] r2 F6: the claim row carries the whole line; a crash between the claim and the
+    stream append is recovered by appending that same line, once."""
     p = project()
     p.launch_worker()
+    oid = p.head()
     p.tick(driver=_exit_on_append("report", after=True))
     assert p.pushed() == []
     p.tick()
     p.tick()
-    assert p.pushed() == [] and "report-claimed-not-visible" in p.hold_reasons()
-    assert [x["kind"] for x in p.journal()].count("report") == 1
+    pushed, = p.pushed()
+    claim, = [r for r in p.journal() if r["kind"] == "report"]
+    assert pushed == {**claim["line"], "host": pushed["host"]} and pushed["head"] == oid
+    assert "report-claimed-not-visible" not in p.hold_reasons()
+    _assert_i3(p)
 
 
-def test_a_crash_after_the_report_then_a_trimmed_stream_never_reports_twice(project):
-    """[R] B1 finding 5: the once-only report is keyed in `publish.jsonl`, not in the trimmed
-    report stream."""
+def test_a_crash_after_the_report_then_a_trimmed_stream_re_appends_the_same_line_once(project):
+    """[R] B1 finding 5, r2 F6: the once-only report is keyed in `publish.jsonl`; a stream
+    trimmed while the session is still open gets the journal's own line again, never a second."""
     p = project()
     p.launch_worker()
     p.tick(driver=KILL["after-report"])
-    assert len(p.pushed()) == 1
+    first, = p.pushed()
     report = p.mod("report")
     path = report.reports_path(p.home)
     filler = {"worker": "other", "state": "idle", "epoch": int(time.time()), "note": "", "model": "m"}
@@ -307,7 +337,9 @@ def test_a_crash_after_the_report_then_a_trimmed_stream_never_reports_twice(proj
     assert p.pushed() == []  # our line was trimmed away
     p.tick()
     p.tick()
-    assert p.pushed() == [] and "report-claimed-not-visible" in p.hold_reasons()
+    again, = p.pushed()
+    assert again == first and [x["kind"] for x in p.journal()].count("report") == 1
+    _assert_i3(p)
 
 
 # --- stop and veto at the pause points ---------------------------------------------------------
@@ -523,10 +555,10 @@ def test_an_unreadable_remote_holds_and_recovers(project):
     p = project()
     p.launch_worker()
     oid = p.head()
-    _git(p.home, "remote", "set-url", "origin", str(p.tmp / "nowhere.git"))
+    _git(p.home, "remote", "set-url", "origin", f"ssh://testhost{p.tmp / 'nowhere.git'}")
     p.tick()
     assert "remote-unread" in p.hold_reasons() and p.journal() == []
-    _git(p.home, "remote", "set-url", "origin", str(p.bare))
+    _git(p.home, "remote", "set-url", "origin", f"ssh://testhost{p.bare}")
     p.tick()
     assert len(p.pushed()) == 1 and _remote(p.bare) == oid
     assert "remote-unread" not in p.hold_reasons()
@@ -669,18 +701,25 @@ def test_a_workers_own_pushed_report_does_not_move_a_controller_run(project):
     assert d.session_report(legacy, report.read_reports(p.home))["state"] == "pushed"
 
 
-def test_flag_off_the_tick_decides_as_the_base(project):
-    """[P] A legacy supervised execute record (no publisher): no journal, no hold, no push."""
+def test_flag_off_the_real_dispatcher_tick_decides_as_the_base(project):
+    """[P] r2 F8: a legacy supervised execute record (no publisher), the flag off, through the
+    real dispatcher CLI (`dispatch.py autopilot`, every step): the tick succeeds and decides as
+    the base — no journal, no publish hold, no push, the same hold reasons."""
     p = project(flag=False)
     d = p.mod("dispatch")
-    rec = p.launch_worker()
+    rec = p.launch_worker(completion=False)  # a legacy worker writes no completion result
     rec.pop("publisher")
     rec.pop("result")
     d._write_record(p.home, BRANCH, rec)
-    p.tick()
+    r = subprocess.run([sys.executable, "scripts/process/dispatch.py", "autopilot"], cwd=p.home,
+                       capture_output=True, text=True, env=_env(), timeout=600)
+    assert r.returncode == 0, r.stdout + r.stderr
     assert not (p.queue / "publish.jsonl").exists() and p.pushed() == []
     assert [h for h in p.holds() if h.get("source") == "publish"] == []
     assert _remote(p.bare) == rec["start_head"]
+    # the base's decisions for this record (measured on e4c54c32 through the same CLI): no hold
+    # of any source, the session record kept
+    assert p.holds() == [] and d._load_record(p.home, BRANCH) is not None
 
 
 def test_flag_armed_but_disarmed_after_launch_holds(project):
@@ -864,7 +903,7 @@ def test_r1_7_the_intent_binds_the_url_the_hook_and_the_reads_use(project):
     p.launch_worker()
     p.tick()
     intent, = [r for r in p.journal() if r["kind"] == "intent"]
-    assert intent["url"] == str(p.bare) and len(p.pushed()) == 1
+    assert intent["url"] == f"ssh://testhost{p.bare}" and len(p.pushed()) == 1
 
 
 def test_r1_8_a_scoped_lane_keeps_the_worker_route_with_a_note(project):
@@ -883,9 +922,8 @@ def test_r1_8_a_scoped_lane_keeps_the_worker_route_with_a_note(project):
 
 
 def test_r1_9_the_deadline_follows_the_suite_and_a_timeout_kills_the_hooks_group(project):
-    """[R] r1 F9: the deadline covers the longest configured suite; on the deadline the whole
-    process group of the push (the hook and its children) is killed and confirmed gone before
-    the one fresh attempt."""
+    """[R] r1 F9, r2 F7: the deadline covers the configured suites; on the deadline the push's
+    process group is killed and the publication holds — no retry beside a possible survivor."""
     p = project()
     ep, pre_push = p.mod("execute_publish"), p.mod("pre_push")
     stacks = {"app": {**PYTEST_STACK, "timeout": 7200}, "web": {**PYTEST_STACK, "paths": ["web/"], "timeout": 1800}}
@@ -898,13 +936,121 @@ def test_r1_9_the_deadline_follows_the_suite_and_a_timeout_kills_the_hooks_group
     hang = f"sleep 300 & echo $! > {shlex.quote(str(pid))}; sleep 300"
     p.tick(driver="ep.transport_deadline = lambda wt: 2\n" + p.hook(before=hang))
     outcome, = [r for r in p.journal() if r["kind"] == "outcome"]
-    assert outcome["rc"] == 124 and outcome["cleaned"] is True
+    assert outcome["rc"] == 124
     child = int(pid.read_text())
     with pytest.raises(ProcessLookupError):
         os.kill(child, 0)
+    assert "transport-timeout" in p.hold_reasons()
+    p.tick()  # r2 F7: a timed-out transport holds — descendants may outlive git; no retry
+    assert len([r for r in p.journal() if r["kind"] == "intent"]) == 1
+    assert _remote(p.bare) != oid and p.pushed() == []
+
+
+# --- review r2: one test per finding through the real entry points ----------------------------
+
+def test_r2_1_the_retry_runs_a_cacheable_gate_again(project):
+    """[R] r2 F1: a cacheable gate (a local `command` gate: its script is hashed) reads an
+    ignored input. The first transport is rejected after a green frame; the input turns red;
+    the retry's runner runs with `--no-cache`, so the gate runs again and the proof is red."""
+    p = project()
+    with (p.home / ".git/info/exclude").open("a") as fh:
+        fh.write("gate-input\n")
+    (p.wt / "gate-input").write_text("ok\n")
+    script = ("import pathlib, sys\n"
+              "sys.exit(0 if pathlib.Path('gate-input').read_text().strip() == 'ok' else 1)\n")
+    gate = {"local": {"module": None, "command": ["gate_local.py"]}}
+    p.launch_worker(files={"docs/process/gates.local.json": json.dumps(gate), "gate_local.py": script})
+    _reject(p, True)
     p.tick()
+    assert [x["verdict"] for x in p.proofs()] == ["green"]
+    _reject(p, False)
+    (p.wt / "gate-input").write_text("red\n")
+    p.tick()
+    assert [x["verdict"] for x in p.proofs()] == ["green", "red"] and "frame-red" in p.hold_reasons()
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r2_2_a_healed_publication_run_writes_no_stamp(project):
+    """[R] r2 F2: through the real test runner — a flaky test heals on the narrowed re-run
+    (`checks.receipt_binding` off). The proof is red and no SHA, tree or reach stamp is written,
+    so no later ordinary push can reuse that green."""
+    from test_test_select import _FLAKY_RUNNER, _FLAKY_TESTS, BACKEND
+    p = project()
+    stack = {**BACKEND, "runner": [sys.executable, "run.py", "{paths}"], "full": [sys.executable, "run.py"]}
+    cfg = {"stacks": {"backend": stack}, "red_ids": [{"stack": "backend", "narrow": True}]}
+    ut, heal = p.tmp / "ut", p.tmp / "heal-state"
+    ut.mkdir()
+    heal.mkdir()
+    (ut / "test_unit.py").write_text(_FLAKY_TESTS)
+    (heal / "FLAKE").write_text("x")
+    p.launch_worker(files={"docs/process/testing.local.json": json.dumps(cfg), "backend/run.py": _FLAKY_RUNNER,
+                           "backend/tests/api/test_api.py": "x = 2\n"})
+    r = p.tick(env={"UT": str(ut / "test_unit.py"), "HEAL_STATE": str(heal), "PYTEST_ADDOPTS": "",
+                    "PYTHONPATH": "", "PYTEST_PLUGINS": "", "PYTHONDONTWRITEBYTECODE": "1"})
+    proof, = p.proofs()
+    assert proof["verdict"] == "red" and not (heal / "FLAKE").exists(), (proof, r.stderr)  # it healed
+    stamps = Path(_git(p.wt, "rev-parse", "--path-format=absolute", "--git-path", "process-push-ok"))
+    assert not stamps.exists() or stamps.read_text().strip() == "", stamps.read_text()
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def _report_cli(cwd: Path, state: str, *, phase: str | None = None, extra: str = "") -> str:
+    env = f"PROCESS_PHASE={phase} " if phase else ""
+    return (f"(cd {shlex.quote(str(cwd))} && {env}{shlex.quote(sys.executable)} scripts/process/report.py "
+            f"{state} --worker {BRANCH} --note r2 {extra} >/dev/null)")
+
+
+def test_r2_3_a_newer_worker_line_does_not_release_a_steward_hold(project):
+    """[R] r2 F3: the steward blocks, then the worker's own line arrives (later epoch) before
+    the final check: the hold stays — only the steward releases it."""
+    p = project()
+    p.launch_worker()
+    before = (_report_cli(p.home, "blocked", extra="--class other") + "; sleep 1.1; "
+              + _report_cli(p.wt, "idle", phase="execute"))
+    p.tick(driver=p.hook(before=before))
+    assert [x["verdict"] for x in p.proofs()] == ["revoked"]
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r2_3_a_later_steward_line_releases_the_hold(project):
+    """[R] (a control: it passes on the r1 tree too) r2 F3: the steward's own later line from its checkout releases its hold."""
+    p = project()
+    p.launch_worker()
+    oid = p.head()
+    before = (_report_cli(p.home, "blocked", extra="--class other") + "; sleep 1.1; "
+              + _report_cli(p.home, "idle"))
+    p.tick(driver=p.hook(before=before))
+    assert [x["verdict"] for x in p.proofs()] == ["green"]
     assert _remote(p.bare) == oid and len(p.pushed()) == 1
-    _assert_i3(p)
+
+
+@pytest.mark.parametrize("kind", ["absolute", "file", "relative"])
+def test_r2_4_a_local_origin_url_holds_before_any_intent(project, kind):
+    """[R] r2 F4: a local, file or relative URL resolves per checkout (the controller's and the
+    worktree's): unsupported, a hold before the intent, nothing pushed."""
+    p = project()
+    p.launch_worker()
+    url = {"absolute": str(p.bare), "file": f"file://{p.bare}", "relative": "../origin.git"}[kind]
+    _git(p.home, "remote", "set-url", "origin", url)
+    p.tick()
+    assert "endpoint-unsupported" in p.hold_reasons() and p.journal() == []
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_r2_5_a_commit_during_the_reports_remote_read_withholds_the_report(project):
+    """[R] r2 F5: the report names the verified (branch, oid), and revocation is checked again
+    after the remote read: a local commit made during that read withholds the report."""
+    p = project()
+    p.launch_worker()
+    oid = p.head()
+    commit = f"subprocess.run(['git', '-C', {str(p.wt)!r}, 'commit', '-q', '--allow-empty', '-m', 'late'], check=True)"
+    driver = ("import subprocess\norig_rr = ep.remote_read\nn = [0]\n"
+              "def rr(root_, b, url):\n    n[0] += 1\n"
+              f"    if n[0] == 3:\n        {commit}\n"
+              "    return orig_rr(root_, b, url)\nep.remote_read = rr\n")
+    p.tick(driver=driver)
+    assert _remote(p.bare) == oid and p.pushed() == []
+    assert "revoked-after-transport" in p.hold_reasons()
 
 
 # --- the launch wiring with the flag on, and the chain after `pushed` ---------------------------
@@ -933,6 +1079,7 @@ def _e2e(render, tmp_path, *, flag: bool, hook: str | None = None):
     local.write_text(json.dumps(data))
     if hook is not None:
         (out / ".git/hooks/pre-push").write_text(hook)
+    ssh_origin(out, tmp_path / "origin.git", tmp_path)  # an absolute remote URL (r2 F4)
     return out
 
 

@@ -238,13 +238,29 @@ def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -
             + (f" (armed: {problem})" if problem else ""))
 
 
-def write_report(root: Path, state: str, *, issue: int | None, note: str, worker: str | None,
-                 model: str | None = None, effort: str | None = None, execution: str | None = None,
-                 usage: dict | None = None, track: str | None = None, by: str | None = None,
-                 blocked_class: str | None = None, class_given: str | None = None,
-                 class_check: str | None = None, question: str | None = None,
-                 _checkout: tuple[str, str] | None = None, extra: dict | None = None) -> dict:
-    """One report line into this host's file. `track` (or PROCESS_TRACK, which dispatch sets from the
+def write_report(root: Path, state: str, **kw) -> dict:
+    """One report line into this host's file (`make_report`, then appended)."""
+    record = make_report(root, state, **kw)
+    append_report(root, record)
+    return record
+
+
+def append_report(root: Path, record: dict) -> None:
+    """Append one finished report line (v2.135 U2: the controller re-appends the line its
+    journal holds, by invocation, when the stream no longer shows it)."""
+    p = reports_path(root)
+    if p is None:
+        raise SystemExit("report: not a git clone — nowhere shared to write")
+    _append_report(p, record)
+
+
+def make_report(root: Path, state: str, *, issue: int | None, note: str, worker: str | None,
+                model: str | None = None, effort: str | None = None, execution: str | None = None,
+                usage: dict | None = None, track: str | None = None, by: str | None = None,
+                blocked_class: str | None = None, class_given: str | None = None,
+                class_check: str | None = None, question: str | None = None,
+                _checkout: tuple[str, str] | None = None, extra: dict | None = None) -> dict:
+    """One report line, not yet written. `track` (or PROCESS_TRACK, which dispatch sets from the
     issue's phase history) names the issue's track of the mandate's `steering` block; absent when
     neither says one (v2.97). `extra` (v2.135 U2): the controller's `pushed` carries its
     invocation, nonce, phase and publisher; these keys win over the defaults."""
@@ -293,12 +309,8 @@ def write_report(root: Path, state: str, *, issue: int | None, note: str, worker
         **({"class_check": class_check} if class_check is not None else {}),
         **(extra or {}),
     }
-    p = reports_path(root)
-    if p is None:
-        raise SystemExit("report: not a git clone — nowhere shared to write")
     if pins and record["branch"] == branch and _capture_checkout(root) == checkout:
         record.update(pins)
-    _append_report(p, record)
     return record
 
 

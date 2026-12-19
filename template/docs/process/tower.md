@@ -623,43 +623,51 @@ the launch says why and keeps the worker route. The worker commits, writes
 the record's `result`, under the worktree's git-ignored
 `.process-work/publish/`) and exits without pushing. The tick step
 `execute_publish` (before the chain) checks the exit receipt, the completion
-digest and a clean exit head ahead of the start. It publishes only where
-origin pushes to the URL it fetches from (no `pushurl` or `pushInsteadOf`),
-binds that URL into the intent and reads origin's exact tip there. Under the
-branch lock it rechecks stop, veto and a steward hold (the report stream
-read strictly: a `blocked` line of the branch the worker did not write is a
-steward hold, an unreadable stream holds) and appends an `intent` with a
-fresh nonce to `publish.jsonl` in the dispatch queue folder. It pushes
+digest and a clean exit head ahead of the start. It publishes only to one
+absolute remote origin URL (`ssh://`, `git://`, `http(s)://` or
+`host:path`), the same for fetch and push in both checkouts; a local,
+relative or `file://` URL, a `pushurl` or a `pushInsteadOf` holds before
+anything is pushed. The intent binds that URL; the hook checks it and every
+read of origin uses it. Under the branch lock the step rechecks stop, veto
+and a steward hold and appends an `intent` with a fresh nonce to
+`publish.jsonl` in the dispatch queue folder. A steward hold is a `blocked`
+line of the branch the worker did not write (the report stream read
+strictly: an unreadable stream holds); only a later line from the steward's
+side on the same host releases it, never a worker's line. The step pushes
 exactly that commit through a pinned hook (`-c core.hooksPath=<tmp>`) that
 runs the controller checkout's `pre_push.py` and the controller's gate
-runner over the branch (`gate_runner.py --root`), never the branch's own.
-The frame always runs its gates (no SHA-stamp shortcut); after its checks it
-takes the branch lock once more (stop, veto, steward hold, newest intent,
-the bound URL) and writes the proof under `publish-proof/`: `green` only for
-a frame exit 0 on a named green route without a skip, exactly the one ref
-update, no owed lane, no heal, no refused evidence (an environment override
-such as `PYTEST_ADDOPTS` in `certificate_env`, a dirty tree) and — under
-`checks.receipt_binding` — a reusable receipt (a reused stamp or certificate
-without the binding is `unknown`). The push may take the gate budget, the
-configured suites and a margin; on that deadline the push's whole process
-group is killed and must be gone before the one retry. After git exits the
-controller appends `outcome`; a `pushed` report needs outcome 0, a green
-proof and an exact read of origin equal to the commit. Once outcome 0 is
-recorded nothing is pushed again: any other remote state holds. It claims
-the report once per invocation in the journal (a `report` row) and then
-writes `pushed` carrying the invocation; for such a run the chain counts
-only that line. Anything else holds once (scope `publish:<branch>`): an
-unsupported or changed endpoint, an unreadable origin, a ref already at the
-commit or moved, a red, unknown or revoked proof (never re-run), a transport
-that went unrecorded or whose cleanup is unconfirmed, a stop or veto after
-the hook's final check (git still sends; the report is withheld), a rejected
-transport after its one fresh attempt against the unchanged old ref, and a
-claimed report the stream no longer shows. A busy lane waits without
-counting. The board lists the open holds; an open publication whose session
-was stopped keeps a `publication-without-session` hold from the journal.
-Known limit: the tick holds the chain lock while it pushes, so a long frame
-delays the other tick steps. Rollback: unset the flag; a record launched
-armed then holds `flag-disarmed`.
+runner over the branch (`gate_runner.py --root … --no-cache`), never the
+branch's own. The frame always runs its gates (no SHA-stamp shortcut, no
+cached gate green), and a run that is green only through a heal writes no
+stamp. After its checks it takes the branch lock once more (stop, veto,
+steward hold, newest intent, the bound URL) and writes the proof under
+`publish-proof/`: `green` only for a frame exit 0 on a named green route
+without a skip, exactly the one ref update, no owed lane, no heal, no
+refused evidence (an environment override such as `PYTEST_ADDOPTS` in
+`certificate_env`, a dirty tree) and — under `checks.receipt_binding` — a
+reusable receipt (a reused stamp or certificate without the binding is
+`unknown`). After git exits the controller appends `outcome`. A `pushed`
+report needs outcome 0, a green proof and an exact read of origin equal to
+the commit, with stop, veto and steward hold checked again after that read;
+it names the verified branch and commit, never the worktree's live HEAD.
+The journal's `report` row holds the whole line before the stream gets it;
+a crash in between, or a trimmed stream while the session is open, gets
+that same line again, once per invocation. Once outcome 0 is recorded
+nothing is pushed again: any other remote state holds. Recovery is simple:
+one fresh attempt only after a recorded failed transport (a rejecting
+remote, a hook that died) against the unchanged old ref whose process group
+is confirmed gone. A transport that hit its deadline (the gate budget, the
+configured suites and a margin), a dead tick that left no outcome, a red,
+unknown or revoked proof (never re-run), an unsupported or changed
+endpoint, an unreadable origin, a ref already at the commit or moved, a stop
+or veto after the hook's final check (git still sends; the report is
+withheld) and a second failed transport all hold once (scope
+`publish:<branch>`). A busy lane waits without counting. The board lists
+the open holds; an open publication whose session was stopped keeps a
+`publication-without-session` hold from the journal. Known limit: the tick
+holds the chain lock while it pushes, so a long frame delays the other tick
+steps. Rollback: unset the flag; a record launched armed then holds
+`flag-disarmed`.
 
 ### Project step for systemd user timers
 

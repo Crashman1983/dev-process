@@ -163,15 +163,15 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
     the push goes — the merge-only checks are hard only on a merge push.
     `home` (v2.135 U2, a controller publication): the controller checkout's runner
-    orchestrates the gates of this checkout (`--root`) and answers with its verdict code
-    (0 green, red 1, abort 75, anything else unknown 2) — the candidate's own runner
-    never decides."""
+    orchestrates the gates of this checkout (`--root`), without its clean-HEAD cache
+    (`--no-cache`), and answers with its verdict code (0 green, red 1, abort 75, anything
+    else unknown 2) — the candidate's own runner never decides."""
     from gate_invoke import DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED  # noqa: PLC0415
     from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: PLC0415
 
     argv = gate_runner_argv(Path(home) if home else root)
     if argv is not None and home:
-        argv = [*argv, "--root", str(root), "--dispatch-verdict"]
+        argv = [*argv, "--root", str(root), "--no-cache", "--dispatch-verdict"]  # never a cached green
     if argv is None:
         _say(f"the process gates cannot start — {not_runnable_reason(root)}; the push is refused")
         return 1
@@ -691,9 +691,11 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     elif owed:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
         _say(f"no stamp — owed on the gate host: {', '.join(owed)}")
-    elif binding and healed:
+    elif healed and (binding or publish_home):
         # I4: a green only through a heal is no reusable green — the next push tests again
-        _say("no stamp — the tests were green only through a heal (checks.receipt_binding)")
+        # (a controller publication: always, whatever the binding)
+        _say("no stamp — the tests were green only through a heal"
+             + (" (checks.receipt_binding)" if binding else " (a controller publication)"))
     elif not skips:
         after = lane.evidence_suffix(root) if cfg else ""
         unclean, notes = _stamp_clean(root)
