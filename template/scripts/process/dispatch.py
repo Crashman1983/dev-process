@@ -573,21 +573,76 @@ def base_phase(cell_key: str) -> str:
     return "review" if cell_key == PLAN_REVIEW_CELL else cell_key
 
 
-def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str) -> tuple[str | None, str | None]:
+def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str,
+                     isolated: dict | None = None) -> tuple[str | None, str | None]:
     """(the effort the run passes, a note). A cell's own effort wins (and is refused by
     `effort_refusal` when the command cannot carry it); else `effort_defaults[<cell key>]`
     (a plan review also reads the `review` default) — dropped, with a note, when the
-    command has no {effort} placeholder: a default never makes a project's command fail."""
+    command has no {effort} placeholder: a default never makes a project's command fail.
+    `isolated` (armed `autopilot.codex_isolation` only): the Codex policy's
+    `isolated_effort_defaults`, read when neither names an effort."""
     if cell.effort:
         return cell.effort, None
     defaults = policy.get("effort_defaults") or {}
     effort = defaults.get(cell_key) or (defaults.get("review") if cell_key == PLAN_REVIEW_CELL else None)
+    if not effort and isolated is not None:
+        effort = isolated.get(cell_key) or (isolated.get("review") if cell_key == PLAN_REVIEW_CELL else None)
     if not effort:
         return None, None
     if "{effort}" not in command:
         return None, (f"effort_defaults.{cell_key} ({effort}) not passed — the command has no "
                       f"{{effort}} placeholder; the harness default applies")
     return effort, None
+
+
+ISOLATED_EFFORT_KEY = "isolated_effort_defaults"  # Codex policy, read only under `autopilot.codex_isolation`
+_ISOLATED_EFFORT_PAIR = ["-c", "model_reasoning_effort={effort}"]
+
+
+def _check_isolated_effort(data: dict, name: str) -> None:
+    """`isolated_effort_defaults`, when present, maps cells to efforts like `effort_defaults`."""
+    value = data.get(ISOLATED_EFFORT_KEY)
+    if value is not None and not (isinstance(value, dict) and all(
+            k in POLICY_CELLS and v in EFFORTS for k, v in value.items())):
+        raise SystemExit(f"dispatch: {name} `{ISOLATED_EFFORT_KEY}` must map cells ({'|'.join(POLICY_CELLS)}) "
+                         f"to efforts ({'|'.join(EFFORTS)}), got {value!r}")
+
+
+def isolated_command(command: str) -> str:
+    """A Codex command that carries the effort: unchanged with an `{effort}` placeholder,
+    else `-c model_reasoning_effort={effort}` put before its bare `{prompt}` argument
+    (the supervisor's accepted shape). A command without a bare `{prompt}` stays as it is."""
+    if "{effort}" in command:
+        return command
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    if "{prompt}" not in words:
+        return command
+    at = words.index("{prompt}")
+    return shlex.join([*words[:at], *_ISOLATED_EFFORT_PAIR, *words[at:]])
+
+
+def codex_isolation(root: Path, codex_policy: dict, cell_key: str, cell: Cell,
+                    command: str) -> tuple[Cell, dict | None, str]:
+    """Armed `autopilot.codex_isolation`, for a supervised Codex cell: (the cell with the
+    effort-carrying form of its `command`, the isolated defaults, ""), or a refusal.
+    Off: (cell, None, "")."""
+    if not autopilot_flag(root, "codex_isolation"):
+        return cell, None, ""
+    try:
+        _check_isolated_effort(codex_policy, CODEX_POLICY)
+    except SystemExit as exc:
+        return cell, None, str(exc).removeprefix("dispatch: ")
+    isolated = codex_policy.get(ISOLATED_EFFORT_KEY) or {}
+    return cell._replace(command=isolated_command(command)), isolated, ""
+
+
+def isolation_refusal(effort: str | None, cell_key: str) -> str:
+    return "" if effort else (f"`autopilot.codex_isolation` is armed but no effort is named for the "
+                              f"`{cell_key}` cell (its own, effort_defaults or {ISOLATED_EFFORT_KEY} in "
+                              f"{CODEX_POLICY}) — the user's Codex config never chooses it")
 
 
 _COMMAND_HARNESS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
@@ -4406,13 +4461,22 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if _fallback:
         if remote or plan_review != _fallback["plan_review"] or model != _fallback["model"]:
             raise ValueError("the published fallback no longer matches the normal review start")
+    isolated = None  # K3: armed `autopilot.codex_isolation`, a supervised Codex cell's effort is explicit
+    if codex:
+        cell, isolated, why = codex_isolation(root, policy, cell_key, cell, command_of(policy, cell_key, cell))
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
     why = effort_refusal(policy, cell_key, cell)
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
-    effort, effort_note = effective_effort(policy, cell_key, cell, command_of(policy, cell_key, cell))
+    effort, effort_note = effective_effort(policy, cell_key, cell, command_of(policy, cell_key, cell), isolated)
     if effort_note:
         print(f"dispatch: {effort_note}")
+    if isolated is not None and (why := isolation_refusal(effort, cell_key)):
+        print(f"dispatch: not starting — {why}", file=sys.stderr)
+        return 3
     if codex or runtime_harness(policy, phase) == "antigravity":
         why = _model_unclassed(root, model)
         if why:
@@ -4549,6 +4613,19 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
         codex = promoted = True
+        # K3: armed isolation re-resolves the promoted review's effort from the Codex variant
+        codex_policy = load_policy(root, harness="codex") if autopilot_flag(root, "codex_isolation") else None
+        if codex_policy is not None:
+            cell, isolated, why = codex_isolation(root, codex_policy, cell_key, cell,
+                                                  command_of(policy, cell_key, cell))
+            if not why:
+                effort, _note = effective_effort(codex_policy, cell_key, cell, command_of(policy, cell_key, cell),
+                                                 isolated)
+                why = isolation_refusal(effort, cell_key)
+            if why:
+                print(f"dispatch: not starting — {why}", file=sys.stderr)
+                return 3
+            label = labelled(model, effort)
     # U5.1: local only — a remote runner checks out the branch tip it finds, not a commit
     # pinned to the tip the delta was chosen on, so a remote hand-over gets no `since`
     delta_head = reviewed_tip(root, branch, remote=False, fetch=False) if armed and not lens and not remote \
@@ -8947,7 +9024,12 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # Group B (off until each task lands; the validator knows them first)
                    "repair", "budget", "execute_publish", "next_package",
                    # stream A of the prove-or-remove release (docs/process/autopilot.md)
-                   "lease", "cold_start", "repair_review", "repair_conflict")
+                   "lease", "cold_start", "repair_review", "repair_conflict",
+                   # one-runner release, stream K3: every supervised Codex phase runs with an explicit
+                   # effort (`isolated_effort_defaults` of the Codex policy); this release lands the
+                   # effort part only — the user's `~/.codex/config.toml` is still read until the
+                   # launcher stream adds `--ignore-user-config`
+                   "codex_isolation")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
