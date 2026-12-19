@@ -825,7 +825,7 @@ def _invocation_live(record: dict) -> bool:
     return False
 
 
-def suite_digest(root: Path) -> str | None:
+def suite_fingerprint(root: Path) -> str | None:
     """The suite configuration a closing run used: the bytes of `testing.local.json` (the
     `merge_suite` command and everything that shapes its run). None when unreadable."""
     import testing_config  # noqa: PLC0415
@@ -839,7 +839,7 @@ def suite_digest(root: Path) -> str | None:
 
 
 def authorize_close(root: Path, *, url: str, ref: str, old: str, new: str, suite: str) -> str | None:
-    """A fresh nonce bound to (url, ref, old, new), the suite configuration digest of the
+    """A fresh nonce bound to (url, ref, old, new), the suite configuration fingerprint of the
     run (review r3 #5) and this live invocation, or None."""
     import secrets  # noqa: PLC0415
 
@@ -863,7 +863,7 @@ def _auth_matches(root: Path, record: object, *, url: str | None, ref: str, old:
     """The push, the live invocation, and the suite configuration still the one that ran."""
     return (isinstance(record, dict) and url is not None
             and (record.get("url"), record.get("ref"), record.get("old"), record.get("new")) == (url, ref, old, new)
-            and isinstance(record.get("suite"), str) and record["suite"] == suite_digest(root)
+            and isinstance(record.get("suite"), str) and record["suite"] == suite_fingerprint(root)
             and _invocation_live(record))
 
 

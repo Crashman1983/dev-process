@@ -1131,6 +1131,7 @@ def test_an_offender_that_brought_the_suite_is_still_reported(render, tmp_path, 
         builds.append((base, dict(kw["shas"])))
         return wt, "train/x", list(subset), []
     monkeypatch.setattr(train, "build_train", build)
+    monkeypatch.setattr(train, "_umbrella_closing", lambda *_args: {})  # git is faked: no umbrella policy
     monkeypatch.setattr(train, "_run_gates", lambda *a, **k: True)
     monkeypatch.setattr(train, "_sh", lambda cwd, cmd, log, **kw: next(states))
     monkeypatch.setattr(train, "_git", lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))
