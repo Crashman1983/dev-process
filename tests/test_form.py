@@ -1038,3 +1038,21 @@ def test_report_verdict_names_a_severity_mismatch_and_allows_the_block(repo, sev
     run = ok(repo, "report", "verdict", "--report", REPORT, verdict)
     assert ("mismatch" in run.stderr) is named, run.stderr
     assert f"verdict: {verdict}" in path.read_text()
+
+
+def test_report_verdict_notes_a_blocker_without_the_field(repo):
+    """C6: `report verdict` notes a blocker that names no red test and gives no reason —
+    always, as a note only; the verdict is written all the same."""
+    ok(repo, *new_report(repo, "--out", REPORT))
+    path = repo / REPORT
+    raw = path.read_text()
+    path.write_text(raw.replace(
+        "## Acceptance", "FINDING sev=blocker action=fix by=codex the summary is lost\n\n## Acceptance"))
+    run = ok(repo, "report", "verdict", "--report", REPORT, "block")
+    assert "names no red test" in run.stderr and "the summary is lost" in run.stderr, run.stderr
+    assert "verdict: block" in path.read_text()
+    path.write_text(raw.replace("## Acceptance", "FINDING sev=blocker action=fix by=codex the summary is lost "
+                                "— no red test: only a reader sees it\n\n## Acceptance"))
+    run = ok(repo, "report", "verdict", "--report", REPORT, "block")
+    assert "red test" not in run.stderr, run.stderr
+

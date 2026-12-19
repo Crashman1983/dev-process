@@ -123,6 +123,9 @@ DEFAULTS = {
     # #267: armed, a pass's reviewer clears every candidate review cell of its tier
     # (`review_floor_problems`); `accept`: model-id prefixes of other families it takes
     "review_floor": {"armed": False, "accept": []},
+    # C6: armed, a blocker finding names its red test or says why there is none
+    # (`blocker_field_problems`); read through the trusted lookup
+    "blocker_red_field": False,
     "ranks": {"claude-haiku": 0, "claude-sonnet": 1, "claude-opus": 2, "claude-fable": 3},
     "families": ["gpt-", "gemini-", "deepseek-"],  # gpt-/gemini-/deepseek-: cross-model families
     # pytest's own defaults; a project with other `python_files`/`python_classes` names them
@@ -543,6 +546,116 @@ def review_floor_problems(root: Path, *, tier: int, verdict: str, model: str, ba
                        f"with a model of at least that class, or list an accepted other-family id "
                        f"under {POLICY_KEY}.review_floor.accept")
     return list(dict.fromkeys(out)), []
+
+
+# --- C6: a blocker names its red test, or says why there is none ----------------
+# A blocker is a `sev=blocker` FINDING line or a `**BLOCKER…` item (a maintainer report).
+# Its title carries `— red: <path>::<test>` or `— no red test: <one sentence>`: title
+# text, so the FINDING grammar and its readers stay as they are.
+_BLOCKER_FINDING = re.compile(r"^[ \t]*(?:[-*+][ \t]+)?[*_]*FINDING[ \t]+(?P<body>\S+=.*)$", re.MULTILINE)
+_FINDING_KEYS = {"sev", "action", "issue", "gate", "origin", "kind", "by", "class", "rule", "at"}
+# an item, not the rubric's prose (`**BLOCKER** is a regression`, `**BLOCKER**: a …`)
+_BLOCKER_ITEM = re.compile(r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*BLOCKER(?!\*)(?P<body>.*)$", re.MULTILINE)
+_BLOCKER_CLAUSE = re.compile(r"(?:—|–|--)[ \t]*(?P<kind>red|no red test)[ \t]*:[ \t]*(?P<text>[^—–]*?)[ \t*]*$",
+                             re.IGNORECASE)
+_TEST_PATH = re.compile(r"(?:\btests?/|[\w./-]+\.\w+::\w|\btest_\w+\.\w+)")
+
+
+def blockers(text: str) -> list[str]:
+    """The titles of the blocker findings of a review report, as rendered (fences and
+    comments removed)."""
+    shown = readable(text)
+    out = []
+    for m in _BLOCKER_FINDING.finditer(shown):
+        tokens = m.group("body").split()
+        fields: dict[str, str] = {}
+        i = len(tokens)
+        for j, token in enumerate(tokens):
+            name, eq, value = token.partition("=")
+            if not eq or name not in _FINDING_KEYS or not value or name in fields:
+                i = j
+                break
+            fields[name] = value
+        if fields.get("sev", "").lower() == "blocker":
+            out.append(" ".join(tokens[i:]))
+    out += [m.group("body").strip() for m in _BLOCKER_ITEM.finditer(shown)]
+    return out
+
+
+def blocker_clause(title: str) -> tuple[str, str] | None:
+    """(`red` | `no red test`, its text) of a blocker title; None: no clause."""
+    m = _BLOCKER_CLAUSE.search(title)
+    return (m.group("kind").lower(), m.group("text").strip()) if m else None
+
+
+def blocker_field_problems(text: str) -> list[str]:
+    """Each blocker of a report without the field: no clause, a `red:` naming no
+    `<path>::<test>`, an empty or placeholder reason, or a reason that names a test."""
+    out = []
+    for title in blockers(text):
+        short = title if len(title) <= 80 else title[:77] + "…"
+        clause = blocker_clause(title)
+        if clause is None:
+            out.append(f"blocker `{short}` names no red test — end its title with "
+                       f"`— red: <path>::<test>` or `— no red test: <one sentence>`")
+        elif clause[0] == "red" and not _NAMES_A_TEST.search(clause[1]):
+            out.append(f"blocker `{short}`: its `red:` clause cites no `<path>::<test>`")
+        elif clause[0] == "no red test" and not re.match(PLACEHOLDER + r"\S", clause[1]):
+            out.append(f"blocker `{short}`: `no red test:` gives no reason — one sentence why "
+                       f"no test can go red")
+        elif clause[0] == "no red test" and _TEST_PATH.search(clause[1]):
+            out.append(f"blocker `{short}`: the `no red test:` reason names a test — use "
+                       f"`— red: <path>::<test>`")
+    return out
+
+
+def blocker_counts(text: str) -> tuple[int, int]:
+    """(blockers, those whose clause is `red:`) — the maintainer count, exact on `red:`."""
+    titles = blockers(text)
+    return len(titles), sum(1 for t in titles if (c := blocker_clause(t)) and c[0] == "red")
+
+
+def blocker_field_armed(trusted: Trusted) -> bool | None:
+    """Whether a trusted ref arms C6; None: a trusted policy cannot be read."""
+    if trusted.problem:
+        return None
+    return any(v is True for v in trusted.flag("blocker_red_field"))
+
+
+def blocker_hold_problems(root: Path, *, keys: set, blocks: list[tuple[int, str]] | None, round_: int,
+                          head: str | None, base: str | None, carried, jrel: str = "") -> list[str]:
+    """C6 armed: a later round of the work is held while the standing block's report — the
+    review reports the commit adding the highest earlier block line adds or changes
+    (`_pass_commits(any_review=True)`) — still lacks the field. The report is read at E: as
+    this attestation carries it, else at head. A block written without a riding report has
+    none to hold on; a block outside the branch's commits is not the branch's."""
+    earlier = [r for r, _line in blocks or [] if r < round_]
+    if not earlier or not head:
+        return []
+    standing = max(earlier)
+    tip = integration_tip(root)
+    spec = [head, "--not", tip] if tip else [f"{base}..{head}"] if base else None
+    if spec is None:
+        return []
+    listed = _git(root, "rev-list", *spec)
+    if listed.returncode:
+        return [f"the commits of block round {standing} cannot be listed — the blocker field of its "
+                f"report cannot be checked"]
+    rels = sorted({p for _c, f, touched in _pass_commits(root, listed.stdout.split(), keys, jrel=jrel,
+                                                         any_review=True, all_passes=True)
+                   if f.get("verdict") == "block" and f.get("round") == str(standing)
+                   for p in touched if _is_report_path(p)})
+    riding = {rel: data for rel, data in carried if data is not None}
+    out: list[str] = []
+    for rel in rels:
+        text = riding[rel].decode("utf-8", errors="replace") if rel in riding else _show(root, head, rel)
+        if text is None:
+            out.append(f"{rel}, the report of block round {standing}, is not at head — carry it, "
+                       f"amended, with --with")
+            continue
+        out += [f"{rel} (block round {standing}): {p} — amend the report and carry it with --with "
+                f"before round {round_} is attested" for p in blocker_field_problems(text)]
+    return out
 
 
 # --- the measured families (T7, #478) ---------------------------------------------

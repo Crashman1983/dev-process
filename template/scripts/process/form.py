@@ -804,6 +804,9 @@ def _edit_report(args, root: Path) -> str:
         raw = "".join(lines)
         if note := verdict_mismatch(raw, args.verdict):
             print(f"form: note — verdict mismatch: {note}", file=sys.stderr)
+        # C6: always a note here; attest refuses only where a trusted policy arms it
+        for problem in ev.blocker_field_problems(raw):
+            print(f"form: note — {problem}", file=sys.stderr)
     _publish(root, rel, raw.encode("utf-8"), old)
     return rel
 

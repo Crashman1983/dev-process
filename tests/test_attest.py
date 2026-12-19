@@ -2266,3 +2266,86 @@ def test_review_floor_unarmed_legacy_tier1_without_range_passes(render, tmp_path
     out, _base, _head = _floor_repo(render, tmp_path, None)
     r = _floor_attest(out, model="claude-haiku-5")
     assert r.returncode == 0 and "review_floor" not in r.stderr, r.stderr
+
+
+# --- C6: a blocker names its red test or says why there is none, armed -------------
+
+C6 = {"review_evidence": {"blocker_red_field": True}}
+BARE = "FINDING sev=blocker action=fix issue=- gate=judgement at=widget.py:2 the widget answers 41\n"
+
+
+def _c6_report(root, name, body):
+    rep = root / ".process-work/reviews" / name
+    rep.parent.mkdir(parents=True, exist_ok=True)
+    rep.write_text("# Review\n\n" + body)
+    return str(rep.relative_to(root))
+
+
+def _c6_attest(root, verdict, *extra, round_="1"):
+    base = _git(root, "merge-base", "main", "HEAD").stdout.strip()
+    head = _git(root, "rev-parse", "HEAD").stdout.strip()
+    return subprocess.run([sys.executable, str(root / "scripts/process/attest.py"), "--work", "widget",
+                           "--tier", "2", "--model", "claude-opus-5", "--reviewer", "fresh",
+                           "--independence", "bundle,non-implementing,cross-model", "--verdict", verdict,
+                           "--round", round_, "--base", base, "--head", head, *extra, "."],
+                          cwd=root, capture_output=True, text=True)
+
+
+def _block_then_change(root, body=BARE):
+    rel = _c6_report(root, "round-1.md", body)
+    r = _c6_attest(root, "block", "--with", rel, "--commit")
+    assert r.returncode == 0, r.stdout + r.stderr
+    (root / "widget.py").write_text("def widget():\n    return 42  # fixed\n")
+    _git(root, "commit", "-qam", "fix: the answer")
+    return rel, r
+
+
+def test_blocker_field_keeps_the_block_and_holds_the_next_round(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path, C6)
+    rel, r = _block_then_change(out)
+    assert "names no red test" in r.stderr and "the widget answers 41" in r.stderr, r.stderr
+    shard = next((out / ".process-work/journal").rglob("*.md"))
+    committed = _git(out, "show", f"HEAD~1:{shard.relative_to(out).as_posix()}").stdout
+    assert "verdict=block" in committed, committed
+    ev = _c6_report(out, "round-2.md", EVIDENCE)
+    r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
+    assert r.returncode == 1 and "block round 1" in r.stderr and rel in r.stderr, r.stdout + r.stderr
+    (out / rel).write_text("# Review\n\n" + BARE.rstrip("\n") + " — no red test: only a reader sees the answer\n")
+    _git(out, "commit", "-qam", "docs: the blocker's field")
+    r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_blocker_field_refuses_a_pass_when_armed(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path, C6)
+    rel = _c6_report(out, "evidence.md", EVIDENCE + BARE)
+    r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
+    assert r.returncode == 1 and "names no red test" in r.stderr and "blocker_red_field" in r.stderr, r.stderr
+    rel = _c6_report(out, "evidence.md", EVIDENCE + BARE.rstrip("\n") + " — red: tests/test_widget.py::test_widget\n")
+    r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
+    assert r.returncode == 0, r.stderr
+
+
+def test_blocker_field_rejects_empty_and_test_naming_reasons(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path, C6)
+    title = BARE.rstrip("\n")
+    for clause, says in ((" — no red test:", "gives no reason"), (" — no red test: <reason>", "gives no reason"),
+                         (" — no red test: see tests/test_widget.py", "names a test"),
+                         (" — red: the widget test", "cites no `<path>::<test>`")):
+        rel = _c6_report(out, "evidence.md", EVIDENCE + title + clause + "\n")
+        r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
+        assert r.returncode == 1 and says in r.stderr, (clause, r.stderr)
+    rel = _c6_report(out, "evidence.md", EVIDENCE + title + " — no red test: only a reader sees the answer\n")
+    r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
+    assert r.returncode == 0, r.stderr
+
+
+def test_blocker_field_unarmed_is_the_base(render, tmp_path):
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    rel = _c6_report(out, "evidence.md", EVIDENCE + BARE)
+    r = _c6_attest(out, "pass", "--with", rel, "--dry-run")
+    assert r.returncode == 0 and "red test" not in r.stderr, r.stderr
+    _block_then_change(out)
+    ev = _c6_report(out, "round-2.md", EVIDENCE)
+    r = _c6_attest(out, "pass", "--with", ev, "--dry-run", round_="2")
+    assert r.returncode == 0 and "red test" not in r.stderr, r.stdout + r.stderr
