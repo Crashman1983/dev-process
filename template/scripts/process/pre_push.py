@@ -158,14 +158,21 @@ def _changed(root: Path, updates: list) -> set[str]:
 
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
            lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False,
-           no_cache: bool = False) -> int:
+           no_cache: bool = False, home: str | None = None) -> int:
     """The process gates, launched as every other caller launches them
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
-    the push goes — the merge-only checks are hard only on a merge push."""
+    the push goes — the merge-only checks are hard only on a merge push.
+    `home` (v2.135 U2, a controller publication): the controller checkout's runner
+    orchestrates the gates of this checkout (`--root`), without its clean-HEAD cache
+    (`--no-cache`), and answers with its verdict code (0 green, red 1, abort 75, anything
+    else unknown 2) — the candidate's own runner never decides."""
+    from gate_invoke import DISPATCH_ABORT, DISPATCH_GIT_RED, DISPATCH_RED  # noqa: PLC0415
     from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: PLC0415
     from receipts import STATION_ENV  # noqa: PLC0415
 
-    argv = gate_runner_argv(root)
+    argv = gate_runner_argv(Path(home) if home else root)
+    if argv is not None and home:
+        argv = [*argv, "--root", str(root), "--no-cache", "--dispatch-verdict"]  # never a cached green
     if argv is None:
         _say(f"the process gates cannot start — {not_runnable_reason(root)}; the push is refused")
         return 1
@@ -174,7 +181,7 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
     if fresh_verdict:
         # the armed push: no clean-HEAD cache, and B's runner verdict, never a lookalike text
         argv = [*argv, "--no-cache", "--dispatch-verdict"]
-    elif no_cache:  # a tainted head (r2 #5): the gates run, and leave no stamp
+    elif no_cache and not home:  # a tainted head (r2 #5): the gates run, and leave no stamp
         argv = [*argv, "--no-cache"]
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
@@ -193,6 +200,8 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
              "PyYAML 6); if the lines above are uv's own error (`×`, `Caused "
              "by:`), uv could not provide it — a launch problem, not a gate "
              "finding (docs/process/testing.md, \"Without the package index\")")
+    if home:
+        return {0: 0, DISPATCH_RED: 1, DISPATCH_GIT_RED: 1, DISPATCH_ABORT: 75}.get(r.returncode, 2)
     return 0 if r.returncode == 0 else 1
 
 
@@ -633,12 +642,16 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     if klass == "branch" and changed is not None and head:
         code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
         reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths) + hp)
+    publish_home = ran.get("publish_home")  # v2.135 U2: a controller publication's pinned frame
+    # a publication never reuses evidence: no stamp is read (SHA, tree, delta) and no
+    # certificate is looked up below — its tests run fresh
     stamps = (_stamps(root) if not skips and suffix is not None and cacheable_base and line_suffix is not None
-              else set())
+              and not publish_home else set())
     sha_hit = bool(head) and sha_key in stamps
     if sha_hit and not armed["reuse_gates"]:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
+        ran.update(green="sha-stamp", binding=binding)  # what a publish proof reads (U2, I4)
         return 0
     # v2.135 U6.2 (`checks.reuse_gates`): the exact-SHA hit reuses the tests only; the
     # gates go through the gate runner, whose own receipt decides whether they run
@@ -654,9 +667,11 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         with tempfile.TemporaryDirectory(prefix="process-form-receipt-") as directory:
             receipt = Path(directory) / "form"
             gate_env = {**env, RECEIPT_ENV: str(receipt), "PRE_COMMIT_TO_REF": updates[0].local_sha}
-            # the base call when untainted (flags off: unchanged)
-            if _gates(root, gate_env, [ln.remote_ref for ln in lines], **({"no_cache": True} if tainted else {})):
-                return 1
+            gated = _gates(root, gate_env, [ln.remote_ref for ln in lines],
+                           **({"no_cache": True} if tainted else {}),
+                           **({"home": publish_home} if publish_home else {}))  # the base call otherwise
+            if gated:
+                return gated
             try:
                 gate_report = receipt.read_text(encoding="utf-8").strip()
             except (OSError, UnicodeError):
@@ -688,7 +703,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             route["push_range"] = (line.remote_sha, line.local_sha)
         try:
             rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree,
-                                 hits=hits, touched_range=changed, **route)
+                                 hits=hits, touched_range=changed, lookup=not publish_home, **route)
         except test_select.Unjudgeable as exc:
             _say(f"cannot select tests: {exc}")
             return 2
@@ -702,11 +717,14 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     elif owed:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
         _say(f"no stamp — owed on the gate host: {', '.join(owed)}")
-    elif binding and healed:
+    elif healed and (binding or publish_home):
         # I4: a green only through a heal is no reusable green — the next push tests again
-        _say("no stamp — the tests were green only through a heal (checks.receipt_binding)")
-    elif binding and repeated:
-        _say("no stamp — the tests were green only on a repeated run (checks.receipt_binding)")
+        # (a controller publication: always, whatever the binding)
+        _say("no stamp — the tests were green only through a heal"
+             + (" (checks.receipt_binding)" if binding else " (a controller publication)"))
+    elif repeated and (binding or publish_home):
+        _say("no stamp — the tests were green only on a repeated run"
+             + (" (checks.receipt_binding)" if binding else " (a controller publication)"))
     elif binding and hits:
         # review B4-r3 #3: the green came from a certificate this push did not revalidate
         # against a stamp — the stamp would outlive it; the next push reads the certificate
@@ -727,6 +745,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
         problem = problem or ("its gates went red in this train (a gate flake)" if tainted else None) \
             or ("the selection range cannot be told" if line_suffix is None else None)
+        ran["refusal"] = problem  # v2.135 U2: an evidence refusal is no publish proof either
         if problem:
             _say(f"no stamp — {problem}")
         else:
@@ -739,10 +758,15 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             _write_stamps(root, keys)
             if notes:
                 _say(f"stamp written — uncommitted notes left aside ({notes} file(s))")
+    # v2.135 U2: how this push went green, for a controller publication's proof (I4)
+    ran.update(green=("tree-stamp" if tree_hit else "delta-stamp" if delta else
+                      ("certificate" if hits else "run") if wants_tests else "no-tests"),
+               binding=binding, owed=list(owed), healed=healed, hits=list(hits))
     return 0
 
 
 ARMED_CONTEXT_ENV = merge_route.ARMED_CONTEXT_ENV
+PUBLISH_CONTEXT_ENV = "PROCESS_PUBLISH_CONTEXT"  # = execute_publish.CONTEXT_ENV
 _ARMED_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 # what git hands a hook itself, besides the push's private config
 _ARMED_HOOK_ENV = ("GIT_DIR", "GIT_INDEX_FILE", *_ARMED_CONFIG_ENV)
@@ -850,6 +874,8 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
     rc = 1
     armed = env.pop(ARMED_CONTEXT_ENV, None)
     os.environ.pop(ARMED_CONTEXT_ENV, None)  # never inherited by a gate, a suite or a test
+    publish = env.pop(PUBLISH_CONTEXT_ENV, None)  # v2.135 U2: a controller publication's pinned hook
+    os.environ.pop(PUBLISH_CONTEXT_ENV, None)
     try:
         # git hands the hook GIT_DIR, GIT_INDEX_FILE, …: a gate or test that
         # builds its own repo would write into this one. Ordinary suites inherit
@@ -858,10 +884,22 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
         # hook and the push's private config (`_armed_child_env`), refuse before the drop.
         overrides = [] if armed is None else repository_overrides(env, os.environ, allow=_ARMED_HOOK_ENV)
         drop_local_env(env, os.environ)
+        if publish is not None:  # the pinned hooksPath is the push's alone, as the armed train's
+            try:
+                ran["publish_home"] = str(json.loads(publish)["home"])
+            except (ValueError, KeyError, TypeError):
+                ran["publish_home"] = "\0unreadable"  # hook_verdict refuses the context
+            env = _armed_child_env(env, route=True)
+            for name in [*_ARMED_CONFIG_ENV, *(k for k in os.environ if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")))]:
+                os.environ.pop(name, None)
         if overrides:
             _say(f"armed push: inherited Git repository environment {', '.join(overrides)} — refused")
             return rc
         rc = _run(root, lines, env, ran) if armed is None else _run_armed(root, lines, env, ran, armed, url)
+        if publish is not None:  # the proof writer: final authorization, then the proof (I3)
+            import execute_publish  # noqa: PLC0415
+            rc = 1 if armed is not None else execute_publish.hook_verdict(
+                publish, root, lines, rc, merge_route.process_skips(env), ran, url)
         return rc
     except Exception as exc:  # noqa: BLE001 — a crash is a refusal, never a pass
         _say(f"the frame failed ({type(exc).__name__}: {exc}) — the push is refused")

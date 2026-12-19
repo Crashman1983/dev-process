@@ -614,6 +614,71 @@ A part the owner holds (an open or unknown veto window, a
 trigger clears; an unreadable origin keeps it as it is and raises none.
 Single-plan work keeps its owner round-cap question.
 
+**Controller publication (`autopilot.execute_publish`, off by default).**
+Armed, a local supervised Codex execute (not quick, warm or remote) whose
+clone runs the standalone pre-push guard or no pre-push hook, and which has
+no scoped test lane configured, is published by the controller; otherwise
+the launch says why and keeps the worker route. The worker commits, writes
+`{"head": …}` to the launch's completion file (`$PROCESS_COMPLETION`, kept in
+the record's `result`, `.process-work/publish/completion-*.json`, ignored by
+that exact rule) and exits without pushing. The launch also binds the
+approved hook chain and the execute base (origin's branch commit at the
+phase start). The tick step
+`execute_publish` (before the chain) checks the exit receipt, the completion
+digest and a clean exit head strictly ahead of the execute base (a restarted
+execute with nothing new to commit still publishes) that keeps the launch
+HEAD. A changed hook chain holds, before the push and again at the frame's
+final check. It publishes only to one
+absolute remote origin URL (`ssh://`, `git://`, `http(s)://` or
+`host:path`), the same for fetch and push in both checkouts; a local,
+relative or `file://` URL, a `pushurl` or a `pushInsteadOf` holds before
+anything is pushed. The intent binds that URL; the hook checks it and every
+read of origin uses it. Under the branch lock the step rechecks stop, veto
+and a steward hold and appends an `intent` with a fresh nonce to
+`publish.jsonl` in the dispatch queue folder. A steward hold is a `blocked`
+line of the branch the worker did not write (the report stream read
+strictly: an unreadable stream holds). Holds are judged per source (the
+local stream or one published report ref, never a line's `host` field):
+each source's newest steward block needs a later steward-side line of that
+source that is not `blocked`; a worker's line never releases one. The step pushes
+exactly that commit through a pinned hook (`-c core.hooksPath=<tmp>`) that
+runs the controller checkout's `pre_push.py` and the controller's gate
+runner over the branch (`gate_runner.py --root … --no-cache`), never the
+branch's own. A publication never reuses evidence: the frame reads no stamp
+and looks up no certificate, so its tests run fresh, and its gates run
+uncached; a run that is green only through a heal writes no stamp. After its
+checks the frame takes the branch lock once more, refreshes the published
+reports from the bound URL under it (a failed fetch refuses), and rechecks (stop, veto, steward
+hold, newest intent, the bound URL, the hook chain) and writes the proof
+under `publish-proof/`: `green` only for a frame exit 0 on a fresh route
+(`run`, or `no-tests` where nothing is testable) without a skip, exactly
+the one ref update, no owed lane, no heal and no refused evidence (an
+environment override such as `PYTEST_ADDOPTS` in `certificate_env`, a dirty
+tree). After git exits the controller appends `outcome`. A `pushed`
+report needs outcome 0, a green proof and an exact read of origin equal to
+the commit, with stop, veto and steward hold checked again after that read;
+it names the verified branch and commit, never the worktree's live HEAD.
+The journal's `report` row holds the whole line before the stream gets it,
+and the publication stays open on the board until the line is seen there
+(a `reported` row). A crash in between, or a trimmed stream while the
+session is open, gets that same line again once per invocation, after the
+same checks as the first append; any mismatch holds. Once outcome 0 is recorded
+nothing is pushed again: any other remote state holds. Recovery is simple:
+one fresh attempt only after a recorded failed transport (a rejecting
+remote, a hook that died) against the unchanged old ref whose process group
+is confirmed gone. A transport that hit its deadline (the gate budget, the
+configured suites and a margin), a dead tick that left no outcome, a red,
+unknown or revoked proof (never re-run), an unsupported or changed
+endpoint, an unreadable origin, a ref already at the commit or moved, a stop
+or veto after the hook's final check (git still sends; the report is
+withheld) and a second failed transport all hold once (scope
+`publish:<branch>`). A busy lane waits without counting. The board lists
+the open holds; an open publication whose session was stopped keeps a
+`publication-without-session` hold from the journal. Known limit: the tick
+holds the chain lock while it pushes, so a long frame delays the other tick
+steps. Rollback: unset the flag; a record launched armed then holds
+`flag-disarmed`.
+
 ### Project step for systemd user timers
 
 On the dispatch host, use the dispatch account and its controller checkout.

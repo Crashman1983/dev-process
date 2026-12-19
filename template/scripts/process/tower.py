@@ -2511,9 +2511,23 @@ def slow_sections(root: Path, table: dict) -> dict:
 
 
 def board(root: Path) -> list[dict]:
-    """The board: every open autopilot hold (`dispatch.open_holds`, its one reader)."""
-    from dispatch import open_holds  # noqa: PLC0415
-    return open_holds(root)
+    """The board: every open autopilot hold (`dispatch.open_holds`, its one reader), plus each
+    open controller publication of `publish.jsonl` that no open `publish` hold names yet (v2.135
+    U2): one in flight, or one whose session was stopped. No journal: the holds alone."""
+    import dispatch  # noqa: PLC0415
+    import execute_publish  # noqa: PLC0415
+    held = dispatch.open_holds(root)
+    try:
+        pending = execute_publish.open_publications(root, dispatch)
+    except (OSError, ValueError) as exc:
+        return [*held, {"id": "publish:journal", "reason": "journal-unreadable", "scope": "publish:journal",
+                        "source": "publish", "detail": {"why": str(exc)}}]
+    named = {(h.get("detail") or {}).get("invocation") for h in held
+             if h.get("source") == "publish" and isinstance(h.get("detail"), dict)}
+    return [*held, *({"id": f"publish:{o['invocation'][:12]}", "reason": "publication-open",
+                      "scope": f"publish:{o['branch']}", "source": "publish",
+                      "detail": {"invocation": o["invocation"], "why": f"last row {o['last']}"}}
+                     for o in pending if o["invocation"] not in named)]
 
 
 def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,

@@ -4511,7 +4511,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return codex_refused(exc)
     log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
     bind_phase_base = supervised and phase == "review" and not plan_review and not lens
-    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base else phase_base(root, branch)}
+    # None when origin could not be asked: for the worker the same "" as before, but a controller
+    # publication must not bind an unread base as "not on origin" (v2.135 B3)
+    base_read = None if bind_phase_base else _remote_head_or_none(root, branch)
+    extra = {**worker_vars, "PROCESS_PHASE_BASE": base_read or ""}
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
@@ -4579,6 +4582,17 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                         extra["PROCESS_PHASE_BASE"] = published
                         if published == head0:
                             rec["phase_base"] = published
+            if phase == "execute":  # v2.135 U2: one publisher per invocation, chosen at launch
+                import execute_publish  # noqa: PLC0415
+                chosen, why = execute_publish.launch_plan(root, _this(), wt, harness=rec["harness"],
+                                                          phase=phase, quick=quick, warm=warm, remote=bool(remote),
+                                                          base=base_read)
+                if why:
+                    print(f"dispatch: controller publication not chosen — {why}; the worker pushes")
+                if chosen is not None:
+                    rec.update(chosen)
+                    extra[execute_publish.COMPLETION_ENV] = chosen["result"]
+                    argv = [*argv[:-1], argv[-1] + execute_publish.PROMPT]
             with _fallback_launch(root, rec, _fallback):
                 _spawn_mark()  # the supervisor may own a worker even when the launch then fails
                 minutes = policy.get("review_timeout_minutes", 15) if phase == "review" else policy.get("timeout_minutes", 120)
@@ -7318,7 +7332,11 @@ def session_report(rec: dict, reports: list[dict]) -> dict | None:
     `planned` is not what its execute session said)."""
     started = int(rec.get("started") or 0)
     best = None
+    # U2: a controller-published run's `pushed` is the controller's line for this invocation
+    own = rec.get("invocation") if rec.get("publisher") == "controller" else None
     for r in reports:  # file order: of two reports in one second, the later line wins
+        if own and r.get("state") == "pushed" and r.get("invocation") != own:
+            continue
         if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started \
                 and (best is None or int(r.get("epoch") or 0) >= int(best.get("epoch") or 0)):
             best = r
@@ -9025,8 +9043,16 @@ def _autopilot_budget(root: Path, *, dry_run: bool = False) -> int:
     return 0
 
 
+def _autopilot_execute_publish(root: Path, *, dry_run: bool = False) -> int:
+    """U2 (`execute_publish.py`): publish finished `publisher=controller` execute runs. Only a
+    launch with the flag armed sets the publisher: flags off, no record and no journal — a no-op."""
+    import execute_publish  # noqa: PLC0415
+    return sum(1 for v in execute_publish.tick(root, _this(), dry_run=dry_run).values() if v.startswith("hold:"))
+
+
 TICK_STEPS = (
     ("exit_holds", "_autopilot_exit_holds", "controller"),  # before anything retires a record
+    ("execute_publish", "_autopilot_execute_publish", "controller"),  # U2: before the chain reads `pushed`
     ("review_handoffs", "_autopilot_review_handoffs", "controller"),
     ("watch_prompts", "_autopilot_prompts", "controller"),
     ("next_package", "_autopilot_next_package", "controller"),
