@@ -80,3 +80,5 @@ DECISION 2026-12-19 lead: the `via=` token is cut at M's plan cap (it would chan
 DECISION 2026-12-19 lead: D may change the one stamp-hit print in `gate_runner.py` (a skipped gate reads as skipped); B keeps the stamp functions. D's tests go in D's own test file, not in `tests/test_receipt_i4.py`.
 DECISION 2026-12-19 lead: C6 (blocker red-test field) may edit `tools/plan_quality.py` and one sentence in `MAINTAINING.md`; both are maintainer files without a stream owner.
 DECISION 2026-12-19 lead: #275 tier floor rolled to the next release at stream C's plan review round 1 (cut rule; three of six blockers sat in it).
+
+DECISION 2026-12-19 lead: the registry entries of streams A, B, C and D land in one integration commit after all streams merged (one writer for `mechanisms.json`, no merge conflicts), instead of one per stream as the seams table says.
