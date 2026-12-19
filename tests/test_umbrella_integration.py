@@ -613,6 +613,8 @@ def test_i5_bare_common_repository_reads_no_flag(repo, tmp_path):
     git("clone", "-q", "--bare", str(origin), str(common))
     cgit = lambda *a, **k: git(f"--git-dir={common}", *a, **k)  # noqa: E731
     cgit("config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+    cgit("config", "user.name", "t")  # a fresh clone carries no identity (CI runners have none)
+    cgit("config", "user.email", "t@t")
     cgit("fetch", "-q", "origin")
     wt = tmp_path / "bare-wt"
     cgit("worktree", "add", "-q", "-b", "lead", str(wt), "origin/main")
