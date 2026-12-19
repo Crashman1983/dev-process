@@ -194,6 +194,19 @@ def test_write_lint_install_is_idempotent(render, tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert json.loads(settings.read_text(encoding="utf-8")) == FOREIGN
 
+    # a foreign hook the user put into the write-lint group survives the removal
+    _install(out, "--write-lint")
+    mixed = json.loads(settings.read_text(encoding="utf-8"))
+    group = next(g for g, _ in _write_lint_entries(mixed))
+    group["hooks"].append({"type": "command", "command": "echo mine"})
+    settings.write_text(json.dumps(mixed, indent=2), encoding="utf-8")
+    r = _install(out, "--no-write-lint")
+    assert r.returncode == 0, r.stdout + r.stderr
+    left = json.loads(settings.read_text(encoding="utf-8"))
+    assert _write_lint_entries(left) == []
+    assert {"matcher": "Edit|Write|MultiEdit",
+            "hooks": [{"type": "command", "command": "echo mine"}]} in left["hooks"]["PostToolUse"]
+
     # an unparseable file is refused and left untouched
     broken = b'{"permissions": {"allow": [}\n'
     settings.write_bytes(broken)

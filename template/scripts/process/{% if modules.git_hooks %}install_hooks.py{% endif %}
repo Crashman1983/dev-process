@@ -156,13 +156,22 @@ def set_write_lint(root: Path, enable: bool) -> tuple[int, str]:
         hooks["PostToolUse"] = post
         data["hooks"] = hooks
     else:
-        post[:] = [g for g in post if not _is_write_lint(g)]
+        kept = []
+        for group in post:
+            if _is_write_lint(group):
+                group["hooks"] = [h for h in group["hooks"]
+                                  if not (isinstance(h, dict)
+                                          and WRITE_LINT_REL in str(h.get("command", "")))]
+                if not group["hooks"]:
+                    continue
+            kept.append(group)
+        post[:] = kept
         if not post:
             del hooks["PostToolUse"]
         if not hooks:
             del data["hooks"]
     settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+    settings.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     if enable:
         return 0, (f"install_hooks: wrote the write-lint hook to {shown} (PostToolUse "
                    f"{WRITE_LINT_MATCHER} -> {WRITE_LINT_REL}; the push gate stays the guarantee)")
