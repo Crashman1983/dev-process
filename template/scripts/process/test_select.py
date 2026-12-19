@@ -466,11 +466,15 @@ class Outcome(int):
 
     healed: bool
     repeated: bool  # B4 verify #4: green only on the repeat of an aborted attempt
+    # v2.136 Q: with rc 1 only — the red came only from these quarantined ids (the branch
+    # push's `quarantine`). The exit stays 1: a caller that does not read it sees a red
+    suppressed: tuple
 
-    def __new__(cls, rc: int, healed: bool = False, repeated: bool = False):
+    def __new__(cls, rc: int, healed: bool = False, repeated: bool = False, suppressed=()):
         obj = super().__new__(cls, int(rc))
         obj.healed = bool(healed)
         obj.repeated = bool(repeated)
+        obj.suppressed = tuple(suppressed) if int(rc) == 1 else ()
         return obj
 
     @property
@@ -482,25 +486,32 @@ def run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
         owed: list[str] | None = None, tree: str | None = None, hits: list[str] | None = None,
         push_range: tuple[str, str] | None = None, lookup: bool = True,
         certified: list[tuple[str, list[str]]] | None = None, timeout: float | None = None,
-        full_head: str | None = None, touched_range: frozenset[str] | set[str] | None = None) -> Outcome:
+        full_head: str | None = None, touched_range: frozenset[str] | set[str] | None = None,
+        quarantine: dict | None = None) -> Outcome:
     """`owed`, when given, receives the stacks this branch push left to the gate host;
     `hits`, when given, the kind of the certificate that spared the run (no test ran).
     `touched_range` (v2.135 I4): the touched set of this run's comparison range (None:
     unknown) — what a certificate reader under `checks.receipt_binding`
-    compares a healed certificate's range with. Returns an `Outcome` (an int)."""
+    compares a healed certificate's range with. Returns an `Outcome` (an int).
+    `quarantine` (v2.136 Q, the local branch push's only): `{"entries", "touched"}`; a
+    red only from those ids returns 1 with `Outcome.suppressed`, never a green or a
+    certificate. Ignored for a merge class or a certifying run."""
+    if klass != "branch" or certify or full_head is not None:
+        quarantine = None
     seen: dict = {}
     rc = _run(root, cfg, changed, klass, certify=certify, owed=owed, tree=tree, hits=hits,
               push_range=push_range, lookup=lookup, certified=certified, timeout=timeout,
               full_head=full_head, touched_range=touched_range,
-              seen=seen)
-    return Outcome(rc, bool(seen.get("healed")) and int(rc) == 0, bool(seen.get("repeated")) and int(rc) == 0)
+              seen=seen, quarantine=quarantine)
+    return Outcome(rc, bool(seen.get("healed")) and int(rc) == 0, bool(seen.get("repeated")) and int(rc) == 0,
+                   seen.get("suppressed") or ())
 
 
 def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
          owed: list[str] | None, tree: str | None, hits: list[str] | None,
          push_range: tuple[str, str] | None, lookup: bool,
          certified: list[tuple[str, list[str]]] | None, timeout: float | None,
-         full_head: str | None, touched_range, seen: dict) -> int:
+         full_head: str | None, touched_range, seen: dict, quarantine: dict | None = None) -> int:
     import lane  # noqa: PLC0415 — fcntl only where tests run
     import receipts  # noqa: PLC0415
 
@@ -644,9 +655,14 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
                 return EX_CANNOT_JUDGE
             attempt_start = time.time()
             healed = _run_work(root, cfg, work, klass=klass, certify=certify, before=start_tree,
-                               nightly=full_head is not None, touched=touched)
+                               nightly=full_head is not None, touched=touched, quarantine=quarantine)
             if isinstance(healed, int):
                 return healed
+            if healed.state == "suppressed":  # v2.136 Q: a red — never a green, never `_certify`
+                seen["suppressed"] = healed.suppressed
+                print(f"test_select: red only from quarantined tests: {', '.join(healed.suppressed)}",
+                      file=sys.stderr)
+                return 1
             seen["healed"] = bool(healed.retried)
             seen["repeated"] = healed.repeated
             if full_head is not None:
@@ -665,14 +681,17 @@ def _run(root: Path, cfg: dict, changed: set[str], klass: str, *, certify: bool,
 
 
 def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
-              before: str | None, nightly: bool = False, touched=flakes.NOT_ARMED):
+              before: str | None, nightly: bool = False, touched=flakes.NOT_ARMED,
+              quarantine: dict | None = None):
     """The steps under one retry rule (#490, `flakes.py`): every step — the
     `merge_suite`, or each stack step in order — through `flakes.certifying_run`: its
     own abort marker, `test_workers`, a memory kill repeated once (then 75), and for a
     stack opted in with `red_ids` (`"narrow": true`) the narrowed re-run of that step,
     the failed tests counted against one budget for the whole run. `before` is the tree
     read before the first step. Returns an exit code (stop) or the combined `RunResult`
-    of a green run."""
+    of a green run — or, with `quarantine` (v2.136 Q), of state "suppressed" when a step
+    was red only from quarantined ids and every other step passed; its ledger lines are
+    written last, and a ledger that cannot be written is a red."""
     red_ids = cfg.get("red_ids") or []
     host_lanes = frozenset(certificate._remote_lanes(root) or ())
     retried: list[str] = []
@@ -681,30 +700,11 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
     texts: list[str] = []
     complete = True
     repeated = False
-    for argv, cwd, timeout, label, stack in work:
-        print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
-        env = git_environment()
-        env.pop(flakes.SELECT_ENV, None)
-        timed_out = False
+    held: list[tuple[str, flakes.RunResult]] = []  # v2.136 Q: the suppressed steps, until the accept
 
-        def output(message, **kwargs):
-            nonlocal timed_out
-            if message == f"flakes: `{' '.join(argv)}` did not finish in {timeout:g} s — killed, red":
-                timed_out = True
-            print(message, **kwargs)
-
-        try:
-            result = flakes.certifying_run(root, argv, env=env, red_ids=red_ids, run="test_select",
-                                           before_tree=before, workers=cfg.get("test_workers"), certify=certify,
-                                           host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
-                                           unit=("stack", stack) if stack else None,
-                                           budget=flakes.RETRY_MAX_IDS - len(retried), record_heal=False,
-                                           touched=touched, out=output if nightly else print)
-        except RuntimeError as exc:  # the command cannot start
-            print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
-            return EX_CANNOT_JUDGE if nightly else 1
-        if timed_out:
-            return EX_CANNOT_JUDGE
+    def take(label: str, result) -> int | None:
+        """A step's non-suppressed verdict: an exit code (stop), or None (it is green)."""
+        nonlocal repeated, complete
         if result.state == "aborted":
             print(f"test_select: {result.reason} — nothing certified", file=sys.stderr)
             return EX_TEMPFAIL
@@ -719,18 +719,71 @@ def _run_work(root: Path, cfg: dict, work: list, *, klass: str, certify: bool,
         complete = complete and result.complete
         if result.retried:
             texts.append(f"# {label}\n{result.first_text}")
-    first_log = first_log_error = None
-    if retried:
-        # N-M2: the ledger and the first runs' log only once every step is green ("records last")
-        if not flakes.record(root, pending):
-            print("test_select: red — healed, but the flake ledger cannot be written", file=sys.stderr)
-            return 1
-        for tid in retried:
-            print(f"flakes: {tid} — {flakes.FLAKY_SAYS}")
-        if certify:
-            first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
-    return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
-                            complete=complete, rootkeys=rootkeys, repeated=repeated)
+        return None
+    try:
+        for argv, cwd, timeout, label, stack in work:
+            print(f"test_select: $ {shlex.join(argv)}   # {label}", flush=True)
+            env = git_environment()
+            env.pop(flakes.SELECT_ENV, None)
+            timed_out = False
+
+            def output(message, **kwargs):
+                nonlocal timed_out
+                if message == f"flakes: `{' '.join(argv)}` did not finish in {timeout:g} s — killed, red":
+                    timed_out = True
+                print(message, **kwargs)
+
+            try:
+                result = flakes.certifying_run(root, argv, env=env, red_ids=red_ids, run="test_select",
+                                               before_tree=before, workers=cfg.get("test_workers"), certify=certify,
+                                               host_lanes=host_lanes, timeout=timeout, cwd=root / cwd,
+                                               unit=("stack", stack) if stack else None,
+                                               budget=flakes.RETRY_MAX_IDS - len(retried), record_heal=False,
+                                               touched=touched, quarantine=quarantine,
+                                               out=output if nightly else print)
+            except RuntimeError as exc:  # the command cannot start
+                print(f"test_select: {label} cannot start ({exc}) — red", file=sys.stderr)
+                return EX_CANNOT_JUDGE if nightly else 1
+            if timed_out:
+                return EX_CANNOT_JUDGE
+            if result.state == "aborted":
+                print(f"test_select: {result.reason} — nothing certified", file=sys.stderr)
+                return EX_TEMPFAIL
+            if result.state == "suppressed":  # the remaining steps still run (v2.136 Q)
+                print(f"test_select: {label} red only from quarantined tests — the next step runs", file=sys.stderr)
+                held.append((label, result))
+                continue
+            if (stop := take(label, result)) is not None:
+                return stop
+        if held:  # records last: once every other step passed; the ledger is the visibility
+            # the matched entries re-read under the store's lock right before the accept (r1 #2)
+            why = flakes.quarantine_accept(root, quarantine or {}, [ln for _l, r in held for ln in r.pending], pending)
+            if not why:
+                for _l, r in held:
+                    flakes.release_held(r.held)
+                return flakes.RunResult("suppressed", "red only from quarantined tests", complete=complete,
+                                        suppressed=tuple(i for _l, r in held for i in r.suppressed))
+            # r2 #2: no suppression — each such step takes the base retry ladder on its own
+            # first-attempt evidence, exactly as it would have without the quarantine
+            print(f"test_select: {why} — the base retry ladder decides", file=sys.stderr)
+            for label, result in held:
+                if (stop := take(label, result.resume())) is not None:
+                    return stop
+        first_log = first_log_error = None
+        if retried:
+            # N-M2: the ledger and the first runs' log only once every step is green ("records last")
+            if not flakes.record(root, pending):
+                print("test_select: red — healed, but the flake ledger cannot be written", file=sys.stderr)
+                return 1
+            for tid in retried:
+                print(f"flakes: {tid} — {flakes.FLAKY_SAYS}")
+            if certify:
+                first_log, first_log_error = certificate.store_log(root, f"test_select-{flakes.new_attempt()}", "\n".join(texts))
+        return flakes.RunResult("green", "healed" if retried else "exit 0", tuple(retried), first_log, first_log_error,
+                                complete=complete, rootkeys=rootkeys, repeated=repeated)
+    finally:  # r3 sweep: a held first attempt's evidence never outlives the run
+        for _l, r in held:
+            flakes.release_held(r.held)
 
 
 class _no_hold:
