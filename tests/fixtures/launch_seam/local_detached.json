@@ -1,0 +1,114 @@
+{
+ "claude": {
+  "calls": [
+   {
+    "argv": [
+     "nice",
+     "-n",
+     "10",
+     "env",
+     "claude",
+     "-p",
+     "--model",
+     "claude-opus-5",
+     "--permission-mode",
+     "acceptEdits",
+     "<text 2327 9434e0967e223730>"
+    ],
+    "cwd": "<tmp>/repo-7-seam",
+    "env": {
+     "PROCESS_EFFORT": "",
+     "PROCESS_ISSUE": "7",
+     "PROCESS_MODEL": "claude-opus-5",
+     "PROCESS_PHASE": "plan",
+     "PROCESS_PHASE_BASE": "<sha0>",
+     "PROCESS_TRACK": "",
+     "PROCESS_WORKER": "7-seam"
+    },
+    "kind": "popen",
+    "launch_check": false,
+    "marked_at_entry": 0
+   }
+  ],
+  "err": [],
+  "marked": 1,
+  "out": [
+   "dispatch: started plan for #7 on 7-seam with claude-opus-5 (pid <n>, log 7-seam-plan-<stamp>.log)"
+  ],
+  "rc": 0,
+  "record": {
+   "branch": "7-seam",
+   "effort": null,
+   "harness_source": "base",
+   "issue": 7,
+   "log": "<tmp>/repo/.git/process-dispatch/7-seam-plan-<stamp>.log",
+   "model": "claude-opus-5",
+   "phase": "plan",
+   "pid": "<n>",
+   "pid_start": "<n>",
+   "plan_review": false,
+   "runner": "detached",
+   "start_head": "<sha0>",
+   "started": "<n>",
+   "tier": 2,
+   "ts": "<n>",
+   "worktree": "<tmp>/repo-7-seam"
+  }
+ },
+ "codex_cell": {
+  "calls": [
+   {
+    "argv": [
+     "nice",
+     "-n",
+     "10",
+     "env",
+     "<tmp>/bin/codex",
+     "exec",
+     "--model",
+     "gpt-6-sol",
+     "--sandbox",
+     "workspace-write",
+     "<text 1767 f5db424c205f1f8c>"
+    ],
+    "cwd": "<tmp>/repo-7-seam",
+    "env": {
+     "PROCESS_EFFORT": "",
+     "PROCESS_ISSUE": "7",
+     "PROCESS_MODEL": "gpt-6-sol",
+     "PROCESS_PHASE": "plan",
+     "PROCESS_PHASE_BASE": "<sha0>",
+     "PROCESS_TRACK": "",
+     "PROCESS_WORKER": "7-seam"
+    },
+    "kind": "popen",
+    "launch_check": false,
+    "marked_at_entry": 0
+   }
+  ],
+  "err": [],
+  "marked": 1,
+  "out": [
+   "dispatch: started plan for #7 on 7-seam with gpt-6-sol (pid <n>, log 7-seam-plan-<stamp>.log)"
+  ],
+  "rc": 0,
+  "record": {
+   "branch": "7-seam",
+   "effort": null,
+   "harness_source": "base",
+   "issue": 7,
+   "log": "<tmp>/repo/.git/process-dispatch/7-seam-plan-<stamp>.log",
+   "model": "gpt-6-sol",
+   "phase": "plan",
+   "pid": "<n>",
+   "pid_start": "<n>",
+   "plan_review": false,
+   "runner": "detached",
+   "start_head": "<sha0>",
+   "started": "<n>",
+   "tier": 2,
+   "ts": "<n>",
+   "worktree": "<tmp>/repo-7-seam"
+  }
+ }
+}

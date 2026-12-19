@@ -1,0 +1,370 @@
+{
+ "agy_review": {
+  "calls": [
+   {
+    "argv": [
+     "<python>",
+     "<tmp>/r/scripts/process/_dispatch_codex.py",
+     "--supervise",
+     "<tmp>/r/.git/process-dispatch/codex/<id>"
+    ],
+    "cwd": "<tmp>/r",
+    "env": {
+     "PROCESS_EFFORT": "",
+     "PROCESS_ISSUE": "7",
+     "PROCESS_MODEL": "gemini-4-neon",
+     "PROCESS_PHASE": "review",
+     "PROCESS_PHASE_BASE": "<sha0>",
+     "PROCESS_TRACK": "",
+     "PROCESS_WORKER": "7-widget"
+    },
+    "kind": "supervisor",
+    "launch_check": false,
+    "marked_at_entry": 1
+   }
+  ],
+  "err": [],
+  "launch": {
+   "argv": [
+    "<tmp>/bin/bwrap",
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--proc",
+    "/proc",
+    "--bind",
+    "<tmp>/r/.git/process-dispatch/codex/<id>/scratch",
+    "<tmp>/r/.git/process-dispatch/codex/<id>/scratch",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--new-session",
+    "--die-with-parent",
+    "--setenv",
+    "TMPDIR",
+    "<tmp>/r/.git/process-dispatch/codex/<id>/scratch",
+    "--unsetenv",
+    "SSH_AUTH_SOCK",
+    "--unsetenv",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "--unsetenv",
+    "TMUX",
+    "--unsetenv",
+    "TMUX_PANE",
+    "--unsetenv",
+    "GPG_AGENT_INFO",
+    "--",
+    "<tmp>/bin/agy",
+    "-p",
+    "<text 1355 bf342f2b080dc543>",
+    "--model",
+    "gemini-4-neon",
+    "--output-format",
+    "json",
+    "--json-schema",
+    "<tmp>/r/.git/process-dispatch/codex/<id>/schema.json"
+   ],
+   "cwd": "<tmp>/r",
+   "deadline_s": 900,
+   "record": {
+    "binding": {
+     "base": "<sha1>",
+     "bundle": "<tmp>/r/.git/process-dispatch/codex/<id>/bundle.md",
+     "bundle_sha256": "<sha256>",
+     "diff_sha256": "<sha256>",
+     "head": "<sha0>"
+    },
+    "branch": "7-widget",
+    "effort": null,
+    "evidence": "<tmp>/r/.git/process-dispatch/codex/<id>",
+    "gate_code": false,
+    "harness": "antigravity",
+    "harness_source": "base",
+    "invocation": "<id>",
+    "issue": 7,
+    "log": "<tmp>/r/.git/process-dispatch/7-widget-review-<stamp>.log",
+    "model": "gemini-4-neon",
+    "phase": "review",
+    "phase_base": "<sha0>",
+    "plan": ".process-work/plans/<date>-widget.md",
+    "plan_paths": [],
+    "plan_review": false,
+    "refute_report": null,
+    "result": "<tmp>/r/.git/process-dispatch/codex/<id>/result.json",
+    "runner": "detached",
+    "schema": "<tmp>/r/.git/process-dispatch/codex/<id>/schema.json",
+    "scratch": "<tmp>/r/.git/process-dispatch/codex/<id>/scratch",
+    "start_head": "<sha0>",
+    "started": "<n>",
+    "tier": 2,
+    "ts": "<n>",
+    "work": "7",
+    "worktree": "<tmp>/r"
+   },
+   "review_start_path": "other"
+  },
+  "marked": 1,
+  "out": [
+   "dispatch: started review for #7 on 7-widget with gemini-4-neon under the antigravity supervisor (pid <n>, invocation <id>) \u2014 when it ends: dispatch.py handoff 7-widget"
+  ],
+  "rc": 0,
+  "record": {
+   "binding": {
+    "base": "<sha1>",
+    "bundle": "<tmp>/r/.git/process-dispatch/codex/<id>/bundle.md",
+    "bundle_sha256": "<sha256>",
+    "diff_sha256": "<sha256>",
+    "head": "<sha0>"
+   },
+   "branch": "7-widget",
+   "effort": null,
+   "evidence": "<tmp>/r/.git/process-dispatch/codex/<id>",
+   "gate_code": false,
+   "harness": "antigravity",
+   "harness_source": "base",
+   "invocation": "<id>",
+   "issue": 7,
+   "log": "<tmp>/r/.git/process-dispatch/codex/<id>/stdout.log",
+   "model": "gemini-4-neon",
+   "phase": "review",
+   "phase_base": "<sha0>",
+   "pid": "<n>",
+   "pid_start": "<n>",
+   "plan": ".process-work/plans/<date>-widget.md",
+   "plan_paths": [],
+   "plan_review": false,
+   "refute_report": null,
+   "result": "<tmp>/r/.git/process-dispatch/codex/<id>/result.json",
+   "runner": "detached",
+   "schema": "<tmp>/r/.git/process-dispatch/codex/<id>/schema.json",
+   "scratch": "<tmp>/r/.git/process-dispatch/codex/<id>/scratch",
+   "start_head": "<sha0>",
+   "started": "<n>",
+   "tier": 2,
+   "ts": "<n>",
+   "work": "7",
+   "worktree": "<tmp>/r"
+  }
+ },
+ "codex_execute": {
+  "calls": [
+   {
+    "argv": [
+     "<python>",
+     "<tmp>/r/scripts/process/_dispatch_codex.py",
+     "--supervise",
+     "<tmp>/r/.git/process-dispatch/codex/<id>"
+    ],
+    "cwd": "<tmp>/r",
+    "env": {
+     "PROCESS_EFFORT": "",
+     "PROCESS_ISSUE": "7",
+     "PROCESS_MODEL": "gpt-6-sol",
+     "PROCESS_PHASE": "execute",
+     "PROCESS_PHASE_BASE": "<sha0>",
+     "PROCESS_TRACK": "",
+     "PROCESS_WORKER": "7-widget"
+    },
+    "kind": "supervisor",
+    "launch_check": false,
+    "marked_at_entry": 1
+   }
+  ],
+  "err": [],
+  "launch": {
+   "argv": [
+    "<tmp>/bin/codex",
+    "exec",
+    "--model",
+    "gpt-6-sol",
+    "--sandbox",
+    "workspace-write",
+    "<text 2507 ee4eb481fea65230>"
+   ],
+   "cwd": "<tmp>/r",
+   "deadline_s": 7200,
+   "record": {
+    "branch": "7-widget",
+    "effort": null,
+    "evidence": "<tmp>/r/.git/process-dispatch/codex/<id>",
+    "harness": "codex",
+    "harness_source": "flag",
+    "invocation": "<id>",
+    "issue": 7,
+    "log": "<tmp>/r/.git/process-dispatch/7-widget-execute-<stamp>.log",
+    "model": "gpt-6-sol",
+    "phase": "execute",
+    "plan_review": false,
+    "runner": "detached",
+    "start_head": "<sha0>",
+    "started": "<n>",
+    "tier": 2,
+    "ts": "<n>",
+    "worktree": "<tmp>/r"
+   }
+  },
+  "marked": 1,
+  "out": [
+   "dispatch: started execute for #7 on 7-widget with gpt-6-sol under the codex supervisor (pid <n>, invocation <id>)"
+  ],
+  "rc": 0,
+  "record": {
+   "branch": "7-widget",
+   "effort": null,
+   "evidence": "<tmp>/r/.git/process-dispatch/codex/<id>",
+   "harness": "codex",
+   "harness_source": "flag",
+   "invocation": "<id>",
+   "issue": 7,
+   "log": "<tmp>/r/.git/process-dispatch/codex/<id>/stdout.log",
+   "model": "gpt-6-sol",
+   "phase": "execute",
+   "pid": "<n>",
+   "pid_start": "<n>",
+   "plan_review": false,
+   "runner": "detached",
+   "start_head": "<sha0>",
+   "started": "<n>",
+   "tier": 2,
+   "ts": "<n>",
+   "worktree": "<tmp>/r"
+  }
+ },
+ "codex_review": {
+  "calls": [
+   {
+    "argv": [
+     "<python>",
+     "<tmp>/r/scripts/process/_dispatch_codex.py",
+     "--supervise",
+     "<tmp>/r/.git/process-dispatch/codex/<id>"
+    ],
+    "cwd": "<tmp>/r",
+    "env": {
+     "PROCESS_EFFORT": "",
+     "PROCESS_ISSUE": "7",
+     "PROCESS_MODEL": "gpt-6-sol",
+     "PROCESS_PHASE": "review",
+     "PROCESS_PHASE_BASE": "<sha0>",
+     "PROCESS_TRACK": "",
+     "PROCESS_WORKER": "7-widget"
+    },
+    "kind": "supervisor",
+    "launch_check": false,
+    "marked_at_entry": 1
+   }
+  ],
+  "err": [],
+  "launch": {
+   "argv": [
+    "<tmp>/bin/codex",
+    "exec",
+    "--model",
+    "gpt-6-sol",
+    "--sandbox",
+    "read-only",
+    "--output-schema",
+    "<tmp>/r/.git/process-dispatch/codex/<id>/schema.json",
+    "-o",
+    "<tmp>/r/.git/process-dispatch/codex/<id>/result.json",
+    "<text 1355 bf342f2b080dc543>"
+   ],
+   "cwd": "<tmp>/r",
+   "deadline_s": 900,
+   "record": {
+    "author_models": [],
+    "binding": {
+     "base": "<sha1>",
+     "bundle": "<tmp>/r/.git/process-dispatch/codex/<id>/bundle.md",
+     "bundle_sha256": "<sha256>",
+     "diff_sha256": "<sha256>",
+     "head": "<sha0>"
+    },
+    "branch": "7-widget",
+    "effort": null,
+    "evidence": "<tmp>/r/.git/process-dispatch/codex/<id>",
+    "gate_code": false,
+    "harness": "codex",
+    "harness_source": "flag",
+    "invocation": "<id>",
+    "issue": 7,
+    "log": "<tmp>/r/.git/process-dispatch/7-widget-review-<stamp>.log",
+    "model": "gpt-6-sol",
+    "phase": "review",
+    "phase_base": "<sha0>",
+    "plan": ".process-work/plans/<date>-widget.md",
+    "plan_paths": [],
+    "plan_review": false,
+    "refute_report": null,
+    "result": "<tmp>/r/.git/process-dispatch/codex/<id>/result.json",
+    "route": {
+     "author_models": [],
+     "chosen": "codex",
+     "preferred": null,
+     "reason": "steward",
+     "skips": []
+    },
+    "runner": "detached",
+    "schema": "<tmp>/r/.git/process-dispatch/codex/<id>/schema.json",
+    "start_head": "<sha0>",
+    "started": "<n>",
+    "tier": 2,
+    "ts": "<n>",
+    "work": "7",
+    "worktree": "<tmp>/r"
+   },
+   "review_start_path": "flag"
+  },
+  "marked": 1,
+  "out": [
+   "dispatch: effort_defaults.review (medium) not passed \u2014 the command has no {effort} placeholder; the harness default applies",
+   "dispatch: started review for #7 on 7-widget with gpt-6-sol under the codex supervisor (pid <n>, invocation <id>) \u2014 when it ends: dispatch.py handoff 7-widget"
+  ],
+  "rc": 0,
+  "record": {
+   "author_models": [],
+   "binding": {
+    "base": "<sha1>",
+    "bundle": "<tmp>/r/.git/process-dispatch/codex/<id>/bundle.md",
+    "bundle_sha256": "<sha256>",
+    "diff_sha256": "<sha256>",
+    "head": "<sha0>"
+   },
+   "branch": "7-widget",
+   "effort": null,
+   "evidence": "<tmp>/r/.git/process-dispatch/codex/<id>",
+   "gate_code": false,
+   "harness": "codex",
+   "harness_source": "flag",
+   "invocation": "<id>",
+   "issue": 7,
+   "log": "<tmp>/r/.git/process-dispatch/codex/<id>/stdout.log",
+   "model": "gpt-6-sol",
+   "phase": "review",
+   "phase_base": "<sha0>",
+   "pid": "<n>",
+   "pid_start": "<n>",
+   "plan": ".process-work/plans/<date>-widget.md",
+   "plan_paths": [],
+   "plan_review": false,
+   "refute_report": null,
+   "result": "<tmp>/r/.git/process-dispatch/codex/<id>/result.json",
+   "route": {
+    "author_models": [],
+    "chosen": "codex",
+    "preferred": null,
+    "reason": "steward",
+    "skips": []
+   },
+   "runner": "detached",
+   "schema": "<tmp>/r/.git/process-dispatch/codex/<id>/schema.json",
+   "start_head": "<sha0>",
+   "started": "<n>",
+   "tier": 2,
+   "ts": "<n>",
+   "work": "7",
+   "worktree": "<tmp>/r"
+  }
+ }
+}
