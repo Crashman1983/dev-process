@@ -4510,7 +4510,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return codex_refused(exc)
     log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
     bind_phase_base = supervised and phase == "review" and not plan_review and not lens
-    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base else phase_base(root, branch)}
+    # None when origin could not be asked: for the worker the same "" as before, but a controller
+    # publication must not bind an unread base as "not on origin" (v2.135 B3)
+    base_read = None if bind_phase_base else _remote_head_or_none(root, branch)
+    extra = {**worker_vars, "PROCESS_PHASE_BASE": base_read or ""}
     rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
            "worktree": str(wt), "log": str(log), "started": int(time.time()),
            "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
@@ -4582,7 +4585,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 import execute_publish  # noqa: PLC0415
                 chosen, why = execute_publish.launch_plan(root, _this(), wt, harness=rec["harness"],
                                                           phase=phase, quick=quick, warm=warm, remote=bool(remote),
-                                                          base=extra.get("PROCESS_PHASE_BASE", ""))
+                                                          base=base_read)
                 if why:
                     print(f"dispatch: controller publication not chosen — {why}; the worker pushes")
                 if chosen is not None:

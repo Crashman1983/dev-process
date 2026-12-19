@@ -637,17 +637,18 @@ read of origin uses it. Under the branch lock the step rechecks stop, veto
 and a steward hold and appends an `intent` with a fresh nonce to
 `publish.jsonl` in the dispatch queue folder. A steward hold is a `blocked`
 line of the branch the worker did not write (the report stream read
-strictly: an unreadable stream holds). Holds are judged per source host:
-each host's newest steward block needs a later steward-side line of that
-host that is not `blocked`; a worker's line never releases one. The step pushes
+strictly: an unreadable stream holds). Holds are judged per source (the
+local stream or one published report ref, never a line's `host` field):
+each source's newest steward block needs a later steward-side line of that
+source that is not `blocked`; a worker's line never releases one. The step pushes
 exactly that commit through a pinned hook (`-c core.hooksPath=<tmp>`) that
 runs the controller checkout's `pre_push.py` and the controller's gate
 runner over the branch (`gate_runner.py --root … --no-cache`), never the
 branch's own. A publication never reuses evidence: the frame reads no stamp
 and looks up no certificate, so its tests run fresh, and its gates run
 uncached; a run that is green only through a heal writes no stamp. After its
-checks the frame refreshes the published reports from the bound URL (a
-failed fetch refuses), takes the branch lock once more (stop, veto, steward
+checks the frame takes the branch lock once more, refreshes the published
+reports from the bound URL under it (a failed fetch refuses), and rechecks (stop, veto, steward
 hold, newest intent, the bound URL, the hook chain) and writes the proof
 under `publish-proof/`: `green` only for a frame exit 0 on a fresh route
 (`run`, or `no-tests` where nothing is testable) without a skip, exactly

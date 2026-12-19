@@ -196,29 +196,31 @@ def steward_held(root: Path, rec: dict) -> str | None:
     published — the caller refreshed the published refs — read strictly: a damaged stream
     holds). A `blocked` line the worker did not positively write (`owner_questions.worker_wrote`:
     a steward's `blocked --worker <branch>` from its own checkout, or `--by steward`) is a
-    steward hold, judged per source host: each host's newest steward block must be followed by
-    a strictly later steward-side line of that host that is not `blocked` (never the controller's
+    steward hold, judged per source (the local stream or one published report ref, never the
+    rows' `host` field): each source's newest steward block must be followed by
+    a strictly later steward-side line of that source that is not `blocked` (never the controller's
     own `pushed`, never a worker's line); a block without an epoch holds. The worker's own
     newest `blocked` holds too."""
     import owner_questions as oq  # noqa: PLC0415
     import report  # noqa: PLC0415
     started = int(rec.get("started") or 0)
     try:
-        rows = report.read_reports(root, remote=True, strict=True)
+        sources = report.strict_report_sources(root, remote=True)
     except report.ReportReadError as exc:
         return f"the reports cannot be read ({exc})"
-    mine = [r for r in rows if r.get("worker") == rec.get("branch")
+    mine = [(src, r) for src, rows in sources.items() for r in rows if r.get("worker") == rec.get("branch")
             and (not r.get("epoch") or int(r["epoch"]) >= started)]
-    steward = [r for r in mine if not oq.worker_wrote(rec, r) and r.get("publisher") != "controller"]
-    for host in {r.get("host") for r in steward if r.get("state") == "blocked"}:
-        lines = [r for r in steward if r.get("host") == host]
+    steward = [(src, r) for src, r in mine
+               if not oq.worker_wrote(rec, r) and r.get("publisher") != "controller"]
+    for src in {src for src, r in steward if r.get("state") == "blocked"}:  # per report ref, not `host`
+        lines = [r for s, r in steward if s == src]
         blocks = [r for r in lines if r.get("state") == "blocked"]
         if any(not r.get("epoch") for r in blocks):
-            return f"a steward hold is open (host {host}, no epoch)"
+            return f"a steward hold is open ({src}, no epoch)"
         last = max(int(r["epoch"]) for r in blocks)
         if not any(r.get("state") != "blocked" and int(r.get("epoch") or 0) > last for r in lines):
-            return f"a steward hold is open (host {host})"
-    own = [r for r in mine if oq.worker_wrote(rec, r)]
+            return f"a steward hold is open ({src})"
+    own = [r for _, r in mine if oq.worker_wrote(rec, r)]
     if own and max(own, key=lambda r: int(r.get("epoch") or 0)).get("state") == "blocked":
         return "the worker reported blocked"
     return None
@@ -290,15 +292,15 @@ def hook_verdict(raw: str, root: Path, lines: list, rc: int, skips: set, ran: di
             verdict, reason = "red", "the hook's remote URL is not the intent's bound endpoint"
     except Exception as exc:  # noqa: BLE001 — an unjudgeable green is no green
         verdict, reason = "unknown", f"{type(exc).__name__}: {exc}"
-    if verdict == "green":
-        import report  # noqa: PLC0415
-        if not report.fetch_reports(home, ctx["url"]):  # a steward hold published elsewhere counts
-            verdict, reason = "revoked", "the published reports cannot be refreshed"
     with d._review_slot_lock(home, branch):
         if verdict == "green":
+            import report  # noqa: PLC0415
             found = d._load_record(home, branch)
             last = [r for r in journal(d, home, inv) if r.get("kind") == "intent"]
-            if found is None or found[1].get("invocation") != inv:
+            # refreshed under the lock: a steward hold published while the hook waited counts
+            if not report.fetch_reports(home, ctx["url"]):
+                reason = "the published reports cannot be refreshed"
+            elif found is None or found[1].get("invocation") != inv:
                 reason = "the session was stopped or replaced"
             elif not last or last[-1].get("nonce") != nonce:
                 reason = "this attempt is not the invocation's newest intent"
@@ -744,11 +746,12 @@ def completion_path(wt: Path) -> Path | None:
 
 
 def launch_plan(root: Path, d, wt: Path, *, harness: str | None, phase: str, quick: bool, warm: bool,
-                remote: bool, base: str = "") -> tuple[dict | None, str | None]:
+                remote: bool, base: str | None = "") -> tuple[dict | None, str | None]:
     """At launch: (the record's fields, None) when the controller publishes this run — the
     publisher, the completion path (`result`), the approved hook chain (`publish_hook`,
     rechecked before transport and at the final authorization) and the bound execute base
-    (`publish_base`: `base`, origin's branch commit at the phase start) — else (None, why):
+    (`publish_base`: `base`, origin's branch commit at the phase start; None = origin could not
+    be read at launch, which keeps the worker route) — else (None, why):
     why is None when the flag is off or the run is no candidate (the base), and names the
     reason when the flag is armed but this run keeps the worker route.
     `publisher=controller` needs: the flag armed, a local supervised Codex execute (not quick,
@@ -770,6 +773,8 @@ def launch_plan(root: Path, d, wt: Path, *, harness: str | None, phase: str, qui
         return None, f"the testing configuration cannot be read ({exc})"
     if cfg.get("scoped_lane"):
         return None, "a scoped test lane is configured"
+    if not isinstance(base, str):  # an unread base is no "not on origin": never republish a tip
+        return None, "origin's branch commit could not be read at launch"
     path = completion_path(wt)
     if path is None:
         return None, f"{COMPLETION_DIR}/ completion files are not git-ignored in the worktree"

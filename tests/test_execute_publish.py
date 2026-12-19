@@ -1115,10 +1115,10 @@ def _steward_line(state: str) -> dict:
             "branch": "main", "phase": ""}
 
 
-def _publish_report_sh(p: Project, host: str, state: str) -> str:
+def _publish_report_sh(p: Project, host: str, state: str, fields: dict | None = None) -> str:
     """A shell line: another host's steward publishes `state` (epoch now) to origin only."""
     return p.py(f"import json, subprocess, time\n"
-                f"line = json.dumps({{**{_steward_line(state)!r}, 'epoch': int(time.time())}}) + '\\n'\n"
+                f"line = json.dumps({{**{ {**_steward_line(state), **(fields or {})}!r}, 'epoch': int(time.time())}}) + '\\n'\n"
                 f"blob = subprocess.run(['git', '--git-dir', {str(p.bare)!r}, 'hash-object', '-w', '--stdin'], "
                 f"input=line, capture_output=True, text=True, check=True).stdout.strip()\n"
                 f"subprocess.run(['git', '--git-dir', {str(p.bare)!r}, 'update-ref', "
@@ -1142,6 +1142,36 @@ def test_r3_3_another_hosts_open_hold_survives_a_local_release(project):
     p.launch_worker()
     before = (_publish_report_sh(p, "stewardhost", "blocked") + "; sleep 1.1; "
               + _report_cli(p.home, "blocked", extra="--class other") + "; sleep 1.1; " + _report_cli(p.home, "idle"))
+    p.tick(driver=p.hook(before=before))
+    assert [x["verdict"] for x in p.proofs()] == ["revoked"]
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_v3_a_steward_hold_published_while_the_hook_waits_for_the_lock_refuses_the_push(project):
+    """[R] verify F3: the steward's `blocked` reaches origin while the hook waits for the branch
+    lock (after any earlier refresh); the refresh under the lock sees it."""
+    p = project()
+    p.launch_worker()
+    publish = _publish_report_sh(p, "stewardhost", "blocked")
+    patch = ("import contextlib\n_lock = d._review_slot_lock\n"
+             "@contextlib.contextmanager\n"
+             "def _waiting(home, branch):\n"
+             f"    os.system({publish!r})\n"
+             "    with _lock(home, branch) as held:\n"
+             "        yield held\n"
+             "d._review_slot_lock = _waiting\n")
+    p.tick(driver=p.hook(patch=patch))
+    assert [x["verdict"] for x in p.proofs()] == ["revoked"]
+    assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
+
+
+def test_v3_holds_are_grouped_by_report_ref_not_the_rows_host_field(project):
+    """[R] verify F3: two report refs whose rows carry the same `host` value — a later release
+    on one ref does not release the other ref's open block."""
+    p = project()
+    p.launch_worker()
+    before = (_publish_report_sh(p, "hosta", "blocked", {"host": "shared"}) + "; sleep 1.1; "
+              + _publish_report_sh(p, "hostb", "idle", {"host": "shared"}))
     p.tick(driver=p.hook(before=before))
     assert [x["verdict"] for x in p.proofs()] == ["revoked"]
     assert _remote(p.bare) == p.rec["start_head"] and p.pushed() == []
@@ -1279,6 +1309,41 @@ def test_launch_keeps_the_worker_route_under_another_hook_chain(render, tmp_path
     rec, _ = _start_execute(out, tmp_path)
     assert "publisher" not in rec and "result" not in rec
     assert "Do not push" not in (tmp_path / "prompt.txt").read_text()
+
+
+def test_v3_origin_down_after_the_start_checks_binds_the_verified_base(render, tmp_path):
+    """[P] verify NEW, through `dispatch.py start`: origin goes down after the start's own
+    origin check (an execute start that cannot ask origin refuses, rc 3) — the bound execute
+    base is that verified read of origin's tip, never an unread `""`."""
+    out = _e2e(render, tmp_path, flag=True)
+    ssh, marker = tmp_path / "fake-ssh", tmp_path / "origin-down"
+    ssh.write_text(ssh.read_text().replace(
+        "for a;", f'case "$*" in *upload-pack*) [ -e {shlex.quote(str(marker))} ] && exit 128;; esac\nfor a;'))
+    # origin goes down after the start's own checks (at the model probe, right before the base
+    # read) and is back when the worker runs
+    binary = tmp_path / "bin" / "codex"
+    anchor = "if len(sys.argv) > 1 and sys.argv[1] == 'exec':\n"
+    text = binary.read_text()
+    assert anchor in text
+    binary.write_text(text.replace(anchor, (
+        f"import pathlib as _pl\n_mark = _pl.Path({str(marker)!r})\n"
+        "if sys.argv[1:2] == ['app-server']:\n    _mark.write_text('')\n"
+        "elif sys.argv[1:2] == ['exec']:\n    _mark.unlink(missing_ok=True)\n") + anchor, 1))
+    from test_publish_e2e import _remote as _origin_tip
+    tip = _origin_tip(out)
+    rec, _ = _start_execute(out, tmp_path)
+    assert marker.exists() is False
+    assert tip and rec["publisher"] == "controller" and rec["publish_base"] == tip, rec
+
+
+def test_v3_an_unread_launch_base_keeps_the_worker_route(project):
+    """[R] verify NEW: `launch_plan` given no base read (None: origin could not be asked) keeps
+    the worker route instead of binding it as "not on origin"."""
+    p = project()
+    ep, d = p.mod("execute_publish"), p.mod("dispatch")
+    chosen, why = ep.launch_plan(p.home, d, p.wt, harness="codex", phase="execute", quick=False, warm=False,
+                                 remote=False, base=None)
+    assert chosen is None and "could not be read at launch" in why
 
 
 def test_launch_with_the_flag_off_is_the_base(render, tmp_path):
