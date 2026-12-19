@@ -1566,7 +1566,9 @@ def test_bundle_template_groups_by_owner(render, tmp_path):
     import re
 
     out = _render(render, tmp_path)
-    t = (out / ".github/ISSUE_TEMPLATE/finding-bundle.md").read_text(encoding="utf-8")
+    bundle = out / ".github/ISSUE_TEMPLATE/finding-bundle.md"
+    assert bundle.is_file(), "the bundle template is rendered with github_issues"
+    t = bundle.read_text(encoding="utf-8")
     assert t.startswith("---\nname: ")
     assert "## Origin" in t and "Discovered during" in t
     checklist = t.split("## Checklist", 1)[1]
