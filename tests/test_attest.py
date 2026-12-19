@@ -2151,7 +2151,7 @@ def _floor_repo(render, tmp_path, policy=FLOOR):
 
 
 def _floor_attest(root, *extra, tier="1", model="claude-sonnet-5", rng=None,
-                  independence="bundle,non-implementing"):
+                  independence="bundle,non-implementing", env=None):
     report = []
     if tier != "1":
         rep = root / ".process-work/reviews/evidence.md"
@@ -2161,7 +2161,8 @@ def _floor_attest(root, *extra, tier="1", model="claude-sonnet-5", rng=None,
     return subprocess.run([sys.executable, str(root / "scripts/process/attest.py"), "--work", "widget",
                            "--tier", tier, "--model", model, "--independence", independence,
                            "--verdict", "pass", *(["--base", rng[0], "--head", rng[1]] if rng else []),
-                           *report, "--dry-run", *extra, "."], cwd=root, capture_output=True, text=True)
+                           *report, "--dry-run", *extra, "."], cwd=root, capture_output=True, text=True,
+                          env=env)
 
 
 def test_review_floor_refuses_a_lower_class_at_tier1(render, tmp_path):
@@ -2320,6 +2321,87 @@ def test_review_floor_reads_integration_tip_with_ambiguous_fork(render, tmp_path
     assert len(bases) == 2, bases
     r = _floor_attest(out, model="claude-haiku-5")
     assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def _criss_cross(out):
+    """main and feature each merge the other's commit: two merge bases."""
+    _git(out, "checkout", "-q", "main")
+    (out / "main.txt").write_text("x1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "x1")
+    x1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "checkout", "-q", "feature")
+    (out / "feature.txt").write_text("y1\n")
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "y1")
+    y1 = _git(out, "rev-parse", "HEAD").stdout.strip()
+    _git(out, "merge", "-q", "--no-edit", x1)
+    _git(out, "checkout", "-q", "main")
+    _git(out, "merge", "-q", "--no-edit", y1)
+    _git(out, "checkout", "-q", "feature")
+
+
+def _skipped_and_intended(out, policy):
+    """`origin/main` holds HEAD (the gate skips it); `origin/master` is the intended target,
+    criss-crossed with the branch, `policy` at its tip."""
+    _criss_cross(out)
+    if policy is not None:
+        _main_commit(out, "docs/process/model-policy.local.json", json.dumps(policy))
+    _git(out, "update-ref", "refs/remotes/origin/master", "main")
+    _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(out, "branch", "-q", "-D", "main")
+    assert len(_git(out, "merge-base", "--all", "origin/master", "feature").stdout.split()) == 2
+
+
+def test_review_floor_uses_the_ambiguous_target_after_skipping_a_containing_ref(render, tmp_path):
+    """The gate skips `origin/main` (it holds HEAD) and cannot fork `origin/master`: every
+    candidate is read, and `origin/master` arms the floor."""
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    _skipped_and_intended(out, FLOOR)
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+
+
+def test_criss_cross_preserves_flags_off_at_the_integration_target(render, tmp_path):
+    """The same ambiguous target with no candidate armed: the base's decision."""
+    out, _base, _head = _floor_repo(render, tmp_path, None)
+    _skipped_and_intended(out, None)
+    r = _floor_attest(out, model="claude-haiku-5")
+    assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
+
+
+def _git_failing_fork(tmp_path):
+    """A `git` on PATH whose `merge-base --all` (the fork lookup) fails."""
+    import os
+    import shutil
+    real = shutil.which("git")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "git"
+    wrapper.write_text("#!/bin/sh\n"
+                       "for x in \"$@\"; do [ \"$x\" = --all ] && seen=1; done\n"
+                       "for x in \"$@\"; do if [ \"$x\" = merge-base ] && [ -n \"$seen\" ]; then "
+                       "echo 'fatal: injected' >&2; exit 128; fi; done\n"
+                       f"exec {real} \"$@\"\n")
+    wrapper.chmod(0o755)
+    return {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+
+
+def test_range_less_tier1_refuses_when_integration_lookup_fails(render, tmp_path):
+    """The fork lookup errors: no target is "no target". A candidate that arms the floor
+    refuses; with none armed, the base's decision."""
+    env = _git_failing_fork(tmp_path)
+    for policy, refused in ((FLOOR, True), (None, False)):
+        out, _base, _head = _floor_repo(render, tmp_path / ("armed" if refused else "unarmed"), None)
+        if policy is not None:
+            _main_commit(out, "docs/process/model-policy.local.json", json.dumps(policy))
+        _git(out, "update-ref", "refs/remotes/origin/master", "main")
+        _git(out, "update-ref", "refs/remotes/origin/main", "HEAD")
+        r = _floor_attest(out, model="claude-haiku-5", env=env)
+        if refused:
+            assert r.returncode == 1 and "tiers.1.review" in r.stderr, r.stdout + r.stderr
+        else:
+            assert r.returncode == 0 and "review_floor" not in r.stderr, r.stdout + r.stderr
 
 
 def test_review_floor_reads_upstream_main_without_remote_head(render, tmp_path):

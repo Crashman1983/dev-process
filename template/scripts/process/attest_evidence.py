@@ -435,33 +435,34 @@ def model_class(model: str, ranks: dict, families) -> tuple[str, int | None] | N
 # policy is read raw: arming is decided before any of the evidence rules are validated,
 # so with every flag off the decision is the base's.
 
-def integration_tip(root: Path, head: str | None = None) -> tuple[str | None, str]:
-    """(the integration target of `head`, problem): the gate's ref (`integration_ref`);
-    without a fork point the first ref `forkless_refs` names; on a head an integration ref
-    already holds, that ref. (None, "") when none resolves; a problem when git cannot tell."""
+def integration_targets(root: Path, head: str | None = None) -> tuple[tuple[str, ...], bool]:
+    """(the integration refs to read the policy at, ambiguous). The gate's target
+    (`integration_ref`); without a fork point the first ref `forkless_refs` names; on a
+    head an integration ref already holds, that ref. When `integration_ref` raises (an
+    ambiguous fork) or the lookup errors, the target cannot be told: every gate candidate
+    (`integration_candidates`) that resolves, ambiguous — the floor then applies if any of
+    them arms it (fail closed). () when none resolves: the base's decision."""
     from check_review import forkless_refs, integration_candidates  # noqa: PLC0415
     from process_git import GitUnavailable  # noqa: PLC0415
     tip = head or "HEAD"
     try:
-        try:
-            found = integration_ref(root, tip)
-        except GitReadError:
-            # an ambiguous fork (criss-cross): the target is still identifiable; its tip is
-            # read without the fork — the first candidate that resolves
-            found = next((ref for ref in integration_candidates(root) if _git(
-                root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0), None)
-        if found:
-            return found, ""
-        forkless = forkless_refs(root, tip)
-        if forkless:
-            return forkless[0], ""
-        for ref in integration_candidates(root):
-            if (_git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
-                    and _git(root, "merge-base", "--is-ancestor", tip, ref).returncode == 0):
-                return ref, ""
-    except (GitReadError, GitUnavailable) as exc:
-        return None, f"the integration target cannot be told ({exc})"
-    return None, ""
+        found = integration_ref(root, tip)
+        if not found:
+            forkless = forkless_refs(root, tip)
+            found = forkless[0] if forkless else None
+        if not found:
+            found = next((ref for ref in integration_candidates(root)
+                          if _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
+                          and _git(root, "merge-base", "--is-ancestor", tip, ref).returncode == 0), None)
+        return ((found,) if found else ()), False
+    except (GitReadError, GitUnavailable):
+        pass  # checked before "no target": an error never reads as an absent target
+    try:
+        candidates = integration_candidates(root)
+    except GitUnavailable:
+        return (), True
+    return tuple(ref for ref in candidates
+                 if _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0), True
 
 
 @dataclass(frozen=True)
@@ -471,6 +472,7 @@ class Trusted:
     layers: tuple[dict, ...] = ()  # the merged policy at each ref, in `refs` order
     problem: str = ""  # git failed to read a tracked policy file at a trusted ref
     notes: tuple[str, ...] = ()  # a policy file that is no JSON object: it arms nothing
+    ambiguous: bool = False  # the target cannot be told: the refs after the base are every candidate
 
     @property
     def cells(self) -> dict:
@@ -512,25 +514,22 @@ def _raw_layer(root: Path, ref: str, rel: str) -> tuple[dict | None, str, str]:
 
 def trusted_policy(root: Path, base: str | None, head: str | None = None) -> Trusted:
     from dispatch import _merged  # late: dispatch is large
-    # no target at all: the base ref alone (the base's decision); a lookup git fails is no
-    # absent target — nothing is decided from it
-    target, failed = integration_tip(root, head)
-    refs = [r for r in (base if base and _resolvable(root, base) else None, target) if r]
-    if failed:
-        return Trusted(tuple(refs), (), failed)
+    # no target at all: the base ref alone (the base's decision)
+    targets, ambiguous = integration_targets(root, head)
+    refs = list(dict.fromkeys(r for r in (base if base and _resolvable(root, base) else None, *targets) if r))
     layers, notes = [], []
     for ref in refs:
         data: dict = {}
         for rel in (POLICY, LOCAL_POLICY):
             layer, problem, note = _raw_layer(root, ref, rel)
             if problem:
-                return Trusted(tuple(refs), (), problem)
+                return Trusted(tuple(refs), (), problem, (), ambiguous)
             if note:
                 notes.append(note)
             if layer is not None:
                 data = _merged(data, layer)
         layers.append(data)
-    return Trusted(tuple(refs), tuple(layers), "", tuple(notes))
+    return Trusted(tuple(refs), tuple(layers), "", tuple(notes), ambiguous)
 
 
 def _floor_value(value) -> tuple[bool, list[str]] | None:
@@ -574,28 +573,42 @@ def review_floor_problems(root: Path, *, tier: int, verdict: str, model: str, ba
     if verdict != "pass" or tier < 1:
         return [], []
     trusted = trusted if trusted is not None else trusted_policy(root, base)
+    if trusted.problem:  # first: a failed read never falls through to "no ref"
+        return [f"review_floor: {trusted.problem} — whether the review floor is armed cannot be told"], []
     if not trusted.refs:
         return [], ["review_floor: neither a reviewed range nor an integration ref to read the "
                     "policy at — the review floor is not checked"]
-    if trusted.problem:
-        return [f"review_floor: {trusted.problem} — whether the review floor is armed cannot be told"], []
     # armed first: a ref arms the floor only with `armed: true`; unarmed, nothing of the
     # value (its `accept` list included) is validated — the base's decision
-    arming = [v for v in trusted.flag("review_floor") if isinstance(v, dict) and v.get("armed") is True]
-    if not arming:
+    armed_at = [i for i, v in enumerate(trusted.flag("review_floor"))
+                if isinstance(v, dict) and v.get("armed") is True]
+    if not armed_at:
         return [], list(trusted.notes)
-    values = [_floor_value(v) for v in arming]
+    values = [_floor_value(trusted.flag("review_floor")[i]) for i in armed_at]
     if any(v is None for v in values):
         return [f"{POLICY_KEY}.review_floor must be {{\"armed\": true|false, \"accept\": [<model-id "
                 f"prefix>, …]}}"], []
     from dispatch import cell_for  # late: dispatch is large
-    policy = trusted.cells
     classes, problem = review_policy(root, trusted.refs[0])  # validated ranks and families
     if problem:
         return [f"review_floor: {problem}"], []
     ranks, families = classes["ranks"], classes["families"]
-    accept = values[0][1]
+    # the cells of the reviewed base (else the target); on an ambiguous target also those of
+    # every candidate that arms it, each with its own `accept` — the strictest applies
+    checks = [(trusted.cells, values[0][1])]
+    if trusted.ambiguous:
+        checks += [(trusted.layers[i], value[1]) for i, value in zip(armed_at, values)]
     phase = "plan_review" if plan_review else "review"
+    out: list[str] = []
+    for policy, accept in checks:
+        out += _floor_refusals(policy, tier=tier, phase=phase, model=model, ranks=ranks,
+                               families=families, accept=accept, cell_for=cell_for)
+    return list(dict.fromkeys(out)), list(trusted.notes)
+
+
+def _floor_refusals(policy: dict, *, tier: int, phase: str, model: str, ranks: dict, families,
+                    accept: list[str], cell_for) -> list[str]:
+    """The cells of `policy` (tier and every class) the reviewer does not clear."""
     out: list[str] = []
     for cls in [None, *sorted(policy.get("classes") or {})]:
         label = _cell_label(policy, tier, phase, cls)
@@ -610,7 +623,7 @@ def review_floor_problems(root: Path, *, tier: int, verdict: str, model: str, ba
             out.append(f"review_floor: the reviewer {model!r} does not meet {label} = {cell} — review "
                        f"with a model of at least that class, or list an accepted other-family id "
                        f"under {POLICY_KEY}.review_floor.accept")
-    return list(dict.fromkeys(out)), list(trusted.notes)
+    return out
 
 
 # --- C6: a blocker names its red test, or says why there is none ----------------
