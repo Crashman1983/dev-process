@@ -937,7 +937,7 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
                     problem = "the testing configuration changed during the closing run"
                 ok, why = (False, problem) if problem else \
                     certificate.write_close(root, landing.snapshot.tip, stems=closes[0], evidence=evidence,
-                                            tree=full_tree or "")
+                                            tree=full_tree or "", before_suffix=result.before_suffix)
             else:
                 if landing and not _umbrella_current(landing):
                     return _umbrella_moved()

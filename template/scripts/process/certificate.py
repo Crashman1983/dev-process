@@ -726,8 +726,10 @@ def is_selected(evidence: str | None) -> bool:
 CLOSE = "close"
 
 
-def write_close(root: Path, commit: str, *, stems: list[str], evidence: str, tree: str) -> tuple[bool, str]:
-    """Record the green closing run of `commit` (whose full tree, `tree`, ran)."""
+def write_close(root: Path, commit: str, *, stems: list[str], evidence: str, tree: str,
+                before_suffix: str | None) -> tuple[bool, str]:
+    """Record the green closing run of `commit` (whose full tree, `tree`, ran) — only when
+    the lane fingerprint after the run is the one before it (`before_suffix`), as `write`."""
     common = _common(root)
     head = _git(root, "rev-parse", "HEAD").stdout.decode().strip()
     now_tree = _git(root, "rev-parse", "HEAD^{tree}").stdout.decode().strip()
@@ -735,6 +737,11 @@ def write_close(root: Path, commit: str, *, stems: list[str], evidence: str, tre
         return False, "git cannot name the common dir"
     if head != commit or now_tree != tree:
         return False, "the checkout moved during the run"
+    now = lane_suffix(root)
+    if before_suffix is None or now is None:
+        return False, "the lane host is unknown — no closing receipt"
+    if now != before_suffix:
+        return False, "the lane host changed during the run"
     if problem := clean_tree_problem(root):
         return False, problem
     store = common / STORE / CLOSE

@@ -761,3 +761,19 @@ def test_i5_train_closing_combination_leaves_no_green(render, tmp_path):
     memo = out / ".git/process-train/green-suites"
     assert not memo.exists() or not memo.read_text().strip(), memo.read_text()
     assert merge_certificates(out) == []
+
+
+def test_i5_flag_off_ignores_a_directory_at_the_local_overlay(repo, tmp_path):
+    """B5 verify NEW: anything but a regular file at `model-policy.local.json` is no overlay,
+    as the policy loader reads it — flags off, the quiet archive lands bare, as on the base."""
+    root, _, _ = repo
+    register(repo, DROPPED, following="41-alpha")
+    land_a(repo, tmp_path, "--tests", CUSTOM)
+    (root / "docs/process/model-policy.local.json").mkdir()
+    (root / "docs/process/model-policy.local.json/keep").write_text("")
+    with open(root / ".git/info/exclude", "a", encoding="utf-8") as f:
+        f.write("docs/process/model-policy.local.json\n")
+    archive_branch(repo)
+    before = runs(tmp_path)
+    bare = cli(repo, tmp_path, "finish", "--apply")
+    assert bare.returncode == 0 and archived(repo) and runs(tmp_path) == before, bare.stdout + bare.stderr

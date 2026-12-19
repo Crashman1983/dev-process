@@ -532,3 +532,18 @@ def test_heal_policy_in_key(repo, monkeypatch):
         assert find() is None, bad
     path.write_text(json.dumps(good))
     assert find() is not None
+
+
+def test_write_close_refuses_when_the_lane_host_changed(repo, monkeypatch):
+    """U3.7 (B5 verify #5): the closing receipt compares the lane fingerprint after the
+    closing run with the one before it, as `write` does for the merge certificate."""
+    c = _cert()
+    head = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    monkeypatch.setattr(c, "lane_suffix", lambda root: "\nlanes=t@vm:2")
+    ok, why = c.write_close(repo, head, stems=["u"], evidence="e", tree=tree, before_suffix="\nlanes=t@vm:1")
+    assert not ok and why == "the lane host changed during the run" and c.closed(repo, head) is None
+    ok, why = c.write_close(repo, head, stems=["u"], evidence="e", tree=tree, before_suffix=None)
+    assert not ok and "unknown" in why
+    ok, _ = c.write_close(repo, head, stems=["u"], evidence="e", tree=tree, before_suffix="\nlanes=t@vm:2")
+    assert ok and c.closed(repo, head) is not None

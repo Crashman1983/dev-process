@@ -725,7 +725,7 @@ def _raw_flag(source: Path) -> tuple[object, str]:
     for name in POLICY_FILES:
         path = source / name
         try:
-            if not path.exists():
+            if not path.is_file():  # as `dispatch.load_policy`: the base must be a file, the overlay is optional
                 if name == POLICY_FILES[0]:
                     return _UNREAD, f"the model policy of {source} is missing ({name})"
                 continue
