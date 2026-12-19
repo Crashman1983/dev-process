@@ -644,7 +644,7 @@ def parse(data) -> dict:
     return parsed
 
 
-CHECK_FLAGS = ("receipt_binding", "reuse_gates")  # v2.135 U6.1/U6.2
+CHECK_FLAGS = ("receipt_binding", "reuse_gates", "quarantine")  # v2.135 U6.1/U6.2; v2.136 Q (#490)
 TRAIN_FLAGS = ("touched_never_heal",)  # v2.135 U7.2
 TRAIN_MAX_ABOARD = 4
 

@@ -69,7 +69,11 @@ def test_the_receipt_flags_parse_only_when_set():
         == testing_config.parse({"train": {"adaptive": True}})
     # A4's block keeps its parsed form when the new flag is absent (the push stamp's hash)
     assert testing_config.parse({"train": {"adaptive": True}})["train"] == {"adaptive": True, "max_aboard": 4}
-    for bad in ({"checks": {"receipt_binding": 1}}, {"checks": {"quarantine": True}}, {"checks": []},
+    # v2.136 Q0: `checks.quarantine` parses like the others — only when set
+    assert testing_config.parse({"checks": {"quarantine": True}})["checks"] == {"quarantine": True}
+    assert testing_config.parse({"checks": {"quarantine": False}}) == base
+    for bad in ({"checks": {"receipt_binding": 1}}, {"checks": {"quarantine": "yes"}}, {"checks": []},
+                {"checks": {"quarantined": True}},
                 {"train": {"touched_never_heal": "yes"}}, {"train": {"quarantine": True}}):
         with pytest.raises(testing_config.ConfigError):
             testing_config.parse(bad)
