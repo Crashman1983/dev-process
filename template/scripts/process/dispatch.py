@@ -3521,8 +3521,10 @@ _QUOTED = r""""(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?"""  # to the closing unescap
 # a field whose name holds a secret word, any prefix or suffix: its value masked whole
 _SECRET_VALUE = re.compile(rf"""([\w.-]*{_SECRET_WORDS}[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|[^\s"',;&]+)""",
                            re.IGNORECASE)
-# an authorization field (any prefix or suffix): its value, a scheme word (`Basic x`, `Digest …`) included
-_SECRET_AUTH = re.compile(rf"""([\w.-]*authorization[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|(?:[A-Za-z]+\s+)?[^\s"',;&]+)""",
+# an authorization field (any prefix or suffix): a quoted value to its closing quote, an unquoted
+# one led by a scheme word (`Basic x`, `Digest a="…", b="…"`) to the end of its line, a bare
+# token alone (so `authorization=x next=kept` keeps the next field)
+_SECRET_AUTH = re.compile(rf"""([\w.-]*authorization[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|[A-Za-z]+\s+[^\r\n]+|[^\s"',;&]+)""",
                           re.IGNORECASE)
 _SECRET_SCHEME = re.compile(r"""(\b(?:Bearer|Basic)\s+)[^\s"',;]+""", re.IGNORECASE)
 _SECRET_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[a-z]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")

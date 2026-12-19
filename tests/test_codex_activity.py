@@ -248,3 +248,13 @@ def test_tower_row_shows_stderr_activity_keeps_waiting_age(mods, tmp_path):
     line = next(ln for ln in shown.splitlines() if ln.strip().startswith("- 7-x:"))
     assert "activity 1 min ago (stderr): step 3 of 5" in line, line
     assert "30 min ago: asked a question" in line and LEAK not in shown, line
+
+
+def test_redaction_masks_a_whole_multi_parameter_authorization_header(mods):
+    """Code review round 3: an unquoted authorization value with several parameters (Digest)
+    is masked to the end of its line, not only its scheme and first parameter."""
+    d, _tower, _root = mods
+    line = 'Authorization: Digest username="u", realm="r", nonce="n1", response="6629fae49393a053"'
+    out = d.redact_activity(line)
+    assert "6629fae49393a053" not in out and "nonce" not in out and out.startswith("Authorization: ")
+    assert d.redact_activity('{"proxyAuthorization": "Basic abc==", "phase": "plan"}').endswith('"phase": "plan"}')
