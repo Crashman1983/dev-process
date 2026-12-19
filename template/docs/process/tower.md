@@ -41,6 +41,7 @@ unknown independently of the review rows. The driver reads both
 
 - **umbrella-unreadable** (high) — the committed policy, part state or review history could not be read. Pause action on the affected policy or part, including when there are no group rows.
 - **umbrella-closed** — all parts have landed or dropped. A lead branch can land the exact umbrella archive move through finish.
+- **umbrella-integration-due** (medium) — with `umbrella.authoritative_integration`: all parts are closed, but no closing landing with a green run of the configured `merge_suite` is on the target (or the policy cannot be read). Land the exact archive move with `finish.py --apply --tests`.
 - **question** (high) — a worker wrote `DECISION NEEDED … — options: …; recommendation: …` into its plan: sort it now — decide or ask the owner ("A worker's decision partner") — and answer in the plan
 - **owner-veto-followup** (medium) — the owner vetoed a question after its work merged: the local branch `owner-veto/<id>` holds a follow-up plan with an open steward question; nothing reverts on its own — turn it into a work item ("A worker's decision partner")
 - **owner-veto-raced** (high) — the owner's line on a branch did not merge with its work: rerun `owner_questions.py veto <id>` with the owner's words (it is idempotent and opens the follow-up branch from the integration ref)
@@ -613,6 +614,27 @@ A part the owner holds (an open or unknown veto window, a
 `blocked --class decision` report) gets no hold. The hold closes once its
 trigger clears; an unreadable origin keeps it as it is and raises none.
 Single-plan work keeps its owner round-cap question.
+`umbrella.authoritative_integration` (`true`, needs a configured `merge_suite`,
+the standalone process pre-push guard as the effective hook — the pre-commit
+chain is refused while armed — and exactly one push URL for origin):
+no umbrella closes without a green integration run on its closing commit. The
+landing that closes it — the exact archive move, or the drop of its last open
+part — is never quiet and reuses no certificate: `finish.py --apply --tests`
+runs the configured suite fresh, records the green for that commit only (no
+reusable merge certificate), then lands on the leased target at origin's one
+push URL with a one-shot authorization for exactly that push, valid only while
+that finish runs and the testing configuration is the one the run used. The hook
+compares the advertised remote tree with the pushed one, so a non-fast-forward
+removal of an umbrella is a closing landing too. A
+bare `--apply`, `--tests-passed` or another command is refused, as are a
+closing push past finish (the pre-push hook, whatever `PROCESS_SKIP` says), a
+closing train passenger or staged train (checked before any gate, suite memo or
+certificate), and — the read fails closed — any
+closing landing while the flag cannot be read — a policy file is unreadable
+(only the flag is judged), the standalone guard is not installed, or no main worktree owns the repository (a bare one).
+The flag is read from the main worktree's policy and its local overlay, for
+every worktree. Until a closing landing with a green run is on the
+target the tower shows `umbrella-integration-due` instead of `umbrella-closed`.
 
 **Controller publication (`autopilot.execute_publish`, off by default).**
 Armed, a local supervised Codex execute (not quick, warm or remote) whose

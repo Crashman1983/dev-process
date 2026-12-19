@@ -714,3 +714,199 @@ def split_scope(evidence: str) -> tuple[str, frozenset[str] | None]:
 
 def is_selected(evidence: str | None) -> bool:
     return isinstance(evidence, str) and any(line.startswith("select=") for line in evidence.splitlines())
+
+
+# --- v2.135 U3.7: the closing receipt of an umbrella (flag `umbrella.authoritative_integration`) ---
+# Not a certificate kind: `find` never returns it, and nothing reuses it in place of a run
+# (plan review B1 finding 7 — a suite may read `.process-work/`, which the evidence tree
+# omits). It records that `finish --apply --tests` ran the configured suite green on exactly
+# this commit (its whole tree, the policy included). Only the tower reads it, for which
+# closing landing reached the target; the hook lets a closing push through only on the
+# one-shot push authorization below (review r1 #1).
+CLOSE = "close"
+
+
+def write_close(root: Path, commit: str, *, stems: list[str], evidence: str, tree: str,
+                before_suffix: str | None) -> tuple[bool, str]:
+    """Record the green closing run of `commit` (whose full tree, `tree`, ran) — only when
+    the lane fingerprint after the run is the one before it (`before_suffix`), as `write`."""
+    common = _common(root)
+    head = _git(root, "rev-parse", "HEAD").stdout.decode().strip()
+    now_tree = _git(root, "rev-parse", "HEAD^{tree}").stdout.decode().strip()
+    if common is None:
+        return False, "git cannot name the common dir"
+    if head != commit or now_tree != tree:
+        return False, "the checkout moved during the run"
+    now = lane_suffix(root)
+    if before_suffix is None or now is None:
+        return False, "the lane host is unknown — no closing receipt"
+    if now != before_suffix:
+        return False, "the lane host changed during the run"
+    if problem := clean_tree_problem(root):
+        return False, problem
+    store = common / STORE / CLOSE
+    record = {"commit": commit, "tree": tree, "stems": sorted(stems), "evidence": evidence,
+              "writer": "finish --apply --tests", "time": time.time()}
+    try:
+        with _locked(root):
+            store.mkdir(parents=True, exist_ok=True)
+            tmp = store / f".{commit}.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(record), encoding="utf-8")
+            os.replace(tmp, store / commit)
+            _rotate(store)
+    except OSError as exc:
+        return False, f"cannot write the closing receipt: {exc}"
+    return True, str(store / commit)
+
+
+def closes(root: Path) -> list[dict]:
+    """Every closing receipt of this clone (newest first); unreadable ones are skipped."""
+    common = _common(root)
+    store = None if common is None else common / STORE / CLOSE
+    out = []
+    with contextlib.suppress(OSError):
+        for path in sorted(store.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True) if store else ():
+            with contextlib.suppress(OSError, ValueError):
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(record, dict) and record.get("commit") == path.name:
+                    out.append(record)
+    return out
+
+
+def closed(root: Path, commit: str) -> dict | None:
+    """The closing receipt of exactly `commit`, or None."""
+    return next((r for r in closes(root) if r["commit"] == commit), None)
+
+
+# The push authorization of one closing landing: `finish` writes it right before its leased
+# push and hands the nonce to that push alone (`CLOSE_AUTH_ENV`). It names the exact push URL,
+# ref, old and new SHA and the live finish invocation (pid and start time). The hook checks it
+# early (`close_auth_ok`) and consumes it at its final check (`consume_close_auth`, an atomic
+# rename): both demand that the finish invocation is alive and an ancestor of the hook — a
+# killed finish leaves no authorization a surviving `git push`, or any later push, can use.
+CLOSE_AUTH = "close-auth"
+CLOSE_AUTH_ENV = "PROCESS_UMBRELLA_CLOSE_AUTH"
+
+
+def _auth_path(root: Path, nonce: str) -> Path | None:
+    common = _common(root)
+    if common is None or not nonce or not all(c in "0123456789abcdef" for c in nonce) or len(nonce) != 32:
+        return None
+    return common / STORE / CLOSE_AUTH / nonce
+
+
+def _proc(pid: int) -> tuple[int, str] | None:
+    """(parent pid, start time) of a live process; None when it is gone or cannot be read."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rest = raw[raw.rindex(")") + 2:].split()
+        if rest[0] == "Z":
+            return None
+        return int(rest[1]), rest[19]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:  # no procfs (macOS): ps names the parent and the start
+        out = subprocess.run(["ps", "-o", "ppid=", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=10)
+        ppid, _, start = out.stdout.strip().partition(" ")
+        return (int(ppid), " ".join(start.split())) if out.returncode == 0 and ppid else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _invocation_live(record: dict) -> bool:
+    """The authorizing finish (`pid`, `start`) is alive and an ancestor of this process."""
+    pid, start = record.get("pid"), record.get("start")
+    if not isinstance(pid, int) or not isinstance(start, str) or not start:
+        return False
+    here = os.getpid()
+    for _ in range(64):
+        info = _proc(here)
+        if info is None:
+            return False
+        if here == pid:
+            return info[1] == start
+        here = info[0]
+        if here <= 1:
+            return False
+    return False
+
+
+def suite_fingerprint(root: Path) -> str | None:
+    """The suite configuration a closing run used: the bytes of `testing.local.json` (the
+    `merge_suite` command and everything that shapes its run). None when unreadable."""
+    import testing_config  # noqa: PLC0415
+
+    try:
+        path = root / testing_config.CONFIG
+        raw = path.read_bytes() if path.exists() else b"\0none"
+    except OSError:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def authorize_close(root: Path, *, url: str, ref: str, old: str, new: str, suite: str) -> str | None:
+    """A fresh nonce bound to (url, ref, old, new), the suite configuration fingerprint of the
+    run (review r3 #5) and this live invocation, or None."""
+    import secrets  # noqa: PLC0415
+
+    nonce = secrets.token_hex(16)
+    path = _auth_path(root, nonce)
+    me = _proc(os.getpid())
+    if path is None or me is None or not suite:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{nonce}.tmp")
+        tmp.write_text(json.dumps({"url": url, "ref": ref, "old": old, "new": new, "suite": suite, "pid": os.getpid(),
+                                   "start": me[1], "time": time.time()}), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return None
+    return nonce
+
+
+def _auth_matches(root: Path, record: object, *, url: str | None, ref: str, old: str, new: str) -> bool:
+    """The push, the live invocation, and the suite configuration still the one that ran."""
+    return (isinstance(record, dict) and url is not None
+            and (record.get("url"), record.get("ref"), record.get("old"), record.get("new")) == (url, ref, old, new)
+            and isinstance(record.get("suite"), str) and record["suite"] == suite_fingerprint(root)
+            and _invocation_live(record))
+
+
+def close_auth_ok(root: Path, nonce: str | None, *, url: str | None, ref: str, old: str, new: str) -> bool:
+    """The hook's early check: the authorization exists, matches, and its finish is live."""
+    path = _auth_path(root, nonce or "")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8")) if path else None
+    except (OSError, ValueError):
+        return False
+    return _auth_matches(root, record, url=url, ref=ref, old=old, new=new)
+
+
+def consume_close_auth(root: Path, nonce: str | None, *, url: str | None, ref: str, old: str, new: str) -> bool:
+    """The hook's final check: take the authorization atomically (one taker wins the rename),
+    then match it against the push and the live invocation. Gone after every take."""
+    path = _auth_path(root, nonce or "")
+    if path is None:
+        return False
+    taken = path.with_name(f".{path.name}.taken.{os.getpid()}")
+    try:
+        os.rename(path, taken)
+    except OSError:
+        return False
+    try:
+        record = json.loads(taken.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            taken.unlink()
+    return _auth_matches(root, record, url=url, ref=ref, old=old, new=new)
+
+
+def drop_close_auth(root: Path, nonce: str | None) -> None:
+    path = _auth_path(root, nonce or "")
+    if path is not None:
+        with contextlib.suppress(OSError):
+            path.unlink()

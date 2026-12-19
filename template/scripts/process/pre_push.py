@@ -495,7 +495,42 @@ def _remote_scoped(root: Path, updates: list, targets: list[str], env: dict[str,
     return rc if rc in (0, 2, 75) else 1
 
 
-def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
+def _closing_refusal(root: Path, lines: list, env: dict[str, str], url: str | None, *,
+                     consume: bool = False) -> str | None:
+    """U3.7 / I5 on every route: a push to the integration branch that closes an umbrella
+    (its archive move, or the drop of its last open part) under
+    `umbrella.authoritative_integration` passes only on the one-shot authorization that
+    `finish --apply --tests` wrote for exactly this push (remote URL, ref, old and new SHA)
+    after its green run. The flag is read first (off: the base, nothing read). An unreadable
+    flag, or a range that touches a policy and cannot be told, refuses. Runs whatever
+    `PROCESS_SKIP` says (review r1 #5): it reads nothing while the flag is off. The early call
+    checks the authorization; the final one (`consume`, after every other check of the frame)
+    takes it, and both demand the live finish invocation as an ancestor (review r2 #2)."""
+    if not lines:
+        return None
+    armed, why = umbrella.integration_state(root)
+    if armed is False:
+        return None
+    for line in lines:
+        old = line.remote_sha if line.remote_sha.strip("0") else None
+        try:
+            stems = umbrella.close_check(root, old, line.local_sha, direct=True) if old else []
+        except (GitReadError, umbrella.PolicyError) as exc:
+            return f"umbrella: {exc} — refused; land a closing change with `{umbrella.INTEGRATE}`"
+        if not stems:
+            continue
+        if armed is None:
+            return (f"umbrella: this push closes {', '.join(stems)} and {why} "
+                    f"(`umbrella.authoritative_integration` fails closed) — repair it, then `{umbrella.INTEGRATE}`")
+        check = certificate.consume_close_auth if consume else certificate.close_auth_ok
+        if not check(root, env.get(certificate.CLOSE_AUTH_ENV), url=url,
+                     ref=line.remote_ref, old=line.remote_sha, new=line.local_sha):
+            return (f"umbrella: this push closes {', '.join(stems)} outside the closing landing of "
+                    f"`{umbrella.INTEGRATE}` (no authorization for exactly this push) — refused")
+    return None
+
+
+def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | None = None) -> int:
     skips = merge_route.process_skips(env)
     rc = merge_route.guard(root, lines, [], env, merge_route._skipped_gates(env))
     if rc:
@@ -555,6 +590,9 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         except GitReadError as exc:
             _say(f"umbrella unjudgeable: {exc}")
             return 2
+    if refusal := _closing_refusal(root, [ln for ln in updates if ln.remote_ref in merge_targets], env, url):
+        _say(refusal)
+        return 1
     if klass == "merge" and len(lines) == 1 and not skips:
         line = updates[0]
         if line.remote_sha.strip("0") and all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
@@ -821,6 +859,9 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
     if ref not in set(integration_targets(root)):
         _say("armed push: the target is not the integration branch — refused")
         return 1
+    if refusal := _closing_refusal(root, lines, env, url):  # the flag from `umbrella.policy_root`
+        _say(f"armed push: {refusal}")
+        return 1
     if problem := pushed_commit_problem(root, new) or _frontend_checkout_problem(root, new):
         _say(f"armed push: {problem} — refused")
         return 1
@@ -895,7 +936,13 @@ def run(root: Path, lines: list, env: dict[str, str], url: str | None = None) ->
         if overrides:
             _say(f"armed push: inherited Git repository environment {', '.join(overrides)} — refused")
             return rc
-        rc = _run(root, lines, env, ran) if armed is None else _run_armed(root, lines, env, ran, armed, url)
+        rc = _run(root, lines, env, ran, url) if armed is None else _run_armed(root, lines, env, ran, armed, url)
+        if rc == 0:  # U3.7: the final check takes a closing push's authorization, last
+            targets = set(integration_targets(root))
+            if refusal := _closing_refusal(root, [ln for ln in lines if ln.remote_ref in targets
+                                                  and ln.local_sha.strip("0")], env, url, consume=True):
+                _say(refusal)
+                rc = 1
         if publish is not None:  # the proof writer: final authorization, then the proof (I3)
             import execute_publish  # noqa: PLC0415
             rc = 1 if armed is not None else execute_publish.hook_verdict(

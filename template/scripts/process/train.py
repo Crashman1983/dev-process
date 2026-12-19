@@ -1364,6 +1364,8 @@ def candidates(root: Path, local: str, base: str, snapshot: dict | None = None, 
         out.append(c)
     lap("main_loop")
     refused = _umbrella_order(root, base_sha, [c["branch"] for c in out if c["eligible"]])
+    refused.update(_umbrella_closing(root, base_sha, {c["branch"]: c["sha"] for c in out
+                                                      if c["eligible"] and c["branch"] not in refused}))
     for c in out:
         if c["branch"] in refused:
             c["eligible"] = False
@@ -1388,6 +1390,31 @@ def _umbrella_order(root: Path, target: str, branches: list[str]) -> dict[str, s
         return _umbrella.order_refusals(root, target, branches)
     except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError) as exc:
         return {b: f"umbrella order unknown — {exc}" for b in branches}
+
+
+def _umbrella_closing(root: Path, target: str, tips: dict[str, str]) -> dict[str, str]:
+    """U3.7 (`umbrella.authoritative_integration`): the passengers whose range would close an
+    umbrella on the pinned `target` — its archive move or the drop of its last open part, a
+    quiet range the train would merge without a run — with the reason: the closing landing runs
+    through `finish --apply --tests`. Flag off: nothing is read (the base). An unreadable flag
+    refuses a closing passenger; a range that touches a policy and cannot be told refuses."""
+    if not tips:
+        return {}
+    armed, unread = _umbrella.integration_state(root)
+    if armed is False:
+        return {}
+    out: dict[str, str] = {}
+    for branch, tip in tips.items():
+        try:
+            stems = _umbrella.close_check(root, target, tip)
+        except (_review.GitReadError, _umbrella.PolicyError, OSError, ValueError) as exc:
+            out[branch] = f"umbrella close unknown — {exc}"
+            continue
+        if stems:
+            why = f" ({unread}: the flag fails closed)" if armed is None else ""
+            out[branch] = (f"closes umbrella {', '.join(stems)}{why} — the closing landing runs the configured "
+                           f"suite through `{_umbrella.INTEGRATE}`, not the train (authoritative integration)")
+    return out
 
 
 def _journal_passes_tree(root: Path, ref: str) -> list[dict]:
@@ -7120,6 +7147,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
                     conflicted.append(d)
             if not merged and subset:
                 return "red", merged, br  # everybody conflicted: nothing to judge
+            # U3.7 (review r3 #1): a staged tree that closes an umbrella runs no gate or suite
+            # and leaves no memo or certificate — checked before judge reads or writes either
+            if merged and (closed := _umbrella_closing(root, base, {"the staged train": _out(wt, "rev-parse", "HEAD")})):
+                _report_dropped(conflicts=False)
+                raise EnvironmentRed(f"the staged train ({', '.join(merged)}) {closed['the staged train']}")
             return judge(wt, kind=kind, bare_base=not subset, memo=memo, fresh=fresh,
                          board=bool(subset) and list(subset) == list(aboard)), merged, br
 
@@ -7319,6 +7351,8 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         hold that arrives while the push's own pre-push gates run."""
         nonlocal aboard, retried
         order = _umbrella_order(root, p.get("base_sha") or base, aboard)  # U3.5, again before the push
+        order.update(_umbrella_closing(root, p.get("base_sha") or base,  # U3.7, again before the push
+                                       {b: shas[b] for b in aboard if b not in order and shas.get(b)}))
         if order:
             for b in (b for b in aboard if b in order):
                 held.append(b)
@@ -7965,6 +7999,11 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
     if critical_blocked:
         _report_dropped(conflicts=False)
         raise EnvironmentRed("; ".join(critical_blocked))
+    # U3.7 (review r1 #3): the staged combination itself, before the push or the local
+    # fast-forward — passengers that close nothing alone may close an umbrella together
+    if closed := _umbrella_closing(root, base, {"the staged train": staged}):
+        _report_dropped(conflicts=False)
+        raise EnvironmentRed(f"the staged train {staged[:12]} {closed['the staged train']}")
     if push:
         # origin first, local second: a rejected push (branch protection, a
         # race with another push) must leave local main untouched and the
