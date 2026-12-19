@@ -79,3 +79,5 @@ DECISION 2026-12-19 lead: #378 stays unbuilt; red trains and search time keep be
 DECISION 2026-12-19 lead: #284 AC-1/2 (packet binding) is built only if it fits K or W after L merges; otherwise it is cut under the cut rule and named.
 DECISION 2026-12-19 lead: K may edit `effective_effort` and its call in `_start` admission (no stream owns them), and the drain's veto replacement in `_launch_gate`; the model and effort override flags of #284 AC-3 are not built.
 DECISION 2026-12-19 lead: W covers claude and codex; agy continue is cut (its id comes only from `-p` JSON output and its plan and execute run interactive in tmux).
+DECISION 2026-12-19 lead: K2 (#284 AC-3 harness and class carry) is cut at K's plan cap and rolled to the next release; named in the release notes. W therefore owns the chain and queue carry of its own `continue_of` field (K still owns the queue validator; W adds its field through it).
+DECISION 2026-12-19 lead: stream L's plan closed at its cap with lead fixes; R6 (exit-code report for detached and tmux runs and its wrapper stop) is cut from R at R's plan review round 1 and rolled.
