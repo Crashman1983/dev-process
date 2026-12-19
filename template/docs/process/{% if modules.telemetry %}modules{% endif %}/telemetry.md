@@ -155,18 +155,6 @@ class>", "fix": "<commit or issue>", "note": "…"}`. Whoever reviews a block
 records it; the weekly improvement session samples untriaged blocks. A short sha (7+ characters) matches by prefix; a row counts only for a block inside the `--days` window. A
 follow-up fix commit proves nothing on its own — it may mend something else.
 
-**Mechanisms** (`scripts/process/mechanisms.py [--json] [--decisions] [--days N]`,
-core) gives one row per entry of `docs/process/mechanisms.json`, the registry of every
-gate, check, flag, required record, review rule, tier exception and shadow measure. Each
-row shows what the cockpit already holds — n, catches, cost and escapes in scope, each
-with its source and confidence — and keeps attribution (`attributed`, `unattributed`
-with its reasons, `n/a`) apart from the missing fields, each of which names the writer
-it lacks. It reads gate events one at a time (clean head, gate identity at that head),
-prints the two class-3 measures beside the owner's recorded decisions, and
-`--decisions` prints a Markdown list of numbers only. It decides nothing and writes
-nothing; without this module its gate, review, shadow, escape and follow-up fields read
-`missing: telemetry module off`. Attribution reads current plans, ignore rules and gate code; historical identity is best-effort and every row is a decision input, never a certificate.
-
 A KPI without a trigger does not exist — the cockpit only helps if something
 runs it. With GitHub CI the `process-kpis` workflow runs `report` monthly
 (and on dispatch) into the run's step summary; read it.
