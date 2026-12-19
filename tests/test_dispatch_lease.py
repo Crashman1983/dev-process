@@ -250,3 +250,102 @@ def test_the_board_names_the_recipient_and_the_ack(lw):
     w.d.autopilot(w.out)
     assert [h["scope"] for h in w.d.open_holds(w.out) if h.get("reason") == "lease-unreadable"] == ["repo:lease"]
     assert "controller lease: unreadable" in _tower(w)
+
+
+# --- AC-6: cold start, narrowed -------------------------------------------------------------
+
+PLAN = ".process-work/plans/2026-12-19-b5.md"
+PLAN_TEXT = "# Feature\n\ntier: 1\nissue: #5\n\n## Decisions\n\n- DECISION 2026-12-19 dev-process: start.\n"
+STEWARD_LINE = "- DECISION NEEDED 2026-12-19 steward: which of the two list layouts does the worker keep?\n"
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _report_from(w, wt, state, issue, *extra):
+    import os
+    r = subprocess.run([sys.executable, str(w.out / "scripts/process/report.py"), state, "--issue", str(issue),
+                        *extra], cwd=wt, env={**os.environ, "PROCESS_PHASE": "execute"}, capture_output=True,
+                       text=True)
+    assert r.returncode == 0, r.stderr
+
+
+def _cold(w, reason=None):
+    return [h for h in w.d.open_holds(w.out) if h.get("source") == "cold_start"
+            and (reason is None or h.get("reason") == reason)]
+
+
+def test_an_unheard_decision_gets_one_cold_start_hold(lw):
+    import os
+    import signal
+    from test_dispatch import _fake_command
+    w = lw
+    launches = w.tmp / "launches"
+    _fake_command(w.out, f'echo "$PROCESS_PHASE $PROCESS_WORKER $$" >> {launches}\nexec sleep 30\n')
+    _policy(w, {"lease": True, "cold_start": True})
+    local = w.out / "docs/process/model-policy.local.json"
+    local.write_text(json.dumps({"autopilot": {k: v for k, v in {"cold_start_command": ["claude", "--name", "tower"]}
+                                               .items() if k in _known(w.d)}}))
+    assert w.d.start(w.out, issue=5, phase="execute", tier=2, branch="b5", title=None, dry_run=False) == 0
+    assert w.d.start(w.out, issue=6, phase="execute", tier=2, branch="b6", title=None, dry_run=False) == 0
+    wt5 = Path(w.d._load_record(w.out, "b5")[1]["worktree"])
+    wt6 = Path(w.d._load_record(w.out, "b6")[1]["worktree"])
+    (wt5 / PLAN).parent.mkdir(parents=True, exist_ok=True)
+    (wt5 / PLAN).write_text(PLAN_TEXT + STEWARD_LINE)
+    _git(wt5, "add", "-A")
+    _git(wt5, "commit", "-qm", "worker: a question for the steward")
+    _report_from(w, wt5, "blocked", 5, "--class", "decision", "--note", "which layout? see the plan")
+    # b6 asks the owner, but its plan record is not written yet
+    _report_from(w, wt6, "blocked", 6, "--class", "decision", "--note", "Owner choice")
+    time.sleep(1.0)
+    for ln in launches.read_text().splitlines():
+        with contextlib.suppress(ProcessLookupError, PermissionError, ValueError):
+            os.killpg(int(ln.split()[-1]), signal.SIGKILL)
+    started = launches.read_text().splitlines()
+    try:
+        w.d.autopilot(w.out)
+        time.sleep(0.5)
+        dues = _cold(w, "cold-start-due")
+        assert len(dues) == 1 and dues[0]["scope"] == "cold-start:b5", dues
+        due = dues[0]
+        command, brief = due["detail"]["command"], Path(due["detail"]["brief"])
+        assert command.startswith("claude --name tower ") and str(brief) in command and brief.is_file()
+        assert "which of the two list layouts" in brief.read_text() and due["detail"]["branch"] == "b5"
+        held6 = [h for h in _cold(w) if h["scope"] == "cold-start:b6"]
+        assert len(held6) == 1, held6
+        held6 = held6[0]
+        assert held6["reason"] == "cold-start-held" and "command" not in (held6["detail"] or {})
+        assert launches.read_text().splitlines() == started  # the tick spawned nothing
+        rows = len(_rows(w, "hold"))
+        w.d.autopilot(w.out)  # a repeated tick adds nothing
+        assert len(_rows(w, "hold")) == rows and [h["id"] for h in _cold(w, "cold-start-due")] == [due["id"]]
+        # an unreadable lease is no "nobody listens": held, no command
+        _lease_file(w).parent.mkdir(parents=True, exist_ok=True)
+        _lease_file(w).write_text("{torn")
+        w.d.autopilot(w.out)
+        held = [h for h in _cold(w) if h["scope"] == "cold-start:b5"]
+        assert [h["reason"] for h in held] == ["cold-start-held"] and "command" not in (held[0]["detail"] or {})
+        _lease_file(w).unlink()
+        w.d.autopilot(w.out)
+        assert [h["scope"] for h in _cold(w, "cold-start-due")] == ["cold-start:b5"]
+        # a lease claim closes the hold; a released lease opens it again
+        rc, cred = _claim(w, "T")
+        assert rc == 0
+        w.d.autopilot(w.out)
+        assert _cold(w) == []
+        assert _cli(w, "lease", "release", "--credential", cred)[0] == 0
+        w.d.autopilot(w.out)
+        assert [h["scope"] for h in _cold(w, "cold-start-due")] == ["cold-start:b5"]
+        # a stop closes b6's hold; a superseding report closes b5's
+        assert w.d.main(["--root", str(w.out), "stop", "b6"]) == 0
+        w.d.autopilot(w.out)
+        assert [h["scope"] for h in _cold(w)] == ["cold-start:b5"]
+        _report_from(w, wt5, "started", 5, "--note", "back at work")
+        w.d.autopilot(w.out)
+        assert _cold(w) == []
+        assert launches.read_text().splitlines() == started
+    finally:
+        for ln in launches.read_text().splitlines():
+            with contextlib.suppress(ProcessLookupError, PermissionError, ValueError):
+                os.killpg(int(ln.split()[-1]), signal.SIGKILL)

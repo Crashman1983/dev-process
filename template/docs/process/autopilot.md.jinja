@@ -98,6 +98,29 @@ holder, its generation, and each hold's delivery generations and acks; an
 unreadable lease file counts as nobody holding it and holds
 `lease-unreadable` (scope `repo:lease`).
 
+## Cold start
+
+**Cold start (`autopilot.cold_start`, off by default; needs `autopilot.lease`).**
+Armed, a record the chain holds whose latest report is its worker's own
+`blocked --class decision`, with no live lease, gets one `cold-start-due`
+hold per source invocation (scope `cold-start:<branch>`). Its detail names the
+question, the branch, the report note (quoted as data) and the command: the
+argv `autopilot.cold_start_command` plus a brief file the tick writes under
+the queue folder (`cold-start/`). The owner runs the command; the started
+Tower claims the lease. The tick never starts a process for cold start.
+Only a positively classified non-owner question qualifies: the branch's own
+plans carry exactly one open `DECISION NEEDED` line, it names no owner (no
+`owner:` form, no `q=` id), and none of the owner route's words claims it; no
+owner question or veto stands. Anything else, and an unreadable lease, plan,
+record scan or policy, holds `cold-start-held` with no command. The flag
+without `autopilot.lease`, or without a command, holds
+`cold-start-unconfigured`. `autopilot.cold_start_command` is accepted only
+from the local overlay (`model-policy.local.json`); the tracked policy is
+refused when it carries one. The hold closes when its input changes: the
+report is superseded, the record is stopped, or a lease goes live. An
+acknowledged but unanswered owner question past its dwell limit is not
+eligible; the dwell clock shows it.
+
 ## Controller publication
 
 **Controller publication (`autopilot.execute_publish`, off by default).**
