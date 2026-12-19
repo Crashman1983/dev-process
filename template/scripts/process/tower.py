@@ -1765,6 +1765,9 @@ def stale_sessions(root: Path, stale_minutes: int) -> list[dict]:
                     latest is None or int(r.get("epoch") or 0) >= int(latest.get("epoch") or 0)):
                 latest = r
         line, _since = _dispatch.last_output(rec)
+        act = _dispatch.last_activity(rec, now=now) if active is not None else None
+        if act is not None and act[1]:
+            line = act[1][-1]  # a supervised run's newer stream, redacted (K1)
         quiet = quiet_commit if quiet_report is None else min(quiet_commit, quiet_report)
         out.append({
             "state": "stale", "worker": rec["branch"], "issue": rec.get("issue"), "phase": rec.get("phase"),

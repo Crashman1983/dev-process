@@ -88,9 +88,8 @@ def test_stderr_only_run_shows_redacted_bounded_activity(mods, tmp_path, capsys)
     tail = shown.split("activity — not the outcome", 1)[1]
     assert all(len(ln) <= 200 + 2 for ln in tail.splitlines()), tail  # 200 plus the two-space indent
     assert "x" * 200 in tail and "x" * 201 not in tail
-    # the tower prints the same, redacted, line
-    last, since = d.last_output(d._load_record(root, "7-x")[1])
-    assert last == "working on the widget" and since == 2
+    # the session rows keep the base's stdout reading and age (bounded, redacted)
+    assert d.last_output(d._load_record(root, "7-x")[1]) == ("", 30)
     assert d.redact_activity(f"token={TOKEN}") != f"token={TOKEN}"
     assert TOKEN not in d.redact_activity(f"GITHUB_TOKEN: {TOKEN}")
     assert "sk-" not in d.redact_activity("key sk-" + "a" * 40)
@@ -161,3 +160,54 @@ def test_unsupervised_and_missing_stderr_unchanged(mods, tmp_path, capsys):
     assert "activity" not in row and "min ago" not in row, row
     stale = [s for s in tower.stale_sessions(root, 60) if s["worker"] == "9-quiet"]
     assert stale and stale[0]["episode"] == f"{rec2['started']}:{rec2['started']}"
+
+
+LEAK = "LEAKME0123456789"
+
+
+def test_oversized_lines_and_quoted_secrets_never_reach_activity(mods, tmp_path, capsys):
+    """AC-8, code review round 1: an oversized line is never shown by an unredacted reader;
+    quoted values with spaces and a Basic authorization header are masked."""
+    d, tower, root = mods
+    _rec, ev = _live(d, root, tmp_path, stdout="a" * 20000 + f" token={LEAK}\n",
+                     stderr='password: "my very secret pass"\nAuthorization: Basic dXNlcjpwYXNzd29yZA==\n')
+    _age(ev / "stdout.log", 1)
+    _age(ev / "stderr.log", 5)
+    assert d.list_sessions(root) == 0
+    assert d.show_log(root, "7-x", 10) == 0
+    rec = d._load_record(root, "7-x")[1]
+    seen = capsys.readouterr().out + "\n".join(map(str, d.last_output(rec, 10)))
+    seen += json.dumps(tower.sessions(root)) + json.dumps(tower.stale_sessions(root, 0))
+    for secret in (LEAK, "very secret", "secret pass", "dXNlcjpwYXNzd29yZA"):
+        assert secret not in seen, secret
+    assert d.redact_activity("Authorization: Digest username=x") == "Authorization: ***"
+
+
+def test_an_oversized_stderr_write_counts_and_keys_the_episode(mods, tmp_path):
+    """AC-9/AC-10, code review round 1: the write time counts even when no whole line shows."""
+    d, tower, root = mods
+    _rec, ev = _live(d, root, tmp_path, stdout="", stderr="b" * 20000)
+    _age(ev / "stdout.log", 200)
+    _age(ev / "stderr.log", 2)
+    assert not [s for s in tower.stale_sessions(root, 60) if s["worker"] == "7-x"]
+    _age(ev / "stderr.log", 150)
+    seen = tmp_path / "seen.json"
+    first = tower.announce_stale(root, seen, 60)
+    assert [r["worker"] for r in first] == ["7-x"]
+    with (ev / "stderr.log").open("a") as fh:
+        fh.write("c" * 20000)
+    _age(ev / "stderr.log", 70)
+    second = tower.announce_stale(root, seen, 60)
+    assert [r["worker"] for r in second] == ["7-x"] and second[0]["episode"] != first[0]["episode"]
+
+
+def test_tower_waiting_checks_keep_the_output_age_of_the_base(mods, tmp_path):
+    """Code review round 1: stderr activity feeds only `stale_sessions` and its episode key;
+    the session rows (`question-unrouted`, `waiting-for-input`) keep the base's stdout age."""
+    d, tower, root = mods
+    _rec, ev = _live(d, root, tmp_path, stdout="asked a question\n", stderr="diagnostics\n")
+    _age(ev / "stdout.log", 30)
+    _age(ev / "stderr.log", 1)
+    row = next(s for s in tower.sessions(root) if s["branch"] == "7-x")
+    assert row["minutes_since_output"] == 30, row
+    assert d.last_output(d._load_record(root, "7-x")[1]) == ("asked a question", 30)

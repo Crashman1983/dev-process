@@ -160,3 +160,25 @@ def test_flags_off_carry_and_argv_equal_base(mods, tmp_path, monkeypatch, capsys
     assert d.carried_harness(legacy, "execute") == "codex"
     assert d.carried_harness(legacy, "review") is None
     assert d.carried_harness({**legacy, "phase": "review"}, "execute") is None
+
+
+def test_armed_isolation_passes_effort_with_prompt_inside_the_last_argument(mods, tmp_path, monkeypatch, capsys):
+    """AC-6, code review round 1: `{prompt}` inside the final argument, as the supervisor accepts it."""
+    mod, out = mods
+    d, codex = mod("dispatch"), mod("_dispatch_codex")
+    binary = fake_codex(tmp_path / "bin")
+    _variant(out, binary, placeholder=False)
+    p = out / "docs/process/model-policy.codex.json"
+    v = json.loads(p.read_text())
+    v["command"] = f"{binary} exec --model {{model}} --sandbox workspace-write 'Project header {{prompt}}'"
+    p.write_text(json.dumps(v))
+    _start_env(d, out, monkeypatch, tmp_path)
+    _arm(d, out, isolation=True)
+    rc = d.start(out, issue=7, phase="execute", tier=2, branch="7-x", title=None, dry_run=True, harness="codex")
+    said = capsys.readouterr()
+    assert rc == 0, said.err
+    argv = d.build_argv(d.load_policy(out, harness="codex"), "gpt-6-sol", "P", "7-x", 7, "execute", "medium",
+                        d.isolated_command(v["command"]))
+    assert argv == [str(binary), "exec", "--model", "gpt-6-sol", "--sandbox", "workspace-write",
+                    "-c", "model_reasoning_effort=medium", "Project header P"], argv
+    codex.executable(argv, "gpt-6-sol", "execute", "medium", preview=True)
