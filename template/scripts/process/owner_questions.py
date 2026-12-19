@@ -937,8 +937,11 @@ def _return_snapshot(root: Path, branch: str) -> str | None:
     try:
         rec = _record(root, branch)
         mine = [e for e in d.queue_load(root, read_only=True) if d._effective_branch(root, e) in (branch, None)]
+        offers = d._offer_snapshot(root, branch)
     except (OSError, ValueError, SystemExit, d._QueueReadError) as exc:
         return f"unknown: {exc}"
+    if offers:  # U1.4: a train offer (open, stopped, consumed) — the return is never queued blind over it
+        return f"unknown: {branch} has a train offer ({', '.join(s for _o, s in offers)})"
     return json.dumps([None if rec is None else [rec.get("started"), rec.get("phase")], mine], sort_keys=True)
 
 
