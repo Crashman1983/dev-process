@@ -74,6 +74,90 @@ plan phase") while the branch's committed Tier 2 plan is not a qualified
 Tier-2-Light plan — whatever `--tier` says, and even with a review pass — or,
 without a plan, when Tier 2 is requested.
 
+## Controller lease
+
+**Controller lease (`autopilot.lease`, off by default; `autopilot.lease_minutes`,
+default 30).** One controller holds the lease, a host-local file in the Git
+common dir (`controller.json` in its `process-tower` folder: harness, session, channel,
+generation, expiry and the hash of a credential).
+`dispatch.py lease claim --harness H --session S [--channel C]` claims an
+absent or expired lease: a new generation and a credential, printed once.
+The same session renews with `--credential` (the generation stays); another
+session takes a live lease over only with `--take-over` (a new generation and
+credential). `lease release --credential K` and `lease show` complete the set.
+Armed, a new worker's prompt names the live lease's channel instead of the
+policy `decision_channel` (none when the lease names none; the policy's when
+no lease is live; a non-Claude cell names none, as before), and every open
+hold gets one board delivery per lease generation.
+`dispatch.py hold ack <hold> --credential K` records an acknowledgement only
+for the live holder, only while the flag is armed, only for a hold delivered
+to its generation, and once; anything else exits 3 and writes nothing.
+There is no transport: a hold reaches the controller on the board, and a
+running worker keeps the channel its prompt named. The board shows the
+holder, its generation, and each hold's delivery generations and acks; an
+unreadable lease file counts as nobody holding it and holds
+`lease-unreadable` (scope `repo:lease`).
+
+## Cold start
+
+**Cold start (`autopilot.cold_start`, off by default; needs `autopilot.lease`).**
+Armed, a record the chain holds whose latest report is its worker's own
+`blocked --class decision`, with no live lease, gets one `cold-start-due`
+hold per source invocation (scope `cold-start:<branch>`). Its detail names the
+question, the branch, the report note (quoted as data) and the command: the
+argv `autopilot.cold_start_command` plus a brief file the tick writes under
+the queue folder (`cold-start/`). The owner runs the command; the started
+Tower claims the lease. The tick never starts a process for cold start.
+Only a positively classified non-owner question qualifies: the branch's own
+plans carry exactly one open `DECISION NEEDED` line, it names no owner (no
+`owner:` form, no `q=` id), and none of the owner route's words claims it; no
+owner question or veto stands; and, by the owner classifier's path rule, no
+protected path is named in it, changed on the branch or in its worktree, and
+git can list that change. Anything else, and an unreadable lease, plan,
+record scan or policy, holds `cold-start-held` with no command, and withdraws a
+published `cold-start-due`; disarming `autopilot.cold_start` withdraws it too.
+The reports are the strict local and published view: a newer steward hold
+another host published wins and withdraws the command. The hold is bound to
+the report, the question and the argv; when any of them changes it is replaced. The flag
+without `autopilot.lease`, or without a command, holds
+`cold-start-unconfigured`. `autopilot.cold_start_command` is accepted only
+from the local overlay (`model-policy.local.json`); the tracked policy is
+refused when it carries one. The hold closes when its input changes: the
+report is superseded, the record is stopped, or a lease goes live. An
+acknowledged but unanswered owner question past its dwell limit is not
+eligible; the dwell clock shows it.
+
+## Repair rows
+
+**Review-block repair (`autopilot.repair_review`, off by default; needs
+`autopilot.repair`).** Armed, a supervised code review that ended `block`
+gets one execute fix: the chain's `review.blocked` row reads the review's own
+handoff receipt (`handoff.json` in its evidence folder) and needs all of it —
+its invocation, attested, `verdict: block`, pushed, the reviewed head, and an
+attest commit — exactly the one its committed `intent.json` recorded — that
+the supervised handoff's own check accepts (this run's announced commit, straight on the reviewed head, adding exactly that one block
+record) on origin's tip; the standing review there must be that very record.
+The handoff's `blocked` report names its
+invocation; only that report is read past. The fix is pinned to the attest
+commit, carries the block's launch id and the flag, and is counted once in
+`repairs.jsonl` (queue folder) before it is queued; a consumed block is never
+repaired again (`repair-repeat`). It holds `block-unproven` (no or a foreign
+receipt, an unsupervised review), `lineage-unreadable`, `block-ambiguous`,
+`round-cap`, `repair-moved` (the local tip is not origin's, or origin moved),
+`owner-question`, `repairs-unreadable`, `repair-quick` for a quick run, and
+`repair-remote` while the fix's route is remote or unknown — the route `start`
+selects, the fix cell's harness and that harness's own `phases.execute`
+included (a remote session gets no enforced checkout pin: nothing is spawned,
+at the row, at the drain's gate and right before the runner); a
+decision block, a steward hold and an owner veto keep their own rows. The flag
+rides the queued fix: disarmed before it starts — at the drain's gate or right
+before the spawn — it holds `repair-disarmed` and stays queued; a later
+`blocked` report on the branch holds it `launch-held`; `dispatch stop` cancels
+it as any queued successor.
+`autopilot.repair_conflict` is a known key, but its conflict rows are held in
+this release: armed or not, a dropped conflict holds `drop-conflict` and a
+pushed conflict keeps the `judge_pushed` hold, as before.
+
 ## Controller publication
 
 **Controller publication (`autopilot.execute_publish`, off by default).**

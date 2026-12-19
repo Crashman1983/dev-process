@@ -6941,6 +6941,72 @@ def test_warm_tier2_refused_when_armed(render, tmp_path, monkeypatch, capsys, ar
     assert ("do not review the plan yourself" in prompts[-1]) is armed
 
 
+def _policy_refusal(mod, out) -> str | None:
+    """`load_policy`'s refusal as a value (None: accepted), so a key test fails on an assertion."""
+    try:
+        mod.load_policy(out)
+    except SystemExit as exc:
+        return str(exc)
+    return None
+
+
+def test_lease_keys_are_known(render, tmp_path):
+    """A1: `autopilot.lease` (a flag) and `autopilot.lease_minutes` (a positive integer) are known
+    keys of the validator; a wrong value is refused, never read as on."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    local = out / "docs/process/model-policy.local.json"
+    for block in ({"lease": False}, {"lease": True}, {"lease": True, "lease_minutes": 45}):
+        local.write_text(json.dumps({"autopilot": block}))
+        assert _policy_refusal(mod, out) is None, block
+    for block, word in (({"lease": "yes"}, "autopilot.lease"), ({"lease_minutes": 0}, "autopilot.lease_minutes"),
+                        ({"lease_minutes": True}, "autopilot.lease_minutes"),
+                        ({"lease_minutes": "30"}, "autopilot.lease_minutes")):
+        local.write_text(json.dumps({"autopilot": block}))
+        why = _policy_refusal(mod, out)
+        assert why is not None and word in why and "not a known key" not in why, (block, why)
+
+
+def test_cold_start_keys_are_local_only(render, tmp_path):
+    """A2: `autopilot.cold_start` (a flag) and `autopilot.cold_start_command` (an argv list) are
+    known keys; the command is accepted from the local overlay only, never the tracked policy."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    tracked = out / "docs/process/model-policy.json"
+    base = json.loads(tracked.read_text())
+    local = out / "docs/process/model-policy.local.json"
+    local.write_text(json.dumps({"autopilot": {"cold_start": True, "lease": True,
+                                               "cold_start_command": ["claude", "--name", "tower"]}}))
+    assert _policy_refusal(mod, out) is None
+    assert mod.load_policy(out)["autopilot"]["cold_start_command"] == ["claude", "--name", "tower"]
+    for bad in ("claude --name tower", [], ["claude", 7], [""]):
+        local.write_text(json.dumps({"autopilot": {"cold_start_command": bad}}))
+        why = _policy_refusal(mod, out)
+        assert why is not None and "cold_start_command" in why and "not a known key" not in why, (bad, why)
+    local.write_text(json.dumps({"autopilot": {"cold_start": False}}))
+    tracked.write_text(json.dumps({**base, "autopilot": {"cold_start_command": ["claude"]}}))
+    why = _policy_refusal(mod, out)
+    assert why is not None and "cold_start_command" in why and "local" in why and "not a known key" not in why
+    tracked.write_text(json.dumps({**base, "autopilot": {"cold_start": True}}))
+    assert _policy_refusal(mod, out) is None
+
+
+def test_repair_row_keys_are_known(render, tmp_path):
+    """A3: `autopilot.repair_review` and `autopilot.repair_conflict` are known flags (each needs
+    `autopilot.repair` to act); a wrong value is refused."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    local = out / "docs/process/model-policy.local.json"
+    for block in ({"repair_review": False}, {"repair": True, "repair_review": True},
+                  {"repair_conflict": False}, {"repair": True, "repair_conflict": True}):
+        local.write_text(json.dumps({"autopilot": block}))
+        assert _policy_refusal(mod, out) is None, block
+    for key in ("repair_review", "repair_conflict"):
+        local.write_text(json.dumps({"autopilot": {key: "yes"}}))
+        why = _policy_refusal(mod, out)
+        assert why is not None and f"autopilot.{key}" in why and "not a known key" not in why, why
+
+
 def test_the_autopilot_policy_block_is_validated(render, tmp_path):
     """A wrong `autopilot` value is refused, never read as on."""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
@@ -6961,10 +7027,6 @@ def test_the_autopilot_policy_block_is_validated(render, tmp_path):
                 "next_package"):
         local.write_text(json.dumps({"autopilot": {key: False}}))
         mod.load_policy(out)
-    for key in ("lease", "cold_start"):  # rolled to the next release (owner 2026-12-18): unknown keys
-        local.write_text(json.dumps({"autopilot": {key: False}}))
-        with pytest.raises(SystemExit, match="not a known key"):
-            mod.load_policy(out)
     local.write_text(json.dumps({"umbrella": {"cap_roll": False, "authoritative_integration": False}}))
     mod.load_policy(out)
     # B2's settings join the validator with their flags
