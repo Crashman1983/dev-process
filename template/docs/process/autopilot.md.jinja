@@ -121,6 +121,31 @@ report is superseded, the record is stopped, or a lease goes live. An
 acknowledged but unanswered owner question past its dwell limit is not
 eligible; the dwell clock shows it.
 
+## Repair rows
+
+**Review-block repair (`autopilot.repair_review`, off by default; needs
+`autopilot.repair`).** Armed, a supervised code review that ended `block`
+gets one execute fix: the chain's `review.blocked` row reads the review's own
+handoff receipt (`handoff.json` in its evidence folder) and needs all of it —
+its invocation, attested, `verdict: block`, pushed, the reviewed head, and an
+attest commit that adds exactly that one block record, on origin's tip and
+descended from the reviewed head. The handoff's `blocked` report names its
+invocation; only that report is read past. The fix is pinned to the attest
+commit, carries the block's launch id and the flag, and is counted once in
+`repairs.jsonl` (queue folder) before it is queued; a consumed block is never
+repaired again (`repair-repeat`). It holds `block-unproven` (no or a foreign
+receipt, an unsupervised review), `lineage-unreadable`, `block-ambiguous`,
+`round-cap`, `repair-moved` (the local tip is not origin's, or origin moved),
+`owner-question`, `repairs-unreadable`, and `repair-quick` for a quick run; a
+decision block, a steward hold and an owner veto keep their own rows. The flag
+rides the queued fix: disarmed before it starts — at the drain's gate or right
+before the spawn — it holds `repair-disarmed` and stays queued; a later
+`blocked` report on the branch holds it `launch-held`; `dispatch stop` cancels
+it as any queued successor.
+`autopilot.repair_conflict` is a known key, but its conflict rows are held in
+this release: armed or not, a dropped conflict holds `drop-conflict` and a
+pushed conflict keeps the `judge_pushed` hold, as before.
+
 ## Controller publication
 
 **Controller publication (`autopilot.execute_publish`, off by default).**

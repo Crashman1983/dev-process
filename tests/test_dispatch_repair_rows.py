@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -1459,3 +1460,307 @@ def test_the_rebuild_task_check_reads_the_origin_value_compared(rebuild_review):
     got = rebuild_review(True, False, patch={"_tip_on_origin": spy_origin, "_tasks_done_at": spy_tasks})
     assert got == (["execute"], [("execute", False)], False)
     assert asked and asked[-1] in compared and asked[-1]
+
+
+# --- A3a (stream A plan, 2026-12-19): the `review.blocked` row --------------------------------
+# A supervised Codex review blocks: its own receipt (`handoff.json`), written by the real
+# supervised handoff with the fake Codex CLI, and its own attest commit on origin prove the
+# block; the row hands off one execute fix through `handoff_step`. The policy is valid on both
+# revisions: a key is written only when the revision's validator knows it.
+
+import importlib  # noqa: E402
+import sys  # noqa: E402
+
+from test_dispatch_codex import MODULES, _run_review, _variant, fake_codex  # noqa: E402
+from test_dispatch_codex import PLAN as WIDGET_PLAN  # noqa: E402
+from test_dispatch_codex import TEST as WIDGET_TEST  # noqa: E402
+
+BLOCK_RESULT = {"verdict": "block",
+                "findings": [{"sev": "major", "action": "fix", "kind": "implementation", "issue": "-",
+                              "class": "testable", "rule": "mutation", "at": "widget.py:2", "origin": "draft",
+                              "title": "the widget answers the wrong number"}],
+                "criteria": ["AC-1: tests/test_widget.py::test_widget"], "refute": []}
+RB = "7-widget"
+
+
+class ReviewBlock:
+    """The supervised review world: `out` is the branch checkout (the fixture's worktree)."""
+
+    def __init__(self, out, d, codex, tmp_path):
+        self.out, self.d, self.codex, self.tmp = out, d, codex, tmp_path
+        self.launches = tmp_path / "launches"
+        self.mp = pytest.MonkeyPatch()
+        self.rec = None
+
+    def known(self) -> set:
+        return set(getattr(self.d, "AUTOPILOT_FLAGS", ())) | set(getattr(self.d, "AUTOPILOT_SETTINGS", ()))
+
+    def policy(self, autopilot: dict) -> None:
+        """The local overlay (untracked, excluded): the fake worker and the armed flags."""
+        fake = self.tmp / "fake-session.sh"
+        fake.write_text(f'#!/bin/sh\necho "$PROCESS_PHASE $PROCESS_WORKER $$" >> {self.launches}\nexec sleep 30\n')
+        fake.chmod(0o755)
+        local = self.out / "docs/process/model-policy.local.json"
+        local.write_text(json.dumps({"command": f"{fake} --model {{model}} {{prompt}}", "max_workers": 2,
+                                     "autopilot": {k: v for k, v in autopilot.items() if k in self.known()}}))
+
+    def arm(self, review=True) -> None:
+        self.policy({"repair": True, **({"repair_review": True} if review else {})})
+
+    def executes(self) -> int:
+        return sum(1 for ln in (self.launches.read_text().splitlines() if self.launches.exists() else [])
+                   if ln.startswith("execute "))
+
+    def tick(self, *, drain=True) -> None:
+        if not drain:
+            real = self.d.drain
+            self.d.drain = lambda *_a, **_k: 0
+        try:
+            self.d.chain(self.out)
+        finally:
+            if not drain:
+                self.d.drain = real
+            time.sleep(1.2)  # a launched fake worker writes its line asynchronously
+
+    def holds(self, reason=None):
+        return [h for h in self.d.open_holds(self.out) if reason is None or h.get("reason") == reason]
+
+    def reasons(self) -> set:
+        return {h.get("reason") for h in self.d.open_holds(self.out)}
+
+    def queued(self):
+        return [e for e in self.d.queue_load(self.out) if e.get("branch") == RB]
+
+    def repairs(self):
+        path = self.d._queue_dir(self.out) / "repairs.jsonl"
+        return [json.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
+
+    def receipt_path(self) -> Path:
+        return Path(self.rec["evidence"]) / self.codex.HANDOFF
+
+    def origin_tip(self) -> str:
+        return _git(self.out, "ls-remote", "origin", f"refs/heads/{RB}").stdout.split()[0]
+
+    def stop(self) -> int:
+        return self.d.main(["--root", str(self.out), "stop", RB])
+
+    def wrap(self, name, before=None, after=None, mp=None):
+        """Kill (or act) once at `name`: `before(*a)` truthy kills before the call; `after(rv, *a)`
+        returning "kill" kills after it. `mp` (else the world's own) holds the patch."""
+        real = getattr(self.d, name)
+        fired = []
+
+        def wrapper(*a, **kw):
+            if fired:
+                return real(*a, **kw)
+            if before and before(*a, **kw):
+                fired.append(1)
+                raise Kill(name)
+            rv = real(*a, **kw)
+            if after and (verdict := after(rv, *a, **kw)):
+                fired.append(1)
+                if verdict == "kill":
+                    raise Kill(name)
+            return rv
+        (mp or self.mp).setattr(self.d, name, wrapper)
+        return fired
+
+    def kill_workers(self):
+        _kill_all(self.launches)
+
+    def close(self):
+        self.mp.undo()
+        self.kill_workers()
+        path = str(self.out / "scripts/process")
+        sys.path[:] = [p for p in sys.path if p != path]
+        for name in MODULES:
+            sys.modules.pop(name, None)
+
+
+def _exclude_local(out):
+    exclude = _common(out) / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with open(exclude, "a", encoding="utf-8") as fh:
+        fh.write("docs/process/model-policy.local.json\n")
+
+
+def _supervised_project(render, base: Path, result: dict, mp):
+    """`test_dispatch_codex.review_repo`'s project under `base` (one test builds several):
+    branch 7-widget (plan, code, test) on a bare origin, an implementer report, and the Codex
+    variant pointing at a fake CLI that answers `result`."""
+    out = render(base / "r", {"project_name": "d", "modules": {"telemetry": True}})
+    origin = base / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    for args in (("init", "-q", "-b", "main"), ("config", "user.email", "t@t"), ("config", "user.name", "t"),
+                 ("remote", "add", "origin", str(origin))):
+        _git(out, *args)
+    _variant(out, fake_codex(base / "bin", result=result))
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "base")
+    _git(out, "push", "-q", "origin", "main")
+    _git(out, "checkout", "-q", "-b", RB)
+    (out / ".process-work/plans").mkdir(parents=True, exist_ok=True)
+    (out / ".process-work/plans/2026-10-15-widget.md").write_text(WIDGET_PLAN)
+    (out / "widget.py").write_text("def widget():\n    return 42\n")
+    (out / "tests").mkdir(exist_ok=True)
+    (out / "tests/test_widget.py").write_text(WIDGET_TEST)
+    _git(out, "add", "-A")
+    _git(out, "commit", "-q", "-m", "feat: widget")
+    _git(out, "push", "-q", "origin", RB)
+    sys.path.insert(0, str(out / "scripts/process"))
+    for name in MODULES:
+        sys.modules.pop(name, None)
+    d = importlib.import_module("dispatch")
+    codex = importlib.import_module("_dispatch_codex")
+    mp.setattr(d, "ensure_worktree", lambda *a: out)
+    mp.setattr(d, "sync_worktree", lambda *a: None)
+    mp.setattr(d, "held_lanes", lambda _: set())
+    mp.setattr(d, "disk_refusal", lambda _: None)
+    mp.setattr(d, "override_refusal", lambda *a: None)
+    mp.setattr(d, "plan_review_due_plans", lambda *a, **k: None)
+    mp.setattr(d, "watch_prompts", lambda *_a, **_kw: [])
+    mp.setenv("PROCESS_PHASE", "execute")
+    d._report.write_report(out, "pushed", issue=7, note="", worker=RB, model="claude-opus-5")
+    return out, d, codex
+
+
+def review_block_world(render, base: Path, result=BLOCK_RESULT, *, handoff=True) -> ReviewBlock:
+    """A Tier 2 code review of 7-widget by the supervised Codex runner ended `block`; with
+    `handoff` the real `dispatch.handoff` attested and pushed it and reported `blocked`."""
+    base.mkdir(parents=True, exist_ok=True)
+    mp = pytest.MonkeyPatch()
+    out, d, codex = _supervised_project(render, base, result, mp)
+    _exclude_local(out)
+    w = ReviewBlock(out, d, codex, base)
+    w.mp = mp
+    w.arm()
+    w.rec = _run_review(out, d, codex)
+    if handoff:
+        d.handoff(out, RB)
+        assert json.loads(w.receipt_path().read_text())["pushed"] is True
+    return w
+
+
+def test_a_proven_code_block_launches_one_fix(render, tmp_path):
+    """AC-8: the block the supervised handoff attested and pushed, through tick and drain: one
+    execute fix launch, bound to the block (its launch id rides the record and the `consumed`
+    row); a second tick adds nothing (I2)."""
+    w = review_block_world(render, tmp_path)
+    try:
+        attest = json.loads(w.receipt_path().read_text())["attest_commit"]
+        assert w.origin_tip() == attest
+        blocked = [r for r in w.d._report.read_reports(w.out) if r.get("state") == "blocked"]
+        assert blocked[-1].get("invocation") == w.rec["invocation"]  # R1: the handoff names its run
+        w.tick()
+        assert w.executes() == 1
+        rows = w.repairs()
+        assert [(r["kind"], r.get("repair"), r["branch"], r["oid"]) for r in rows] == [
+            ("consumed", "review-block", RB, attest)]
+        rec = w.d._load_record(w.out, RB)[1]
+        assert rec["phase"] == "execute" and rec.get("launch_id") == rows[0]["launch_id"]
+        w.tick()
+        w.tick()
+        assert w.executes() == 1 and len(w.repairs()) == 1
+    finally:
+        w.close()
+
+
+def test_a_block_from_another_writer_holds(render, tmp_path):
+    """AC-9: another writer publishes a block on the branch after the review started; the
+    source's own attestation then cannot push (its receipt says so). `block-unproven`, nothing
+    launched — the foreign block proves nothing."""
+    w = review_block_world(render, tmp_path, handoff=False)
+    try:
+        other = tmp_path / "other"
+        _git(tmp_path, "clone", "-q", "-b", RB, str(tmp_path / "origin.git"), str(other))
+        journal = other / ".process-work/journal/review.md"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_text("REVIEW work=7 tier=2 reviewer=fresh model=cross independence=bundle,non-implementing "
+                           "verdict=block round=1\n")
+        _git(other, "add", "-A")
+        _git(other, "-c", "user.name=o", "-c", "user.email=o@o", "commit", "-q", "-m", "review: 7")
+        _git(other, "push", "-q", "origin", RB)
+        w.d.handoff(w.out, RB)
+        assert json.loads(w.receipt_path().read_text()).get("pushed") is False
+        w.tick()
+        assert w.executes() == 0 and w.holds("block-unproven")
+    finally:
+        w.close()
+
+
+def test_review_block_hold_conditions(render, tmp_path):
+    """AC-10: each condition holds its named reason and launches nothing; undone, the next
+    condition is judged on the same proven block."""
+    w = review_block_world(render, tmp_path)
+    d = w.d
+    try:
+        receipt = w.receipt_path()
+        saved = receipt.read_text()
+        attest = json.loads(saved)["attest_commit"]
+
+        def held(reason):
+            w.tick(drain=False)
+            assert w.executes() == 0 and reason in w.reasons(), (reason, w.reasons())
+            assert w.queued() == [] and w.repairs() == []
+
+        # no receipt (an unsupervised review publishes none)
+        receipt.unlink()
+        held("block-unproven")
+        receipt.write_text(saved)
+        # unreadable lineage: the receipt's attest commit is not an object here
+        receipt.write_text(json.dumps({**json.loads(saved), "attest_commit": "f" * 40}))
+        held("lineage-unreadable")
+        receipt.write_text(saved)
+        # ambiguous: equally ranked blocks disagree
+        real = d._standing_review
+        w.mp.setattr(d, "_standing_review", lambda *a, **k: (real(*a, **k)[0], True))
+        held("block-ambiguous")
+        w.mp.setattr(d, "_standing_review", real)
+        # the round cap
+        w.mp.setattr(d._review, "ROUND_CAP", 1)
+        held("round-cap")
+        w.mp.setattr(d._review, "ROUND_CAP", 3)
+        # the local tip differs from origin's
+        (w.out / "later.txt").write_text("later\n")
+        _git(w.out, "add", "-A")
+        _git(w.out, "commit", "-q", "-m", "later, unpublished")
+        held("repair-moved")
+        _git(w.out, "reset", "-q", "--hard", attest)
+        # a quick run is never repaired here
+        path = d._records_dir(w.out) / f"{RB}.json"
+        rec_text = path.read_text()
+        path.write_text(json.dumps({**json.loads(rec_text), "quick": True}))
+        w.tick(drain=False)
+        assert w.executes() == 0 and w.queued() == [] and w.repairs() == []
+        path.write_text(rec_text)
+        # an owner question in the branch's own plans
+        step = pytest.MonkeyPatch()
+        step.setattr(d, "_unresolved_decision", lambda *_a, **_k: "open question q=0123456789")
+        held("owner-question")
+        step.undo()
+        # an owner veto (its own row comes first)
+        oq = d._owner_questions()
+        step.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("plan", (), False, True))
+        w.tick(drain=False)
+        assert w.executes() == 0 and w.repairs() == [] and w.queued() == []
+        step.undo()
+        # origin moved since the block
+        other = tmp_path / "other"
+        _git(tmp_path, "clone", "-q", "-b", RB, str(tmp_path / "origin.git"), str(other))
+        (other / "later.txt").write_text("later\n")
+        _git(other, "add", "-A")
+        _git(other, "-c", "user.name=o", "-c", "user.email=o@o", "commit", "-q", "-m", "later")
+        _git(other, "push", "-q", "origin", RB)
+        held("repair-moved")
+        _git(w.out, "push", "-q", "-f", "origin", f"{attest}:refs/heads/{RB}")
+        # a steward hold and a decision block are later reports: the row never matches them
+        time.sleep(1.1)
+        d._report.write_report(w.out, "blocked", issue=7, note="the steward holds it", worker=RB, by="steward")
+        w.tick(drain=False)
+        assert w.executes() == 0 and w.repairs() == [] and "unmatched" in w.reasons()
+        time.sleep(1.1)
+        d._report.write_report(w.out, "blocked", issue=7, note="a question", worker=RB, blocked_class="decision")
+        w.tick(drain=False)
+        assert w.executes() == 0 and w.repairs() == [] and w.queued() == []
+    finally:
+        w.close()

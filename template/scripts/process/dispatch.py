@@ -5139,8 +5139,11 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
                 if reason and state == "review-pass":  # commit point (b), #556 plan §3: veto or move
                     state, cls = "blocked", "other"
                     note += f"; revoked after push: {reason}"
+                # R1 (stream A): a `blocked` names this run, so a repair reads past exactly it
                 _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
-                                     model=rec.get("model"), blocked_class=cls)
+                                     model=rec.get("model"), blocked_class=cls,
+                                     **({"extra": {"invocation": rec["invocation"]}}
+                                        if state == "blocked" and isinstance(rec.get("invocation"), str) else {}))
         finally:
             if prev_phase is None:
                 os.environ.pop("PROCESS_PHASE", None)
@@ -5988,6 +5991,10 @@ def _handoff_fields(e: dict, entry: dict) -> bool:
         if "launch_id" not in entry or _report_identity(e["drop_report"]) != e["drop_report"]:
             return False
         entry["drop_report"] = dict(e["drop_report"])
+    if "repair_flag" in e:
+        if "launch_id" not in entry or e["repair_flag"] not in REPAIR_FLAGS:
+            return False
+        entry["repair_flag"] = e["repair_flag"]
     return True
 
 
@@ -6199,7 +6206,7 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               refs: list[str] | tuple[str, ...] = (), lens: dict | None = None,
               resume: dict | None = None, resume_check=None,
               launch_id: str | None = None, source: dict | None = None, train_fix: dict | None = None,
-              drop_report: dict | None = None, _locked: bool = False) -> bool:
+              drop_report: dict | None = None, repair_flag: str | None = None, _locked: bool = False) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -6232,6 +6239,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
                 entry["train_fix"] = dict(train_fix)
             if drop_report is not None:  # U1.4: the train's own `blocked` line, read past at launch
                 entry["drop_report"] = dict(drop_report)
+            if repair_flag is not None:  # A3 R4: the flag the launch needs armed
+                entry["repair_flag"] = repair_flag
         if harness is not None:
             entry["harness"] = harness
         if plan_review:
@@ -6702,6 +6711,11 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
     Anything that cannot be read holds (fail closed)."""
     src = e.get("source") or {}
     wt, branch = src.get("worktree"), e["branch"]
+    flag = e.get("repair_flag")
+    if flag is not None and not _repair_flag_armed(root, flag):
+        # A3 R4: the row's flag is bound to its successor — disarmed, it holds and stays queued
+        return ("repair-disarmed", f"`autopilot.{flag}` (or `autopilot.repair`) is off — the staged repair of "
+                                   f"{branch} waits; arm it again or drop the entry", flag)
     if not isinstance(wt, str) or not wt or not Path(wt).is_dir():
         return ("owner-veto", "the source worktree is unknown or gone — its veto cannot be read", None)
     on = _out(Path(wt), "symbolic-ref", "-q", "--short", "HEAD")
@@ -6736,7 +6750,8 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
                 # U1.4: the drop's own `blocked`, the exact line its receipt names, is this repair's
                 # trigger, not a hold; any other report — a steward's, a decision, infra — still holds,
                 # and so does a standing hold by the train's own release rules (`tower.train_holds`)
-                seen = [r for r in reports if not _the_train_drop(r, drop, branch)]
+                seen = [r for r in reports if not _the_train_drop(r, drop, branch)
+                        or (flag == "repair_review" and r.get("invocation") != src.get("invocation"))]
                 import tower  # noqa: PLC0415
                 if (held := tower.train_holds(root, rows=seen).get(branch)) is not None:
                     return ("launch-held", f"{branch} stands blocked ({_report.blocked_class(held)}): "
@@ -6744,6 +6759,10 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
             rep = session_report({"branch": branch, "started": src.get("started")}, seen)
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
+        if flag == "repair_review" and rep is not None and rep.get("state") == "blocked":
+            # R1: only the source's own `blocked` is read past; any later one holds, a red one too
+            return ("launch-held", f"{branch} was reported blocked ({_report.blocked_class(rep)}) after the "
+                                   "review block this fix repairs", rep.get("epoch"))
         head = _out(Path(wt), "rev-parse", "HEAD")
         if rep is not None and rep.get("state") == "blocked" and not _resolved_block(wt, branch, src, rep, head, reports) and (
                 not oq.worker_wrote({"branch": branch, "phase": src.get("phase")}, rep)
@@ -8568,7 +8587,7 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # Group B (off until each task lands; the validator knows them first)
                    "repair", "budget", "execute_publish", "next_package",
                    # stream A of the prove-or-remove release (docs/process/autopilot.md)
-                   "lease", "cold_start")
+                   "lease", "cold_start", "repair_review", "repair_conflict")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
@@ -9017,9 +9036,12 @@ def lease_show(root: Path) -> int:
 
 def _lease_deliveries(root: Path, holds: list[dict]) -> list[dict]:
     """Armed with a live lease: one board `delivery` row per hold the live generation has not seen."""
-    if not autopilot_flag(root, "lease"):
+    try:
+        if not autopilot_flag(root, "lease"):
+            return []
+        lease = live_lease(root)
+    except Exception:  # noqa: BLE001 — an unreadable policy or lease: no delivery, the hold itself stands
         return []
-    lease = live_lease(root)
     if lease is None:
         return []
     generation, session, now = lease["generation"], lease["session"], int(time.time())
@@ -10087,6 +10109,10 @@ CHAIN_ROWS = (
         "queue execute or second review", "controller", "judge_plan_review"),
     Row("review.review-pass", "local", "review", ("review-pass",), None, None,
         ("_attested_origin_tip",), "offer, stop", "train", "judge_attestation", True),
+    # A3a (`autopilot.repair_review`): a supervised code review's proven block, one execute fix
+    Row("review.blocked", "local", "review", ("blocked",), None, False, (),
+        "consume, queue an execute fix, stop", "controller", "judge_review_blocked",
+        when="review_block_due", reason="review-blocked"),
     Row("default", None, None, None, None, None, (), "steward", "steward", "judge_hold"),
 )
 
@@ -10860,9 +10886,178 @@ class HandoffRefused(Exception):
     """The handoff step changed nothing: the source stands, no successor is queued."""
 
 
+# --- A3a: the `review.blocked` row (`autopilot.repair_review`, needs `autopilot.repair`) ------
+# A supervised code review whose own receipt and own attest commit prove its block hands off
+# one execute fix through `handoff_step`. Durable accounting: a `consumed` row in
+# `repairs.jsonl` before the successor entry, under the queue lock — a row for the same
+# (repair, branch, OID) means no new launch, whatever the queue and records show. The successor
+# is pinned to the attest commit, reads past exactly the source's own `blocked` (bound to its
+# invocation), and needs its flag at the gate and right before the spawn (R4).
+
+REPAIRS_FILE = "repairs.jsonl"  # in the queue folder: `consumed` rows of the A3 repair rows
+REPAIR_FLAGS = ("repair_review", "repair_conflict")
+
+
+def _repairs_load(root: Path) -> list[dict]:
+    return _jsonl_strict(_queue_dir(root) / REPAIRS_FILE,
+                         lambda r: r["kind"] == "consumed" and all(
+                             isinstance(r.get(k), str) and r[k] for k in ("repair", "branch", "oid", "launch_id")))
+
+
+def _repairs_append(root: Path, row: dict) -> None:
+    path = _queue_dir(root) / REPAIRS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({**row, "ts": time.time()}, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _repair_flag_armed(root: Path, flag: str) -> bool:
+    """A3 row flag: its own flag and `autopilot.repair`, read so that an unreadable policy is off."""
+    try:
+        block = autopilot_settings(root)
+    except (Exception, SystemExit):  # noqa: BLE001
+        return False
+    return block.get("repair") is True and block.get(flag) is True
+
+
+def review_block_due(root: Path, rec: dict, rep: dict | None) -> bool:
+    """The `review.blocked` row's `when`: armed, and the record's latest report is the red
+    `blocked` its own supervised handoff wrote (it names the record's invocation, R1). Anything
+    else is False: the row is skipped and the base's `unmatched` hold stands."""
+    return bool(_repair_flag_armed(root, "repair_review") and rep is not None and rep.get("state") == "blocked"
+                and _report.blocked_class(rep) == "red" and not rep.get("by")
+                and isinstance(rec.get("invocation"), str) and rep.get("invocation") == rec["invocation"])
+
+
+def _review_block_launch_id(branch: str, line: str, reviewed: str) -> str:
+    return hashlib.sha256(json.dumps(["review-block", branch, line, reviewed]).encode()).hexdigest()[:32]
+
+
+def _review_block_proof(root: Path, rec: dict) -> tuple[str, str, dict | str]:
+    """R3: (hold reason, why, proof). The proof is {attest, reviewed, line, fields}: the source
+    review's own receipt shows its invocation, `attested`, `block`, `pushed`, a reviewed head and
+    an attest commit, and that commit adds exactly one REVIEW record — this block, at the
+    reviewed head, on top of it. Anything else is `block-unproven` (`lineage-unreadable`
+    when git cannot tell)."""
+    import _dispatch_codex as codex_run  # noqa: PLC0415  (reading its receipt only)
+    evidence = rec.get("evidence")
+    if not supervised_run(rec) or not isinstance(evidence, str) or not evidence:
+        return "block-unproven", "an unsupervised review publishes no handoff receipt", ""
+    try:
+        receipt = json.loads((Path(evidence) / codex_run.HANDOFF).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "block-unproven", "the review's handoff receipt is missing", ""
+    except (OSError, ValueError) as exc:
+        return "block-unproven", f"the review's handoff receipt cannot be read ({exc})", ""
+    attest, reviewed = receipt.get("attest_commit"), receipt.get("reviewed_head")
+    if not (isinstance(receipt, dict) and receipt.get("invocation") == rec.get("invocation")
+            and receipt.get("state") == "attested" and receipt.get("verdict") == "block"
+            and receipt.get("pushed") is True and isinstance(attest, str) and isinstance(reviewed, str)
+            and _review.GIT_SHA.fullmatch(attest) and _review.GIT_SHA.fullmatch(reviewed)):
+        return "block-unproven", ("the review's own receipt does not prove an attested, pushed block of this run "
+                                  f"(state {receipt.get('state')!r}, verdict {receipt.get('verdict')!r}, "
+                                  f"pushed {receipt.get('pushed')!r})"), ""
+    shown = _git(root, "show", "--format=", "--unified=0", attest, "--", JOURNAL)
+    if shown.returncode != 0 or _git(root, "merge-base", "--is-ancestor", reviewed, attest).returncode not in (0, 1):
+        return "lineage-unreadable", f"the attest commit {attest[:12]} cannot be read here", ""
+    if _git(root, "merge-base", "--is-ancestor", reviewed, attest).returncode != 0:
+        return "block-unproven", f"the attest commit {attest[:12]} does not sit on the reviewed head", ""
+    added = "\n".join(ln[1:] for ln in shown.stdout.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+    recs, _errors = _review.parse_review_lines(added)
+    if len(recs) != 1:
+        return "block-unproven", f"the attest commit adds {len(recs)} REVIEW records, not exactly one", ""
+    at, fields = recs[0]
+    if fields.get("verdict") != "block" or fields.get("head") != reviewed:
+        return "block-unproven", "the attest commit's REVIEW record is not this block of the reviewed head", ""
+    line = added.splitlines()[at - 1]
+    return "", "", {"attest": attest, "reviewed": reviewed, "line": line.strip(), "fields": fields}
+
+
+def judge_review_blocked(ctx: ChainContext) -> Hold | Advance:
+    """`review.blocked`: hold conditions first (each named, nothing launched), else one execute
+    fix through the handoff step (`review_block_fix`)."""
+    root, rec, branch = ctx.root, ctx.record, ctx.record["branch"]
+
+    def held(reason: str, why: str) -> Hold:
+        return Hold(f"dispatch: {branch} — review block not repaired: {why}", "stderr", reason, "controller")
+
+    if rec.get("quick"):
+        return held("repair-quick", "a quick run's review block: no fix route for /quick")
+    if rec.get("lens"):
+        return held("block-unproven", "a second lens's block: the steward decides")
+    reason, why, proof = _review_block_proof(root, rec)
+    if reason:
+        return held(reason, why)
+    attest = proof["attest"]
+    wt = Path(rec["worktree"]) if rec.get("worktree") else None
+    if moved := _train_fix_pin(root, branch, attest, checkout=wt):
+        return held("repair-moved", moved)
+    try:
+        block, ambiguous = _standing_review(root, branch, ctx.issue, tip=attest, phase="execute")
+    except Exception as exc:  # noqa: BLE001 — unknown is no proof
+        return held("lineage-unreadable", f"the standing review cannot be read ({type(exc).__name__})")
+    if ambiguous:
+        return held("block-ambiguous", "equally ranked blocks disagree on the report binding")
+    if block is None or block.get("verdict") != "block" or block.get("head") != proof["reviewed"]:
+        return held("block-unproven", "the standing review at the attest commit is not this block")
+    try:
+        rnd = int(block.get("round") or 0)
+    except (TypeError, ValueError):
+        rnd = 0
+    if not rnd:
+        return held("block-unproven", "the block names no round")
+    if rnd >= _review.ROUND_CAP:
+        return held("round-cap", f"round {rnd} reached the review cap {_review.ROUND_CAP}: the steward decides")
+    if why := _unresolved_decision(root, branch, attest):
+        return held("owner-question", f"{branch} waits on the owner: {why}")
+    try:
+        rows = _repairs_load(root)
+        entries = queue_load(root)
+    except (_QueueReadError, OSError) as exc:
+        return held("repairs-unreadable", str(exc))
+    lid = _review_block_launch_id(branch, proof["line"], proof["reviewed"])
+    if any(r["repair"] == "review-block" and r["branch"] == branch and r["oid"] == attest for r in rows) \
+            and not any(e.get("launch_id") == lid for e in entries):
+        return held("repair-repeat", f"the block at {attest[:12]} was repaired before")
+    return Advance(phase="execute", effect="review_block_fix")
+
+
+def review_block_fix(ctx: ChainContext) -> None:
+    """The effect: `consumed` (repairs.jsonl), then the fix entry, then the source's retirement —
+    one `handoff_step`, under the queue lock and the branch lock. A failure is said on stderr
+    (the chain holds it); nothing is launched here."""
+    root, rec, branch = ctx.root, ctx.record, ctx.record["branch"]
+    reason, why, proof = _review_block_proof(root, rec)
+    if reason:
+        print(f"dispatch: {branch} — the review block changed under the tick ({why})", file=sys.stderr)
+        return None
+    attest = proof["attest"]
+    lid = _review_block_launch_id(branch, proof["line"], proof["reviewed"])
+    tier = rec.get("tier") if rec.get("tier") is not None else plan_tier_on_origin(root, branch)
+    successor = {"issue": ctx.issue, "phase": "execute", "tier": tier, "branch": branch, "fix": True,
+                 "cls": rec.get("cls"), "launch_id": lid, "train_fix": {"offer_id": lid, "oid": attest},
+                 "drop_report": _report_identity(ctx.report), "repair_flag": "repair_review"}
+    consume = {"kind": "consumed", "repair": "review-block", "branch": branch, "oid": attest, "launch_id": lid}
+
+    def recheck(_current: dict) -> str | None:
+        # I2 under the lock: a `consumed` row of this block, and no entry of it left to retire over
+        rows = _repairs_load(root)
+        if any(r["repair"] == "review-block" and r["branch"] == branch and r["oid"] == attest for r in rows) \
+                and not any(e.get("launch_id") == lid for e in queue_load(root)):
+            return f"repair-repeat: the block at {attest[:12]} was repaired before"
+        return None
+    try:
+        handoff_step(root, rec, successor, recheck=recheck, consume=consume)
+    except (HandoffRefused, _QueueReadError) as exc:
+        print(f"dispatch: {branch} — {exc}", file=sys.stderr)
+    return None
+
+
 def handoff_step(root: Path, rec: dict, successor: dict | None, *, retire: bool = True,
             recheck: Callable[[dict], str | None] | None = None, bind: dict | None = None,
-            offer_tip: str | None = None) -> dict | None:
+            offer_tip: str | None = None, consume: dict | None = None) -> dict | None:
     """U1.2 (`autopilot.repair`): the one handoff step for every successor — chain advances
     and the owner effects. One critical section, the queue lock then the branch lock (the
     drain holds the queue lock around `start`, which may take the branch lock):
@@ -10879,7 +11074,7 @@ def handoff_step(root: Path, rec: dict, successor: dict | None, *, retire: bool 
     scope = f"handoff-step:{branch}"
     try:
         added = _handoff_locked(root, rec, successor, retire=retire, recheck=recheck, bind=bind,
-                                offer_tip=offer_tip)
+                                offer_tip=offer_tip, consume=consume)
     except (_QueueReadError, OSError) as exc:  # the queue or a lock cannot be used: a visible hold
         why = f"the queue cannot be used at the handoff of {branch} ({exc}); nothing queued, the source kept"
         deliver_hold(root, scope, "handoff-held", {"branch": branch, "phase": (successor or {}).get("phase"),
@@ -10893,7 +11088,7 @@ def handoff_step(root: Path, rec: dict, successor: dict | None, *, retire: bool 
 
 def _handoff_locked(root: Path, rec: dict, successor: dict | None, *, retire: bool,
                     recheck: Callable[[dict], str | None] | None, bind: dict | None,
-                    offer_tip: str | None = None) -> dict | None:
+                    offer_tip: str | None = None, consume: dict | None = None) -> dict | None:
     branch = rec["branch"]
     with _strict_record_reads(), _QueueLock(root), _review_slot_lock(root, branch):
         try:
@@ -10931,8 +11126,13 @@ def _handoff_locked(root: Path, rec: dict, successor: dict | None, *, retire: bo
             if again:
                 added = again[0]
             else:
+                # A3: a repair row names its own launch id and writes `consumed` before the entry
+                fields = {k: v for k, v in successor.items() if k != "launch_id"}
+                if consume is not None:
+                    _repairs_append(root, consume)
                 try:
-                    ok = queue_add(root, **successor, launch_id=uuid.uuid4().hex, source=src, _locked=True)
+                    ok = queue_add(root, **fields, launch_id=successor.get("launch_id") or uuid.uuid4().hex,
+                                   source=src, _locked=True)
                 except (OSError, SystemExit) as exc:
                     raise HandoffRefused(f"{successor['phase']} could not be queued ({exc}); source kept") from exc
                 if not ok:  # an equal entry that is not this handoff's: not ours to launch over

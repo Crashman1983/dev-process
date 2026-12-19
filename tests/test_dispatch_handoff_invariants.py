@@ -1024,3 +1024,135 @@ def test_a_never_armed_veto_with_an_unreadable_policy_is_recorded(world, monkeyp
     assert _git(wt, "log", "-1", "--format=%s") == f"decision: veto q={qid}"
     monkeypatch.undo()
     assert w.d.queue_load(w.out) == [] and w.holds("owner-veto-held")
+
+
+# --- A3a: the `review.blocked` row's successor (`autopilot.repair_review`) --------------------
+
+def _review_block(render, base):
+    from test_dispatch_repair_rows import review_block_world
+    return review_block_world(render, base)
+
+
+def _rb_after_kill(w):
+    """The process died: its patches are gone, the worker too; two later ticks with drain."""
+    w.kill_workers()
+    w.tick()
+    w.tick()
+
+
+def test_crash_sweep_review_block_source(render, tmp_path):
+    """AC-11: a kill at each write of the review-block handoff — never two fix launches, and
+    never a silent end: an unknown outcome or a consumed block without its entry is held."""
+    from test_dispatch_repair_rows import RB
+    points = {
+        "entry-saved": ("_queue_save", lambda rv, _root, entries: any(
+            e.get("source") and e.get("branch") == RB and "attempt" not in e for e in entries) and "kill", 1, None),
+        "source-retired": ("_stop", lambda rv, *_a, **_k: "kill", 1, None),
+        "attempt-saved": ("_queue_save", lambda rv, _root, entries: any("attempt" in e for e in entries) and "kill",
+                          0, "attempting"),
+        "record-written": ("_remember_issue", lambda rv, *_a, **_k: "kill", 1, None),
+        "consumed-written": ("_repairs_append", lambda rv, *_a, **_k: "kill", 0, "repair-repeat"),
+    }
+    for point, (name, after, launches, hold) in points.items():
+        w = _review_block(render, tmp_path / point)
+        try:
+            step = pytest.MonkeyPatch()
+            fired = w.wrap(name, after=after, mp=step)
+            with pytest.raises(Kill):
+                w.tick()
+            step.undo()
+            assert fired, point
+            _rb_after_kill(w)
+            assert w.executes() == launches, (point, w.executes(), w.reasons())
+            assert len(w.repairs()) == 1, point  # consumed once, before the entry
+            if hold:
+                assert w.holds(hold), (point, w.reasons())
+            else:
+                assert w.queued() == [], point
+        finally:
+            w.close()
+
+
+def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
+    """AC-11 (I1): an owner stop or veto at each pause of the repair launches nothing —
+    before the handoff, between the handoff and the drain, between the drain gate and the
+    spawn; and a later red report of the same phase holds the staged fix (R1)."""
+    # before the handoff: the stopped review is no source any more
+    w = _review_block(render, tmp_path / "before")
+    try:
+        assert w.stop() == 0
+        w.tick()
+        w.tick()
+        assert w.executes() == 0 and w.queued() == [] and w.repairs() == []
+    finally:
+        w.close()
+    # between the handoff and the drain: the stop cancels the queued fix
+    w = _review_block(render, tmp_path / "staged")
+    try:
+        w.tick(drain=False)
+        assert len(w.queued()) == 1 and w.executes() == 0
+        assert w.stop() == 0
+        w.tick()
+        assert w.executes() == 0 and w.queued() == []
+    finally:
+        w.close()
+    # between the drain gate and the spawn: a veto read under the branch lock stops it
+    w = _review_block(render, tmp_path / "gate")
+    try:
+        w.tick(drain=False)
+        oq = w.d._owner_questions()
+        step = pytest.MonkeyPatch()
+        w.wrap("sync_worktree", mp=step, after=lambda rv, *_a, **_k: step.setattr(
+            oq, "veto_state", lambda *_a, **_k: oq.VetoState("plan", (), False, True)) or True)
+        w.tick()
+        step.undo()
+        assert w.executes() == 0 and w.holds("owner-veto-held"), w.reasons()
+    finally:
+        w.close()
+    # a later red report of the same phase after the staging: held, never launched
+    w = _review_block(render, tmp_path / "later")
+    try:
+        w.tick(drain=False)
+        time.sleep(1.1)
+        w.d._report.write_report(w.out, "blocked", issue=7, note="the re-review blocks again", worker=w.rec["branch"],
+                                 blocked_class="red")
+        w.tick()
+        assert w.executes() == 0 and w.holds("launch-held"), w.reasons()
+    finally:
+        w.close()
+
+
+def test_a_staged_repair_successor_needs_its_flag_at_launch(render, tmp_path):
+    """AC-12 (R4): the row's flag rides its successor. Disarmed after the staging, the drain
+    holds `repair-disarmed`; disarmed between the drain gate and the runner, the pre-spawn
+    check holds it; armed again, it launches once. A stop cancels a disarmed staged fix."""
+    w = _review_block(render, tmp_path / "flag")
+    try:
+        w.tick(drain=False)
+        assert len(w.queued()) == 1
+        w.arm(review=False)
+        w.tick()
+        assert w.executes() == 0 and w.holds("repair-disarmed") and len(w.queued()) == 1
+        w.arm()
+        step = pytest.MonkeyPatch()
+        w.wrap("sync_worktree", mp=step, after=lambda rv, *_a, **_k: w.arm(review=False) or True)
+        w.tick()
+        step.undo()
+        assert w.executes() == 0 and w.holds("repair-disarmed") and len(w.queued()) == 1
+        w.arm()
+        w.tick()
+        assert w.executes() == 1 and w.queued() == []
+        w.tick()
+        assert w.executes() == 1
+    finally:
+        w.close()
+    w = _review_block(render, tmp_path / "stop")
+    try:
+        w.tick(drain=False)
+        w.arm(review=False)
+        assert w.stop() == 0
+        w.arm()
+        w.tick()
+        assert w.executes() == 0 and w.queued() == []
+    finally:
+        w.close()

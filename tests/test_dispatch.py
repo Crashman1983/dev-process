@@ -6991,6 +6991,22 @@ def test_cold_start_keys_are_local_only(render, tmp_path):
     assert _policy_refusal(mod, out) is None
 
 
+def test_repair_row_keys_are_known(render, tmp_path):
+    """A3: `autopilot.repair_review` and `autopilot.repair_conflict` are known flags (each needs
+    `autopilot.repair` to act); a wrong value is refused."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    local = out / "docs/process/model-policy.local.json"
+    for block in ({"repair_review": False}, {"repair": True, "repair_review": True},
+                  {"repair_conflict": False}, {"repair": True, "repair_conflict": True}):
+        local.write_text(json.dumps({"autopilot": block}))
+        assert _policy_refusal(mod, out) is None, block
+    for key in ("repair_review", "repair_conflict"):
+        local.write_text(json.dumps({"autopilot": {key: "yes"}}))
+        why = _policy_refusal(mod, out)
+        assert why is not None and f"autopilot.{key}" in why and "not a known key" not in why, why
+
+
 def test_the_autopilot_policy_block_is_validated(render, tmp_path):
     """A wrong `autopilot` value is refused, never read as on."""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
