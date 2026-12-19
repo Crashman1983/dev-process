@@ -1555,3 +1555,34 @@ def test_github_repo_without_slash_is_a_note_not_a_crash(render, tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "Traceback" not in r.stderr, r.stderr
     assert "not OWNER/REPO" in r.stdout, r.stdout
+
+
+# finding.md stays the default follow-up template, byte for byte
+FINDING_TEMPLATE_SHA256 = "6d7f02cbb944b47634d38896ccdf2402618459cfdbec1d313563b9fa52e880b1"
+
+
+def test_bundle_template_groups_by_owner(render, tmp_path):
+    import hashlib
+    import re
+
+    out = _render(render, tmp_path)
+    t = (out / ".github/ISSUE_TEMPLATE/finding-bundle.md").read_text(encoding="utf-8")
+    assert t.startswith("---\nname: ")
+    assert "## Origin" in t and "Discovered during" in t
+    checklist = t.split("## Checklist", 1)[1]
+    # grouped by owner: each owner group heading is followed by its checklist items
+    owners = re.findall(r"^### Owner: ", checklist, re.M)
+    assert len(owners) >= 2, checklist
+    items = re.findall(r"^- \[ \] .+$", checklist, re.M)
+    assert len(items) >= 2, checklist
+    # one EARS acceptance criterion per item, indented under it
+    for group in re.split(r"^### Owner: ", checklist, flags=re.M)[1:]:
+        lines = group.splitlines()
+        for i, line in enumerate(lines):
+            if line.startswith("- [ ] "):
+                assert "shall" in lines[i + 1] and lines[i + 1].startswith("  "), group
+    assert "**Lead item**" in t
+    for k in KENNI:
+        assert k not in t, f"{k} leaked in finding-bundle.md"
+    finding = (out / ".github/ISSUE_TEMPLATE/finding.md").read_bytes()
+    assert hashlib.sha256(finding).hexdigest() == FINDING_TEMPLATE_SHA256

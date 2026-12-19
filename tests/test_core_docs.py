@@ -645,3 +645,21 @@ def test_v2133_q_wording_and_its_protections(render_ro):
     assert "Weigh each blocker against the strongest contrary evidence" in rule
     assert "A finding must score at least 80 to block." in rule and "A measured old/new difference scores 100" in rule
     assert "(rules/review-judgment.md)" in flat("docs/process/verification-independence.md")
+
+
+# refute.md's whitespace word count at the base of the bundle alternative; the
+# alternative replaces a sentence, so the route document does not grow
+REFUTE_WORDS_AT_BASE = 2202
+
+
+def test_follow_ups_bundle_is_an_allowed_alternative(render_ro):
+    out = render_ro({"project_name": "demo"})
+    text = _read(out, "docs/process/refute.md")
+    findings = " ".join(text.split("## What happens with the findings", 1)[1].split())
+    # the default routing is worded as before
+    assert "Follow-up issues are grouped by cause: one issue per cause" in findings
+    # the bundle is an allowed alternative, no longer a pending proposal
+    assert ("An allowed alternative is one bundle issue per work, with one checklist item "
+            "per cause.") in findings
+    assert "separate proposal" not in findings
+    assert len(text.split()) <= REFUTE_WORDS_AT_BASE

@@ -201,8 +201,8 @@ or REFUTE summary that recorded them.
 Follow-up issues are grouped by cause: one issue per cause, which it names
 once, listing every finding that cause explains — not one issue per finding.
 Several findings with one cause point at one missing owner (mandatory rule
-4); the `PATTERN` line already names it. Bundling the follow-ups of one work
-into a single issue is a separate proposal (#354).
+4); the `PATTERN` line already names it. An allowed alternative is one bundle
+issue per work, with one checklist item per cause.
 
 A second owner proven by a differential test blocks when its result meets
 the [blocker scale](verification-independence.md#what-blocks-and-when-the-rounds-stop).
