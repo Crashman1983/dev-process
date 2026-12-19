@@ -6941,6 +6941,32 @@ def test_warm_tier2_refused_when_armed(render, tmp_path, monkeypatch, capsys, ar
     assert ("do not review the plan yourself" in prompts[-1]) is armed
 
 
+def _policy_refusal(mod, out) -> str | None:
+    """`load_policy`'s refusal as a value (None: accepted), so a key test fails on an assertion."""
+    try:
+        mod.load_policy(out)
+    except SystemExit as exc:
+        return str(exc)
+    return None
+
+
+def test_lease_keys_are_known(render, tmp_path):
+    """A1: `autopilot.lease` (a flag) and `autopilot.lease_minutes` (a positive integer) are known
+    keys of the validator; a wrong value is refused, never read as on."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    mod = _load_dispatch(out)
+    local = out / "docs/process/model-policy.local.json"
+    for block in ({"lease": False}, {"lease": True}, {"lease": True, "lease_minutes": 45}):
+        local.write_text(json.dumps({"autopilot": block}))
+        assert _policy_refusal(mod, out) is None, block
+    for block, word in (({"lease": "yes"}, "autopilot.lease"), ({"lease_minutes": 0}, "autopilot.lease_minutes"),
+                        ({"lease_minutes": True}, "autopilot.lease_minutes"),
+                        ({"lease_minutes": "30"}, "autopilot.lease_minutes")):
+        local.write_text(json.dumps({"autopilot": block}))
+        why = _policy_refusal(mod, out)
+        assert why is not None and word in why and "not a known key" not in why, (block, why)
+
+
 def test_the_autopilot_policy_block_is_validated(render, tmp_path):
     """A wrong `autopilot` value is refused, never read as on."""
     out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
@@ -6961,7 +6987,7 @@ def test_the_autopilot_policy_block_is_validated(render, tmp_path):
                 "next_package"):
         local.write_text(json.dumps({"autopilot": {key: False}}))
         mod.load_policy(out)
-    for key in ("lease", "cold_start"):  # rolled to the next release (owner 2026-12-18): unknown keys
+    for key in ("cold_start",):  # rolled to the next release (owner 2026-12-18): unknown keys
         local.write_text(json.dumps({"autopilot": {key: False}}))
         with pytest.raises(SystemExit, match="not a known key"):
             mod.load_policy(out)

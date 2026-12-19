@@ -4145,8 +4145,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: note — no single report of the blocking review at "
                   f"{branch_tip[:12] or 'the unreadable tip'}; the session reads the REVIEW block line",
                   file=sys.stderr)
-    channel = policy.get("decision_channel")
-    channel = channel if isinstance(channel, str) and channel.strip() else None
+    channel = decision_channel(root, policy)  # A1: the live lease's channel when `autopilot.lease` is armed
     # the live channel and attest.py are Claude Code's: a local cell on another
     # harness reaches neither (#175). Remote: the command is a hand-over, not the harness
     cell_word = os.path.basename(_command_word(
@@ -8563,8 +8562,11 @@ TICKS_FILE = "ticks.jsonl"  # one observation row per tick (U4.3)
 DWELL_FILE = "dwell.json"  # the dwell clocks: {key: first seen epoch}
 AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # Group B (off until each task lands; the validator knows them first)
-                   "repair", "budget", "execute_publish", "next_package")
-AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts")
+                   "repair", "budget", "execute_publish", "next_package",
+                   # stream A of the prove-or-remove release (docs/process/autopilot.md)
+                   "lease")
+AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
+                      "lease_minutes")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
                "queued": 2}
 # A project's transport to its policy `decision_channel`: (channel, hold) -> True when delivered.
@@ -8581,7 +8583,7 @@ def _check_autopilot(block: object, name: str) -> None:
         if key in AUTOPILOT_FLAGS:
             if not isinstance(value, bool):
                 raise SystemExit(f"dispatch: {name} `autopilot.{key}` must be true or false, got {value!r}")
-        elif key in ("max_parallel", "repair_max_attempts"):
+        elif key in ("max_parallel", "repair_max_attempts", "lease_minutes"):
             if not (_is_strict_int(value) and value > 0):
                 raise SystemExit(f"dispatch: {name} `autopilot.{key}` must be a positive integer, got {value!r}")
         elif key == "ready_label":
@@ -8688,8 +8690,14 @@ def _fold_holds(rows: list[dict]) -> dict[str, dict]:
             held[row["id"]] = dict(row)
         elif kind == "close":
             held.pop(row["id"], None)
+        elif kind == "delivery" and row["id"] in held and "generation" in row:
+            # A1: a board delivery to a lease generation; it never replaces the channel delivery
+            held[row["id"]].setdefault("deliveries", []).append(
+                {k: row.get(k) for k in ("generation", "session", "at")})
         elif kind == "delivery" and row["id"] in held:
             held[row["id"]]["delivery"] = {k: row.get(k) for k in ("via", "channel", "ok", "at")}
+        elif kind == "ack" and row["id"] in held:
+            held[row["id"]].setdefault("acks", []).append({k: row.get(k) for k in ("generation", "session", "at")})
     return held
 
 
@@ -8727,7 +8735,7 @@ def _deliver(root: Path, hold: dict) -> dict:
     """One delivery attempt: the policy's `decision_channel` through `HOLD_SENDER`, else the
     board. A failed channel leaves the hold on the board; the next tick tries again."""
     try:
-        channel = load_policy(root).get("decision_channel")
+        channel = decision_channel(root, load_policy(root))  # A1: the live lease's, when armed
     except SystemExit:
         channel = None
     channel = channel.strip() if isinstance(channel, str) and channel.strip() else None
@@ -8772,7 +8780,7 @@ def deliver_hold(root: Path, scope: str, reason: str, detail: object = None, *, 
                     for old, row in held.items() if row.get("scope") == scope and row.get("source") == source]
             hold = {"kind": "hold", "id": hid, "scope": scope, "reason": reason, "source": source,
                     "detail": detail, "stamp": stamp, "at": now, **({"subject": subject} if subject else {})}
-            rows += [hold, _deliver(root, hold)]
+            rows += [hold, _deliver(root, hold), *_lease_deliveries(root, [hold])]
             _append_rows(root, rows)
             if _TICK is not None:
                 _TICK.new_holds += 1
@@ -8800,6 +8808,280 @@ def _close_holds(root: Path, match: Callable[[dict], bool], why: str) -> None:
                 _append_rows(root, rows)
     except (OSError, ValueError, TypeError, KeyError):
         pass  # visibility only: a journal that cannot be read or written never stops the tick
+
+
+# --- A1: the active controller lease (`autopilot.lease`) --------------------------------------
+# One controller holds the lease (`<common>/process-tower/controller.json`, host-local and
+# untracked): new workers are told its channel, every hold is delivered to its generation on
+# the board, and only it acknowledges a hold. With the flag off, the worker prompt and every
+# delivery are the base's; an unreadable lease counts as nobody holding it.
+
+LEASE_DIR = "process-tower"
+LEASE_FILE = "controller.json"
+LEASE_MINUTES = 30  # `autopilot.lease_minutes` overrides
+
+
+class LeaseUnreadable(Exception):
+    """The lease file exists but is torn or is not a lease record."""
+
+
+def _lease_path(root: Path) -> Path:
+    return common_dir(root) / LEASE_DIR / LEASE_FILE
+
+
+def _lease_lock(root: Path) -> process_git.FileLock:
+    # every lease change, and every `hold ack`, takes this lock first and the holds lock second
+    return process_git.FileLock(common_dir(root) / LEASE_DIR / "controller.lock")
+
+
+def read_lease(root: Path) -> dict | None:
+    """The lease record; None when none was ever claimed. Raises `LeaseUnreadable`."""
+    try:
+        raw = _lease_path(root).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LeaseUnreadable(str(exc)) from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        raise LeaseUnreadable(f"not JSON ({exc})") from exc
+    if not (isinstance(data, dict) and _is_strict_int(data.get("generation")) and data["generation"] > 0
+            and _is_strict_int(data.get("expires")) and isinstance(data.get("session"), str)
+            and isinstance(data.get("harness"), str) and isinstance(data.get("credential_sha256"), str)
+            and (data.get("channel") is None or isinstance(data.get("channel"), str))):
+        raise LeaseUnreadable("not a lease record")
+    return data
+
+
+def _lease_live(lease: dict | None, now: float | None = None) -> bool:
+    return bool(lease) and not lease.get("released") and lease["expires"] > (time.time() if now is None else now)
+
+
+def live_lease(root: Path) -> dict | None:
+    """The live lease, or None: absent, expired, released or unreadable (nobody holds it)."""
+    try:
+        lease = read_lease(root)
+    except LeaseUnreadable:
+        return None
+    return lease if _lease_live(lease) else None
+
+
+def _lease_armed(policy: dict) -> bool:
+    block = policy.get("autopilot")
+    return isinstance(block, dict) and block.get("lease") is True
+
+
+def decision_channel(root: Path, policy: dict) -> str | None:
+    """The one channel lookup for the worker prompt. Disarmed, or armed with no live lease: the
+    policy's `decision_channel`, as before. Armed with a live lease: that lease's channel — none
+    when the lease names none, never the policy's (a Codex holder would send workers back to
+    the former steward). A non-Claude cell still drops it at its caller."""
+    channel = policy.get("decision_channel")
+    channel = channel if isinstance(channel, str) and channel.strip() else None
+    if not _lease_armed(policy):
+        return channel
+    lease = live_lease(root)
+    if lease is None:
+        return channel
+    own = lease.get("channel")
+    return own if isinstance(own, str) and own.strip() else None
+
+
+def _credential_hash(credential: str) -> str:
+    return hashlib.sha256(credential.encode("utf-8")).hexdigest()
+
+
+def _credential_ok(lease: dict | None, credential: str | None) -> bool:
+    import hmac  # noqa: PLC0415
+    return bool(lease and credential) and hmac.compare_digest(
+        _credential_hash(credential), str(lease.get("credential_sha256")))
+
+
+def _write_lease(root: Path, data: dict) -> None:
+    path = _lease_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _seen_generation(root: Path) -> int:
+    """The highest generation any board row names: a lease rebuilt over a torn file never reuses one."""
+    try:
+        return max((r["generation"] for r in _hold_rows(root) if _is_strict_int(r.get("generation"))), default=0)
+    except OSError:
+        return 0
+
+
+def _lease_minutes(root: Path) -> int:
+    value = autopilot_settings(root).get("lease_minutes")
+    return value if _is_strict_int(value) and value > 0 else LEASE_MINUTES
+
+
+def _lease_line(lease: dict) -> str:
+    until = _dt.datetime.fromtimestamp(lease["expires"], _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f"{lease['harness']}/{lease['session']} generation {lease['generation']} until {until}"
+
+
+def lease_claim(root: Path, harness: str, session: str, channel: str | None = None, *,
+                credential: str | None = None, take_over: bool = False) -> int:
+    """Claim an absent or expired lease (a new generation and credential), renew one's own (with
+    its credential: the generation stays), or take over a live one (`take_over`: a new
+    generation and credential). The credential is printed once; only its hash is stored."""
+    import secrets  # noqa: PLC0415
+    harness, session = harness.strip(), session.strip()
+    if not harness or not session:
+        print("dispatch: lease claim needs a --harness and a --session", file=sys.stderr)
+        return 2
+    channel = channel.strip() if isinstance(channel, str) and channel.strip() else None
+    with _lease_lock(root):
+        try:
+            lease, unreadable = read_lease(root), None
+        except LeaseUnreadable as exc:
+            lease, unreadable = None, str(exc)
+        if unreadable and not take_over:
+            print(f"dispatch: lease refused — the lease file is unreadable ({unreadable}); look at "
+                  f"{_lease_path(root)}, then claim with --take-over", file=sys.stderr)
+            return 3
+        now = int(time.time())
+        expires = now + _lease_minutes(root) * 60
+        live = _lease_live(lease, now)
+        if live and lease["session"] == session and not take_over:
+            if not _credential_ok(lease, credential):
+                print("dispatch: lease renew refused — the session's credential is needed (--credential)",
+                      file=sys.stderr)
+                return 3
+            lease["expires"] = expires
+            if channel is not None:
+                lease["channel"] = channel
+            _write_lease(root, lease)
+            print(f"dispatch: lease renewed — {_lease_line(lease)}")
+            return 0
+        if live and not take_over:
+            print(f"dispatch: lease refused — held by {_lease_line(lease)}; take it over with --take-over",
+                  file=sys.stderr)
+            return 3
+        generation = max(lease["generation"] if lease else 0, _seen_generation(root)) + 1
+        secret = secrets.token_hex(16)
+        lease = {"harness": harness, "session": session, "channel": channel, "generation": generation,
+                 "expires": expires, "claimed_at": now, "credential_sha256": _credential_hash(secret)}
+        _write_lease(root, lease)
+    print(f"dispatch: lease claimed — {_lease_line(lease)}")
+    print(f"credential: {secret}")
+    print("  (shown once, only its hash is stored: renew, release and `hold ack` need it)")
+    return 0
+
+
+def lease_release(root: Path, credential: str) -> int:
+    with _lease_lock(root):
+        try:
+            lease = read_lease(root)
+        except LeaseUnreadable as exc:
+            print(f"dispatch: lease release refused — the lease file is unreadable ({exc})", file=sys.stderr)
+            return 3
+        if not _lease_live(lease) or not _credential_ok(lease, credential):
+            print("dispatch: lease release refused — no live lease held with this credential", file=sys.stderr)
+            return 3
+        lease.update(released=True, expires=int(time.time()))  # the generation stays on file
+        _write_lease(root, lease)
+    print(f"dispatch: lease released — generation {lease['generation']}")
+    return 0
+
+
+def lease_view(root: Path) -> dict | None:
+    """The board's lease row: None with no lease file (the board is the base's)."""
+    try:
+        lease = read_lease(root)
+    except LeaseUnreadable as exc:
+        return {"unreadable": str(exc)}
+    if lease is None:
+        return None
+    return {**{k: lease.get(k) for k in ("harness", "session", "channel", "generation", "expires")},
+            "live": _lease_live(lease)}
+
+
+def lease_show(root: Path) -> int:
+    view = lease_view(root)
+    print(json.dumps(view, indent=2, sort_keys=True) if view else "dispatch: no lease on file")
+    return 3 if view and "unreadable" in view else 0
+
+
+def _lease_deliveries(root: Path, holds: list[dict]) -> list[dict]:
+    """Armed with a live lease: one board `delivery` row per hold the live generation has not seen."""
+    if not autopilot_flag(root, "lease"):
+        return []
+    lease = live_lease(root)
+    if lease is None:
+        return []
+    generation, session, now = lease["generation"], lease["session"], int(time.time())
+    return [{"kind": "delivery", "id": h["id"], "via": "lease", "generation": generation, "session": session,
+             "at": now}
+            for h in holds if not any(d.get("generation") == generation and d.get("session") == session
+                                      for d in h.get("deliveries") or [])]
+
+
+def _ack_validated(hold: str, lease: dict) -> None:
+    """The point between the credential check and the append (a seam for the ordering proof)."""
+
+
+def hold_ack(root: Path, hold: str, credential: str) -> int:
+    """L1: only the live holder acknowledges, only while `autopilot.lease` is armed, and only a
+    hold delivered to its generation, once. Checked and appended in one critical section — the
+    lease lock, then the holds lock — so a take-over lands before the check or after the append."""
+    def refused(why: str) -> int:
+        print(f"dispatch: hold ack refused — {why}", file=sys.stderr)
+        return 3
+    with _lease_lock(root):
+        if not autopilot_flag(root, "lease"):
+            return refused("`autopilot.lease` is not armed")
+        try:
+            lease = read_lease(root)
+        except LeaseUnreadable as exc:
+            return refused(f"the lease file is unreadable ({exc})")
+        if not _lease_live(lease):
+            return refused("no live lease")
+        if not _credential_ok(lease, credential):
+            return refused("the credential is not the live lease's")
+        _ack_validated(hold, lease)
+        generation, session = lease["generation"], lease["session"]
+        with _holds_lock(root):
+            row = _fold_holds(_hold_rows(root)).get(hold)
+            if row is None:
+                return refused(f"{hold} is not an open hold")
+            if not any(d.get("generation") == generation and d.get("session") == session
+                       for d in row.get("deliveries") or []):
+                return refused(f"{hold} was not delivered to generation {generation}")
+            if any(a.get("generation") == generation for a in row.get("acks") or []):
+                return refused(f"{hold} is already acknowledged by generation {generation}")
+            _append_rows(root, [{"kind": "ack", "id": hold, "generation": generation, "session": session,
+                                 "at": int(time.time())}])
+    print(f"dispatch: hold {hold} acknowledged by generation {generation}")
+    return 0
+
+
+def _autopilot_lease(root: Path, *, dry_run: bool = False) -> int:
+    """The tick's lease step (armed only): an unreadable lease holds `lease-unreadable`; a live
+    one gets one board delivery of every open hold its generation has not seen."""
+    if not autopilot_flag(root, "lease"):
+        return 0
+    try:
+        read_lease(root)
+    except LeaseUnreadable as exc:
+        deliver_hold(root, "repo:lease", "lease-unreadable", {"why": str(exc), "path": str(_lease_path(root))},
+                     stamp=str(exc), source="lease", dry_run=dry_run)
+        return 1
+    settle(root, "lease", "repo:lease", dry_run=dry_run)
+    if dry_run:
+        return 0
+    try:
+        with _holds_lock(root):
+            rows = _lease_deliveries(root, list(_fold_holds(_hold_rows(root)).values()))
+            if rows:
+                _append_rows(root, rows)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass  # visibility only
+    return 0
 
 
 def _close_gone_holds(root: Path) -> None:
@@ -9560,6 +9842,7 @@ TICK_STEPS = (
     ("chain", "_run_chain_unlocked", "controller"),
     ("umbrella", "_autopilot_umbrella", "controller"),
     ("dwell", "_autopilot_dwell", "controller"),
+    ("lease", "_autopilot_lease", "controller"),  # A1: after every step that raises a hold
     ("tidy", "_autopilot_host_tidy", "controller"),
 )
 
@@ -10924,6 +11207,22 @@ def main(argv: list[str]) -> int:
             qdest.add_argument("--to", type=int, help="1-based target position")
             qdest.add_argument("--delta", type=int, help="relative non-zero offset (e.g. --delta=-1)")
     sub.add_parser("drain")
+    le = sub.add_parser("lease", help="the active controller lease (autopilot.lease)")
+    lsub = le.add_subparsers(dest="lease_command", required=True)
+    lc = lsub.add_parser("claim", help="claim, renew (--credential) or take over (--take-over) the lease")
+    lc.add_argument("--harness", required=True)
+    lc.add_argument("--session", required=True)
+    lc.add_argument("--channel", help="the channel new workers are told to reach this controller by")
+    lc.add_argument("--credential", help="this session's credential, to renew")
+    lc.add_argument("--take-over", action="store_true", help="take over a live lease of another session")
+    lr = lsub.add_parser("release")
+    lr.add_argument("--credential", required=True)
+    lsub.add_parser("show")
+    ho = sub.add_parser("hold", help="act on a board hold as the lease holder")
+    hsub = ho.add_subparsers(dest="hold_command", required=True)
+    ha = hsub.add_parser("ack", help="acknowledge a hold delivered to the live lease")
+    ha.add_argument("hold_id")
+    ha.add_argument("--credential", required=True)
     po = sub.add_parser("policy")
     po.add_argument("--harness", choices=HARNESSES)
     po.add_argument("--tier", type=int)
@@ -11016,6 +11315,13 @@ def main(argv: list[str]) -> int:
         return 0
     if a.command == "drain":
         return drain(root)
+    if a.command == "lease":
+        if a.lease_command == "claim":
+            return lease_claim(root, a.harness, a.session, a.channel, credential=a.credential,
+                               take_over=a.take_over)
+        return lease_release(root, a.credential) if a.lease_command == "release" else lease_show(root)
+    if a.command == "hold":
+        return hold_ack(root, a.hold_id, a.credential)
     policy = load_policy(root, harness=a.harness)
     shown_phases: list[str] = list(PHASES)
     tier_row = (policy.get("tiers") or {}).get(str(a.tier)) if a.tier is not None else {}

@@ -74,6 +74,30 @@ plan phase") while the branch's committed Tier 2 plan is not a qualified
 Tier-2-Light plan — whatever `--tier` says, and even with a review pass — or,
 without a plan, when Tier 2 is requested.
 
+## Controller lease
+
+**Controller lease (`autopilot.lease`, off by default; `autopilot.lease_minutes`,
+default 30).** One controller holds the lease, a host-local file in the Git
+common dir (`controller.json` in its `process-tower` folder: harness, session, channel,
+generation, expiry and the hash of a credential).
+`dispatch.py lease claim --harness H --session S [--channel C]` claims an
+absent or expired lease: a new generation and a credential, printed once.
+The same session renews with `--credential` (the generation stays); another
+session takes a live lease over only with `--take-over` (a new generation and
+credential). `lease release --credential K` and `lease show` complete the set.
+Armed, a new worker's prompt names the live lease's channel instead of the
+policy `decision_channel` (none when the lease names none; the policy's when
+no lease is live; a non-Claude cell names none, as before), and every open
+hold gets one board delivery per lease generation.
+`dispatch.py hold ack <hold> --credential K` records an acknowledgement only
+for the live holder, only while the flag is armed, only for a hold delivered
+to its generation, and once; anything else exits 3 and writes nothing.
+There is no transport: a hold reaches the controller on the board, and a
+running worker keeps the channel its prompt named. The board shows the
+holder, its generation, and each hold's delivery generations and acks; an
+unreadable lease file counts as nobody holding it and holds
+`lease-unreadable` (scope `repo:lease`).
+
 ## Controller publication
 
 **Controller publication (`autopilot.execute_publish`, off by default).**
