@@ -3516,30 +3516,35 @@ def handover_session(rec: dict) -> str:
 ACTIVITY_TAIL_BYTES = 16384  # read from the end of each stream
 ACTIVITY_LINE_CHARS = 200
 ACTIVITY_CLOCK_SLACK_S = 300  # a log time this far ahead is a wrong clock, no signal (tower's CLOCK_SKEW_SECONDS)
-_SECRET_NAME = r"[\w.-]*(?:token|secret|password|passwd|api[_-]?key)[\w.-]*"
-# the value after a secret name: a quoted string (spaces and all, to the line end when unclosed) or one word
-_SECRET_VALUE = re.compile(rf"""({_SECRET_NAME}["']?\s*[:=]\s*)("[^"]*"?|'[^']*'?|[^\s"',;&]+)""", re.IGNORECASE)
-# an authorization header or field: whatever scheme (Bearer, Basic, Digest …), the rest of the line
-_SECRET_AUTH = re.compile(r"""([\w.-]*authorization["']?\s*[:=]\s*).*$""", re.IGNORECASE)
+_SECRET_WORDS = r"(?:password|passwd|secret|token|api[_-]?key|credential)"
+_QUOTED = r""""(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?"""  # to the closing unescaped quote (or the line end)
+# a field whose name holds a secret word, any prefix or suffix: its value masked whole
+_SECRET_VALUE = re.compile(rf"""([\w.-]*{_SECRET_WORDS}[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|[^\s"',;&]+)""",
+                           re.IGNORECASE)
+# an authorization field (any prefix or suffix): its value, a scheme word (`Basic x`, `Digest …`) included
+_SECRET_AUTH = re.compile(rf"""([\w.-]*authorization[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|(?:[A-Za-z]+\s+)?[^\s"',;&]+)""",
+                          re.IGNORECASE)
 _SECRET_SCHEME = re.compile(r"""(\b(?:Bearer|Basic)\s+)[^\s"',;]+""", re.IGNORECASE)
 _SECRET_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[a-z]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
 _MASK = "***"
 
 
+def _masked(m: re.Match) -> str:
+    v = m.group(2)
+    quote = v[0] if v[0] in "\"'" else ""
+    return m.group(1) + quote + _MASK + (quote if quote and len(v) > 1 and v.endswith(quote) else "")
+
+
 def redact_activity(text: str) -> str:
-    """Mask what looks like a secret in an activity line: the value after a name holding
-    token, secret, password or api key (quoted values whole); everything after an
-    authorization name; a `Bearer`/`Basic` credential; long `sk-` and GitHub keys. A floor,
-    not a guarantee: activity is visibility only."""
-    text = _SECRET_AUTH.sub(lambda m: m.group(1) + _MASK, text)
+    """Mask what looks like a secret in an activity line: the whole value of a field whose
+    name holds password, passwd, secret, token, api key, credential or authorization (any
+    prefix or suffix; a quoted value to its closing unescaped quote); a `Bearer`/`Basic`
+    credential; long `sk-` and GitHub keys. A floor, not a guarantee: activity is
+    visibility only."""
+    text = _SECRET_AUTH.sub(_masked, text)
     text = _SECRET_SCHEME.sub(lambda m: m.group(1) + _MASK, text)
     text = _SECRET_KEY.sub(_MASK, text)
-
-    def value(m: re.Match) -> str:
-        v = m.group(2)
-        quote = v[0] if v[0] in "\"'" else ""
-        return m.group(1) + quote + _MASK + (quote if quote and len(v) > 1 and v.endswith(quote) else "")
-    return _SECRET_VALUE.sub(value, text)
+    return _SECRET_VALUE.sub(_masked, text)
 
 
 def _stream_tail(path: Path, lines: int, now: float) -> tuple[list[str], float | None, int] | None:

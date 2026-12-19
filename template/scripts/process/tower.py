@@ -775,6 +775,7 @@ def sessions(root: Path, *, hold_alarm_minutes: int | None = None, now: float | 
                     # a run that vanished without one — ended, not idle (R2 #7)
                     "outcome": rec.get("outcome"),
                     "last_output": last[-200:], "minutes_since_output": since,
+                    **_activity_row(_dispatch, rec, now),
                     "prompt": asked["text"] if asked else None,
                     "prompt_target": asked["target"] if asked else None,
                     "prompt_since": asked["since"] if asked else None,
@@ -788,6 +789,17 @@ def sessions(root: Path, *, hold_alarm_minutes: int | None = None, now: float | 
                     "status_minutes_ago": status_age(rec.get("status_file"), time.time()),
                     "phase_over": phase_over if legacy_check else None, **held})
     return out
+
+
+def _activity_row(_dispatch, rec: dict, now: float) -> dict:
+    """K1: a supervised run's newer stream (redacted) for the row — shown only; the waiting
+    checks keep reading `minutes_since_output`, stdout's age as on the base."""
+    act = _dispatch.last_activity(rec, now=now) if hasattr(_dispatch, "last_activity") else None
+    if act is None:
+        return {}
+    ago = None if act[2] is None else max(0, int((now - act[2]) // 60))
+    return {"activity": (act[1][-1] if act[1] else "")[-200:], "activity_stream": act[0],
+            "minutes_since_activity": ago}
 
 
 PROMPT_CLOCK_SLACK = 120  # seconds a prompt's `since` may lie ahead of this host's clock
@@ -2724,7 +2736,10 @@ def render(table: dict) -> str:
         for s in table["sessions"]:
             lines.append(f"  - {s['branch']}: {s['phase']} #{s['issue']} {s['model']} {s['where']} "
                          f"{s['state'].upper()}"
-                         + (f" · {s['minutes_since_output']} min ago: {s['last_output'][-100:]}" if s['last_output'] else ""))
+                         + (f" · {s['minutes_since_output']} min ago: {s['last_output'][-100:]}" if s['last_output'] else "")
+                         + (f" · activity {'' if s.get('minutes_since_activity') is None else str(s['minutes_since_activity']) + ' min ago '}"
+                            f"({s['activity_stream']})" + (f": {s['activity'][-100:]}" if s.get("activity") else "")
+                            if s.get("activity_stream") == "stderr" else ""))
     if lease := table.get("lease"):
         lines.append("controller lease: unreadable — " + lease["unreadable"] if "unreadable" in lease else
                      f"controller lease: {lease.get('harness')}/{lease.get('session')} gen {lease.get('generation')}"

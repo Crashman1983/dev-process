@@ -211,3 +211,40 @@ def test_tower_waiting_checks_keep_the_output_age_of_the_base(mods, tmp_path):
     row = next(s for s in tower.sessions(root) if s["branch"] == "7-x")
     assert row["minutes_since_output"] == 30, row
     assert d.last_output(d._load_record(root, "7-x")[1]) == ("asked a question", 30)
+
+
+def test_redaction_masks_escaped_quotes_and_suffixed_auth_names(mods):
+    """Code review round 2: a field whose name holds a secret word, with any prefix or
+    suffix, is masked whole; a quoted value is masked to its closing unescaped quote."""
+    d, _tower, _root = mods
+    cases = {
+        '{"password": "ab\\"cd efgh", "next": "kept"}': ("cd efgh", "ab"),
+        '"proxyAuthorizationValue": "Zm9vOmJhcg=="': ("Zm9vOmJhcg",),
+        "proxyAuthorizationValue=Zm9vOmJhcg== next=kept": ("Zm9vOmJhcg",),
+        "awsCredentialFile=/home/u/.aws/creds": ("/home/u/.aws",),
+        "X_API_KEY_VALUE: 'q\\'w e r'": ("w e r",),
+        "MyClientSecretKey=s3cr3tv4lue": ("s3cr3tv4lue",),
+        "refreshTokenOld = abc123def": ("abc123def",),
+    }
+    for line, secrets in cases.items():
+        out = d.redact_activity(line)
+        for secret in secrets:
+            assert secret not in out, (line, out)
+    assert '"next": "kept"' in d.redact_activity('{"password": "ab\\"cd efgh", "next": "kept"}')
+    assert "next=kept" in d.redact_activity("proxyAuthorizationValue=Zm9vOmJhcg== next=kept")
+
+
+def test_tower_row_shows_stderr_activity_keeps_waiting_age(mods, tmp_path):
+    """Code review round 2: the rendered tower session row of a supervised run shows its
+    newer stderr activity, redacted; the waiting-for-input age stays stdout's."""
+    d, tower, root = mods
+    _rec, ev = _live(d, root, tmp_path, stdout="asked a question\n",
+                     stderr=f"step 3 of 5 token={LEAK}\n")
+    _age(ev / "stdout.log", 30)
+    _age(ev / "stderr.log", 1)
+    row = next(s for s in tower.sessions(root) if s["branch"] == "7-x")
+    assert row["minutes_since_output"] == 30 and row["last_output"] == "asked a question"
+    shown = tower.render({**tower.build(root), "sessions": [row]})
+    line = next(ln for ln in shown.splitlines() if ln.strip().startswith("- 7-x:"))
+    assert "activity 1 min ago (stderr): step 3 of 5" in line, line
+    assert "30 min ago: asked a question" in line and LEAK not in shown, line
