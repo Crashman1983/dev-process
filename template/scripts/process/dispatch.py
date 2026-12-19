@@ -4613,8 +4613,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
         codex = promoted = True
-        # K3: armed isolation re-resolves the promoted review's effort from the Codex variant
-        codex_policy = load_policy(root, harness="codex") if autopilot_flag(root, "codex_isolation") else None
+        # K3: armed isolation re-resolves the promoted review's effort from the Codex variant when
+        # admission found none the command carries (an effort the project chose stands)
+        codex_policy = load_policy(root, harness="codex") \
+            if effort is None and autopilot_flag(root, "codex_isolation") else None
         if codex_policy is not None:
             cell, isolated, why = codex_isolation(root, codex_policy, cell_key, cell,
                                                   command_of(policy, cell_key, cell))

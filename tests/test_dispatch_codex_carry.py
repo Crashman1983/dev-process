@@ -34,7 +34,10 @@ def _argv(said: str) -> list[str]:
 
 
 def _dry(d, out, capsys, phase: str, **kw) -> list[str]:
-    rc = d.start(out, issue=7, phase=phase, tier=2, branch="7-x", title=None, dry_run=True, **kw)
+    try:
+        rc = d.start(out, issue=7, phase=phase, tier=2, branch="7-x", title=None, dry_run=True, **kw)
+    except SystemExit as exc:  # a policy the start cannot read: a red assertion, not an error
+        rc = exc
     said = capsys.readouterr()
     assert rc == 0, said.err
     return _argv(said.out)
@@ -55,6 +58,9 @@ def test_armed_isolation_sets_explicit_effort(mods, tmp_path, monkeypatch, capsy
     """AC-5"""
     mod, out = mods
     d = mod("dispatch")
+    shipped = json.loads((out / "docs/process/model-policy.codex.json").read_text())
+    assert shipped.get("isolated_effort_defaults") == {k: "medium" for k in (
+        "brainstorm", "plan", "execute", "build", "fix", "review", "plan_review")}
     _variant(out, fake_codex(tmp_path / "bin"), placeholder=True)
     _start_env(d, out, monkeypatch, tmp_path)
     _arm(d, out, isolation=True)
@@ -73,6 +79,11 @@ def test_armed_isolation_sets_explicit_effort(mods, tmp_path, monkeypatch, capsy
     _arm(d, out, isolation=True)
     rc = d.start(out, issue=7, phase="execute", tier=2, branch="7-x", title=None, dry_run=True, harness="codex")
     assert rc == 3 and "codex_isolation" in capsys.readouterr().err
+    # the validator judges the key
+    assert "codex_isolation" in d.AUTOPILOT_FLAGS
+    with pytest.raises(SystemExit):
+        d._check_isolated_effort({"isolated_effort_defaults": {"execute": "turbo"}}, "x")
+    d._check_isolated_effort({"isolated_effort_defaults": {"execute": "low"}}, "x")
 
 
 def test_armed_isolation_sets_effort_for_parity_promoted_codex_review(review_repo, tmp_path, monkeypatch, capsys):
@@ -90,7 +101,10 @@ def test_armed_isolation_sets_effort_for_parity_promoted_codex_review(review_rep
     def review(**flags) -> list[str]:
         (out / d.LOCAL_POLICY).write_text(json.dumps({"tiers": {"2": {**pol["tiers"]["2"], "review": cell}},
                                                       "autopilot": {"harness_parity": True, **flags}}))
-        rc = d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=True)
+        try:
+            rc = d.start(out, issue=7, phase="review", tier=2, branch="7-widget", title=None, dry_run=True)
+        except SystemExit as exc:
+            rc = exc
         said = capsys.readouterr()
         assert rc == 0, said.err
         assert "UNVERIFIED Codex argv preview" in said.out  # supervised: the parity promotion
@@ -126,9 +140,6 @@ def test_flags_off_carry_and_argv_equal_base(mods, tmp_path, monkeypatch, capsys
     d = mod("dispatch")
     binary = fake_codex(tmp_path / "bin")
     _start_env(d, out, monkeypatch, tmp_path)
-    shipped = json.loads((out / "docs/process/model-policy.codex.json").read_text())
-    assert shipped["isolated_effort_defaults"] == {k: "medium" for k in (
-        "brainstorm", "plan", "execute", "build", "fix", "review", "plan_review")}
     for placeholder in (True, False):
         _variant(out, binary, placeholder=placeholder)
         for flags in ({}, {"codex_isolation": False}):
@@ -149,7 +160,3 @@ def test_flags_off_carry_and_argv_equal_base(mods, tmp_path, monkeypatch, capsys
     assert d.carried_harness(legacy, "execute") == "codex"
     assert d.carried_harness(legacy, "review") is None
     assert d.carried_harness({**legacy, "phase": "review"}, "execute") is None
-    assert "codex_isolation" in d.AUTOPILOT_FLAGS
-    with pytest.raises(SystemExit):
-        d._check_isolated_effort({"isolated_effort_defaults": {"execute": "turbo"}}, "x")
-    d._check_isolated_effort({"isolated_effort_defaults": {"execute": "low"}}, "x")
