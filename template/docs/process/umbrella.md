@@ -106,6 +106,10 @@ When the tower reports `umbrella-closed`, use a separate lead branch and
 `git mv` to move the umbrella file to `.process-work/umbrellas/archive/`.
 Preserve the exact file bytes and mode, commit the move alone, and land it
 with `finish.py --apply`.
+With `umbrella.authoritative_integration` in the policy every closing landing
+(this archive move, or the drop of the last open part) runs the configured
+suite fresh: `finish.py --apply --tests` (docs/process/tower.md, "Umbrella
+flag"); the tower reports `umbrella-integration-due` until one is on the target.
 
 ## Scope
 

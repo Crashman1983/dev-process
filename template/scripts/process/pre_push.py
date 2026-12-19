@@ -486,6 +486,37 @@ def _remote_scoped(root: Path, updates: list, targets: list[str], env: dict[str,
     return rc if rc in (0, 2, 75) else 1
 
 
+def _closing_refusal(root: Path, lines: list) -> str | None:
+    """U3.7 / I5 on every route: a push to the integration branch that closes an umbrella
+    (its archive move, or the drop of its last open part) under
+    `umbrella.authoritative_integration` passes only as the exact commit whose closing run
+    `finish --apply --tests` recorded green. The flag is read first (off: the base, nothing
+    read); an unreadable flag or policy refuses the closing push."""
+    if not lines:
+        return None
+    armed = umbrella.integration_flag(root)
+    if armed is False:
+        return None
+    for line in lines:
+        old = line.remote_sha if line.remote_sha.strip("0") else None
+        try:
+            stems = umbrella.closing(root, old, line.local_sha) if old else []
+        except (GitReadError, umbrella.PolicyError) as exc:
+            if armed is None:
+                continue  # neither the flag nor the range can be read: the base decides
+            return f"umbrella: cannot tell whether this push closes an umbrella ({exc}) — refused"
+        if not stems:
+            continue
+        if armed is None:
+            return (f"umbrella: this push closes {', '.join(stems)} and the model policy cannot be read "
+                    f"(`umbrella.authoritative_integration` fails closed) — repair it, then `{umbrella.INTEGRATE}`")
+        record = certificate.closed(root, line.local_sha)
+        if record is None or not set(stems) <= set(record.get("stems") or ()):
+            return (f"umbrella: this push closes {', '.join(stems)} without a recorded green closing run of "
+                    f"{line.local_sha[:12]} — land it with `{umbrella.INTEGRATE}` (authoritative integration)")
+    return None
+
+
 def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     skips = merge_route.process_skips(env)
     rc = merge_route.guard(root, lines, [], env, merge_route._skipped_gates(env))
@@ -546,6 +577,10 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
         except GitReadError as exc:
             _say(f"umbrella unjudgeable: {exc}")
             return 2
+    if "gates" not in skips and (refusal := _closing_refusal(
+            root, [ln for ln in updates if ln.remote_ref in merge_targets])):
+        _say(refusal)
+        return 1
     if klass == "merge" and len(lines) == 1 and not skips:
         line = updates[0]
         if line.remote_sha.strip("0") and all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha)
@@ -796,6 +831,9 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
         return 1
     if ref not in set(integration_targets(root)):
         _say("armed push: the target is not the integration branch — refused")
+        return 1
+    if refusal := _closing_refusal(root, lines):
+        _say(f"armed push: {refusal}")
         return 1
     if problem := pushed_commit_problem(root, new) or _frontend_checkout_problem(root, new):
         _say(f"armed push: {problem} — refused")

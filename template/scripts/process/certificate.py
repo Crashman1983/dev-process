@@ -714,3 +714,57 @@ def split_scope(evidence: str) -> tuple[str, frozenset[str] | None]:
 
 def is_selected(evidence: str | None) -> bool:
     return isinstance(evidence, str) and any(line.startswith("select=") for line in evidence.splitlines())
+
+
+# --- v2.135 U3.7: the closing receipt of an umbrella (flag `umbrella.authoritative_integration`) ---
+# Not a certificate kind: `find` never returns it, and nothing reuses it in place of a run
+# (plan review B1 finding 7 — a suite may read `.process-work/`, which the evidence tree
+# omits). It records that `finish --apply --tests` ran the configured suite green on exactly
+# this commit (its whole tree, the policy included) before the leased push: the hook lets
+# that push through, and the tower reads which closing landing reached the target.
+CLOSE = "close"
+
+
+def write_close(root: Path, commit: str, *, stems: list[str], evidence: str, tree: str) -> tuple[bool, str]:
+    """Record the green closing run of `commit` (whose full tree, `tree`, ran)."""
+    common = _common(root)
+    head = _git(root, "rev-parse", "HEAD").stdout.decode().strip()
+    now_tree = _git(root, "rev-parse", "HEAD^{tree}").stdout.decode().strip()
+    if common is None:
+        return False, "git cannot name the common dir"
+    if head != commit or now_tree != tree:
+        return False, "the checkout moved during the run"
+    if problem := clean_tree_problem(root):
+        return False, problem
+    store = common / STORE / CLOSE
+    record = {"commit": commit, "tree": tree, "stems": sorted(stems), "evidence": evidence,
+              "writer": "finish --apply --tests", "time": time.time()}
+    try:
+        with _locked(root):
+            store.mkdir(parents=True, exist_ok=True)
+            tmp = store / f".{commit}.{os.getpid()}.tmp"
+            tmp.write_text(json.dumps(record), encoding="utf-8")
+            os.replace(tmp, store / commit)
+            _rotate(store)
+    except OSError as exc:
+        return False, f"cannot write the closing receipt: {exc}"
+    return True, str(store / commit)
+
+
+def closes(root: Path) -> list[dict]:
+    """Every closing receipt of this clone (newest first); unreadable ones are skipped."""
+    common = _common(root)
+    store = None if common is None else common / STORE / CLOSE
+    out = []
+    with contextlib.suppress(OSError):
+        for path in sorted(store.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True) if store else ():
+            with contextlib.suppress(OSError, ValueError):
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(record, dict) and record.get("commit") == path.name:
+                    out.append(record)
+    return out
+
+
+def closed(root: Path, commit: str) -> dict | None:
+    """The closing receipt of exactly `commit`, or None."""
+    return next((r for r in closes(root) if r["commit"] == commit), None)

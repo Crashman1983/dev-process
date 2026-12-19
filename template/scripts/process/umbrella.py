@@ -676,3 +676,83 @@ ROLL_REASON = "round cap, rolls to next release"
 
 def roll_line(part: Part) -> str:
     return f"umbrella-drop: {part.id} — {ROLL_REASON}"
+
+
+# --- U3.7: authoritative integration (flag `umbrella.authoritative_integration`) ---
+
+INTEGRATE = "uv run scripts/process/finish.py --apply --tests"
+INTEGRATION_FLAG = "authoritative_integration"
+
+
+def integration_flag(root: Path) -> bool | None:
+    """`umbrella.authoritative_integration` of the model policy: True, False (absent: the
+    base), or None when the policy cannot be read — unlike `dispatch.umbrella_flag` this
+    read fails closed: a caller treats None as armed and refuses the closing landing."""
+    import dispatch  # noqa: PLC0415 — the policy reader, only once a landing closes
+
+    try:
+        block = dispatch.load_policy(root).get("umbrella")
+    except SystemExit:
+        return None
+    if block is not None and not isinstance(block, dict):
+        return None
+    value = (block or {}).get(INTEGRATION_FLAG, False)
+    return value if isinstance(value, bool) else None
+
+
+def _open(policy: Policy) -> bool:
+    return any(part.state != "landed" and part.state != "dropped" for part in policy.parts.values())
+
+
+def closing(root: Path, target: str | None, tip: str | None) -> list[str]:
+    """U3.7: the umbrellas the range from `target` to `tip` closes — an active policy on
+    `target` the range removes from the active directory (its archive move), or edits so that
+    no part is open at `tip` while one was open on `target` (the drop of its last open part).
+    A part's own landing edits no policy and closes nothing here. Raises
+    `review.GitReadError` / `PolicyError` when the policies cannot be read: callers refuse."""
+    before = _direct_markdown(root, target)
+    if not before or not tip or tip == target:
+        return []
+    try:
+        fork = fork_point(root, target, tip)
+    except (GitUnavailable, ValueError) as exc:
+        raise review.GitReadError(str(exc)) from exc
+    base = before if fork == target else _direct_markdown(root, fork)
+    after = _direct_markdown(root, tip)
+    out, edited = [], []
+    for path, entry in before.items():
+        if path not in after:
+            if path in base:
+                out.append(Path(path).stem)
+        elif after[path].oid not in (entry.oid, base.get(path, entry).oid):
+            edited.append(path)
+    if edited:
+        for path, entry in after.items():
+            _regular(entry, path)
+        old = authority(root, Snapshot("", "", target, None, before, {}))
+        new = authority(root, Snapshot("", "", tip, None, after, {}))
+        out += [Path(p).stem for p in edited if _open(old[Path(p).stem]) and not _open(new[Path(p).stem])]
+    return sorted(out)
+
+
+def closed_on_target(root: Path, snapshot: Snapshot, stem: str) -> bool:
+    """U3.7: a recorded green closing run (`certificate.closes`) of a commit that is on the
+    target and carries the target's exact policy for `stem` — a closing landing with a green
+    run reached the target. Any doubt is False (the tower then reports the run due)."""
+    import certificate  # noqa: PLC0415
+
+    entry = snapshot.target_entries.get(f"{DIRECTORY}/{stem}.md")
+    if entry is None or not snapshot.target:
+        return False
+    for record in certificate.closes(root):
+        commit = record.get("commit")
+        if stem not in (record.get("stems") or ()) or not isinstance(commit, str):
+            continue
+        path = f"{DIRECTORY}/{stem}.md"
+        try:
+            if (_entries(root, commit, path).get(path) == entry and
+                    _git(root, "merge-base", "--is-ancestor", commit, snapshot.target).returncode == 0):
+                return True
+        except review.GitReadError:
+            continue
+    return False
