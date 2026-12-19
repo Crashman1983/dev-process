@@ -10,6 +10,7 @@ import json
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT = "scripts/process/mechanisms.py"
@@ -171,3 +172,123 @@ def test_refute_once_records_shared_cross_model_missing(render_git, tmp_path):
     cross = rows["rule.cross_model"]
     assert "catches" not in cross["facts"] and cross["attribution"]["status"] == "n/a", cross
     assert _missing(cross)["catch"] == "per-report launch binding"
+
+
+# --- T3 ------------------------------------------------------------------------------------------
+
+def _event(out: Path, gate: str, outcome: str, head: str | None, dirty: bool | None, duration: float = 1.0) -> None:
+    common = Path(_git(out, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    row = {"ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "gate": gate, "mode": "block",
+           "outcome": outcome, "rc": 0 if outcome == "pass" else 1, "duration_s": duration, "reason": None,
+           "head": head, "dirty": dirty, "pushed": None, "branch": "main", "ci": False}
+    with (common / "process-gate-events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+
+
+def _review_report(out: Path, name: str, header: str, body: str) -> None:
+    _write(out, f".process-work/reviews/{name}", header + "\n\n## Findings\n" + body)
+
+
+def test_rows_separate_attribution_from_missing_fields(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    head = _git(out, "rev-parse", "HEAD")
+    _review_report(out, "7-r1.md", f"review: widget\nwork: #7\nround: 1\nartifact: base={head} head={head}",
+                   "FINDING sev=blocker action=fix issue=- at=widget.py:1 the widget answers 41\n"
+                   "FINDING sev=blocker action=accept issue=- at=widget.py:2 an accepted one\n")
+    _review_report(out, "8-r1.md", "review: gadget\nwork: #8\nround: 1",  # no reviewed head: unbound
+                   "FINDING sev=blocker action=fix issue=- at=gadget.py:1 broken\n")
+    _commit(out, "review: reports")
+    _event(out, "plan-drift", "pass", head, False)
+    before = _git(out, "status", "--porcelain", "--ignored")
+    entries = json.loads((out / "docs/process/mechanisms.json").read_text(encoding="utf-8"))["entries"]
+    rep = _report(out)
+    decisions = _run(out, "--decisions")
+    assert decisions.returncode == 0, decisions.stderr
+    plain = _run(out)
+    assert plain.returncode == 0, plain.stderr
+    assert _git(out, "status", "--porcelain", "--ignored") == before  # nothing written
+    assert not list(out.rglob("__pycache__"))
+    assert [r["id"] for r in rep["rows"]] == [e["id"] for e in entries]  # one row per entry
+    for r in rep["rows"]:
+        assert {"facts", "attribution", "missing"} <= set(r), r["id"]
+        assert r["attribution"]["status"] in ("attributed", "unattributed", "n/a"), r
+        for name, fact in r["facts"].items():
+            assert {"value", "source", "confidence"} <= set(fact), (r["id"], name)
+            assert fact["confidence"].startswith("confidence: "), (r["id"], name)
+        for m in r["missing"]:
+            assert m["writer"], (r["id"], m)
+        entry = next(e for e in entries if e["id"] == r["id"])
+        if entry["catch"] == "none":
+            assert "catches" not in r["facts"] and "n" not in r["facts"], r  # never a 0 for a missing catch
+    for text in (json.dumps(rep), decisions.stdout, plain.stdout):
+        assert "prove" not in text.lower() and "remove" not in text.lower()
+    rows = _rows(rep)
+    code = rows["rule.review.code"]
+    assert code["facts"]["n"]["value"] == 1 and code["facts"]["catches"]["value"] == 1, code
+    assert code["attribution"] == {"status": "unattributed", "k": 1, "attributed": 1,
+                                   "reasons": {"no reviewed head (full SHA)": 1}}, code
+    assert "cost" in code["facts"] or "cost" in _missing(code)
+    assert code["facts"]["escapes"]["value"] == 0, code
+    assert "catches" in rows["rule.form"]["facts"] and _missing(rows["rule.form"])["cost"] == "per-refusal cost"
+    shadow = rows["shadow.blocker_red_test"]
+    assert "catches" not in shadow["facts"] and shadow["inputs"]["value"]["blockers"] == 3, shadow
+    assert {"name": "plan-drift", "events": 1, "attribution": "unattributed — not in registry"} in rep["unregistered"]
+
+
+def test_gate_events_resolve_identity_and_cleanliness(render_git, tmp_path):
+    out = _repo(render_git, tmp_path, telemetry=True)
+    assert (out / SCRIPT).is_file(), f"{SCRIPT} is not rendered"
+    h0 = _git(out, "rev-parse", "HEAD")
+    _write(out, ".process-work/gate-triage.jsonl",
+           json.dumps({"gate": "decision-records", "commit": h0[:7], "category": "unknown"}) + "\n"
+           + json.dumps({"gate": "clarification", "commit": h0[:9], "category": "confirmed-defect"}) + "\n")
+    _write(out, "scripts/local_ui.py", "print('ok')\n")
+    _write(out, "docs/process/gates.local.json",
+           json.dumps({"ui-check": {"module": None, "command": ["scripts/local_ui.py"]}}))
+    h1 = _commit(out, "chore: a local ui-check")
+    (out / "docs/process/gates.local.json").unlink()
+    h2 = _commit(out, "chore: the local ui-check goes")
+    # (a) the same input X = h2: a dirty pass and a clean failure, against a clean pass and a dirty failure
+    _event(out, "kernel", "pass", h2, True, duration=9.0)
+    _event(out, "kernel", "fail", h2, False, duration=2.5)
+    _event(out, "overlays", "pass", h2, False, duration=1.5)
+    _event(out, "overlays", "fail", h2, True, duration=9.0)
+    # (b) the local replacement at h1, gone at h2
+    _event(out, "ui-check", "pass", h1, False)
+    _event(out, "ui-check", "pass", h2, False)
+    # (c) a failure without triage, one triaged unknown; (d) one confirmed defect
+    _event(out, "review", "fail", h0, False)
+    _event(out, "decision-records", "fail", h0, False)
+    _event(out, "clarification", "fail", h0, False)
+    _event(out, "clarification", "fail", h0, False)  # the same input again: still one catch
+    # no head, and a head no commit names
+    _event(out, "plan-structure", "fail", None, False)
+    _event(out, "product-frame", "pass", "0" * 40, False)
+    rows = _rows(_report(out))
+
+    def att(gate: str) -> dict:
+        return rows[f"gate.{gate}"]["attribution"]
+
+    def fact(gate: str, name: str):
+        return rows[f"gate.{gate}"]["facts"][name]["value"]
+
+    assert att("kernel") == {"status": "unattributed", "k": 2, "attributed": 1,
+                             "reasons": {"failure without triage": 1, "run on a dirty or unknown tree": 1}}
+    assert att("overlays") == {"status": "unattributed", "k": 1, "attributed": 1,
+                               "reasons": {"run on a dirty or unknown tree": 1}}
+    assert att("kernel") != att("overlays")
+    assert (fact("kernel", "n"), fact("kernel", "cost")) == (1, 2.5)
+    assert (fact("overlays", "n"), fact("overlays", "cost")) == (1, 1.5)
+    assert att("ui-check") == {"status": "attributed", "attributed": 1}, att("ui-check")
+    assert fact("ui-check", "n") == 1
+    rep_unreg = _report(out)["unregistered"]
+    assert {"name": "ui-check (local gate at its head)", "events": 1,
+            "attribution": "unattributed — not in registry"} in rep_unreg
+    assert att("review")["reasons"] == {"failure without triage": 1}
+    assert att("decision-records")["reasons"] == {"failure triaged unknown": 1}
+    assert fact("review", "catches") == 0 and fact("decision-records", "catches") == 0
+    assert att("clarification") == {"status": "attributed", "attributed": 2}, att("clarification")
+    assert fact("clarification", "catches") == 1
+    assert att("plan-structure")["reasons"] == {"run without a head": 1}
+    assert att("product-frame")["reasons"] == {"gate identity unreadable at its head": 1}
