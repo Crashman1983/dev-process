@@ -3807,6 +3807,22 @@ def _launcher_step(spec: LaunchSpec) -> LaunchSpec:
     return spec  # the configured launcher's slot: nothing to do for the built-in ones
 
 
+def _launch_fields(spec: LaunchSpec) -> None:
+    """L2: `launcher` and `session_id` only when known — absent, not null, so a start that
+    names neither writes the base's record (and the supervisor's `launch.json` copy of it)."""
+    if spec.launcher is not None:
+        spec.rec["launcher"] = spec.launcher
+    if spec.session_id is not None:
+        spec.rec["session_id"] = spec.session_id
+
+
+def _launch_handle(spec: LaunchSpec, handle) -> None:
+    """L2: the arm's own handle (pid, tmux window, supervisor invocation, hand-over output),
+    recorded only for a named launcher."""
+    if spec.launcher is not None:
+        spec.rec["handle"] = handle
+
+
 def _launch_order(spec: LaunchSpec) -> tuple[str, ...]:
     if spec.remote:
         return ()
@@ -3832,10 +3848,12 @@ def launch(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
     if got != want:
         raise ValueError(f"launch: the hooks {list(got)} are not this arm's {list(want)}")
     if spec.remote:
+        _launch_fields(spec)
         return _launch_remote_tmux(root, spec) if spec.runner == "tmux" else _launch_remote_run(root, spec)
     step = _run_hooks(spec, spec.hooks[:len(_PRE_LAUNCH_ORDER)])
     if isinstance(step, LaunchRefusal):
         return step
+    _launch_fields(step)
     return _launch_supervised(root, step) if step.supervised else _launch_local(root, step)
 
 
@@ -3857,6 +3875,7 @@ def _launch_remote_tmux(root: Path, spec: LaunchSpec) -> int:
     spec.observe(root, rec, head=spec.remote_head)
     rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window,
                 "log": str(log), "exit_file": str(exit_file)})
+    _launch_handle(spec, window_id)
     _write_record(root, branch, rec)
     _remember_issue(root, spec.issue, branch)
     if spec.claim:
@@ -3883,6 +3902,7 @@ def _launch_remote_run(root: Path, spec: LaunchSpec) -> int:
         return 1
     spec.observe(root, rec, head=spec.remote_head)
     rec["handover"] = r.stdout.strip()[-400:]
+    _launch_handle(spec, rec["handover"])
     _write_record(root, branch, rec)
     _remember_issue(root, spec.issue, branch)
     if spec.claim:
@@ -3910,6 +3930,7 @@ def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
                                         git_environment(_codex_env(spec.extra)), rec, deadline_s=60 * int(minutes),
                                         review_start_path=spec.review_path))
             rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
+            _launch_handle(spec, rec["invocation"])
             _write_record(root, branch, rec)
             _remember_issue(root, issue, branch)
             if spec.claim and not spec.fallback:
@@ -3968,6 +3989,7 @@ def _launch_local(root: Path, spec: LaunchSpec) -> int:
             _tmux("kill-window", "-t", prior["tmux_window"])
         if prior and prior.get("grant_file") != rec.get("grant_file"):
             drop_grant_file(prior)
+        _launch_handle(spec, rec.get("tmux_window") or rec.get("pid"))
         _write_record(root, branch, rec)
         _remember_issue(root, issue, branch)
     if spec.claim:
