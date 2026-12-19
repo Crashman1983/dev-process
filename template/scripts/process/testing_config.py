@@ -528,7 +528,7 @@ def parse(data) -> dict:
              "worktree_disposable_ignored", "parcels", "merge_suite_timeout", "deploy_timeout",
              "test_workers", "timeout_signatures", "ui_fixture", "ui_live_acceptance",
              "select_shadow", "train_select", "train_worktree", "frontend_lane", "scoped_lane",
-             "docs_conflict_review", "train"}
+             "docs_conflict_review", "train", "checks"}
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s): {', '.join(unknown)} (known: {', '.join(sorted(known))})")
@@ -620,22 +620,47 @@ def parse(data) -> dict:
     # v2.135 U7.1: the adaptive train (`train.adaptive`, off) and its ceiling; only when
     # present, so an unchanged config keeps the push stamp's hash
     if "train" in data:
-        parsed["train"] = _train_block(data["train"])
+        block = _train_block(data["train"])
+        # review B4-r3 #8: a block of only U7.2 flags, all false, is the absent block —
+        # no adaptive defaults inserted (the push stamp's hash stays the base's)
+        if data["train"] and set(data["train"]) <= set(TRAIN_FLAGS) and not any(data["train"].values()):
+            block = None
+        if block is not None:
+            parsed["train"] = block
+    # v2.135 U6 (I4): the receipt flags `checks.receipt_binding` and `checks.reuse_gates`,
+    # off by default; only when present, so an unchanged config keeps the push stamp's hash
+    if "checks" in data:
+        raw = data["checks"]
+        if not isinstance(raw, dict) or set(raw) - set(CHECK_FLAGS):
+            raise ConfigError(f"checks must be an object with only {', '.join(f'`{f}`' for f in CHECK_FLAGS)}")
+        for flag, value in raw.items():
+            if type(value) is not bool:
+                raise ConfigError(f"checks.{flag} must be true or false")
+        # a flag set false is the default: parsed like an absent one, so writing the
+        # defaults out keeps the push stamp's hash (review B4-r1 #8)
+        armed = {flag: True for flag, value in raw.items() if value is True}
+        if armed:
+            parsed["checks"] = armed
     return parsed
 
 
+CHECK_FLAGS = ("receipt_binding", "reuse_gates")  # v2.135 U6.1/U6.2
+TRAIN_FLAGS = ("touched_never_heal",)  # v2.135 U7.2
 TRAIN_MAX_ABOARD = 4
 
 
 def _train_block(raw) -> dict:
-    if not isinstance(raw, dict) or set(raw) - {"adaptive", "max_aboard"}:
-        raise ConfigError("train must be an object with only `adaptive` and `max_aboard`")
-    if "adaptive" in raw and type(raw["adaptive"]) is not bool:
-        raise ConfigError("train.adaptive must be true or false")
+    if not isinstance(raw, dict) or set(raw) - {"adaptive", "max_aboard", *TRAIN_FLAGS}:
+        raise ConfigError("train must be an object with only `adaptive`, `max_aboard` and `touched_never_heal`")
+    for flag in ("adaptive", *TRAIN_FLAGS):
+        if flag in raw and type(raw[flag]) is not bool:
+            raise ConfigError(f"train.{flag} must be true or false")
     ceiling = raw.get("max_aboard", TRAIN_MAX_ABOARD)
     if type(ceiling) is not int or not 1 <= ceiling <= 20:
         raise ConfigError(f"train.max_aboard must be an integer from 1 to 20, got {ceiling!r}")
-    return {"adaptive": raw.get("adaptive", False), "max_aboard": ceiling}
+    # U7.2's flag only when set: an unchanged block keeps its parsed form (and the stamp hash)
+    return {"adaptive": raw.get("adaptive", False), "max_aboard": ceiling,
+            **{f: True for f in TRAIN_FLAGS if raw.get(f) is True}}
 
 
 def config_at(root: Path, ref: str | None) -> dict | None:

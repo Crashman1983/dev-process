@@ -157,11 +157,13 @@ def _changed(root: Path, updates: list) -> set[str]:
 
 
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
-           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False) -> int:
+           lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False,
+           no_cache: bool = False) -> int:
     """The process gates, launched as every other caller launches them
     (`gate_invoke`: the runner's PEP-723 dependencies resolved), told where
     the push goes — the merge-only checks are hard only on a merge push."""
     from gate_invoke import gate_runner_argv, not_runnable_reason  # noqa: PLC0415
+    from receipts import STATION_ENV  # noqa: PLC0415
 
     argv = gate_runner_argv(root)
     if argv is None:
@@ -172,10 +174,13 @@ def _gates(root: Path, env: dict[str, str], targets: list[str], *,
     if fresh_verdict:
         # the armed push: no clean-HEAD cache, and B's runner verdict, never a lookalike text
         argv = [*argv, "--no-cache", "--dispatch-verdict"]
+    elif no_cache:  # a tainted head (r2 #5): the gates run, and leave no stamp
+        argv = [*argv, "--no-cache"]
     told = " ".join(dict.fromkeys([*env.get(PUSH_TARGETS_ENV, "").split(), *targets]))
     try:
         r = run_isolated(argv, cwd=root, timeout=GATES_TIMEOUT_S,
-                         env={**env, "PYTHONDONTWRITEBYTECODE": "1", PUSH_TARGETS_ENV: told})
+                         env={**env, "PYTHONDONTWRITEBYTECODE": "1", PUSH_TARGETS_ENV: told,
+                              STATION_ENV: "push"})
     except subprocess.TimeoutExpired:
         _say(f"the process gates did not finish in {GATES_TIMEOUT_S} s — refused")
         return 1
@@ -602,33 +607,55 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     cacheable_base = bool(expected_base) or expected_mode == "shadow"
     mode_digest = certificate.evidence_hash(expected_mode)
     form_key = f"modes={mode_digest} base={expected_base or NO_BASE}"
-    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}"
+    # v2.135 I4 (`checks.receipt_binding`): every key names the binding (`hp=…`), and a
+    # tree hit needs the exact key, its comparison base included. Arming it changes
+    # `proved` too, so every older stamp misses once
+    import receipts  # noqa: PLC0415
+    armed = receipts.flags(cfg)
+    binding = armed["receipt_binding"]
+    line_suffix: str | None = receipts.line_suffix(binding)
+    if binding:
+        # the selection's own range, not the form gate's base: two pushes of one tree from
+        # different old refs select differently (review B4-r1 #7); no range — no reuse
+        line_suffix = None if changed is None else f"{line_suffix} rng={receipts.digest(changed)}"
+    # review B4-r2 #5: a head whose gates went red in the pushing train is tainted — its
+    # gates run fresh and no reusable gate or push stamp of it is read or written
+    tainted = binding and bool(head) and head in env.get(receipts.GATE_TAINT_ENV, "").split()
+    if tainted:
+        line_suffix = None
+    hp = line_suffix or ""
+    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}"
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
-    tree_key = f"{tree_proof} {form_key}" if tree_proof else ""
+    tree_key = f"{tree_proof} {form_key}{hp}" if tree_proof else ""
     # #499: what a green selection run of this push proved — the configuration and
     # lane (`proved`) and the code paths since the fork. Only a branch push writes it
     reach = None
     if klass == "branch" and changed is not None and head:
         code_paths = sorted(p for p, c in classes.items() if c not in (quiet.BOOKKEEPING_CLASS, quiet.INERT_CLASS))
-        reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths))
-    stamps = _stamps(root) if not skips and suffix is not None and cacheable_base else set()
-    if head and sha_key in stamps:
+        reach = certificate.evidence_hash(proved + "\0" + "\0".join(code_paths) + hp)
+    stamps = (_stamps(root) if not skips and suffix is not None and cacheable_base and line_suffix is not None
+              else set())
+    sha_hit = bool(head) and sha_key in stamps
+    if sha_hit and not armed["reuse_gates"]:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
         ran["gates"] = True
         return 0
+    # v2.135 U6.2 (`checks.reuse_gates`): the exact-SHA hit reuses the tests only; the
+    # gates go through the gate runner, whose own receipt decides whether they run
     # A tree hit only reuses tests. Every gate still runs with current inputs.
     # Require the new key format so stamps from before this check rerun once.
-    tree_hit = bool(tree_proof) and any(
+    tree_hit = sha_hit or bool(tree_proof) and (tree_key in stamps if binding else any(
         re.fullmatch(r"modes=[0-9a-f]{16} base=(?:[0-9a-f]{40}|[0-9a-f]{64}|none)", key[len(tree_proof) + 1:])
         for key in stamps if key.startswith(tree_proof + " ")
-    )
+    ))
     gate_report = ""
     if "gates" not in skips:
         ran["gates"] = True
         with tempfile.TemporaryDirectory(prefix="process-form-receipt-") as directory:
             receipt = Path(directory) / "form"
             gate_env = {**env, RECEIPT_ENV: str(receipt), "PRE_COMMIT_TO_REF": updates[0].local_sha}
-            if _gates(root, gate_env, [ln.remote_ref for ln in lines]):
+            # the base call when untainted (flags off: unchanged)
+            if _gates(root, gate_env, [ln.remote_ref for ln in lines], **({"no_cache": True} if tainted else {})):
                 return 1
             try:
                 gate_report = receipt.read_text(encoding="utf-8").strip()
@@ -637,11 +664,15 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
     testable = bool(cfg) and bool(cfg["stacks"] or (klass == "merge" and cfg["merge_suite"]))
     owed: list[str] = []
     selected = False  # this push ran its own selection, green, with no certificate hit
+    healed = False  # v2.135 I4: that run was green only through a heal
+    repeated = False  # B4 verify #4: ... or only on the repeat of an aborted attempt
     hits: list[str] = []
     wants_tests = testable and scope == "code" and "tests" not in skips
     delta = (_delta_hit(root, head, stamps, scope, reach)
              if wants_tests and not tree_hit and stamps and reach and klass == "branch" else None)
-    if tree_hit:
+    if sha_hit:
+        _say(f"{head[:10]} passed this push before ({klass}, {scope}) — tests not run again")
+    elif tree_hit:
         _say(f"tree {tree[:12]} passed this push before ({klass}, {scope}) — gates only")
     elif delta:
         base, delta_classes = delta
@@ -657,18 +688,29 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
             route["push_range"] = (line.remote_sha, line.local_sha)
         try:
             rc = test_select.run(root, cfg, changed or set(), klass, certify=False, owed=owed, tree=tree,
-                                 hits=hits, **route)
+                                 hits=hits, touched_range=changed, **route)
         except test_select.Unjudgeable as exc:
             _say(f"cannot select tests: {exc}")
             return 2
         if rc:
             return rc
         selected = not hits
+        healed = bool(getattr(rc, "healed", False))
+        repeated = bool(getattr(rc, "repeated", False))
     if "merge-select" in hits:
         _say("no stamp — a selection certificate is no full pass")
     elif owed:
         # a stack this host could not run passed nothing: no stamp, the next push asks again
         _say(f"no stamp — owed on the gate host: {', '.join(owed)}")
+    elif binding and healed:
+        # I4: a green only through a heal is no reusable green — the next push tests again
+        _say("no stamp — the tests were green only through a heal (checks.receipt_binding)")
+    elif binding and repeated:
+        _say("no stamp — the tests were green only on a repeated run (checks.receipt_binding)")
+    elif binding and hits:
+        # review B4-r3 #3: the green came from a certificate this push did not revalidate
+        # against a stamp — the stamp would outlive it; the next push reads the certificate
+        _say("no stamp — the tests' green came from a certificate (checks.receipt_binding)")
     elif not skips:
         after = lane.evidence_suffix(root) if cfg else ""
         unclean, notes = _stamp_clean(root)
@@ -683,6 +725,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict) -> int:
                        or expected_base != comparison_base(root, head) else None)
                    or ("the remote lane's fingerprint is unknown" if suffix is None or after is None else None)
                    or ("the remote lane's fingerprint changed during the run" if after != suffix else None))
+        problem = problem or ("its gates went red in this train (a gate flake)" if tainted else None) \
+            or ("the selection range cannot be told" if line_suffix is None else None)
         if problem:
             _say(f"no stamp — {problem}")
         else:
@@ -774,7 +818,10 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
         return 1
     tree = certificate.evidence_tree(root)
     wanted = test_select.merge_certificate_evidence(root, cfg)
-    hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree) if tree and wanted else None
+    import receipts  # noqa: PLC0415
+    # v2.135 I4: bound by the root's flag inside `find`; the range is the train's (old...new)
+    reader = receipts.reader_of(receipts.touched(root, old, new)) if receipts.flags(cfg)["receipt_binding"] else None
+    hit = certificate.find(root, ("merge",), {"merge": wanted}, tree=tree, reader=reader) if tree and wanted else None
     if hit is None or wanted != evidence or hit.get("head") != new or hit.get("writer") != "train":
         _say("armed push: no full merge certificate from this staging run — use the manual train")
         return 1

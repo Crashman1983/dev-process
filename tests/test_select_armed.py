@@ -733,3 +733,47 @@ def test_a_nightly_timeout_records_unjudged(nightly_repo, monkeypatch):
     monkeypatch.setenv("NIGHT_MODE", "timeout")
     assert ts.main(["nightly"]) == 2
     assert ts.read_record(repo)["result"] == "unjudged"
+
+
+# --- v2.135 I4 (review B4-r1 #1): the full-run record is a reusable green -----------------
+
+def test_a_bound_reader_takes_the_full_run_record_only_through_the_predicate(opted, monkeypatch):
+    """Armed binding, a full-run record without the certificate's attribution (written
+    before binding was armed) or with an old `heal_policy` owes a fresh full
+    run; one carrying a matching attribution narrows. Flags off: the base."""
+    import receipts
+    repo, wt = opted
+    base_cfg = testing_config.load(repo)
+    bound_cfg = {**base_cfg, "checks": {"receipt_binding": True}}
+    _blind(repo, base_cfg)
+    good = {"heal_policy": receipts.HEAL_POLICY, "touched": None, "base": None, "healed": []}
+    _record(repo)  # written unbound
+    assert ts.train_selection(repo, wt, _main(repo), base_cfg) is not None  # flags off: the base
+    notes = []
+    assert ts.train_selection(repo, wt, _main(repo), bound_cfg, log=notes.append) is None
+    assert "fresh" in notes[-1] and "heal_policy" in notes[-1], notes
+    for att in ({**good, "heal_policy": 0},):
+        _record(repo, attribution=att)
+        notes = []
+        assert ts.train_selection(repo, wt, _main(repo), bound_cfg, log=notes.append) is None, att
+        assert "fresh" in notes[-1]
+    _record(repo, attribution=good)
+    assert ts.train_selection(repo, wt, _main(repo), bound_cfg) is not None
+
+
+def test_a_bound_nightly_record_carries_its_certificates_attribution(nightly_repo):
+    """The writer: armed binding, the green full-run record carries the certificate's
+    attribution in the same atomic write (`env` is not bound in this release)."""
+    import receipts
+    repo = nightly_repo
+    raw = json.loads((repo / testing_config.CONFIG).read_text())
+    raw["checks"] = {"receipt_binding": True}
+    _write(repo, testing_config.CONFIG, json.dumps(raw))
+    _git(repo, "commit", "-qam", "arm the binding")
+    _git(repo, "push", "-q", "origin", "HEAD:main")
+    assert ts.main(["nightly"]) == 0
+    row = ts.read_record(repo)
+    assert row["result"] == "green", row
+    att = row["attribution"]
+    assert att["heal_policy"] == receipts.HEAL_POLICY and att["healed"] == [], att
+    assert "env" not in att, att
