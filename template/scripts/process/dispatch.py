@@ -6206,7 +6206,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               refs: list[str] | tuple[str, ...] = (), lens: dict | None = None,
               resume: dict | None = None, resume_check=None,
               launch_id: str | None = None, source: dict | None = None, train_fix: dict | None = None,
-              drop_report: dict | None = None, repair_flag: str | None = None, _locked: bool = False) -> bool:
+              drop_report: dict | None = None, repair_flag: str | None = None, _locked: bool = False,
+              _before_save: Callable[[], None] | None = None) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -6277,6 +6278,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
                 raise SystemExit(f"dispatch: not queued — {why}")
             entry["resume"] = resume
         if not any("intent" not in e and _same_line(entry, e) for e in entries):
+            if _before_save is not None:  # A3: `consumed` only once the entry was validated and is new
+                _before_save()
             entries.append(entry)
             _hold_conflicting_intents(entries)
             _queue_save(root, entries)
@@ -6759,6 +6762,8 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
             rep = session_report({"branch": branch, "started": src.get("started")}, seen)
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
+        if flag == "repair_review" and (why := _review_repair_remote(root)):
+            return ("repair-remote", why, None)
         if flag == "repair_review" and rep is not None and rep.get("state") == "blocked":
             # R1: only the source's own `blocked` is read past; any later one holds, a red one too
             return ("launch-held", f"{branch} was reported blocked ({_report.blocked_class(rep)}) after the "
@@ -9084,6 +9089,17 @@ def hold_ack(root: Path, hold: str, credential: str) -> int:
                 return refused(f"{hold} was not delivered to generation {generation}")
             if any(a.get("generation") == generation for a in row.get("acks") or []):
                 return refused(f"{hold} is already acknowledged by generation {generation}")
+            # under both locks, right before the append: the flag and the lease's liveness again
+            # (it may have expired, or been disarmed, while this waited for the holds lock)
+            if not autopilot_flag(root, "lease"):
+                return refused("`autopilot.lease` is not armed")
+            try:
+                now_lease = read_lease(root)
+            except LeaseUnreadable as exc:
+                return refused(f"the lease file is unreadable ({exc})")
+            if not _lease_live(now_lease) or now_lease.get("generation") != generation \
+                    or not _credential_ok(now_lease, credential):
+                return refused("the lease expired or changed before the acknowledgement")
             _append_rows(root, [{"kind": "ack", "id": hold, "generation": generation, "session": session,
                                  "at": int(time.time())}])
     print(f"dispatch: hold {hold} acknowledged by generation {generation}")
@@ -9156,6 +9172,22 @@ def _cold_start_question(root: Path, rec: dict, policy: dict) -> tuple[str | Non
              *(w for w in policy.get("owner_veto_words") or () if isinstance(w, str))]
     if hits := [w for w in words if oq._word_hit(folded, w)]:
         return f"the owner route claims the question (`{hits[0]}`)", None
+    # the owner classifier's path rule (`owner_questions.classify`): a protected path named in the
+    # question, in the branch's change or in its worktree keeps it with the owner, and so does a
+    # change git cannot list
+    wt = rec.get("worktree")
+    try:
+        checkout = Path(wt) if isinstance(wt, str) and wt and Path(wt).is_dir() else None
+        fork = _integration_base(checkout, _out(checkout, "rev-parse", "HEAD") or "HEAD") if checkout else None
+        paths = oq.changed_paths(checkout, fork) if checkout and fork else None
+        if paths is None:
+            return "git cannot list the branch's changed paths — the owner route keeps it", None
+        hit = [n for p in dict.fromkeys([*oq._PATHLIKE.findall(found[0]), *paths])
+               if (n := p.removeprefix("./").replace("\\", "/")) and oq.protected(n)]
+    except Exception as exc:  # noqa: BLE001 — unknown holds
+        return f"the branch's changed paths cannot be classified ({type(exc).__name__})", None
+    if hit:
+        return f"a protected path (`{hit[0]}`) — the owner route keeps it", None
     return None, found[0]
 
 
@@ -9178,6 +9210,10 @@ def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
     """A2, armed only. The tick never starts a process for cold start (C1)."""
     settings = autopilot_settings(root)
     if settings.get("cold_start") is not True:
+        if not dry_run and any(h.get("source") == "cold_start" and h.get("reason") == "cold-start-due"
+                               for h in open_holds(root)):  # disarmed: no start command stays actionable
+            _close_holds(root, lambda row: row.get("source") == "cold_start" and row.get("reason") == "cold-start-due",
+                         "cold start disarmed")
         return 0
     raised: set[str] = set()
 
@@ -9213,7 +9249,10 @@ def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
     except (SystemExit, OSError, ValueError, _report.ReportReadError) as exc:
         hold("repo:cold-start", "cold-start-held", {"why": f"the records, reports or policy cannot be read ({exc})"},
              ["unreadable", str(exc)])
-        return 1  # nothing else closes on an unreadable snapshot
+        if not dry_run:  # eligibility is unknown: a published command is withdrawn, the rest stays
+            _close_holds(root, lambda row: row.get("source") == "cold_start" and row.get("reason") == "cold-start-due",
+                         "cold start input unreadable")
+        return 1
     chain_held = {h.get("scope") for h in open_holds(root) if h.get("source") == "chain"}
     oq = _owner_questions()
     for rec in snapshot:
@@ -10931,6 +10970,17 @@ def review_block_due(root: Path, rec: dict, rep: dict | None) -> bool:
                 and isinstance(rec.get("invocation"), str) and rep.get("invocation") == rec["invocation"])
 
 
+def _review_repair_remote(root: Path) -> str | None:
+    """A remote execute session gets no enforced checkout pin: every review repair holds
+    (an unreadable policy too). Verifying the pin on the remote host is a later release's."""
+    try:
+        remote = phase_policy(load_policy(root), "execute").get("remote")
+    except (SystemExit, Exception) as exc:  # noqa: BLE001 — unknown is remote (fail closed)
+        return f"the execute route cannot be read ({type(exc).__name__}) — no review repair"
+    return ("`phases.execute.remote` is set: a remote fix session gets no enforced checkout pin — "
+            "nothing spawned, the steward decides") if remote else None
+
+
 def _review_block_launch_id(branch: str, line: str, reviewed: str) -> str:
     return hashlib.sha256(json.dumps(["review-block", branch, line, reviewed]).encode()).hexdigest()[:32]
 
@@ -10951,26 +11001,41 @@ def _review_block_proof(root: Path, rec: dict) -> tuple[str, str, dict | str]:
         return "block-unproven", "the review's handoff receipt is missing", ""
     except (OSError, ValueError) as exc:
         return "block-unproven", f"the review's handoff receipt cannot be read ({exc})", ""
+    if not isinstance(receipt, dict):
+        return "block-unproven", f"the review's handoff receipt is not an object ({type(receipt).__name__})", ""
     attest, reviewed = receipt.get("attest_commit"), receipt.get("reviewed_head")
-    if not (isinstance(receipt, dict) and receipt.get("invocation") == rec.get("invocation")
+    binding = rec.get("binding") if isinstance(rec.get("binding"), dict) else {}
+    if not (receipt.get("invocation") == rec.get("invocation")
             and receipt.get("state") == "attested" and receipt.get("verdict") == "block"
             and receipt.get("pushed") is True and isinstance(attest, str) and isinstance(reviewed, str)
-            and _review.GIT_SHA.fullmatch(attest) and _review.GIT_SHA.fullmatch(reviewed)):
+            and _review.GIT_SHA.fullmatch(attest) and _review.GIT_SHA.fullmatch(reviewed)
+            and reviewed == binding.get("head") and isinstance(rec.get("worktree"), str)):
         return "block-unproven", ("the review's own receipt does not prove an attested, pushed block of this run "
                                   f"(state {receipt.get('state')!r}, verdict {receipt.get('verdict')!r}, "
                                   f"pushed {receipt.get('pushed')!r})"), ""
-    shown = _git(root, "show", "--format=", "--unified=0", attest, "--", JOURNAL)
-    if shown.returncode != 0 or _git(root, "merge-base", "--is-ancestor", reviewed, attest).returncode not in (0, 1):
+    if _git(root, "cat-file", "-e", f"{attest}^{{commit}}").returncode != 0:
         return "lineage-unreadable", f"the attest commit {attest[:12]} cannot be read here", ""
-    if _git(root, "merge-base", "--is-ancestor", reviewed, attest).returncode != 0:
-        return "block-unproven", f"the attest commit {attest[:12]} does not sit on the reviewed head", ""
+    # the supervised handoff's own validation: an announced intent of this run, a single-parent
+    # commit straight on the reviewed head that changes exactly the announced attestation, and
+    # its journal adds this run's REVIEW line (work, model, head, reviewer)
+    try:
+        announced = codex_run._announced(rec, receipt)
+        line_rec = codex_run._committed_attest(Path(rec["worktree"]), rec, rec.get("work") or str(rec["issue"]),
+                                               bool(rec.get("plan_review")), attest) if announced else None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return "lineage-unreadable", f"the attest commit cannot be validated ({type(exc).__name__})", ""
+    if line_rec is None:
+        return "block-unproven", f"the attest commit {attest[:12]} is not this run's announced attestation", ""
+    shown = _git(root, "show", "--format=", "--unified=0", attest, "--", JOURNAL)
+    if shown.returncode != 0:
+        return "lineage-unreadable", f"the attest commit {attest[:12]} cannot be read here", ""
     added = "\n".join(ln[1:] for ln in shown.stdout.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
     recs, _errors = _review.parse_review_lines(added)
     if len(recs) != 1:
         return "block-unproven", f"the attest commit adds {len(recs)} REVIEW records, not exactly one", ""
     at, fields = recs[0]
-    if fields.get("verdict") != "block" or fields.get("head") != reviewed:
-        return "block-unproven", "the attest commit's REVIEW record is not this block of the reviewed head", ""
+    if fields != line_rec or fields.get("verdict") != "block" or fields.get("head") != reviewed:
+        return "block-unproven", "the attest commit's REVIEW record is not this run's block of the reviewed head", ""
     line = added.splitlines()[at - 1]
     return "", "", {"attest": attest, "reviewed": reviewed, "line": line.strip(), "fields": fields}
 
@@ -10985,6 +11050,8 @@ def judge_review_blocked(ctx: ChainContext) -> Hold | Advance:
 
     if rec.get("quick"):
         return held("repair-quick", "a quick run's review block: no fix route for /quick")
+    if why := _review_repair_remote(root):
+        return held("repair-remote", why)
     if rec.get("lens"):
         return held("block-unproven", "a second lens's block: the steward decides")
     reason, why, proof = _review_block_proof(root, rec)
@@ -11000,7 +11067,8 @@ def judge_review_blocked(ctx: ChainContext) -> Hold | Advance:
         return held("lineage-unreadable", f"the standing review cannot be read ({type(exc).__name__})")
     if ambiguous:
         return held("block-ambiguous", "equally ranked blocks disagree on the report binding")
-    if block is None or block.get("verdict") != "block" or block.get("head") != proof["reviewed"]:
+    if block is None or block != proof["fields"]:
+        # the full standing record, not its verdict and head: another block of that head is not this one
         return held("block-unproven", "the standing review at the attest commit is not this block")
     try:
         rnd = int(block.get("round") or 0)
@@ -11127,12 +11195,12 @@ def _handoff_locked(root: Path, rec: dict, successor: dict | None, *, retire: bo
                 added = again[0]
             else:
                 # A3: a repair row names its own launch id and writes `consumed` before the entry
+                # (after the entry's validation and duplicate check, before its save: a refusal spends nothing)
                 fields = {k: v for k, v in successor.items() if k != "launch_id"}
-                if consume is not None:
-                    _repairs_append(root, consume)
                 try:
                     ok = queue_add(root, **fields, launch_id=successor.get("launch_id") or uuid.uuid4().hex,
-                                   source=src, _locked=True)
+                                   source=src, _locked=True,
+                                   _before_save=None if consume is None else partial(_repairs_append, root, consume))
                 except (OSError, SystemExit) as exc:
                     raise HandoffRefused(f"{successor['phase']} could not be queued ({exc}); source kept") from exc
                 if not ok:  # an equal entry that is not this handoff's: not ours to launch over

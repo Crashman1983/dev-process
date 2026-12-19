@@ -1624,9 +1624,10 @@ def _supervised_project(render, base: Path, result: dict, mp):
     return out, d, codex
 
 
-def review_block_world(render, base: Path, result=BLOCK_RESULT, *, handoff=True) -> ReviewBlock:
+def review_block_world(render, base: Path, result=BLOCK_RESULT, *, handoff=True, before_review=None) -> ReviewBlock:
     """A Tier 2 code review of 7-widget by the supervised Codex runner ended `block`; with
-    `handoff` the real `dispatch.handoff` attested and pushed it and reported `blocked`."""
+    `handoff` the real `dispatch.handoff` attested and pushed it and reported `blocked`.
+    `before_review(w)` runs on the branch before the review starts (and pushes what it commits)."""
     base.mkdir(parents=True, exist_ok=True)
     mp = pytest.MonkeyPatch()
     out, d, codex = _supervised_project(render, base, result, mp)
@@ -1634,6 +1635,8 @@ def review_block_world(render, base: Path, result=BLOCK_RESULT, *, handoff=True)
     w = ReviewBlock(out, d, codex, base)
     w.mp = mp
     w.arm()
+    if before_review is not None:
+        before_review(w)
     w.rec = _run_review(out, d, codex)
     if handoff:
         d.handoff(out, RB)
@@ -1762,5 +1765,85 @@ def test_review_block_hold_conditions(render, tmp_path):
         d._report.write_report(w.out, "blocked", issue=7, note="a question", worker=RB, blocked_class="decision")
         w.tick(drain=False)
         assert w.executes() == 0 and w.repairs() == [] and w.queued() == []
+    finally:
+        w.close()
+
+
+def _remote_execute(w, on=True):
+    """`phases.execute.remote` in the local overlay (the fake worker command stays)."""
+    local = w.out / "docs/process/model-policy.local.json"
+    data = json.loads(local.read_text())
+    data["phases"] = {"execute": {"remote": True}} if on else {}
+    local.write_text(json.dumps(data))
+
+
+def test_remote_review_repair_holds_without_a_checkout_pin(render, tmp_path):
+    """A remote execute session gets no enforced checkout pin: the review repair holds
+    `repair-remote` and spawns nothing — at the row, and for a fix staged before the switch."""
+    w = review_block_world(render, tmp_path / "row")
+    try:
+        _remote_execute(w)
+        w.tick()
+        assert w.executes() == 0 and w.queued() == [] and w.repairs() == [] and w.holds("repair-remote")
+    finally:
+        w.close()
+    w = review_block_world(render, tmp_path / "staged")
+    try:
+        w.tick(drain=False)
+        assert len(w.queued()) == 1
+        _remote_execute(w)
+        w.tick()
+        assert w.executes() == 0 and len(w.queued()) == 1 and w.holds("repair-remote"), w.reasons()
+    finally:
+        w.close()
+
+
+def test_receipt_cannot_bind_a_foreign_block_of_the_same_head(render, tmp_path):
+    """Another writer's block of the same reviewed head, on top of the source's attest commit,
+    proves nothing even when the receipt and both checkouts point at it."""
+    w = review_block_world(render, tmp_path)
+    try:
+        receipt = json.loads(w.receipt_path().read_text())
+        attest = receipt["attest_commit"]
+        shown = _git(w.out, "show", "--format=", "--unified=0", attest, "--", ".process-work/journal/").stdout
+        [own] = [ln[1:] for ln in shown.splitlines() if ln.startswith("+REVIEW")]
+        [shard] = [ln[6:] for ln in shown.splitlines() if ln.startswith("+++ b/")]
+        foreign = own.replace("round=1", "round=2")
+        assert foreign != own
+        with open(w.out / shard, "a", encoding="utf-8") as fh:
+            fh.write(foreign + "\n")
+        _git(w.out, "add", "-A")
+        _git(w.out, "-c", "user.name=o", "-c", "user.email=o@o", "commit", "-q", "-m", "review: foreign")
+        _git(w.out, "push", "-q", "origin", RB)
+        tip = _git(w.out, "rev-parse", "HEAD").stdout.strip()
+        w.receipt_path().write_text(json.dumps({**receipt, "attest_commit": tip}))
+        w.tick()
+        assert w.executes() == 0 and w.repairs() == [] and w.holds("block-unproven"), w.reasons()
+    finally:
+        w.close()
+
+
+def test_non_object_handoff_receipt_holds_and_tick_continues(render, tmp_path):
+    """A receipt that is valid JSON but no object holds `block-unproven`; the tick goes on."""
+    w = review_block_world(render, tmp_path)
+    try:
+        w.receipt_path().write_text("[]")
+        w.d.chain(w.out)  # never raises
+        assert w.executes() == 0 and w.repairs() == [] and w.holds("block-unproven"), w.reasons()
+    finally:
+        w.close()
+
+
+def test_review_repair_retries_after_queue_conflict_is_removed(render, tmp_path):
+    """A queue refusal (an equal entry of another route) spends nothing: once that entry is
+    gone, the same block is repaired once."""
+    w = review_block_world(render, tmp_path)
+    try:
+        assert w.d.queue_add(w.out, issue=7, phase="execute", tier=2, branch=RB, fix=True)
+        w.tick(drain=False)
+        assert w.repairs() == [] and len(w.queued()) == 1 and "source" not in w.queued()[0]
+        w.d._queue_save(w.out, [e for e in w.d.queue_load(w.out) if e.get("branch") != RB])
+        w.tick()
+        assert w.executes() == 1 and len(w.repairs()) == 1
     finally:
         w.close()

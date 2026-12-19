@@ -111,8 +111,11 @@ Tower claims the lease. The tick never starts a process for cold start.
 Only a positively classified non-owner question qualifies: the branch's own
 plans carry exactly one open `DECISION NEEDED` line, it names no owner (no
 `owner:` form, no `q=` id), and none of the owner route's words claims it; no
-owner question or veto stands. Anything else, and an unreadable lease, plan,
-record scan or policy, holds `cold-start-held` with no command. The flag
+owner question or veto stands; and, by the owner classifier's path rule, no
+protected path is named in it, changed on the branch or in its worktree, and
+git can list that change. Anything else, and an unreadable lease, plan,
+record scan or policy, holds `cold-start-held` with no command, and withdraws a
+published `cold-start-due`; disarming `autopilot.cold_start` withdraws it too. The flag
 without `autopilot.lease`, or without a command, holds
 `cold-start-unconfigured`. `autopilot.cold_start_command` is accepted only
 from the local overlay (`model-policy.local.json`); the tracked policy is
@@ -128,15 +131,19 @@ eligible; the dwell clock shows it.
 gets one execute fix: the chain's `review.blocked` row reads the review's own
 handoff receipt (`handoff.json` in its evidence folder) and needs all of it —
 its invocation, attested, `verdict: block`, pushed, the reviewed head, and an
-attest commit that adds exactly that one block record, on origin's tip and
-descended from the reviewed head. The handoff's `blocked` report names its
+attest commit that the supervised handoff's own check accepts (this run's
+announced commit, straight on the reviewed head, adding exactly that one block
+record) on origin's tip; the standing review there must be that very record.
+The handoff's `blocked` report names its
 invocation; only that report is read past. The fix is pinned to the attest
 commit, carries the block's launch id and the flag, and is counted once in
 `repairs.jsonl` (queue folder) before it is queued; a consumed block is never
 repaired again (`repair-repeat`). It holds `block-unproven` (no or a foreign
 receipt, an unsupervised review), `lineage-unreadable`, `block-ambiguous`,
 `round-cap`, `repair-moved` (the local tip is not origin's, or origin moved),
-`owner-question`, `repairs-unreadable`, and `repair-quick` for a quick run; a
+`owner-question`, `repairs-unreadable`, `repair-quick` for a quick run, and
+`repair-remote` while `phases.execute.remote` is set (a remote session gets no
+enforced checkout pin: nothing is spawned, at the row and at launch); a
 decision block, a steward hold and an owner veto keep their own rows. The flag
 rides the queued fix: disarmed before it starts — at the drain's gate or right
 before the spawn — it holds `repair-disarmed` and stays queued; a later

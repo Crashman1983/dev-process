@@ -349,3 +349,97 @@ def test_an_unheard_decision_gets_one_cold_start_hold(lw):
         for ln in launches.read_text().splitlines():
             with contextlib.suppress(ProcessLookupError, PermissionError, ValueError):
                 os.killpg(int(ln.split()[-1]), signal.SIGKILL)
+
+
+def _cold_b5(w):
+    """AC-6's armed world with b5 only: its worker asks the steward one plain question."""
+    from test_dispatch import _fake_command
+    launches = w.tmp / "launches"
+    _fake_command(w.out, f'echo "$PROCESS_PHASE $PROCESS_WORKER $$" >> {launches}\nexec sleep 30\n')
+    _policy(w, {"lease": True, "cold_start": True})
+    local = w.out / "docs/process/model-policy.local.json"
+    local.write_text(json.dumps({"autopilot": {k: v for k, v in {"cold_start_command": ["claude", "--name", "tower"]}
+                                               .items() if k in _known(w.d)}}))
+    assert w.d.start(w.out, issue=5, phase="execute", tier=2, branch="b5", title=None, dry_run=False) == 0
+    wt5 = Path(w.d._load_record(w.out, "b5")[1]["worktree"])
+    (wt5 / PLAN).parent.mkdir(parents=True, exist_ok=True)
+    (wt5 / PLAN).write_text(PLAN_TEXT + STEWARD_LINE)
+    _git(wt5, "add", "-A")
+    _git(wt5, "commit", "-qm", "worker: a question for the steward")
+    _report_from(w, wt5, "blocked", 5, "--class", "decision", "--note", "which layout? see the plan")
+    time.sleep(1.0)
+    _kill_launches(launches)
+    return launches, wt5
+
+
+def _kill_launches(launches):
+    import os
+    import signal
+    for ln in (launches.read_text().splitlines() if launches.exists() else []):
+        with contextlib.suppress(ProcessLookupError, PermissionError, ValueError):
+            os.killpg(int(ln.split()[-1]), signal.SIGKILL)
+
+
+def test_cold_start_holds_when_changed_paths_are_protected_or_unknown(lw, monkeypatch):
+    """The owner classifier's path rule: a neutral question on a branch that changes a
+    protected path, or whose change git cannot list, stays with the owner — held, no command."""
+    w = lw
+    launches, wt5 = _cold_b5(w)
+    try:
+        oq = w.d._owner_questions()
+        monkeypatch.setattr(oq, "changed_paths", lambda *_a, **_k: None)
+        w.d.autopilot(w.out)
+        held = _cold(w)
+        assert [h["reason"] for h in held] == ["cold-start-held"] and "command" not in (held[0]["detail"] or {})
+        monkeypatch.undo()
+        w.d.autopilot(w.out)
+        assert [h["reason"] for h in _cold(w)] == ["cold-start-due"]  # the same question, neutral paths
+        (wt5 / ".env").write_text("TOKEN=x\n")
+        w.d.autopilot(w.out)
+        held = _cold(w)
+        assert [h["reason"] for h in held] == ["cold-start-held"] and "protected" in held[0]["detail"]["why"]
+    finally:
+        _kill_launches(launches)
+
+
+def test_cold_start_withdraws_command_on_unreadable_reports_or_disarm(lw, monkeypatch):
+    """A published `cold-start-due` is withdrawn when eligibility becomes unknown (the reports
+    cannot be read) and when `autopilot.cold_start` is disarmed."""
+    w = lw
+    launches, _wt5 = _cold_b5(w)
+    try:
+        w.d.autopilot(w.out)
+        assert [h["reason"] for h in _cold(w)] == ["cold-start-due"]
+
+        def unreadable(*_a, **_k):
+            raise w.d._report.ReportReadError("reports torn (fixture)")
+        monkeypatch.setattr(w.d._report, "read_reports", unreadable)
+        w.d.autopilot(w.out)
+        monkeypatch.undo()
+        assert _cold(w, "cold-start-due") == [] and _cold(w, "cold-start-held")
+        w.d.autopilot(w.out)
+        assert [h["reason"] for h in _cold(w, "cold-start-due")] == ["cold-start-due"]
+        _policy(w, {"lease": True})
+        w.d.autopilot(w.out)
+        assert _cold(w, "cold-start-due") == []
+    finally:
+        _kill_launches(launches)
+
+
+def test_hold_ack_refuses_expiry_while_waiting_for_holds_lock(lw, monkeypatch):
+    """The lease expires after the credential check, while the ack waits for the holds lock:
+    refused under both locks, no ack written."""
+    w = lw
+    _policy(w, {"lease": True})
+    rc, cred = _claim(w, "T")
+    assert rc == 0 and cred
+    w.d.deliver_hold(w.out, "repo:x", "dwell", {"why": "fixture"}, stamp=["x"], source="fixture")
+    [hold] = [h for h in w.d.open_holds(w.out) if h.get("scope") == "repo:x"]
+
+    def expire(*_a, **_k):  # the seam between the check and the holds lock: the lease runs out
+        data = json.loads(_lease_file(w).read_text())
+        data["expires"] = time.time() - 1
+        _lease_file(w).write_text(json.dumps(data))
+    monkeypatch.setattr(w.d, "_ack_validated", expire)
+    assert _ack(w, hold["id"], cred) == 3
+    assert [r for r in _rows(w, "ack") if r.get("id") == hold["id"]] == []

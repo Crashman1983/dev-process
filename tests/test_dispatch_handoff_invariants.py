@@ -1073,11 +1073,49 @@ def test_crash_sweep_review_block_source(render, tmp_path):
             w.close()
 
 
+RB_Q_PLAN = ".process-work/plans/2026-12-09-q.md"
+
+
+def _review_block_with_a_question(render, base):
+    """The review-block world whose branch carries a real proceeded owner question (asked
+    before the review, so the block sits on top of it): a veto can then land at any pause."""
+    from test_dispatch_repair_rows import RB, review_block_world
+    asked = {}
+
+    def ask(w):
+        (w.out / RB_Q_PLAN).write_text(Q_PLAN_TEXT)
+        _git(w.out, "add", "-A")
+        _git(w.out, "commit", "-qm", "plan: the question")
+        oq = w.d._owner_questions()
+        assert oq.ask(w.out, RB_Q_PLAN, Q_BLOCK.encode(), now=ASKED) == 0
+        asked["qid"] = _git(w.out, "log", "-1", "--format=%s").rsplit("=", 1)[1]
+        _git(w.out, "push", "-q", "origin", RB)
+    w = review_block_world(render, base, before_review=ask)
+    return w, w.d._owner_questions(), asked["qid"]
+
+
+def _paused(w, name, act, mp):
+    """At `name` (after it returns), run `act()` once — the deterministic pause."""
+    real = getattr(w.d, name)
+    fired = []
+
+    def wrapper(*a, **kw):
+        rv = real(*a, **kw)
+        if not fired:
+            fired.append(1)
+            act()
+        return rv
+    mp.setattr(w.d, name, wrapper)
+    return fired
+
+
 def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
-    """AC-11 (I1): an owner stop or veto at each pause of the repair launches nothing —
-    before the handoff, between the handoff and the drain, between the drain gate and the
-    spawn; and a later red report of the same phase holds the staged fix (R1)."""
-    # before the handoff: the stopped review is no source any more
+    """AC-11 (I1): the real `dispatch stop` and the real veto writer at each pause of the
+    repair launch nothing — before the tick; between the judgement and the handoff; inside the
+    locked handoff (after `consumed`, the stop waits for the locks); between the handoff and the
+    drain; between the drain gate and the spawn. A later red report of the same phase holds the
+    staged fix (R1)."""
+    # before the tick: the stopped review is no source any more
     w = _review_block(render, tmp_path / "before")
     try:
         assert w.stop() == 0
@@ -1086,26 +1124,71 @@ def test_i1_stop_or_veto_at_each_pause_of_a_review_repair(render, tmp_path):
         assert w.executes() == 0 and w.queued() == [] and w.repairs() == []
     finally:
         w.close()
-    # between the handoff and the drain: the stop cancels the queued fix
-    w = _review_block(render, tmp_path / "staged")
+    # between the judgement and the handoff: the stop wins, the handoff finds no source
+    w = _review_block(render, tmp_path / "judged")
     try:
+        step, rcs = pytest.MonkeyPatch(), []
+        real = w.d.review_block_fix
+
+        def stop_first(ctx):
+            rcs.append(w.stop())
+            return real(ctx)
+        step.setattr(w.d, "review_block_fix", stop_first)
+        w.tick()
+        step.undo()
+        w.tick()
+        assert rcs == [0] and w.executes() == 0 and w.queued() == [] and w.repairs() == []
+    finally:
+        w.close()
+    # inside the locked handoff: a stop started after `consumed` waits for the locks, then cancels
+    w = _review_block(render, tmp_path / "locked")
+    try:
+        step, rcs, threads = pytest.MonkeyPatch(), [], []
+
+        def race():
+            t = threading.Thread(target=lambda: rcs.append(w.stop()))
+            t.start()
+            threads.append(t)
+            time.sleep(1.0)  # the stop is now waiting on the queue lock this handoff holds
+        fired = _paused(w, "_repairs_append", race, step)
         w.tick(drain=False)
-        assert len(w.queued()) == 1 and w.executes() == 0
-        assert w.stop() == 0
+        step.undo()
+        threads[0].join(60)
+        assert fired and rcs == [0] and len(w.repairs()) == 1
+        w.tick()
         w.tick()
         assert w.executes() == 0 and w.queued() == []
     finally:
         w.close()
-    # between the drain gate and the spawn: a veto read under the branch lock stops it
-    w = _review_block(render, tmp_path / "gate")
+    # between the handoff and the drain: the real veto writer
+    w, oq, qid = _review_block_with_a_question(render, tmp_path / "staged-veto")
     try:
         w.tick(drain=False)
-        oq = w.d._owner_questions()
-        step = pytest.MonkeyPatch()
-        w.wrap("sync_worktree", mp=step, after=lambda rv, *_a, **_k: step.setattr(
-            oq, "veto_state", lambda *_a, **_k: oq.VetoState("plan", (), False, True)) or True)
+        assert len(w.queued()) == 1 and w.executes() == 0
+        assert oq.veto(w.out, qid, b"no, by name", now=VETOED) == 0
+        w.tick()
+        assert w.executes() == 0 and w.holds("owner-veto-held"), w.reasons()
+    finally:
+        w.close()
+    # between the drain gate and the spawn: the veto commits while the drain is past its gate
+    w, oq, qid = _review_block_with_a_question(render, tmp_path / "gate-veto")
+    try:
+        w.tick(drain=False)
+        step, res, threads = pytest.MonkeyPatch(), [], []
+
+        def veto_now():
+            t = threading.Thread(target=lambda: res.append(oq.veto(w.out, qid, b"no, by name", now=VETOED)))
+            t.start()
+            threads.append(t)
+            deadline = time.monotonic() + 60
+            while not _git(w.out, "log", "-1", "--format=%s").startswith("decision: veto"):
+                assert t.is_alive() and time.monotonic() < deadline
+                time.sleep(0.1)
+        fired = _paused(w, "sync_worktree", veto_now, step)
         w.tick()
         step.undo()
+        threads[0].join(60)
+        assert fired and res == [0]
         assert w.executes() == 0 and w.holds("owner-veto-held"), w.reasons()
     finally:
         w.close()
