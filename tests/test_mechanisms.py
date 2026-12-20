@@ -600,3 +600,99 @@ def test_review_cost_views_label_estimate_and_missing_rounds(render_git, tmp_pat
         line = next(ln for ln in view.splitlines() if "250 tokens" in ln)
         assert "estimated by recorded run order" in line and "4 rounds without cost" in line, line
         assert "confidence: low (proxy" in line, line
+
+
+# --- continue (#558): the cohort comparison, numbers only ------------------------------------------
+
+CONTINUE_ENTRY = {"id": "flag.autopilot.continue", "kind": "flag", "default_mode": "off",
+                  "source": {"family": "autopilot", "key": "continue"}, "catch": "none", "cost": "continue.compare",
+                  "missing": {"catch": "flag snapshot on event rows", "cost": "dispatch continue ledger"}, "scope": []}
+
+
+def _continue_repo(render_git, tmp_path: Path) -> Path:
+    out = _repo(render_git, tmp_path, telemetry=True)
+    reg = out / "docs/process/mechanisms.json"
+    data = json.loads(reg.read_text(encoding="utf-8"))
+    data["entries"] = [e for e in data["entries"] if e["id"] != CONTINUE_ENTRY["id"]] + [CONTINUE_ENTRY]
+    reg.write_text(json.dumps(data), encoding="utf-8")
+    _commit(out, "chore: register the continue comparison")
+    return out
+
+
+def _launch_rows(out: Path, *rows: tuple) -> None:
+    common = Path(_git(out, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    path = common / "process-dispatch" / "continue.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for issue, branch, cohort in rows:
+            fh.write(json.dumps({"kind": "launch", "cohort": cohort, "reason": None, "session": None,
+                                 "issue": issue, "branch": branch, "launch_id": "0" * 32, "ts": 1.0}) + "\n")
+
+
+def _code_report(out: Path, issue: int, rnd: int, *findings: str) -> None:
+    _review_report(out, f"{issue}-r{rnd}.md", f"review: x\nwork: #{issue}\nround: {rnd}",
+                   "".join(f"FINDING sev={sev} action=fix issue=- at=a.py:{i} finding {i}\n"
+                           for i, sev in enumerate(findings, 1)))
+
+
+def _cohorts(out: Path) -> dict:
+    row = _rows(_report(out))["flag.autopilot.continue"]
+    assert "cost" in row["facts"], row
+    return row["facts"]["cost"]["value"]
+
+
+def test_continue_comparison_distinguishes_baseline_retry_and_missing_usage(render_git, tmp_path):
+    """AC-13: the comparison gives the continued, refused-then-fresh and fresh cohorts; flag-off
+    work is a `missing` cohort naming its writer; usage that cannot be found reads missing (no
+    number, the excluded n beside it), never 0."""
+    out = _continue_repo(render_git, tmp_path)
+    flag_off = _rows(_report(out))["flag.autopilot.continue"]
+    assert "cost" not in flag_off["facts"]
+    assert _missing(flag_off)["cost"] == "no ledger rows (writer: dispatch continue ledger, armed only)"
+    _launch_rows(out, (11, "11-a", "continued"), (12, "12-b", "refused"), (12, "12-b", "fresh-ineligible"),
+                 (13, "13-c", "resume-failed"), (14, "14-d", "fresh-ineligible"))
+    for issue in (11, 12, 13, 14):
+        _code_report(out, issue, 1, "blocker")
+    _commit(out, "review: reports")
+    c = _cohorts(out)
+    assert {k: v.get("n") for k, v in c.items()} == {"continued": 1, "refused-then-fresh": 2, "fresh": 1,
+                                                     "flag-off": None}
+    assert c["flag-off"] == {"missing": "no ledger rows (writer: dispatch continue ledger, armed only)"}
+    for name in ("continued", "refused-then-fresh", "fresh"):
+        cohort = c[name]
+        assert cohort["tokens"] is None and cohort["wall_seconds"] is None, cohort  # missing, not 0
+        assert cohort["excluded_usage"] == cohort["n"]
+        assert {m["reason"] for m in cohort["missing"] if m["field"] == "usage"} == {"no phase record"}
+        assert cohort["blockers"] == cohort["n"] and cohort["rounds"] == cohort["n"]
+
+
+def test_continue_comparison_reports_review_findings_by_cohort(render_git, tmp_path):
+    """AC-14: two cohorts with equal rounds and different review blockers and findings report
+    different finding counts."""
+    out = _continue_repo(render_git, tmp_path)
+    _launch_rows(out, (21, "21-a", "continued"), (22, "22-b", "fresh-ineligible"))
+    _code_report(out, 21, 1, "blocker", "major", "minor")
+    _code_report(out, 22, 1, "minor")
+    _commit(out, "review: reports")
+    c = _cohorts(out)
+    assert c["continued"]["rounds"] == c["fresh"]["rounds"] == 1
+    assert (c["continued"]["blockers"], c["continued"]["findings"]) == (1, 3)
+    assert (c["fresh"]["blockers"], c["fresh"]["findings"]) == (0, 1)
+
+
+def test_continue_comparison_counts_branch_review_before_integration(render_git, tmp_path):
+    """AC-19: a work whose review reports are not reachable from the integration checkout (still
+    on its branch) counts as missing findings, named — never as zero."""
+    out = _continue_repo(render_git, tmp_path)
+    _launch_rows(out, (31, "31-a", "continued"), (32, "32-b", "continued"))
+    _code_report(out, 31, 1, "blocker")
+    _commit(out, "review: the merged work's report")
+    _git(out, "checkout", "-q", "-b", "32-b")
+    _code_report(out, 32, 1, "blocker", "blocker")
+    _commit(out, "review: on the branch only")
+    _git(out, "checkout", "-q", "main")
+    c = _cohorts(out)["continued"]
+    assert c["n"] == 2 and c["blockers"] == 1 and c["findings"] == 1 and c["excluded_findings"] == 1
+    assert [m for m in c["missing"] if m["field"] == "findings"] == [
+        {"work": "#32 32-b", "field": "findings",
+         "reason": "no review report of this work is reachable from the integration checkout"}]

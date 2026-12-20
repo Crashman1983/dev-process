@@ -496,6 +496,102 @@ def attribute_cross_launches(ctx: Ctx, entry: dict) -> dict:
             "source": "process_kpis.independence_table: cross launches (aggregate)"}
 
 
+# --- continue (#558): the cohorts of the continue ledger, numbers only -------------------------
+CONTINUE_WRITER = "no ledger rows (writer: dispatch continue ledger, armed only)"
+CONTINUE_COHORTS = ("continued", "refused-then-fresh", "fresh")
+NO_FINDINGS = "no review report of this work is reachable from the integration checkout"
+
+
+def _continue_works(rows: list[dict]) -> dict[tuple, str]:
+    """(issue, branch) → cohort, from the ledger's `launch` rows: a refused or failed resume
+    makes the work `refused-then-fresh` (its later fresh launch counts there too); else a
+    `continued` launch, else `fresh` (armed, not eligible)."""
+    seen: dict[tuple, set[str]] = {}
+    for r in rows:
+        if r.get("kind") == "launch" and r.get("issue") is not None and r.get("branch"):
+            seen.setdefault((r["issue"], r["branch"]), set()).add(str(r.get("cohort")))
+    out = {}
+    for work, cohorts in seen.items():
+        out[work] = ("refused-then-fresh" if cohorts & {"refused", "resume-failed"}
+                     else "continued" if "continued" in cohorts else "fresh")
+    return out
+
+
+def _report_issue(ctx: Ctx, work: str, issue: int) -> bool:
+    work = work[:-len("-plan")] if work.endswith("-plan") else work
+    if work == str(issue):
+        return True
+    state, rel = _work_plans(ctx)(work)
+    text = _show(ctx.root, "HEAD", rel) if state == "ok" and rel else None
+    return bool(text) and any(line.strip() == f"issue: #{issue}" for line in text.splitlines())
+
+
+def _continue_data(ctx: Ctx) -> dict:
+    import dispatch  # noqa: PLC0415
+
+    rows = dispatch.continue_rows(ctx.root)
+    works = _continue_works(rows)
+    if not works:
+        raise LookupError(CONTINUE_WRITER)
+    reports = pk._shadow_reports(ctx.root) if (pk := ctx.kpis) is not None else (ctx.kpis_error or TELEMETRY_OFF)
+    cohorts = {c: {"n": 0, "rounds": 0, "blockers": 0, "findings": 0, "tokens": 0, "wall_seconds": 0,
+                   "missing": []} for c in CONTINUE_COHORTS}
+    for (issue, branch), cohort in sorted(works.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+        c = cohorts[cohort]
+        c["n"] += 1
+        work = f"#{issue} {branch}"
+        if isinstance(reports, str):
+            c["missing"].append({"work": work, "field": "findings", "reason": reports})
+        else:
+            own = [r for r in reports if not r.unreadable and any(_report_issue(ctx, w, issue) for w in r.works)]
+            if not own:  # never zero: a work whose reports are elsewhere (a branch) is not counted
+                c["missing"].append({"work": work, "field": "findings", "reason": NO_FINDINGS})
+            else:
+                c["blockers"] += sum(1 for r in own for f in r.findings if f.get("sev") == "blocker")
+                c["findings"] += sum(len(r.findings) for r in own)
+                code = [r.round for r in own if r.round is not None
+                        and not any(w.endswith("-plan") for w in r.works)]
+                if code:
+                    c["rounds"] += max(code)
+                else:
+                    c["missing"].append({"work": work, "field": "rounds", "reason": "no numbered code-review report"})
+        try:
+            usage = dispatch.phase_usage_details(ctx.root, int(issue), str(branch))
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 — missing, never zero
+            usage, why = None, f"{type(exc).__name__}: {exc}"
+        else:
+            why = "no phase record"
+        if not usage:
+            c["missing"].append({"work": work, "field": "usage", "reason": why})
+            continue
+        lost = [u for u in usage if u.tokens is None or u.reason != "found"]
+        if lost:
+            c["missing"].append({"work": work, "field": "usage",
+                                 "reason": ", ".join(sorted({str(u.reason) for u in lost}))})
+            continue
+        c["tokens"] += sum(int(u.tokens) for u in usage)
+        c["wall_seconds"] += sum(int(u.wall_seconds) for u in usage)
+    sums = {"findings": ("blockers", "findings"), "usage": ("tokens", "wall_seconds"), "rounds": ("rounds",)}
+    for c in cohorts.values():
+        for field, keys in sums.items():
+            c[f"excluded_{field}"] = sum(1 for m in c["missing"] if m["field"] == field)
+            if c["n"] == 0 or c[f"excluded_{field}"] >= c["n"]:
+                c.update(dict.fromkeys(keys))  # nothing counted: no number, never a 0
+    return {"cohorts": cohorts, "n": len(works)}
+
+
+def read_continue(ctx: Ctx, entry: dict) -> dict:
+    """`continue.compare`: per cohort n, rounds, review blockers and findings, tokens and wall
+    time; a work whose numbers cannot be found is listed `missing` with its reason and left out
+    of the sums (the excluded n beside them). It decides nothing."""
+    d = ctx.once("continue", lambda: _continue_data(ctx))
+    src = "dispatch.continue_rows (launch rows) + process_kpis._shadow_reports + dispatch.phase_usage_details"
+    cohorts = {**d["cohorts"], "flag-off": {"missing": CONTINUE_WRITER}}
+    return {"facts": {"n": ctx.num(d["n"], src + ": works with an armed execute launch"),
+                      "cost": {"value": cohorts, "source": src, "confidence": ctx.conf(d["n"]),
+                               "unit": "per cohort"}}}
+
+
 # attribution without a catch: the entry's `attribution` names one of these
 ATTRIBUTION = {"review.cross_launches": attribute_cross_launches}
 
@@ -506,6 +602,7 @@ READERS = {
     "review.blockers": read_review,
     "review.code_round_tokens": read_code_round_tokens,
     "form.refusals": read_form,
+    "continue.compare": read_continue,
 }
 
 
