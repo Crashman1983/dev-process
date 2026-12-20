@@ -2409,7 +2409,9 @@ def _narrow_line(rounds: list[dict]) -> str | None:
     unverified: list[tuple[float, float]] = []
     for rnd in rounds:
         kinds, offender = rnd.get("runs"), rnd.get("offender")
-        if (not isinstance(kinds, dict) or "retry_unit" not in kinds
+        unit = kinds.get("retry_unit") if isinstance(kinds, dict) else None
+        unit_n = unit.get("n") if isinstance(unit, dict) else None
+        if (not isinstance(unit_n, int) or isinstance(unit_n, bool) or unit_n <= 0  # torn: nothing (code review r1)
                 or any(k in kinds for k in _NARROW_WIDER) or rnd.get("red_path") == "base-red"
                 or not isinstance(offender, dict) or offender.get("rule") not in _NARROW_RULES):
             continue
