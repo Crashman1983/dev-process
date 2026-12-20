@@ -113,6 +113,8 @@ def test_uv_launcher_refusals_and_accepted_forms(tmp_path):
         assert why(env={**env, name: "x"}) == f"{name} is set — uv may run another environment", name
     assert why(env={**env, "VIRTUAL_ENV": str(tmp_path / "other")}) == \
         "VIRTUAL_ENV names another environment than the project's .venv"
+    assert why(env={**env, "VIRTUAL_ENV": ".venv"}) == "VIRTUAL_ENV is relative — its environment is not certain"
+    assert why(env={**env, "VIRTUAL_ENV": "../repo/.venv"}) == "VIRTUAL_ENV is relative — its environment is not certain"
     assert why(env={**env, "PYTHONPATH": "/x"}) == "PYTHONPATH is set — pytest's own modules are not certain"
     # uv itself
     (tmp_path / "tools/uv").write_text("#!/bin/sh\nexec real-uv \"$@\"\n")
@@ -311,3 +313,98 @@ def test_a_uv_step_red_only_from_quarantine_pushes_and_leaves_nothing_reusable(r
     assert r.returncode == 1, said
     assert f"flakes: the quarantine suppresses nothing — the project interpreter {py} is not executable" in said, said
     assert [e["event"] for e in q_ledger(out)].count("suppressed") == 1
+
+
+# --- code review round 1: the pre-run state (a fake `uv`: a link to the base interpreter, a
+# real binary, that runs the committed `run` script; no network, no real uv needed) --------
+
+_FAKE_RUN = """import os, subprocess, sys
+from pathlib import Path
+here = Path.cwd()
+venv = here / ".venv"
+if not venv.exists():  # what a first sync would do: create the environment
+    subprocess.run([{base!r}, "-m", "venv", "--without-pip", str(venv)], check=True)
+    site = next((venv / "lib").glob("python*/site-packages"))
+    (site / "outer.pth").write_text({site!r} + "\\n")
+mark = Path(os.environ["HEAL_STATE"]) / "RELOCK"
+if mark.exists():  # what a relock would do: rewrite uv.lock
+    mark.unlink()
+    with open(here / "uv.lock", "a") as fh:
+        fh.write("# relocked\\n")
+py = str(venv / "bin" / sys.argv[1])
+os.execv(py, [py, *sys.argv[2:]])
+"""
+
+
+def _fake_uv_push(render, tmp_path, monkeypatch, *, venv: bool):
+    from test_pre_push import _write
+    from test_receipt_i4 import (Q_STACK, _q_config, _q_entry, _q_ledger, _q_probe, _q_project, _q_push,
+                                 _q_store, _q_stores)
+    for name in list(os.environ):
+        if (name.startswith("UV_") and name not in _UV_KEEP) or name == "VIRTUAL_ENV":
+            monkeypatch.delenv(name)
+    base = os.path.realpath(getattr(sys, "_base_executable", None) or sys.executable)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    os.symlink(base, tools / "uv")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tools), *[
+        p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p)]]))
+    site = str(Path(pytest.__file__).resolve().parents[1])
+    stack = {**Q_STACK, "runner": ["uv", "run", "python", "-m", *Q_STACK["runner"][2:]]}
+    out, _bare, git, state, cfg = _q_project(render, tmp_path, stacks={"app": stack}, main_files={
+        "pyproject.toml": "[project]\nname = \"q\"\nversion = \"0\"\n",
+        "run": _FAKE_RUN.format(base=base, site=site)})
+    gi = (out / ".gitignore").read_text() if (out / ".gitignore").exists() else ""
+    _write(out, ".gitignore", gi + "\n.venv/\nuv.lock\n")
+    git("add", "-A")
+    git("commit", "-qm", "ignore the venv and the lock")
+    (out / "uv.lock").write_text("version = 1\n")
+    if venv:
+        subprocess.run([base, "-m", "venv", "--without-pip", str(out / ".venv")], check=True)
+        sp = next((out / ".venv/lib").glob("python*/site-packages"))
+        (sp / "outer.pth").write_text(site + "\n")
+    _q_store(out, [_q_entry()])
+    q_config = _q_config
+    q_config(out, git, cfg, UV_ARMED, "arm")
+    return out, git, state, _q_ledger, _q_probe, _q_push, _q_stores
+
+
+def test_the_fake_uv_control_suppresses(render, tmp_path, monkeypatch):
+    """The control for the two cases below: the same fake uv with a prepared `.venv` and an
+    untouched lock suppresses, so their refusals come from the change alone."""
+    from test_receipt_i4 import Q_ID
+    out, git, _state, q_ledger, _q_probe, q_push, _q_stores = _fake_uv_push(render, tmp_path, monkeypatch,
+                                                                            venv=True)
+    r, said = q_push(git, tmp_path, "origin", "feature")
+    assert r.returncode == 0 and f"red only from quarantined tests: {Q_ID}" in said, said
+
+
+def test_a_venv_created_by_the_run_takes_the_ladder(render, tmp_path, monkeypatch):
+    """Review r1 #1 [R]: no `.venv` before the run; the first run creates it (as a sync
+    would) and its session runs there. The pre-run check refuses: red, nothing suppressed."""
+    out, git, _state, q_ledger, _q_probe, q_push, q_stores = _fake_uv_push(render, tmp_path, monkeypatch,
+                                                                           venv=False)
+    before = q_stores(out)
+    r, said = q_push(git, tmp_path, "origin", "feature")
+    assert (out / ".venv/bin/python").exists(), said  # the run made it
+    assert r.returncode == 1, said
+    assert "flakes: the quarantine suppresses nothing — the project interpreter " \
+           f"{out / '.venv/bin/python'} does not exist" in said, said
+    assert not [e for e in q_ledger(out) if e.get("event") == "suppressed"]
+    assert q_stores(out) == before
+
+
+def test_a_relock_of_an_ignored_lock_takes_the_ladder(render, tmp_path, monkeypatch):
+    """Review r1 #4 [R]: the first run rewrites the git-ignored `uv.lock` (a relock the
+    tree check cannot see). Red, nothing suppressed."""
+    out, git, state, q_ledger, _q_probe, q_push, q_stores = _fake_uv_push(render, tmp_path, monkeypatch,
+                                                                          venv=True)
+    (state / "RELOCK").write_text("x")
+    before = q_stores(out)
+    r, said = q_push(git, tmp_path, "origin", "feature")
+    assert not (state / "RELOCK").exists(), said
+    assert r.returncode == 1, said
+    assert "flakes: the quarantine suppresses nothing — uv.lock or the project environment changed " \
+           "during the run" in said, said
+    assert not [e for e in q_ledger(out) if e.get("event") == "suppressed"]
+    assert q_stores(out) == before
