@@ -284,3 +284,16 @@ def test_armed_argv_parses_on_supported_codex(sup, capsys, tmp_path):
         said = done.stdout + done.stderr
         assert "Not logged in" in said, (name, done.returncode, said)
         assert "Usage:" not in said and "cannot be used with" not in said, (name, said)
+
+
+def test_a_switch_in_the_prompt_position_is_refused(sup):
+    """Code review round 1: the final argument is the prompt slot, but a template that ends in the
+    approval switch or the sandbox bypass (no prompt after it) is refused, armed or not."""
+    _out, _d, codex, _spy, _norm = sup()
+    m = "gpt-6-sol"
+    for last in (APPROVE, "--dangerously-bypass-approvals-and-sandbox",
+                 "--dangerously-bypass-approvals-and-sandbox=1"):
+        for phase, kw in (("review", {}), ("review", {"approval": True}), ("execute", {})):
+            sandbox = "read-only" if phase == "review" else "workspace-write"
+            argv = ["codex", "exec", "--model", m, "--sandbox", sandbox, last]
+            assert _refused(lambda: codex.executable(argv, m, phase, None, preview=True, **kw)) is not None, (last, phase, kw)

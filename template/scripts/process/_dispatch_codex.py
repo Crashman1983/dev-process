@@ -84,10 +84,11 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
     `approval` (A1) requires `--approve-for-me` at its one place (right after `exec`, after the
     isolation flag) and no `--sandbox`; a review never gets it, unarmed it is refused anywhere,
     and the sandbox bypass is always refused."""
-    if any(a == BYPASS_FLAG or a.startswith(BYPASS_FLAG + "=") for a in argv[:-1]):
+    # the whole argv, the prompt slot included: a template that ends in a switch has no prompt after it
+    if any(a == BYPASS_FLAG or a.startswith(BYPASS_FLAG + "=") for a in argv):
         raise ValueError(f"a Codex command never carries {BYPASS_FLAG}")
     approval = approval and phase != "review"  # a review stays read-only, whatever the caller says
-    if not approval and APPROVAL_FLAG in argv[:-1]:
+    if argv[-1:] == [APPROVAL_FLAG] or (not approval and APPROVAL_FLAG in argv):
         raise ValueError(f"{APPROVAL_FLAG} is refused here — only armed `autopilot.codex_auto_approval` "
                          f"adds it, and never on a review")
     sandbox = "read-only" if phase == "review" else "workspace-write"
