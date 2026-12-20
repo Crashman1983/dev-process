@@ -31,6 +31,9 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 
 **Update.** `template_update.py` as usual. Arm one flag at a time per project, each for a 14-day window: `autopilot.carry` (with `autopilot.repair`); `autopilot.codex_auto_approval`. Rollback is unsetting the flag. A pure update: no project step beyond `template_update.py`.
 
+**Changed sections.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms), `docs/process/tower.md` (# The tower — situation table for parallel work; ## Dispatch and the model policy)
+
 **Details.** Umbrella plan [docs/analysis/2026-12-20-codex-complete.md](docs/analysis/2026-12-20-codex-complete.md) with the stream plans `2026-12-20-v138-{carry,approval,exit,continue}.md`; #284, #558.
 
 ## v2.137.0 — One runner: every phase starts through one launch seam · 2026-12-20
