@@ -341,7 +341,7 @@ def test_resume_outcome_is_proven_in_the_supervisor(sv, tmp_path, case):
     """AC-5: the right thread with exit 0 is `completed`, `verified: true`, with `proof.json` written
     before the worker's first file write; another thread or another first event ends the worker
     before its later write and is `failed`, also with exit 0 (publication: `not-completed`); no line
-    or exit 1 is `failed`; one attempt, one worker."""
+    is `failed` and unverified; exit 1 on the right thread is `failed` with its proof; one attempt."""
     d, codex, out, wt, binary = sv
     has_codex_continue(codex)
     mark = tmp_path / "written"
@@ -361,13 +361,16 @@ def test_resume_outcome_is_proven_in_the_supervisor(sv, tmp_path, case):
         assert proof.stat().st_mtime_ns <= int(mark.read_text()), "the proof came after the first write"
         assert codex.proven(rec) and codex.resumed(rec)
         return
+    if case == "exit-1":  # the thread is proven; the exit is judged as a fresh execute's
+        assert status == "failed" and terminal["resume"]["verified"] is True and codex.proven(rec), terminal
+        return
     assert status == "failed" and terminal["resume"]["verified"] is False, terminal
     assert not proof.exists() and not codex.proven(rec) and codex.resumed(rec)
     if case in ("other-thread", "other-event"):
         assert not mark.exists(), "the worker ran past the thread check"
         import execute_publish  # noqa: PLC0415
 
-        assert execute_publish.publish_one(out, {**rec, "result": str(tmp_path / "none.json")}, d, codex,
+        assert execute_publish.publish_one(out, {**rec, "branch": "7-x", "result": str(tmp_path / "none.json")}, d, codex,
                                            dry_run=True) == "not-completed"
 
 
@@ -420,8 +423,9 @@ def test_stop_wins_over_the_resume_check(sv, tmp_path, monkeypatch, case):
         env["PATH"] = f"{tmp_path / 'gitbin'}{os.pathsep}{env['PATH']}"
         argv = [str(binary), "exec", "--json", "x", json.dumps({"first": started(THREAD), "sleep": 60})]
         bind = {"capture": True}
-    rec = codex.launch(tmp_path / "ev", argv, wt, env, {"phase": "execute", "model": "m", "branch": "7-x",
-                                                        "issue": 7, "worktree": str(wt)},
+    meta = {"phase": "execute", "model": "m", "branch": "7-x", "issue": 7, "worktree": str(wt),
+            "start_head": _git(wt, "rev-parse", "HEAD")}
+    rec = codex.launch(tmp_path / "ev", argv, wt, env, meta,
                        deadline_s=120, bind=bind)
     d._write_record(wt, "7-x", {**rec, "harness": "codex"})
     codex.activate(rec)
