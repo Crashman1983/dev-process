@@ -7849,6 +7849,9 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
         # A3 R4: the row's flag is bound to its successor — disarmed, it holds and stays queued
         return ("repair-disarmed", f"`autopilot.{flag}` (or `autopilot.repair`) is off — the staged repair of "
                                    f"{branch} waits; arm it again or drop the entry", flag)
+    if flag == "repair_plan" and e.get("phase") == "plan" and (capped := _plan_part_cap(root, branch, 1)):
+        # stream R: a staged round-1 plan fix launches only below its umbrella part's own cap
+        return ("round-cap", f"the staged plan fix of {branch} waits: {capped}", None)
     if not isinstance(wt, str) or not wt or not Path(wt).is_dir():
         return ("owner-veto", "the source worktree is unknown or gone — its veto cannot be read", None)
     on = _out(Path(wt), "symbolic-ref", "-q", "--short", "HEAD")
@@ -12015,12 +12018,25 @@ def _plan_fix_review_miss(root: Path, rec: dict, wt: Path, branch: str) -> str |
         return "the plan fix's review names no blocked plan"
     if path not in (rec.get("plan_paths") or []):
         return f"it did not review the repaired plan `{path}`"
+    # only a passing `<id>-plan` REVIEW record of this very plan text clears it — never a waiver,
+    # a skip line or another plan's pass (`_plan_states`' cleared state is not read here)
+    head = _out(wt, "rev-parse", "HEAD")
     try:
-        states = _plan_states(root, _out(wt, "rev-parse", "HEAD"), branch)
+        now = _out(root, "rev-parse", f"{head}:{path}") if head else ""
+        text = _out(root, "show", f"{head}:{path}") if now else ""
+        tier = _review.plan_tier(text) if text else None
+        ids = _review._plan_work_ids(_review.plan_stem(path), text, include_dedated=True) if text else set()
+        blobs = sorted(_review._journal_blobs(root, head, strict=True))
+        texts = _review._blob_texts(root, [sha for _, sha in blobs])
+        passes = _review.review_passes(root, [texts[sha] for _, sha in blobs], head)
     except Exception as exc:  # noqa: BLE001 — unknown is not cleared
-        return f"the plans cannot be read ({type(exc).__name__})"
-    if not any(rel == path and tier >= 2 and ok for tier, rel, ok in states):
-        return f"the repaired plan `{path}` is not cleared at Tier 2 or higher by it"
+        return f"the repaired plan's attestations cannot be read ({type(exc).__name__})"
+    if not (now and tier is not None and tier >= 2 and ids):
+        return f"the repaired plan `{path}` is no Tier 2+ plan at the reviewed head"
+    if not any(r.get("work") in {f"{i}-plan" for i in ids} and str(r.get("tier", "")).isdigit()
+               and int(r["tier"]) >= tier and r.get("head")
+               and _out(root, "rev-parse", f"{r['head']}:{path}") == now for r in passes):
+        return f"no passing plan review attests the repaired plan `{path}` as it stands"
     return None
 
 
@@ -12463,6 +12479,10 @@ def _chain_stop(state: ChainProgress) -> ChainProgress | None:
         return state._replace(failed=_said(said)) if _said(said) else state
     if autopilot_flag(ctx.root, "repair"):
         return _chain_handoff(state)
+    if ctx.record.get("repair_flag") == "repair_plan" and ctx.record.get("phase") == "plan":
+        # stream R: only the handoff step carries the plan fix's binding to its plan review
+        return _plan_fix_unreviewed(state, "`autopilot.repair` is off, so its plan review cannot carry the "
+                                           "binding to the blocked plan")
     with _strict_record_reads():
         rc = stop(ctx.root, ctx.record["branch"], force=False, keep_report=True)
     return state if rc == 0 else None
@@ -12531,7 +12551,7 @@ def _review_repair_remote(root: Path, fix: dict | None = None) -> str | None:
     # stream R: a plan fix (and its plan review) reads its own phase's cell and route; an
     # execute fix, or a dict naming no phase, reads the `fix` cell and `phases.execute` as before
     phase = fix.get("phase") if fix.get("phase") not in (None, "execute") else "execute"
-    key = "fix" if phase == "execute" else phase
+    key = "fix" if phase == "execute" else PLAN_REVIEW_CELL if phase == "review" and fix.get("plan_review") else phase
     try:
         harness = fix.get("harness")
         policy = load_policy(root, harness=harness) if harness else load_policy(root)

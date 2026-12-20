@@ -651,9 +651,20 @@ def _part(w, rounds):
     """The branch is an open umbrella part with `rounds` (the umbrella reader patched to say so)."""
     um = w.d._umbrella
     part = um.Part(umbrella="u", id="a", issue=7, branch=RB, plan=PLAN_REL, owns=("app/",), rounds=rounds)
-    w.mp.setattr(um, "probe", lambda *_a, **_k: SimpleNamespace(active=True))
-    w.mp.setattr(um, "authority", lambda *_a, **_k: {"u": SimpleNamespace(parts={"a": part})})
-    w.mp.setattr(um, "all_parts", lambda _p: [part])
+    real = {name: getattr(um, name) for name in ("probe", "authority", "all_parts")}
+    fake = {"probe": lambda *_a, **_k: SimpleNamespace(active=True),
+            "authority": lambda *_a, **_k: {"u": SimpleNamespace(parts={"a": part})},
+            "all_parts": lambda _p: [part]}
+
+    def only_for_the_plan_cap(name):
+        # the part is read as the plan-cap reader reads it; `start`'s own umbrella binding (a
+        # policy file this world does not have) keeps the real reader
+        def read(*a, **k):
+            caller = sys._getframe(1).f_code.co_name
+            return (fake if caller == "_plan_part_cap" else real)[name](*a, **k)
+        return read
+    for name in fake:
+        w.mp.setattr(um, name, only_for_the_plan_cap(name))
     return part
 
 
@@ -674,12 +685,10 @@ def test_first_plan_block_at_umbrella_cap_does_not_launch(render, tmp_path):
         part = _part(w, 2)
         step = pytest.MonkeyPatch()
         real = w.d.handoff_step
-        um = w.d._umbrella
 
         def capped(root, rec, successor, **kw):
             if successor and successor.get("repair_flag") == "repair_plan":
-                lowered = um.Part(**{**part.__dict__, "rounds": 1})
-                w.mp.setattr(um, "all_parts", lambda _p: [lowered])
+                part.__dict__["rounds"] = 1  # the integration lowered the part's cap
             return real(root, rec, successor, **kw)
         step.setattr(w.d, "handoff_step", capped)
         w.tick(drain=False)
@@ -772,3 +781,91 @@ def _pass_bound_review(w, entry):
     _wait(w.codex, w.d, rec, "completed")
     w.rec = rec
     assert w.d.handoff(w.out, RB) == 0
+
+
+# --- code review r1 -------------------------------------------------------------------------------
+
+def test_a_waiver_after_the_pass_does_not_clear_the_repaired_plan(render, tmp_path):
+    """r1 finding 1: only a passing attestation of the repaired plan as it stands clears it — a
+    `review-waived:` line committed after the bound review's pass never does."""
+    w = plan_block_world(render, tmp_path)
+    try:
+        w.tick()
+        _fix_reports_planned(w, TIER3_PLAN + "\n## Failure modes\n\n- none found\n")
+        w.tick(drain=False)
+        [entry] = w.queued()
+        w.d._queue_save(w.out, [e for e in w.d.queue_load(w.out) if e.get("branch") != RB])
+        _pass_bound_review(w, entry)
+        waived = (w.out / PLAN_REL).read_text() + "\nreview-waived: the owner waived it later\n"
+        w.commit(PLAN_REL, waived, "plan: waive")
+        w.tick(drain=False)
+        assert not [e for e in w.queued() if e["phase"] == "execute"], (w.queued(), w.reasons())
+        assert "plan-fix-unreviewed" in w.reasons(), w.reasons()
+    finally:
+        w.close()
+
+
+def test_repair_disarmed_inside_the_handoff_window_keeps_the_binding(render, tmp_path):
+    """r1 finding 2: `autopilot.repair` turns off after the marked fix is redirected to plan
+    review and before the stop: no plan review is queued without the binding; it holds."""
+    w = plan_block_world(render, tmp_path)
+    try:
+        w.tick()
+        _fix_reports_planned(w, TIER3_PLAN + "\n## Failure modes\n\n- none found\n")
+        step = pytest.MonkeyPatch()
+        real = w.d._chain_plan_gates
+
+        def disarm_after(state):
+            got = real(state)
+            w.policy({})  # every autopilot flag off, `repair` too
+            return got
+        step.setattr(w.d, "_chain_plan_gates", disarm_after)
+        w.tick(drain=False)
+        step.undo()
+        assert not [e for e in w.queued() if "repair_plan_path" not in e], w.queued()
+        assert "plan-fix-unreviewed" in w.reasons(), w.reasons()
+    finally:
+        w.close()
+
+
+def test_the_drain_reads_the_plan_review_cell_of_the_bound_review(render, tmp_path):
+    """r1 finding 3: the queued plan review of a plan fix is judged on the `plan_review` cell
+    `start` uses; a remote code-review cell does not hold it `repair-remote`."""
+    w = plan_block_world(render, tmp_path)
+    try:
+        w.tick()
+        _fix_reports_planned(w, TIER3_PLAN + "\n## Failure modes\n\n- none found\n")
+        w.tick(drain=False)
+        [entry] = w.queued()
+        assert entry["phase"] == "review" and entry.get("plan_review") is True
+        local = w.out / "docs/process/model-policy.local.json"
+        data = json.loads(local.read_text())
+        codex_cell = {"model": "gpt-6-sol", "harness": "codex"}
+        plan_cell = {"model": "claude-opus-5"}  # the plan review stays on the local Claude route
+        data["default"] = {"review": codex_cell, "plan_review": plan_cell}
+        data["tiers"] = {t: {"review": codex_cell, "plan_review": plan_cell} for t in ("0", "1", "2", "3")}
+        local.write_text(json.dumps(data))
+        (w.out / w.d.CODEX_LOCAL_POLICY).write_text(json.dumps({"phases": {"review": {"remote": True}}}))
+        exclude = Path(_git(w.out, "rev-parse", "--git-common-dir").stdout.strip())
+        exclude = (exclude if exclude.is_absolute() else w.out / exclude) / "info" / "exclude"
+        with open(exclude, "a", encoding="utf-8") as fh:
+            fh.write(w.d.CODEX_LOCAL_POLICY + "\n")
+        assert w.d._review_repair_remote(w.out, {"phase": "review", "tier": 3}) is not None  # the code cell
+        w.tick()
+        assert "repair-remote" not in w.reasons() and w.reviews() == 1, (w.reasons(), w.lines())
+    finally:
+        w.close()
+
+
+def test_a_staged_plan_fix_holds_at_the_umbrella_cap(render, tmp_path):
+    """r1 finding 4: the part's `rounds=` drops to 1 after the round-1 fix is staged: the drain
+    holds `round-cap`, launches nothing and consumes nothing more."""
+    w = plan_block_world(render, tmp_path)
+    try:
+        w.tick(drain=False)
+        assert len(w.queued()) == 1 and len(w.repairs()) == 1
+        _part(w, 1)
+        w.tick()
+        assert w.plans() == 0 and w.holds("round-cap") and len(w.repairs()) == 1, w.reasons()
+    finally:
+        w.close()
