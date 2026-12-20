@@ -1015,7 +1015,7 @@ def _route_remote(root: Path, phase: str, tier: int | None, cls: str | None, har
     return False
 
 
-def _override_slot_refusal(command: str, *, model: bool, effort: bool) -> str | None:
+def _override_slot_refusal(command: str, *, model: bool, effort: bool, codex_form: bool = False) -> str | None:
     """C2's placeholder rule: an override is accepted only when the command template carries
     that value solely through its one slot — `{model}` as its own argument after `--model`/`-m`,
     `{effort}` as its own argument after `--effort`, as the exact word `--effort={effort}` or as
@@ -1044,8 +1044,8 @@ def _override_slot_refusal(command: str, *, model: bool, effort: bool) -> str | 
         ok = one is not None and (
             (words[one] == "{effort}" and one > 0 and words[one - 1] == "--effort" and literals == [one - 1])
             or (words[one] == "--effort={effort}" and literals == [one])  # the shipped claude form
-            or (words[one] == "model_reasoning_effort={effort}" and one > 0 and words[one - 1] == "-c"
-                and literals == [one]))
+            or (codex_form and words[one] == "model_reasoning_effort={effort}" and one > 0  # Codex only
+                and words[one - 1] == "-c" and literals == [one]))
         if not ok:
             problems.append("an effort override needs the one `{effort}` slot (after `--effort`, "
                             "`--effort={effort}` or `-c model_reasoning_effort={effort}`) and no other effort "
@@ -4856,7 +4856,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         why = ("a command launcher carries the model in its input file — an override needs a command template"
                if command_launcher else _override_slot_refusal(
                    command_of(policy, cell_key, cell), model=override_model is not None,
-                   effort=override_effort is not None))
+                   effort=override_effort is not None, codex_form=bool(codex or f2_cell)))
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 2

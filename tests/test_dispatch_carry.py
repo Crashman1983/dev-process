@@ -915,3 +915,13 @@ def test_start_e_still_enqueues(lab, capsys):
         err = capsys.readouterr().err
         outcomes.append((rc, [sorted(e) for e in lab.d.queue_load(lab.out)], "ambiguous" in err))
     assert outcomes[0] == outcomes[1] and outcomes[0][1], outcomes
+
+
+def test_codex_effort_form_is_refused_on_a_claude_command(lab):
+    """Code review round 3: `-c model_reasoning_effort={effort}` is the Codex form; on a Claude
+    command `-c` is another option, so an effort override there is refused, not accepted."""
+    d = lab.d
+    cmd = "claude -p --model {model} -c model_reasoning_effort={effort} {prompt}"
+    assert d._override_slot_refusal(cmd, model=False, effort=True, codex_form=False) is not None
+    assert d._override_slot_refusal(cmd.replace("claude -p", "codex exec"), model=False, effort=True,
+                                    codex_form=True) is None
