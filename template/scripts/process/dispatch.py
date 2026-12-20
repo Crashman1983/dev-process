@@ -4956,19 +4956,21 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     session_id: str | None = None
     continuing: dict | None = None
     if continue_armed(root):
-        if phase == "plan" and not remote and not supervised and runner == "detached" and cell_word == "claude":
-            chosen = str(uuid.uuid4())
-            with_id = continue_session_argv(argv, "--session-id", chosen)
-            if with_id is None:
+        if (phase == "plan" and not remote and entry.resume is not None
+                and (supervised if launcher == "codex" else runner == "detached")):
+            # W1, through the entry's `resume` slot: claude chooses its id, codex streams `--json`
+            chosen = str(uuid.uuid4()) if launcher == "claude" else None
+            captured = entry.resume({"capture": True, "session": chosen}, argv) \
+                if not own_session_flags(argv, launcher) else None
+            if captured is None:
                 print("dispatch: continue — the plan command brings its own session flags "
                       "(own-session-flags); no session id chosen")
             else:
-                argv, session_id = with_id, chosen
+                argv, session_id = captured, chosen
         elif phase == "execute":
             continuing = continue_admission(
-                root, continue_of, issue=issue, branch=branch, argv=argv,
-                harness="codex" if codex or cell_word == "codex" else cell_word,
-                remote=remote, runner=runner,
+                root, continue_of, issue=issue, branch=branch, argv=argv, launcher=launcher,
+                resumable=entry.resume is not None, remote=remote, runner=runner,
                 plain=not (quick or warm or fix_round or _resume is not None),
                 records_now=all_records)
             if continuing["cohort"] == "refused":
@@ -4977,8 +4979,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 print(f"dispatch: not starting — continue: {continuing['why']}; a continued execute runs only "
                       "on a cleared plan", file=sys.stderr)
                 return 3
-            if continuing["cohort"] == "continued":
-                argv = continue_session_argv(argv, "--resume", continuing["session"]) or argv
+            if continuing["cohort"] == "continued":  # the slot shapes the argv after the sync (W4/W5)
                 print(f"dispatch: continue → resuming the plan author's session {continuing['session']}")
             elif continue_of is not None:
                 print(f"dispatch: continue → fresh ({continuing['reason']})")
@@ -5100,6 +5101,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             remote_note = f" (remote: {', '.join(sorted(remote_test_lanes))})"
         print(f"dispatch: lane rule allowed — held: {', '.join(sorted(held)) or 'none'}, phase {phase}"
               + remote_note)
+        if continuing is not None and continuing["cohort"] == "continued":  # the resume the hook would give
+            argv = continue_resume_argv(root, entry, continuing, argv, model=model, effort=effort) or argv
         shown = [a if a != prompt else f"<prompt {len(prompt)} chars>" for a in argv]
         print(f"dispatch: would start {phase} for #{issue} on {branch} with {label} "
               f"({'remote, ' if remote else ''}{runner}):\n  {shown}")
@@ -5302,12 +5305,18 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             if why:
                 drop_grant_file(rec)
                 raise _AnswerResumeChanged(why)
-        if continuing is not None:  # continue (#558): the stop rule again, on the synced HEAD
-            if continuing["cohort"] == "continued" and (why := continue_recheck(root, continuing, spec.worktree,
-                                                                                  branch)):
-                _continue_launch_row(root, {**continuing, "cohort": "refused", "reason": "tip-not-cleared"},
-                                     issue=issue, branch=branch, launch_id=_launch_id)
-                return LaunchRefusal(3, f"dispatch: not starting — continue: {why}; nothing resumed")
+        if continuing is not None:  # continue (#558): the stop rule again on the synced HEAD, then the slot
+            if continuing["cohort"] == "continued":
+                why = continue_recheck(root, continuing, spec.worktree, branch)
+                shaped = None if why else continue_resume_argv(root, entry, continuing, spec.argv,
+                                                               model=model, effort=effort)
+                if shaped is None:  # never a fresh argv under a `continued` row
+                    _continue_launch_row(root, {**continuing, "cohort": "refused",
+                                                "reason": "tip-not-cleared" if why else "own-session-flags"},
+                                         issue=issue, branch=branch, launch_id=_launch_id)
+                    return LaunchRefusal(3, f"dispatch: not starting — continue: "
+                                            f"{why or 'the launcher cannot resume this argv'}; nothing resumed")
+                spec.argv = shaped
             _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
         return spec
 
@@ -9544,8 +9553,11 @@ def _binary_word(argv: list[str], word: str) -> int | None:
     return next((i for i, a in enumerate(argv) if Path(a).name == word), None)
 
 
-def own_session_flags(argv: list[str]) -> bool:
-    """The command template already chooses or resumes a session: the dispatcher adds none."""
+def own_session_flags(argv: list[str], harness: str = "claude") -> bool:
+    """The command template already chooses or resumes a session: the dispatcher adds none.
+    codex: a template that is itself `exec resume` (its `-c` sets config, not a session)."""
+    if harness == "codex":
+        return "resume" in argv[1:3]
     return any(a in _OWN_SESSION_FLAGS or a.split("=", 1)[0] in ("--session-id", "--resume") for a in argv)
 
 
@@ -9582,6 +9594,9 @@ def _continue_session_row(root: Path, rec: dict) -> dict | None:
     `author_session` (the id and the plan blobs at the session's end head), None when either
     cannot be read. The same row is not written twice (a redone handoff)."""
     session, wt = rec.get("session_id"), rec.get("worktree")
+    if rec.get("harness") == "codex" and rec.get("evidence"):  # W1: the thread its `--json` stream named
+        import _dispatch_codex as codex_run  # noqa: PLC0415
+        session = codex_run.thread_id(Path(rec["evidence"]))
     if not (isinstance(session, str) and _SESSION_ID.fullmatch(session) and isinstance(wt, str) and wt):
         return None
     branch = str(rec.get("branch") or "")
@@ -9663,12 +9678,14 @@ def _continue_transcript(row: dict) -> bool:
                           recursive=True))
 
 
-def continue_admission(root: Path, cont: object, *, issue: int, branch: str, argv: list[str], harness: str,
-                       remote: bool, runner: str, plain: bool, records_now: list[dict]) -> dict:
+def continue_admission(root: Path, cont: object, *, issue: int, branch: str, argv: list[str], launcher: str,
+                       resumable: bool, remote: bool, runner: str, plain: bool, records_now: list[dict]) -> dict:
     """W3 (armed, execute): the cohort of this start. `refused` (rc 3, nothing spawned): a
     `continue_of` whose committed plan is not cleared at its tip. A re-validation miss is
     `fresh-ineligible` with its reason, the base's fresh start; every check reads state the
-    queue entry cannot forge. `continued` carries the session and the ledger row."""
+    queue entry cannot forge. `continued` carries the session and the ledger row. `launcher` is
+    the one this start resolved (`_launchers.resolve`), `resumable` whether its entry has a
+    `resume` slot."""
     out = {"cohort": "fresh-ineligible", "reason": "no-session-id", "session": None, "cont": None, "row": None}
     if cont is None:
         return out
@@ -9702,18 +9719,27 @@ def continue_admission(root: Path, cont: object, *, issue: int, branch: str, arg
     if not (isinstance(end, str) and _review.GIT_SHA.fullmatch(end)
             and _git(root, "merge-base", "--is-ancestor", end, cont["tip"]).returncode == 0):
         return miss("head-moved")
-    # the launcher stays null until the launcher registry names one (stream R's `resolve`)
-    if harness != row.get("harness") or row.get("launcher") is not None:
+    # the author's launcher, as R's `resolve` named it on the plan's record, must be this start's
+    if launcher != row.get("launcher") or launcher != row.get("harness"):
         return miss("harness-changed")
+    if not resumable:
+        return miss("harness-unsupported")
     if any(r.get("alive") and r.get("session_id") == cont["session"] for r in records_now):
         return miss("session-live")
-    if harness == "codex":  # the codex resume shape lands with the supervisor's resume slot
-        return miss("harness-unsupported")
-    if own_session_flags(argv):
+    if own_session_flags(argv, launcher):
         return miss("own-session-flags")
     if not _continue_transcript(row):
         return miss("transcript-missing")
     return {**out, "cohort": "continued", "reason": None, "cont": cont, "row": row}
+
+
+def continue_resume_argv(root: Path, entry, state: dict, argv: list[str], *, model: str,
+                        effort: str | None) -> list[str] | None:
+    """W4/W5: the entry's `resume` slot on the admitted session; None when it cannot."""
+    if entry.resume is None:
+        return None
+    return entry.resume({"session": state["session"], "model": model, "author_model": state["row"].get("model"),
+                         "effort": effort, "root": str(root)}, argv)
 
 
 def continue_failed(root: Path, rec: dict) -> str | None:
@@ -9722,6 +9748,10 @@ def continue_failed(root: Path, rec: dict) -> str | None:
     lid = rec.get("launch_id")
     if not lid or not continue_armed(root):
         return None
+    if isinstance(rec.get("continue_of"), dict) and rec.get("evidence"):  # W5: the receipt, before any row
+        import _dispatch_codex as codex_run  # noqa: PLC0415
+        if codex_run.resume_failed(Path(rec["evidence"])):
+            return f"its resumed session failed (resume-failed, launch {lid[:12]})"
     if any(r.get("kind") == "launch" and r.get("launch_id") == lid and "resume-failed" in (r.get("cohort"), r.get("reason"))
            for r in continue_rows(root)):
         return f"its resumed session failed (resume-failed, launch {lid[:12]})"
@@ -9738,6 +9768,10 @@ def continue_dead_resume(root: Path, rec: dict) -> None:
     if any(r.get("kind") == "launch" and r.get("launch_id") == lid and r.get("cohort") == "resume-failed"
            for r in continue_rows(root)):
         return
+    path = _record_path(root, str(rec.get("branch") or ""))
+    on_disk = _read_optional_json(path)
+    if isinstance(on_disk, dict) and on_disk.get("launch_id") == lid:  # the record says it too
+        _write_record(root, rec["branch"], {**on_disk, "continue_failed": "resume-failed"})
     _continue_append(root, {"kind": "launch", "cohort": "resume-failed", "reason": "resume-failed",
                             "session": cont.get("session"), "issue": rec.get("issue"), "branch": rec.get("branch"),
                             "launch_id": lid})
