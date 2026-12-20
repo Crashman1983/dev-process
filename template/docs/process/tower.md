@@ -184,8 +184,7 @@ CLI (`codex exec` + `codex app-server --stdio`) and uses
 `--harness codex` propagates through `queue` and `chain` except across review
 boundaries (so reviewer and implementer stay on separate families) — only a
 harness the steward chose with `--harness` travels; a cell's or the route's is
-chosen again for the next phase. Armed `autopilot.carry` also carries it across reviews
-to the next author phase, with `--model`/`--effort` (autopilot.md, "Carry"). Its commands pass the effort as
+chosen again for the next phase. Its commands pass the effort as
 `-c model_reasoning_effort={effort}`; a cell without an effort takes the
 policy's `effort_defaults` (review and plan review: `medium`), dropped with a
 note when a project's own command has no `{effort}`. A local overlay replaces

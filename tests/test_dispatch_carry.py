@@ -90,8 +90,12 @@ class Lab:
         return out
 
     def last(self, phase: str) -> dict:
-        found = [ln for ln in self.lines() if ln["phase"] == phase]
-        return found[-1] if found else {}
+        deadline = time.monotonic() + 15  # the detached fake worker writes its line asynchronously
+        while True:
+            found = [ln for ln in self.lines() if ln["phase"] == phase]
+            if found or time.monotonic() > deadline:
+                return found[-1] if found else {}
+            time.sleep(0.1)
 
 
 @pytest.fixture

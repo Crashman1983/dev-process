@@ -60,7 +60,7 @@ Erneut verschoben: das Fortsetzen nach einem Code-Review-Block und das Fortsetze
 Rückbau heißt, das Flag wieder zu entfernen. Es ist ein reines Update: Außer `template_update.py` braucht das Projekt keinen weiteren Schritt.
 
 **Geänderte Abschnitte.**
-- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms), `docs/process/tower.md` (# The tower — situation table for parallel work; ## Dispatch and the model policy)
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
 
 **Details.** Umbrella-Plan [docs/analysis/2026-12-20-codex-complete.md](docs/analysis/2026-12-20-codex-complete.md) mit den Stream-Plänen `2026-12-20-v138-{carry,approval,exit,continue}.md`; #284, #558.
 
