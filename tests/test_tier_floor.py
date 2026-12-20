@@ -613,3 +613,19 @@ def test_no_plan_carried_is_refused(render, tmp_path):
     r.add({"scripts/process/x.py": "X = 1\n"})
     rc, out = r.gate()
     assert rc == 1 and "tier floor 3 from the paths this push carries" in out and "carries no plan" in out, out
+
+
+def test_a_parser_exception_never_disarms_the_stamp_bypass(tmp_path, monkeypatch):
+    """Code review r3 (lead at the cap): a RecursionError while reading the checkout's
+    policy skips the stamps (the stricter side) instead of returning before the
+    destination's policy is read; an empty SHA list keeps the base."""
+    tf = load_script(TEMPLATE_SCRIPTS / "tier_floor.py")
+
+    def boom(_root):
+        raise RecursionError("deep")
+    monkeypatch.setattr(tf, "_worktree_arms", boom)
+    assert tf.skips_stamps(tmp_path, "a" * 40) is True
+    assert tf.skips_stamps(tmp_path, "") is False
+    monkeypatch.setattr(tf, "_worktree_arms", lambda _root: False)
+    monkeypatch.setattr(tf, "arming", lambda *_a, **_k: (_ for _ in ()).throw(RecursionError("deep")))
+    assert tf.skips_stamps(tmp_path, "a" * 40) is True

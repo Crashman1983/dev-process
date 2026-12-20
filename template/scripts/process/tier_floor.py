@@ -131,16 +131,26 @@ def skips_stamps(root: Path, shas: str) -> bool:
     known = shas.split()
     if not known:
         return False
+    # each layer on its own, and an unexpected failure (e.g. a RecursionError in a parser)
+    # skips the stamps: the stricter side, which costs a rerun, never a verdict (code review r3)
+    try:
+        if _worktree_arms(root):
+            return True
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return True
     try:
         from check_review import merge_base  # noqa: PLC0415
         try:
             base = merge_base(root)
         except Exception:  # noqa: BLE001 — an ambiguous fork: the other refs
             base = None
-        return _worktree_arms(root) or arming(
-            root, trusted_refs(root, base, tuple(s for s in known if s.strip("0"))))[0]
-    except Exception:  # noqa: BLE001
-        return False
+        return arming(root, trusted_refs(root, base, tuple(s for s in known if s.strip("0"))))[0]
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return True
 
 
 def project_rules(root: Path, refs: list[str]) -> tuple[list[Rule], str]:
