@@ -22,7 +22,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
   - Plan-Aufgaben, die ihren Test nennen.
   Keine davon gehörte zu einer offenen Entscheidung. Die vier mit offener Frage bleiben: `blocker_red_test`, `cap2_would_stop`, `changed_only_would_drop` und `i2_matched_repair`. `tier_below_floor` erscheint weiter, wenn der Tier-Boden scharf ist. Die passenden Einträge in `mechanisms.json` sind mit entfernt.
 - [optional] **Die Entscheidung zum roten Test ist festgehalten** (Owner: „Pflichtfeld bleibt (Empfohlen)“). Ein BLOCKER-Fund nennt weiter einen roten Test oder begründet in einem Satz, warum es keinen gibt; er zählt in beiden Fällen. Eine harte Regel gibt es nicht. `mechanisms.py --decisions` zeigt „Decided: required field (test or reason), no hard rule“.
-- **Die Regel für alles andere** (Dachplan, Regeltabelle):
+- [optional] **Die Regel für alles andere** (Dachplan, Regeltabelle):
   - Blockierende und verpflichtende Mechanismen bleiben, wie sie sind.
   - Flags, die aus oder opt-in sind, bleiben aus.
   - Einstellungen behalten ihre Standardwerte.

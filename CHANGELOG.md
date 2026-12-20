@@ -17,7 +17,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 **What changes.**
 - [recommended] **Five shadow measures removed** (owner: "Fünf entfernen (Empfohlen)"). `process_kpis.py shadow` no longer computes code rounds by size step, lead time from plan approval to main, accepted findings raised again, blockers by kind × origin, or plan task lines that name their test. None of them fed an open decision. The four that do stay: blockers with a test (`blocker_red_test`), a code cap of two (`cap2_would_stop`), the changed-only judge (`changed_only_would_drop`) and matched repairs (`i2_matched_repair`); `tier_below_floor` still prints when the tier floor is armed. Their `mechanisms.json` entries are removed with them.
 - [optional] **The red-test ruling is recorded** (owner: "Pflichtfeld bleibt (Empfohlen)"). A BLOCKER finding still names a red test or gives a one-sentence reason why there is none, and it counts either way. There is no hard rule. `mechanisms.py --decisions` prints "Decided: required field (test or reason), no hard rule".
-- **The rule, for everything else** (umbrella plan, rule table): blocking and required mechanisms stay as they are; flags that are off or opt-in stay off; settings keep their defaults; shadow gates and checks keep observing. Nothing is armed by default and no protection is demoted.
+- [optional] **The rule, for everything else** (umbrella plan, rule table): blocking and required mechanisms stay as they are; flags that are off or opt-in stay off; settings keep their defaults; shadow gates and checks keep observing. Nothing is armed by default and no protection is demoted.
 
 **Effect.** Less code and a shorter `shadow` report. No gate, check, hold or exit code changes.
 
