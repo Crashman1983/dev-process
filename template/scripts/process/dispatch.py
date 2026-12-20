@@ -4508,7 +4508,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           umbrella: str | None = None, part: str | None = None,
           _queued_intent: bool = False, _resume: dict | None = None, _launch_id: str | None = None,
           author_session: dict | None = None, continue_of: dict | None = None,
-          carry: dict | None = None, model: str | None = None, effort: str | None = None) -> int:
+          carry: dict | None = None, model: str | None = None, effort: str | None = None,
+          _repair_flag: str | None = None, _repair_plan_path: str | None = None) -> int:
     """Serialize real starts through worker record publication.
 
     The first-start WIP network prefetch remains outside the lock.
@@ -4528,6 +4529,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
         kw["_resume"] = _resume
     if _launch_id is not None:
         kw["_launch_id"] = _launch_id
+    if _repair_flag == "repair_plan":  # stream R: the drain's plan-fix mark, written to the record
+        kw["_repair_flag"], kw["_repair_plan_path"] = _repair_flag, _repair_plan_path
     if author_session is not None:  # continue (#558): only through the chain's queue entry
         kw["author_session"] = author_session
     if continue_of is not None:
@@ -4563,7 +4566,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            observations: list[Callable[[], None]], _fallback: dict | None = None,
            _launch_id: str | None = None, author_session: dict | None = None,
            continue_of: dict | None = None, carry: dict | None = None,
-           override_model: str | None = None, override_effort: str | None = None) -> int:
+           override_model: str | None = None, override_effort: str | None = None,
+           _repair_flag: str | None = None, _repair_plan_path: str | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -5473,6 +5477,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         rec["started"] = started_at
         if _launch_id is not None:  # U1.2: the launch id — the invocation-bound launch evidence
             rec["launch_id"] = _launch_id
+        if _repair_flag == "repair_plan":  # stream R: a plan fix (or its plan review) is marked
+            rec["repair_flag"] = "repair_plan"
+            if isinstance(_repair_plan_path, str) and _repair_plan_path:
+                rec["repair_plan_path"] = _repair_plan_path
         if _fallback:
             rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
         if plan_review and (author := _valid_author(author_session)) and continue_armed(root):
@@ -7068,6 +7076,12 @@ def _handoff_fields(e: dict, entry: dict) -> bool:
         if "launch_id" not in entry or e["repair_flag"] not in REPAIR_FLAGS:
             return False
         entry["repair_flag"] = e["repair_flag"]
+    if "repair_plan_path" in e:  # stream R: the plan a plan fix (and its plan review) is bound to
+        path = e["repair_plan_path"]
+        if entry.get("repair_flag") != "repair_plan" or not isinstance(path, str) or not path \
+                or _validate_refs([path], "plan")[1] is not None:
+            return False
+        entry["repair_plan_path"] = path
     return True
 
 
@@ -7279,7 +7293,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               refs: list[str] | tuple[str, ...] = (), lens: dict | None = None,
               resume: dict | None = None, resume_check=None,
               launch_id: str | None = None, source: dict | None = None, train_fix: dict | None = None,
-              drop_report: dict | None = None, repair_flag: str | None = None, _locked: bool = False,
+              drop_report: dict | None = None, repair_flag: str | None = None,
+              repair_plan_path: str | None = None, _locked: bool = False,
               _before_save: Callable[[], None] | None = None,
               author_session: dict | None = None, continue_of: dict | None = None,
               carry: dict | None = None, model: str | None = None, effort: str | None = None) -> bool:
@@ -7326,6 +7341,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
                 entry["drop_report"] = dict(drop_report)
             if repair_flag is not None:  # A3 R4: the flag the launch needs armed
                 entry["repair_flag"] = repair_flag
+                if repair_flag == "repair_plan" and repair_plan_path is not None:  # stream R
+                    entry["repair_plan_path"] = repair_plan_path
         if harness is not None:
             entry["harness"] = harness
         if plan_review:
@@ -7612,6 +7629,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
                                brief=e.get("brief"), refs=e.get("refs") or (), net=net,
                                lens=e.get("lens"), **({"_resume": e["resume"]} if "resume" in e else {}),
                                **({"_launch_id": e["launch_id"]} if bound else {}),
+                               **({"_repair_flag": "repair_plan", "_repair_plan_path": e.get("repair_plan_path")}
+                                  if bound and e.get("repair_flag") == "repair_plan" else {}),
                                **{k: e[k] for k in ("author_session", "continue_of", "carry", "model", "effort")
                                   if k in e})
             except _AnswerResumeChanged as exc:
@@ -7776,7 +7795,7 @@ def _veto_hold(root: Path, e: dict, why: str) -> None:
 
 def _veto_check(root: Path, e: dict) -> Callable[[dict | None], str | None]:
     def check(rec: dict | None = None) -> str | None:
-        if e.get("repair_flag") == "repair_review" and not (isinstance(rec, dict) and rec.get("remote") is not True):
+        if e.get("repair_flag") in REVIEW_REPAIR_FLAGS and not (isinstance(rec, dict) and rec.get("remote") is not True):
             # the route `start` selected (harness and cell included), right before the runner
             return "repair-remote: the selected route is remote or unknown — no enforced checkout pin"
         verdict = _launch_verdict(root, e)
@@ -7865,7 +7884,7 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
                 # trigger, not a hold; any other report — a steward's, a decision, infra — still holds,
                 # and so does a standing hold by the train's own release rules (`tower.train_holds`)
                 seen = [r for r in reports if not _the_train_drop(r, drop, branch)
-                        or (flag == "repair_review" and r.get("invocation") != src.get("invocation"))]
+                        or (flag in REVIEW_REPAIR_FLAGS and r.get("invocation") != src.get("invocation"))]
                 import tower  # noqa: PLC0415
                 if (held := tower.train_holds(root, rows=seen).get(branch)) is not None:
                     return ("launch-held", f"{branch} stands blocked ({_report.blocked_class(held)}): "
@@ -7873,9 +7892,9 @@ def _launch_verdict(root: Path, e: dict) -> tuple[str, str, object] | None:
             rep = session_report({"branch": branch, "started": src.get("started")}, seen)
         except (_report.ReportReadError, OSError, ValueError) as exc:
             return ("launch-held", f"the reports cannot be read: {exc}", None)
-        if flag == "repair_review" and (why := _review_repair_remote(root, e)):
+        if flag in REVIEW_REPAIR_FLAGS and (why := _review_repair_remote(root, e)):
             return ("repair-remote", why, None)
-        if flag == "repair_review" and rep is not None and rep.get("state") == "blocked":
+        if flag in REVIEW_REPAIR_FLAGS and rep is not None and rep.get("state") == "blocked":
             # R1: only the source's own `blocked` is read past; any later one holds, a red one too
             return ("launch-held", f"{branch} was reported blocked ({_report.blocked_class(rep)}) after the "
                                    "review block this fix repairs", rep.get("epoch"))
@@ -9714,7 +9733,9 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # Codex complete, stream C: the steward's harness, model and effort travel (`carry`)
                    "carry",
                    # Codex complete, stream A1: `--approve-for-me` in writable supervised Codex phases
-                   "codex_auto_approval")
+                   "codex_auto_approval",
+                   # close the chain, stream R: a proven round-1 plan-review block queues one plan fix
+                   "repair_plan")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
@@ -11594,6 +11615,9 @@ CHAIN_ROWS = (
     Row("unknown", "unknown", None, None, None, None, (), "hold", "steward", "judge_hold"),
     Row("owner-veto.return", "local", None, None, False, None, (), "stop, queue the deciding phase",
         "controller", "judge_owner_veto", when="open_owner_veto", reason="owner-veto"),
+    # stream R: a plan fix that blocks (an owner question too) is the steward's, never an owner route
+    Row("plan-fix.blocked", "local", "plan", ("blocked",), False, None, (), "hold", "steward",
+        "judge_plan_fix_blocked", when="plan_fix_marked", reason="plan-fix-owner"),
     Row("owner-proceed.blocked", "local", None, ("blocked",), False, None, (),
         "convert, stop, queue the same phase", "controller", "judge_owner_proceed",
         when="reversible_owner_questions_only", reason="owner-proceed"),
@@ -11623,6 +11647,10 @@ CHAIN_ROWS = (
     Row("review.blocked", "local", "review", ("blocked",), None, False, (),
         "consume, queue an execute fix, stop", "controller", "judge_review_blocked",
         when="review_block_due", reason="review-blocked"),
+    # stream R (`autopilot.repair_plan`): a supervised plan review's proven round-1 block, one plan fix
+    Row("review.plan.blocked", "local", "review", ("blocked",), None, True, (),
+        "consume, queue a plan fix, stop", "controller", "judge_plan_blocked",
+        when="plan_block_due", reason="plan-blocked"),
     Row("default", None, None, None, None, None, (), "steward", "steward", "judge_hold"),
 )
 
@@ -11951,6 +11979,9 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
         waiting = uncleared_plans(root, _out(wt_rec, "rev-parse", "HEAD"), branch) if wt_rec else []
         return Hold(f"dispatch: {branch} passed its plan review — waiting for the `-plan` pass on its "
               f"worktree" + (f" for {', '.join(waiting)}" if waiting else ""))
+    if rec.get("repair_flag") == "repair_plan" and (why := _plan_fix_review_miss(root, rec, wt_rec, branch)):
+        return Hold(f"dispatch: {branch} passed a plan review, but {why} — no execute queued, the steward "
+                    "decides", "stderr", reason=PLAN_FIX_UNREVIEWED)
     if rec.get("lens"):
         why = lens_passed(wt_rec, rec)
         if why:
@@ -11973,6 +12004,24 @@ def judge_plan_review(ctx: ChainContext) -> Hold | Advance:
                         "steward decides", "stderr", reason="rebuild-held")
     return Advance("review" if lens else "execute", bool(lens), lens,
                    note=f"dispatch: {branch} — {why}" if why else None)
+
+
+def _plan_fix_review_miss(root: Path, rec: dict, wt: Path, branch: str) -> str | None:
+    """Stream R: a plan fix's plan review clears it only when it reviewed the blocked plan
+    (`repair_plan_path` among its `plan_paths`) and that plan, at Tier 2 or higher, is cleared
+    at the worktree's head. A sibling's pass is no review of the repaired plan."""
+    path = rec.get("repair_plan_path")
+    if not isinstance(path, str) or not path:
+        return "the plan fix's review names no blocked plan"
+    if path not in (rec.get("plan_paths") or []):
+        return f"it did not review the repaired plan `{path}`"
+    try:
+        states = _plan_states(root, _out(wt, "rev-parse", "HEAD"), branch)
+    except Exception as exc:  # noqa: BLE001 — unknown is not cleared
+        return f"the plans cannot be read ({type(exc).__name__})"
+    if not any(rel == path and tier >= 2 and ok for tier, rel, ok in states):
+        return f"the repaired plan `{path}` is not cleared at Tier 2 or higher by it"
+    return None
 
 
 def _rebuild_reviewed(root: Path, branch: str, tip: str) -> bool | None:
@@ -12221,12 +12270,38 @@ def _chain_fork_point(state: ChainProgress) -> ChainProgress | None:
     return state._replace(ctx=ctx._replace(head=head), runs_gates=True)
 
 
+def _plan_fix_unreviewed(state: ChainProgress, why: str) -> ChainProgress:
+    """Stream R: a marked plan fix that would not return to plan review holds, whatever the
+    flags say now (read from its own record only)."""
+    ctx = state.ctx
+    rec = ctx.record
+    why = (f"dispatch: {rec['branch']} — the plan fix of `{rec.get('repair_plan_path')}` reported planned, "
+           f"but {why}; it never leaves plan review this way — no execute queued, the steward decides")
+    print(why, file=sys.stderr)
+    deliver_hold(ctx.root, _record_scope(rec), PLAN_FIX_UNREVIEWED,
+                 {"row": state.row.name, "phase": rec.get("phase"), "why": why.removeprefix("dispatch: ")},
+                 stamp=[state.row.name, (ctx.report or {}).get("epoch"), rec.get("started"), why],
+                 source="chain", subject={"record": rec.get("branch")}, dry_run=ctx.dry_run)
+    return state._replace(failed=why, handed=True)
+
+
 def _chain_plan_review_tier(state: ChainProgress) -> ChainProgress | None:
+    marked = state.row.name == "plan.planned" and state.ctx.record.get("repair_flag") == "repair_plan"
     if not state.runs_gates:
+        if marked and state.advance.phase == "execute":
+            return _plan_fix_unreviewed(state, "its plans cannot be read here")
         return state
     ctx = state.ctx
     branch = ctx.record["branch"]
     tier, cleared = plan_review_state(ctx.root, ctx.worktree, branch, allow_cap=state.row.name == "plan.planned")
+    if marked:
+        if tier is None or tier < 2 or cleared or (tier < 3 and not autopilot_flag(ctx.root, "tier2_review")):
+            return _plan_fix_unreviewed(state, f"its plans (Tier {tier}{', cleared' if cleared else ''}) "
+                                               "would not go back to plan review")
+        if not _repair_armed_quiet(ctx.root):
+            return _plan_fix_unreviewed(state, "`autopilot.repair` is off, so its plan review cannot carry the "
+                                               "binding to the blocked plan")
+        return state._replace(redirect=True)
     if tier is None or tier < 2 or cleared:
         return state
     if tier < 3 and not autopilot_flag(ctx.root, "tier2_review"):
@@ -12410,7 +12485,8 @@ class HandoffRefused(Exception):
 # invocation), and needs its flag at the gate and right before the spawn (R4).
 
 REPAIRS_FILE = "repairs.jsonl"  # in the queue folder: `consumed` rows of the A3 repair rows
-REPAIR_FLAGS = ("repair_review", "repair_conflict")
+REPAIR_FLAGS = ("repair_review", "repair_conflict", "repair_plan")
+REVIEW_REPAIR_FLAGS = ("repair_review", "repair_plan")  # the source review's own invocation-bound `blocked`
 
 
 def _repairs_load(root: Path) -> list[dict]:
@@ -12452,16 +12528,20 @@ def _review_repair_remote(root: Path, fix: dict | None = None) -> str | None:
     else the fix cell's harness, with that harness's own `phases.execute`. Verifying the pin on
     the remote host is a later release's."""
     fix = fix or {}
+    # stream R: a plan fix (and its plan review) reads its own phase's cell and route; an
+    # execute fix, or a dict naming no phase, reads the `fix` cell and `phases.execute` as before
+    phase = fix.get("phase") if fix.get("phase") not in (None, "execute") else "execute"
+    key = "fix" if phase == "execute" else phase
     try:
         harness = fix.get("harness")
         policy = load_policy(root, harness=harness) if harness else load_policy(root)
-        cell = cell_for(policy, fix.get("tier"), "fix", fix.get("cls"))
-        if not harness and cell.harness and cell.harness != runtime_harness(policy, "execute"):
+        cell = cell_for(policy, fix.get("tier"), key, fix.get("cls"))
+        if not harness and cell.harness and cell.harness != runtime_harness(policy, phase):
             policy = load_policy(root, harness=cell.harness)
-        remote = phase_policy(policy, "execute").get("remote")
+        remote = phase_policy(policy, phase).get("remote")
     except (SystemExit, Exception) as exc:  # noqa: BLE001 — unknown is remote (fail closed)
-        return f"the execute route cannot be read ({type(exc).__name__}) — no review repair"
-    return ("`phases.execute.remote` is set: a remote fix session gets no enforced checkout pin — "
+        return f"the {phase} route cannot be read ({type(exc).__name__}) — no review repair"
+    return (f"`phases.{phase}.remote` is set: a remote {key} session gets no enforced checkout pin — "
             "nothing spawned, the steward decides") if remote else None
 
 
@@ -12620,6 +12700,213 @@ def review_block_fix(ctx: ChainContext) -> None:
     return None
 
 
+# --- stream R: the `review.plan.blocked` row (`autopilot.repair_plan`, needs `autopilot.repair`) ---
+# A supervised plan review whose own receipt and attest commit prove a round-1 block hands off one
+# `plan` fix through `handoff_step`: the review-block repair's proof, pin, accounting and gate, a
+# `plan-block` `consumed` row, the branch's `repair_max_attempts`, and the fixed brief below with
+# the blocking report in its refs (no prompt branch). The fix's record is marked (`repair_flag`,
+# `repair_plan_path`), so it can only advance through a plan review of that same plan.
+
+PLAN_FIX_BRIEF = ("Plan fix round: the plan review blocked. Fix its blockers in the plan first, majors in "
+                  "scope or as named residuals, commit, run the gates, report `planned`.")
+PLAN_FIX_UNREVIEWED = "plan-fix-unreviewed"
+
+
+def plan_block_due(root: Path, rec: dict, rep: dict | None) -> bool:
+    """The `review.plan.blocked` row's `when`: `review_block_due` for `autopilot.repair_plan`."""
+    return bool(_repair_flag_armed(root, "repair_plan") and rep is not None and rep.get("state") == "blocked"
+                and _report.blocked_class(rep) == "red" and not rep.get("by")
+                and isinstance(rec.get("invocation"), str) and rep.get("invocation") == rec["invocation"])
+
+
+def _plan_block_launch_id(branch: str, line: str, reviewed: str) -> str:
+    return hashlib.sha256(json.dumps(["plan-block", branch, line, reviewed]).encode()).hexdigest()[:32]
+
+
+def _plan_block_no_route(root: Path, rec: dict) -> str | None:
+    """None when the chain routes the fix's `planned` back to plan review: the plan's tier at
+    the reviewed head is 3, or 2 with `autopilot.tier2_review` armed (unreadable: no route)."""
+    head = (rec.get("binding") or {}).get("head") if isinstance(rec.get("binding"), dict) else None
+    try:
+        tier = plan_review_state_at(root, head, rec["branch"])[0] if isinstance(head, str) and head else None
+        tier2 = autopilot_flag(root, "tier2_review")
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 — unknown is no route (fail closed)
+        return f"the plan's tier cannot be read ({type(exc).__name__}): no route back to plan review"
+    if tier is not None and (tier >= 3 or (tier == 2 and tier2)):
+        return None
+    return (f"a Tier {tier} plan has no route back to plan review here" + (
+        " (Tier 2 needs `autopilot.tier2_review`)" if tier == 2 else "") + " — the steward routes the fix")
+
+
+def _plan_block_path(root: Path, rec: dict, fields: dict, attest: str) -> str | None:
+    """The repo path of the plan the proven `<work>-plan` block names, at the attest commit (one
+    of the review's own `plan_paths` when it has them). None: not exactly one."""
+    work = fields.get("work")
+    if not isinstance(work, str) or not work.endswith("-plan"):
+        return None
+    key = _review.work_key(work.removesuffix("-plan"))
+    try:
+        found = []
+        for _tier, rel, _ok in _plan_states(root, attest, rec["branch"]):
+            ids = _review._plan_work_ids(_review.plan_stem(rel), _out(root, "show", f"{attest}:{rel}"),
+                                         include_dedated=True)
+            if key in {_review.work_key(i) for i in ids}:
+                found.append(rel)
+    except Exception:  # noqa: BLE001 — unreadable: unresolved
+        return None
+    paths = rec.get("plan_paths")
+    if isinstance(paths, list) and paths:
+        found = [rel for rel in found if rel in paths]
+    return found[0] if len(found) == 1 else None
+
+
+def _plan_part_cap(root: Path, branch: str, rnd: int) -> str | None:
+    """An umbrella part's own `rounds=` cap for the branch: the block's round must be below it.
+    No umbrella (or none bound to the branch): None; an unreadable umbrella counts as reached."""
+    try:
+        if not process_git.repo_probe(root):
+            return None
+        snapshot = _umbrella.probe(root, tip=None)
+        if not snapshot.active:
+            return None
+        parts = [p for p in _umbrella.all_parts(_umbrella.authority(root, snapshot)) if p.branch == branch]
+    except Exception as exc:  # noqa: BLE001 — unknown is reached (fail closed)
+        return f"the umbrella policy cannot be read ({type(exc).__name__}): the part's round cap counts as reached"
+    for part in parts:
+        if part.rounds is not None and rnd >= part.rounds:
+            return (f"{part.umbrella}/{part.id}: plan round {rnd} reached the part's own cap {part.rounds} — "
+                    "the existing cap path decides")
+    return None
+
+
+def _plan_block_spent(root: Path, branch: str, attest: str, lid: str) -> tuple[str, str] | None:
+    """I2 for a plan block: a `consumed` row of this attest commit without its entry is a repeat;
+    the branch's other `plan-block` rows count against `autopilot.repair_max_attempts`."""
+    rows = [r for r in _repairs_load(root) if r["repair"] == "plan-block" and r["branch"] == branch]
+    entries = queue_load(root)
+    if any(r["oid"] == attest for r in rows) and not any(e.get("launch_id") == lid for e in entries):
+        return "repair-repeat", f"the plan block at {attest[:12]} was repaired before"
+    limit = _repair_max_attempts(root)
+    if len({r["oid"] for r in rows if r["oid"] != attest}) >= limit:
+        return "repair-limit", f"{branch} spent its {limit} plan repair(s) (`autopilot.repair_max_attempts`)"
+    return None
+
+
+def plan_fix_marked(root: Path, rec: dict, rep: dict | None) -> bool:
+    """The `plan-fix.blocked` row's `when`: the record is a plan fix (its own mark only)."""
+    return rec.get("repair_flag") == "repair_plan"
+
+
+def judge_plan_fix_blocked(ctx: ChainContext) -> Hold:
+    return Hold(f"dispatch: {ctx.record['branch']} — the plan fix reported blocked: it keeps its plan-review "
+                "requirement, so no owner-proceed or owner-answer route resumes it; the steward decides",
+                "stderr", reason="plan-fix-owner", actor="steward")
+
+
+def judge_plan_blocked(ctx: ChainContext) -> Hold | Advance:
+    """`review.plan.blocked`: hold conditions first (each named, nothing launched), else one
+    `plan` fix through the handoff step (`plan_block_fix`)."""
+    root, rec, branch = ctx.root, ctx.record, ctx.record["branch"]
+
+    def held(reason: str, why: str) -> Hold:
+        return Hold(f"dispatch: {branch} — plan block not repaired: {why}", "stderr", reason, "controller")
+
+    if rec.get("quick"):
+        return held("repair-quick", "a quick run's plan block")
+    if rec.get("lens"):
+        return held("block-unproven", "a second lens's block: the steward decides")
+    try:
+        tier = rec.get("tier") if rec.get("tier") is not None else plan_tier_on_origin(root, branch)
+    except Exception as exc:  # noqa: BLE001 — the fix's route is unknown: remote (fail closed)
+        return held("repair-remote", f"the fix's tier cannot be read ({type(exc).__name__})")
+    if why := _review_repair_remote(root, {"phase": "plan", "tier": tier, "cls": rec.get("cls")}):
+        return held("repair-remote", why)
+    if why := _plan_block_no_route(root, rec):
+        return held("repair-no-route", why)
+    reason, why, proof = _review_block_proof(root, rec)
+    if reason:
+        return held(reason, why)
+    attest = proof["attest"]
+    wt = Path(rec["worktree"]) if rec.get("worktree") else None
+    if moved := _train_fix_pin(root, branch, attest, checkout=wt):
+        return held("repair-moved", moved)
+    try:
+        block, ambiguous = _standing_review(root, branch, ctx.issue, tip=attest, phase="plan")
+    except Exception as exc:  # noqa: BLE001 — unknown is no proof
+        return held("lineage-unreadable", f"the standing plan review cannot be read ({type(exc).__name__})")
+    if ambiguous:
+        return held("block-ambiguous", "equally ranked plan blocks disagree on the report binding")
+    if block is None or block != proof["fields"]:
+        return held("block-unproven", "the standing plan review at the attest commit is not this block")
+    try:
+        rnd = int(block.get("round") or 0)
+    except (TypeError, ValueError):
+        rnd = 0
+    if not rnd:
+        return held("block-unproven", "the block names no round")
+    if rnd >= _review.PLAN_ROUND_CAP:
+        return held("round-cap", f"plan round {rnd} reached the plan review cap {_review.PLAN_ROUND_CAP}: "
+                                 "the steward decides")
+    if why := _plan_part_cap(root, branch, rnd):
+        return held("round-cap", why)
+    if _plan_block_path(root, rec, proof["fields"], attest) is None:
+        return held("block-unproven", "the block's plan cannot be resolved to exactly one plan file")
+    if why := _unresolved_decision(root, branch, attest):
+        return held("owner-question", f"{branch} waits on the owner: {why}")
+    lid = _plan_block_launch_id(branch, proof["line"], proof["reviewed"])
+    try:
+        spent = _plan_block_spent(root, branch, attest, lid)
+    except (_QueueReadError, OSError, SystemExit, Exception) as exc:  # noqa: BLE001
+        return held("repairs-unreadable", str(exc))
+    if spent:
+        return held(*spent)
+    return Advance(phase="plan", effect="plan_block_fix")
+
+
+def plan_block_fix(ctx: ChainContext) -> None:
+    """The effect: `consumed` (repairs.jsonl), then the plan-fix entry, then the source's
+    retirement — one `handoff_step`, under the queue lock and the branch lock, with the repeat,
+    the limit and the part cap rechecked there. A failure is said on stderr (held); nothing is
+    launched here."""
+    root, rec, branch = ctx.root, ctx.record, ctx.record["branch"]
+    reason, why, proof = _review_block_proof(root, rec)
+    if reason:
+        print(f"dispatch: {branch} — the plan block changed under the tick ({why})", file=sys.stderr)
+        return None
+    attest = proof["attest"]
+    path = _plan_block_path(root, rec, proof["fields"], attest)
+    if path is None:
+        print(f"dispatch: {branch} — the blocked plan cannot be resolved; nothing queued", file=sys.stderr)
+        return None
+    try:
+        rnd = int(proof["fields"].get("round") or 0)
+    except (TypeError, ValueError):
+        rnd = 0
+    lid = _plan_block_launch_id(branch, proof["line"], proof["reviewed"])
+    tier = rec.get("tier") if rec.get("tier") is not None else plan_tier_on_origin(root, branch)
+    found = _review.blocking_report(root, tip=attest, block=proof["fields"], plan=True)
+    refs, why = _validate_refs([found[0]] if found else [], "plan", root)
+    successor = {"issue": ctx.issue, "phase": "plan", "tier": tier, "branch": branch, "cls": rec.get("cls"),
+                 "launch_id": lid, "train_fix": {"offer_id": lid, "oid": attest},
+                 "drop_report": _report_identity(ctx.report), "repair_flag": "repair_plan",
+                 "repair_plan_path": path, "brief": PLAN_FIX_BRIEF, "refs": [] if why else refs}
+    consume = {"kind": "consumed", "repair": "plan-block", "branch": branch, "oid": attest, "launch_id": lid}
+
+    def recheck(_current: dict) -> str | None:
+        if not rnd:
+            return "block-unproven: the block names no round"
+        if spent := _plan_block_spent(root, branch, attest, lid):
+            return f"{spent[0]}: {spent[1]}"
+        if capped := _plan_part_cap(root, branch, rnd):
+            return f"round-cap: {capped}"
+        return None
+    try:
+        handoff_step(root, rec, successor, recheck=recheck, consume=consume)
+    except (HandoffRefused, _QueueReadError) as exc:
+        print(f"dispatch: {branch} — {exc}", file=sys.stderr)
+    return None
+
+
 def handoff_step(root: Path, rec: dict, successor: dict | None, *, retire: bool = True,
             recheck: Callable[[dict], str | None] | None = None, bind: dict | None = None,
             offer_tip: str | None = None, consume: dict | None = None) -> dict | None:
@@ -12733,6 +13020,9 @@ def _chain_handoff(state: ChainProgress) -> ChainProgress | None:
                      (None if lens["harness"] == runtime_harness(load_policy(root), "review") else lens["harness"]),
                      "cls": rec.get("cls"), "lens": lens}
         successor.update(continue_carry(root, rec, successor))
+        if plan_review and rec.get("phase") == "plan" and rec.get("repair_flag") == "repair_plan":
+            # stream R: the plan fix's plan review is bound to the blocked plan (`judge_plan_review`)
+            successor.update(repair_flag="repair_plan", repair_plan_path=rec.get("repair_plan_path"))
     try:
         handoff_step(root, rec, successor, offer_tip=adv.offer_tip if successor is None else None)
     except HandoffRefused as exc:
