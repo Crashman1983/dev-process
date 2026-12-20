@@ -10,6 +10,33 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.139.0 — Gates and evidence: a tier floor from the touched paths, cleaner merges of main · 2026-12-20
+
+**Why.** The ninth roadmap release. Several gate and evidence items had been rolled since the prove-or-remove release: a plan could declare a lower tier than the paths it touches demand, a rebase in `finish` stopped on conflicts a merge resolves cleanly, a clean merge of main cost a new UI before/after pair, and the quarantine refused the common `uv run` form. The owner set the order: Codex, then gates and evidence, then decisions on data.
+
+**What changes.** Everything that changes a decision is opt-in, one flag per mechanism (Update). With every flag off, the decisions equal the previous release.
+- [optional] **Tier floor** (`review_evidence.tier_floor` in `docs/process/model-policy.local.json`, #275). Armed on the integration branch, gate code and the paths in an optional `docs/process/risk-paths.local.json` raise the floor of a push; the review gate refuses a merge push whose plan declares a tier below it, naming each path and rule. A branch cannot arm the floor or change its rules for itself. A plan line `tier-below-floor: <reason>` lifts the finding to a note and is counted in `process_kpis.py shadow`. A push that reaches floor 2 or more without a plan is refused. While armed, a push with a known destination neither reads nor writes the reusable green stamps.
+- [optional] **Merge fallback in `finish`** (`checks.finish_merge` in `docs/process/testing.local.json`, #536). Armed, when the rebase stops on conflicts that a merge of the integration branch resolves cleanly, `finish` aborts the rebase and merges instead. Main never fast-forwards onto the branch's merge: `finish` lands a commit with main's old tip as first parent, pushes that exact commit only while origin is still at the tip it read, and refuses otherwise.
+- [optional] **D8 across a clean merge** (`checks.d8_clean_merge`, #537). Armed, a `ui-check: n/a` stays valid on an ordinary push when every later commit is a conflict-free merge of an integration commit whose tree equals git's own merge, and no `usability: not usable` line is on the range.
+- [optional] **Quarantine through uv** (`checks.quarantine_uv`, needs `checks.quarantine`). Armed, a branch-push step `uv run [--frozen|--locked] python -m pytest …` counts as a direct pytest run for the quarantine when the launcher checks show that uv starts the project environment's own interpreter, checked before and after the run.
+
+**Effect.** A plan cannot ship gate code or other risky paths below the tier they need, and ordinary merges of main stop costing a rebase stop or a new UI evidence pair.
+
+**Owner decisions.** "Autonom weiter (Empfohlen)": the lead ran this release end to end. The order of releases stays "A → B → C (Empfohlen)".
+
+**Known limitations — roadmap deviations.** Cut by the lead at the plan cap and rolled to a later release: content-scoped gates (#369; after narrowing only one gate was left and lost-stop paths stayed open — the next attempt checks content inside each gate), receipt binding to the environment (the fourth non-convergence — the next attempt takes the digest inside the run), the `via=` finding token (it changes finding identity and the pinned supervised review input), the D8 work-id grouping (#537, second part) and the remote pin check for a review repair. Narrowed: the tier floor has no cross-stack rule (#275 AC-2) and adds no line to `/plan` or to any review bundle — the floor shows in the gate's own output (#275 AC-4/5); the D8 rule applies only to ordinary push legs, never train legs; the merge fallback covers the remote landing only, a local landing without a remote keeps the base; the uv form accepts only `python -m pytest`, not the `pytest` entry point or `--no-sync`.
+
+**Residuals.** A pure update that deletes a released gate file, or a train passenger that restores a gate file to the release, can still raise the floor (a false refusal, never a false green). With both merge flags armed, the merge push of a landing commit can still hit the D8 stop. The rollback check and reset in `finish` are two git calls. A uv release that moves the environment or the interpreter sends the step back to the retry ladder.
+
+**Flags-off differences.** A launcher or interpreter path that is not a regular file (for example a FIFO) is now refused at once instead of being read (fail-closed hardening). The pre-push hook passes the destination's old SHA to the gates in an environment variable that only the armed floor reads. `review_evidence.tier_floor`, `checks.finish_merge`, `checks.d8_clean_merge` and `checks.quarantine_uv` are new known keys; unset, they change nothing.
+
+**Update.** `template_update.py` as usual. Arm one flag at a time per project, each for a 14-day window: `review_evidence.tier_floor` (optionally with `docs/process/risk-paths.local.json`); `checks.finish_merge`; `checks.d8_clean_merge`; `checks.quarantine_uv` (with `checks.quarantine`). Rollback is unsetting the flag. A pure update: no project step beyond `template_update.py`.
+
+**Changed sections.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
+
+**Details.** Umbrella plan [docs/analysis/2026-12-20-gates-evidence.md](docs/analysis/2026-12-20-gates-evidence.md) with the stream plans `2026-12-20-v139-{floor,gates,evidence,merge}.md`; #275, #369, #536, #537.
+
 ## v2.138.0 — Codex complete: the steward's choice travels, Codex approves in writable phases · 2026-12-20
 
 **Why.** The eighth roadmap release. The previous release put every phase behind one launch seam but cut what Codex still lacked: a steward's harness, model and effort choice was lost at the next hand-over, and a supervised Codex worker could not approve its own actions in a writable phase. The owner set the order of the next releases: Codex first, then gates and evidence, then decisions on data.

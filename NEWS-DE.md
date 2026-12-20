@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.139.0 — Gates und Belege: ein Tier-Boden aus den berührten Pfaden, sauberere Merges von main
+
+Ein Projekt kann das Review-Gate jetzt einen Mindest-Tier aus den Pfaden verlangen lassen, die eine Änderung berührt. Gate-Code und vom Projekt gelistete Pfade brauchen den Tier, den sie verdienen. Ein Plan darunter wird abgelehnt, außer er nennt einen Grund. `finish` kann mergen statt anzuhalten, wenn ein Rebase Konflikte hat, ein Merge aber sauber durchgeht. Ein sauberer Merge von main kostet kein neues UI-Belegpaar mehr. Die Quarantäne nimmt außerdem `uv run python -m pytest` an. Jedes davon wird pro Projekt einzeln eingeschaltet.
+
+Bekannte Grenzen: Ins spätere Release verschoben sind die inhaltsbezogenen Gates, die Bindung der Belege an die Umgebung, das `via=`-Token, die Gruppierung nach Work-ID und die Remote-Pin-Prüfung. Das CHANGELOG nennt sie.
+
 ## v2.138.0 — Codex fertig: die Wahl des Stewards reist mit, Codex gibt in schreibenden Phasen selbst frei
 
 Wählt der Steward für eine Arbeit Harness, Modell oder Effort, kann diese Wahl jetzt mit der Arbeit durch alle späteren Phasen reisen und geht bei der nächsten Übergabe nicht mehr verloren. Ein einzelner Start kann Modell oder Effort einer Phase überschreiben. Ein überwachter Codex-Worker kann in einer schreibenden Phase seine Aktionen über die automatische Prüfung des CLI selbst freigeben. Beides wird pro Projekt einzeln eingeschaltet.
