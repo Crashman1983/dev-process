@@ -107,7 +107,8 @@ hold per source invocation (scope `cold-start:<branch>`). Its detail names the
 question, the branch, the report note (quoted as data) and the command: the
 argv `autopilot.cold_start_command` plus a brief file the tick writes under
 the queue folder (`cold-start/`). The owner runs the command; the started
-Tower claims the lease. The tick never starts a process for cold start.
+Tower claims the lease. Unless `autopilot.cold_start_launch` is armed (below),
+the tick never starts a process for cold start.
 Only a positively classified non-owner question qualifies: the branch's own
 plans carry exactly one open `DECISION NEEDED` line, it names no owner (no
 `owner:` form, no `q=` id), and none of the owner route's words claims it; no
@@ -126,6 +127,33 @@ refused when it carries one. The hold closes when its input changes: the
 report is superseded, the record is stopped, or a lease goes live. An
 acknowledged but unanswered owner question past its dwell limit is not
 eligible; the dwell clock shows it.
+
+**Automatic launch (`autopilot.cold_start_launch`, off by default; needs
+`autopilot.cold_start` and `autopilot.lease`).** Armed, a `cold-start-due`
+hold that nobody answers starts its own command once its launch window has
+passed (`autopilot.cold_start_window_minutes`, 5 to 1440, default 60). The
+tick first writes a `window` row to the launch record (`launches.jsonl` under `cold-start/`, with its
+`launch_id`, its own brief `cold-start/<launch_id>.md` and its deadline),
+then shows the hold with `launches_at`, the `launch_id` and the veto command
+`dispatch.py cold-start veto <key>`; a window whose hold never reached the
+board never starts. The key names the question (branch, invocation and the
+question text), so a new commit or a second note keeps its veto and its one
+turn; another argv, window, report or question opens a fresh window. Past
+the deadline the tick starts the command once, through `launch()`: under the
+branch lock and then the lease lock it rechecks the record, the reports, the
+question (with the protected-path rule), the owner veto, the brief, the
+policy, the lease and the shown hold, writes an `intent` row, claims the
+lease for the turn (`PROCESS_LEASE_CREDENTIAL`, `PROCESS_COLD_START_LAUNCH`),
+rechecks once more and spawns. `dispatch stop`, an owner veto, `lease claim`
+and the cold-start veto each land before that recheck, where they win, or
+after the spawn, where they say so. One turn per question: an `intent` ends
+automatic starts for good. An `intent` with neither `spawned` nor `failed`
+holds `cold-start-unproven` (outcome unknown, never retried; it stays shown
+under a live lease); a failed start (`failed`) releases the lease and gives
+the owner the command back, as does a turn that ended without resolving the
+question. A remote record, a gone worktree, an unreadable launch record,
+lease or policy keep the manual hold. A dry run writes nothing and prints
+`would start`.
 
 ## Repair rows
 

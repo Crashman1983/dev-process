@@ -1200,7 +1200,8 @@ def _veto_lock(root: Path, branch: str, action: str):
         return contextlib.nullcontext()
     d = _dispatch()
     try:
-        armed = d.autopilot_flag(root, "repair") or d.autopilot_flag(root, "execute_publish")
+        armed = (d.autopilot_flag(root, "repair") or d.autopilot_flag(root, "execute_publish")
+                 or d.autopilot_flag(root, "cold_start_launch"))  # K: a cold-start launch's recheck
     except (Exception, SystemExit):  # noqa: BLE001 — the policy cannot be read: lock anyway (harmless)
         armed = True
     return d._review_slot_lock(root, branch) if armed else contextlib.nullcontext()
