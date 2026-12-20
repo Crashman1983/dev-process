@@ -184,6 +184,48 @@ the chain (`resume-failed`). `mechanisms.py` compares the cohorts
 The fix arm, agy, codex and remote runs never continue: an armed codex execute
 starts fresh, as without the flag.
 
+## Carry
+
+**Carry (`autopilot.carry`, off by default; needs `autopilot.repair`, refused
+at policy load without it).** Armed, the steward's own choices of an author
+start — `--harness`, `--model`, `--effort` — travel with the work as one
+`carry` field (`{harness, model, effort}`, each part null or set): the start's
+record holds it, and every successor built from that record gets it — the
+chain's next phase, the plan review and its second lens, the fix after a proven
+code-review block, the owner-veto, owner-proceed and owner-answer returns, the
+drain's veto replacement of a queued row and the stale-lens replacement, a
+rerouted review and the family fallback. A review copies the carry and never
+applies it: its route, cell, lens and parity choice are the base's. An author
+start applies it only while the flag is armed at that start, and only when both
+the base route of the cell that runs and the route with the carried harness are
+local; each part
+fills only a choice the start was not given. A carried launch records
+`harness_source: "carry"` (and `model_source`/`effort_source: "carry"`) plus
+`carried: true`; `carried_harness` passes only `flag`, so after disarming every
+later start and return is the base's. `dispatch list` and the queue print show
+`carry <harness> · model M · effort E`. Not carried: the class, the mode, the
+fix a train drop queues from its offer, and a veto return with no record left
+(both start fresh), and the veto-return command printed for the steward (the
+base's). A stale lens deleted for a queued plain plan review gives
+its carry to that row only when it is for the same branch and has none or the
+same one; otherwise both rows stay and a steward line names it. Unarmed, the
+drain deduplicates as the base, whatever carry a row still holds.
+
+**Overrides (`start`/`queue add --model M --effort E`, no flag: the option is
+the opt-in).** Author phases only — a review, plan review, lens or fallback
+refuses either (rc 2), and so does `start --enqueue` (queue intents keep their
+fields). The model must be one some cell of the variant that runs the start
+names (the refusal lists them), the effort one of the cell efforts. The command
+must carry each through its one slot — `{model}` after `--model`/`-m`;
+`{effort}` after `--effort`, as `--effort={effort}` or as
+`-c model_reasoning_effort={effort}` (or the pair `autopilot.codex_isolation`
+adds), before any `--` terminator — with no other model or effort literal, and
+the built argv must name
+exactly that model and effort; otherwise rc 2 and nothing spawns. A command
+launcher refuses overrides. A `queue add` whose phase is already queued with
+other overrides is refused (rc 2). The record says `model_source`/`effort_source:
+"override"` and the dry run prints both. Armed, the overrides are carry parts.
+
 ## Codex approval
 
 **Codex approval (`autopilot.codex_auto_approval`, off by default).** Armed, a
