@@ -196,6 +196,19 @@ def _no_new_fields(rec: dict | None, launch: dict | None = None) -> None:
         assert launch is None or name not in launch["record"], name
 
 
+def _golden_fields(rec: dict | None, launch: dict | None = None) -> None:
+    """The goldens' records after stream R: every start names its `launcher` (always-on
+    visibility, #382), `session_id` stays absent until a launcher knows one."""
+    for got in (rec, None if launch is None else launch["record"]):
+        if got is not None:
+            assert isinstance(got.get("launcher"), str) and "session_id" not in got, got
+
+
+# R4's one allowed output difference: an unsupervised `codex` word warns (by its exact text)
+R4_WARNING = ('dispatch: WARNING: plan runs the codex command word without the supervisor — '
+              'set "launcher": "codex" on the cell to supervise it')
+
+
 def _strip_new(rec: dict | None) -> dict | None:
     return None if rec is None else {k: v for k, v in rec.items() if k not in NEW_FIELDS}
 
@@ -317,7 +330,7 @@ def test_golden_local_detached(lab, capsys):
     got = {}
     run = _start(d, spy, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
     rec = _record(d, out, "7-seam")
-    _no_new_fields(rec)
+    _golden_fields(rec)
     got["claude"] = {**run, "calls": spy.calls[:], "record": _strip_new(rec)}
     assert run["rc"] == 0 and run["marked"] == 1 and spy.calls[-1]["marked_at_entry"] == 0
     assert spy.calls[-1]["argv"][0] == "nice"
@@ -326,8 +339,10 @@ def test_golden_local_detached(lab, capsys):
     _codex_cell(out, "plan", Path(os.environ["PATH"].split(os.pathsep)[0]) / "codex")
     run = _start(d, spy, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
     rec = _record(d, out, "7-seam")
-    _no_new_fields(rec)
+    _golden_fields(rec)
     assert run["rc"] == 0 and "invocation" not in rec and [c["kind"] for c in spy.calls] == ["popen"]
+    assert run["out"].count(R4_WARNING) == 1
+    run = {**run, "out": [line for line in run["out"] if line != R4_WARNING]}
     got["codex_cell"] = {**run, "calls": spy.calls[:], "record": _strip_new(rec)}
     golden("local_detached", norm(got))
 
@@ -339,7 +354,7 @@ def test_golden_local_tmux_and_agy_grants(lab, capsys):
     got = {}
     run = _start(d, spy, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
     first = _record(d, out, "7-seam")
-    _no_new_fields(first)
+    _golden_fields(first)
     assert run["rc"] == 0 and run["marked"] == 1 and spy.calls[-1]["kind"] == "tmux_start"
     assert Path(first["grant_file"]).is_file()
     got["first"] = {**run, "calls": spy.calls[:], "record": _strip_new(first),
@@ -351,7 +366,7 @@ def test_golden_local_tmux_and_agy_grants(lab, capsys):
     first_grant = Path(first["grant_file"])
     run = _start(d, spy, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
     second = _record(d, out, "7-seam")
-    _no_new_fields(second)
+    _golden_fields(second)
     assert run["rc"] == 0 and spy.killed == ["@7"]
     got["second"] = {**run, "calls": spy.calls[:], "record": _strip_new(second), "killed": spy.killed,
                      "first_grant_left": first_grant.exists() and first_grant != Path(second["grant_file"])}
@@ -371,7 +386,7 @@ def test_golden_supervised_arms(sup, capsys, monkeypatch):
         rec = _record(d, out, "7-widget")
         assert run["rc"] == 0, run
         launch = _launch_json(rec)
-        _no_new_fields(rec, launch)
+        _golden_fields(rec, launch)
         if name == "codex_review":
             assert "--output-schema" in launch["argv"] and "-o" in launch["argv"]
         got[name] = {**run, "calls": spy.calls[:], "record": _strip_new(rec),
@@ -393,7 +408,7 @@ def _agy_review(out, d, spy, capsys) -> dict:
     rec = _record(d, out, "7-widget")
     assert run["rc"] == 0, run
     launch = _launch_json(rec)
-    _no_new_fields(rec, launch)
+    _golden_fields(rec, launch)
     assert rec["harness"] == "antigravity" and launch["argv"][0].endswith("bwrap")
     return {**run, "calls": spy.calls[:], "record": _strip_new(rec),
             "launch": {**launch, "record": _strip_new(launch["record"])}}
@@ -426,7 +441,7 @@ def test_golden_remote_arms(lab, capsys, tmp_path):
     _remote(out, script, "tmux")
     run = _start(d, spy, capsys, root=out, issue=7, phase="review", tier=2, branch="7-seam")
     rec = _record(d, out, "7-seam")
-    _no_new_fields(rec)
+    _golden_fields(rec)
     assert run["rc"] == 0 and rec["exit_file"] and spy.calls[-1]["cwd"] == str(out)
     got["tmux"] = {**run, "calls": spy.calls[:], "record": _strip_new(rec)}
     d._record_path(out, "7-seam").unlink()
@@ -434,7 +449,7 @@ def test_golden_remote_arms(lab, capsys, tmp_path):
     _remote(out, script, None)
     run = _start(d, spy, capsys, root=out, issue=7, phase="review", tier=2, branch="7-seam")
     rec = _record(d, out, "7-seam")
-    _no_new_fields(rec)
+    _golden_fields(rec)
     assert run["rc"] == 0 and rec["handover"] == "session-abc"
     got["run"] = {**run, "record": _strip_new(rec), "handover": json.loads(mark.read_text())}
     golden("remote", norm(got))

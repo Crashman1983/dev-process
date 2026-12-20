@@ -171,7 +171,7 @@ below `PROCESS_DISK_FLOOR_GB` (2 GiB free) and warn at `PROCESS_DISK_LIMIT_PCT`
 `worker_nice` (default 10).
 
 **Effort per cell.** A policy cell is a model id or `{"model": …,
-"effort": "minimal|low|medium|high|xhigh|max", "command": …}` (`{effort}`
+"effort": "minimal|low|medium|high|xhigh|max", "command": …, "launcher": …}` (`{effort}`
 must appear in `command` when set; dropped otherwise). Workers receive
 `PROCESS_EFFORT`, and `process_kpis.py models` tracks `model (effort)`. The
 model has one owner: `start` refuses if the phase's command file declares
