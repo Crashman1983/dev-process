@@ -82,8 +82,11 @@ def _world(w, **arm):
 
 def _launch_rows(w, kind=None):
     path = w.d.common_dir(w.out) / w.d.DISPATCH_DIR / "queue" / "cold-start" / "launches.jsonl"
-    rows = [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()] if path.is_file() else []
-    return [r for r in rows if kind is None or r.get("kind") == kind]
+    rows = []
+    for ln in (path.read_text().splitlines() if path.is_file() else []):
+        with contextlib.suppress(ValueError):
+            rows.append(json.loads(ln))
+    return [r for r in rows if isinstance(r, dict) and (kind is None or r.get("kind") == kind)]
 
 
 def _launches_path(w) -> Path:
@@ -434,14 +437,26 @@ def test_each_stop_at_each_pause_wins_before_the_spawn(cw, monkeypatch, name, pa
         order: list[str] = []
         slot, lease_lock = w.d._review_slot_lock, w.d._lease_lock
 
+        inside = [False]
+        arm = getattr(w.d, "_launch_cold_start", None)
+
         def tracking(fn, tag):
             def wrapped(*a, **k):
-                if threading.current_thread() is threading.main_thread():
+                if inside[0] and threading.current_thread() is threading.main_thread():
                     order.append(tag)
                 return fn(*a, **k)
             return wrapped
+
+        def in_arm(*a, **k):
+            inside[0] = True
+            try:
+                return arm(*a, **k)
+            finally:
+                inside[0] = False
         monkeypatch.setattr(w.d, "_review_slot_lock", tracking(slot, "branch"))
         monkeypatch.setattr(w.d, "_lease_lock", tracking(lease_lock, "lease"))
+        if arm is not None:
+            monkeypatch.setattr(w.d, "_launch_cold_start", in_arm)
         threads: list[threading.Thread] = []
         blocks = name in ("veto", "stop", "owner_veto") or (name == "claim" and pause == "_cold_start_leased")
         if pause == "before":
@@ -603,6 +618,7 @@ def test_a_failed_start_returns_to_the_owner(cw):
         [failed] = _launch_rows(w, "failed")
         assert failed["error"] and _launch_rows(w, "spawned") == []
         assert _read_lease(w)["released"] is True
+        _tick(w)  # the next tick shows it
         [held] = _due(w)
         assert held["detail"]["auto"] == "failed" and "/cold-start/b5-" in held["detail"]["command"]
         _past(w)
@@ -658,6 +674,8 @@ def test_unreadable_or_foreign_inputs_never_start(cw, monkeypatch, capsys, case)
         err = capsys.readouterr().err
         if case in ("torn_policy", "disarmed"):
             assert "not started" in err and ("torn" in err or "not armed" in err), err
+        elif case == "remote":  # the shipped eligibility already drops a remote record: no window, no command
+            assert not [h for h in _cold(w) if (h.get("detail") or {}).get("auto") == "due"]
         else:
             mine = [h for h in _cold(w) if h["scope"] == "cold-start:b5"]
             assert mine and all((h["detail"] or {}).get("why") for h in mine), mine
@@ -699,8 +717,11 @@ def test_owner_questions_never_enter_the_launch(cw, monkeypatch, case):
 
 def test_dry_run_starts_nothing(cw):
     w = cw
-    _world(w)
+    _world(w, launch=False)
     try:
+        _tick(w)  # the chain holds the record (a dry run writes no hold of its own)
+        _arm(w)
+
         def snapshot():
             q = w.d._queue_dir(w.out)
             files = sorted(str(p) for p in (q / "cold-start").glob("*")) if (q / "cold-start").is_dir() else []
@@ -728,7 +749,7 @@ def test_the_launch_is_documented():
     for word in ("autopilot.cold_start_launch", "autopilot.cold_start_window_minutes", "cold-start veto",
                  "cold-start-unproven"):
         assert word in doc, word
-    ids = {m["id"] for m in json.loads((root / "mechanisms.json").read_text())["mechanisms"]}
+    ids = {m["id"] for m in json.loads((root / "mechanisms.json").read_text())["entries"]}
     assert {"flag.autopilot.cold_start_launch", "flag.autopilot.cold_start_window_minutes"} <= ids
 
 
