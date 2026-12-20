@@ -115,7 +115,7 @@ class Runs:
 
         def popen(argv, *a, **k):
             argv = list(argv)
-            if any(marker in str(x) for x in argv):
+            if Path(str(argv[0])).name != "git" and any(marker in str(x) for x in argv):
                 self.calls.append({"argv": argv, "env": dict(k.get("env") or {}), "cwd": str(k.get("cwd"))})
             return inner(argv, *a, **k)
         monkeypatch.setattr(d.subprocess, "Popen", popen)
@@ -206,8 +206,8 @@ def test_policy_details_match_harness_variant_start(sup, capsys):
     cell = d.cell_for(variant, 2, "execute")
     effort, _note = d.effective_effort(variant, "execute", cell, d.command_of(variant, "execute", cell))
     detail = next((lines[i + 1] for i, ln in enumerate(lines) if ln.startswith("execute: ")), "")
-    assert detail.startswith("  launcher codex · harness codex · effort "), (detail, lines)
-    assert f"model {cell.model}" in detail and (f"effort {effort} " in detail if effort else "effort -" in detail)
+    assert detail.startswith(f"  launcher codex · harness codex · model {cell.model} · effort {effort or '-'} ("), \
+        (detail, lines)
     run = _go(d, capsys, root=out, issue=7, phase="execute", tier=2, branch="7-widget", dry_run=True)
     assert run["rc"] == 0, run
     assert "UNVERIFIED Codex argv preview" in run["out"]

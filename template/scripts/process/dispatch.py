@@ -5288,6 +5288,47 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         launcher=launcher)))
 
 
+def policy_details(root: Path, policy: dict, cell_key: str, cell: Cell, *, tier: int | None, cls: str | None,
+                   harness: str | None, parity: bool) -> list[str]:
+    """R5 (#382): what one cell really runs — launcher, harness, model, effort and its source —
+    through the functions `_start` uses (`pinned_harness`, `effective_cell`, `launch_command`,
+    `effective_effort`, `_launchers.resolve`). A review whose harness the route picks at start
+    says `harness route`."""
+    phase = base_phase(cell_key)
+    source = "flag" if harness else "base"
+    routed = False
+    if not harness and cell.harness:
+        source, harness = "cell", pinned_harness(policy, phase, cell)
+    elif not harness and phase == "review" and not phase_policy(policy, phase)["remote"]:
+        routed = True
+    policy, pp, cell = effective_cell(root, policy, phase=phase, tier=tier, cell_key=cell_key, cls=cls,
+                                      harness=harness, harness_source=source)
+    remote = pp["remote"]
+    effort, note = effective_effort(policy, cell_key, cell, launch_command(policy, cell_key, cell))
+    named, _src = _launchers.explicit(policy, phase, cell)
+    command_launcher = _launchers.is_command(policy, named) and not remote
+    try:
+        word = named if command_launcher else os.path.basename(_command_word(
+            build_argv(policy, cell.model, "", "", None, phase, effort, cell.command)))
+    except ValueError:
+        word = ""
+    codex = harness == "codex" or (not remote and word == "codex" and (
+        named == "codex" or (parity and phase == "review")))
+    agy_review = word == "agy" and phase == "review" and not remote
+    supervised = codex or agy_review
+    launcher, _how = _launchers.resolve(policy, phase, cell, harness="codex" if codex else "antigravity",
+                                        supervised=supervised, remote=remote, word=word)
+    shown = ("route" if routed else "codex" if codex else "antigravity" if agy_review
+             else "command" if command_launcher else _COMMAND_HARNESS.get(word, "other"))
+    origin = "cell" if cell.effort else "effort_defaults" if effort else "none"
+    out = [f"launcher {launcher} · harness {shown} · model {cell.model} · effort {effort or '-'} ({origin})"]
+    if note:
+        out.append(note)
+    if launcher == _launchers.OTHER and word == "codex" and not remote:
+        out.append(_launchers.codex_warning(cell_key))
+    return out
+
+
 def _claude_pins_model(argv: list[str], model: str) -> bool:
     if not argv or Path(argv[0]).name != "claude":
         return False
@@ -12420,11 +12461,25 @@ def main(argv: list[str]) -> int:
         if ((cls_row or {}).get(opt) or (tier_row or {}).get(opt)
                 or (policy.get("default") or {}).get(opt)):
             shown_phases.append(opt)
-    for ph in shown_phases:
+    parity = _harness_parity(root)
+    for ph in [*shown_phases, PLAN_REVIEW_CELL]:
         cell = cell_for(policy, a.tier, ph, a.cls)
-        why = effort_refusal(policy, ph, cell)
+        why = None if launch_command(policy, ph, cell) == LAUNCHER_EFFORT else effort_refusal(policy, ph, cell)
         print(f"{ph}: {labelled(cell.model, cell.effort)}" + (f"  via `{cell.command}`" if cell.command else "")
               + (f"  WARNING: {why}" if why else ""))
+        for line in policy_details(root, policy, ph, cell, tier=a.tier, cls=a.cls, harness=a.harness,
+                                   parity=parity):
+            print(f"  {line}")
+    for ph, row in (policy.get("phases") or {}).items():
+        pp = phase_policy(policy, ph)
+        print(f"phases.{ph}: command {pp['command']} (runner {pp['runner']}{', remote' if pp['remote'] else ''})"
+              + (f" · launcher {row['launcher']}" if isinstance(row, dict) and row.get("launcher") else ""))
+    for name in (policy.get("launchers") or {}):
+        why = _launchers.command_refusal(_launchers.entry(policy, name), common_dir(root).parent)
+        if why:
+            print(f"WARNING: {why} — a start through it is refused")
+    if (line := _launchers.isolation_line(root)):
+        print(line)
     if policy.get("decision_channel"):
         print(f"decision_channel: {policy['decision_channel']}")
     print(f"command: {policy['command']}  (runner {policy.get('runner', 'detached')}, "
