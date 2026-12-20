@@ -130,6 +130,62 @@ def test_merge_floor_uses_the_destination_old_sha(render, tmp_path):
     assert "below the floor" not in out, out
 
 
+def test_destination_policy_arms_floor_with_stale_tracking_ref(render, tmp_path):
+    r = Repo(render, tmp_path, policy=None)
+    destination = r.add({LOCAL_POLICY: json.dumps(ARM)}, "chore: arm the floor")  # the remote's main
+    r.add({".process-work/plans/2026-12-20-x.md": _plan(1), "scripts/process/x.py": "X = 1\n"})
+    rc, out = r.gate(shas=destination)  # the local main still stands at the old base
+    assert rc == 1 and "tier 1 is below the floor 3 — scripts/process/x.py (gate code)" in out, out
+
+
+_STAMP_KEYS = """
+import json, sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+sys.path.insert(0, "scripts/process")
+import gate_runner as g, pre_push, merge_route
+
+def key(shas):
+    env = {"PROCESS_PUSH_TARGETS": "refs/heads/main"}
+    if shas:
+        env["PROCESS_PUSH_REMOTE_SHAS"] = shas
+    ctx = g._stamp_context(Path("."), ["probe"], {"probe": (None, [sys.executable, "scripts/probe.py"])},
+                           {"probe": {"command": ["scripts/probe.py"]}}, {}, env, None)
+    return ctx[1]
+
+def line(sha):
+    return merge_route.RefLine("refs/heads/feature", "f" * 40, "refs/heads/main", sha)
+
+a, b = sys.argv[1], sys.argv[2]
+print(json.dumps({"gate": [key(""), key(a), key(b)],
+                  "push": [pre_push._floor_stamp(Path("."), []), pre_push._floor_stamp(Path("."), [line(a)]),
+                           pre_push._floor_stamp(Path("."), [line(b)])]}))
+"""
+
+
+@pytest.mark.parametrize("armed", [True, False])
+def test_cached_green_does_not_cover_a_different_destination_range(render, tmp_path, armed):
+    """A green stamp of one head, taken with the destination after a gate change, must not
+    answer a push of that head whose destination stands before it: both stamp keys name
+    the destination's old SHA while the floor is armed, and are the base's otherwise."""
+    r = Repo(render, tmp_path, policy=ARM if armed else None)
+    before = r.add({"scripts/probe.py": "print('ok')\n"}, "chore: probe")
+    after = r.add({"scripts/process/x.py": "X = 1\n"}, "feat: gate")
+    clean = {k: v for k, v in os.environ.items()
+             if not k.startswith(("CI", "GITHUB_", "PROCESS_", "PRE_COMMIT_")) and k != "SKIP_SBOM"}
+    p = subprocess.run([sys.executable, "-c", _STAMP_KEYS, after, before], cwd=r.root, capture_output=True,
+                       text=True, env=clean)
+    assert p.returncode == 0, p.stderr
+    keys = json.loads(p.stdout)
+    none_g, after_g, before_g = keys["gate"]
+    none_p, after_p, before_p = keys["push"]
+    assert none_p == "" and none_g
+    if armed:
+        assert len({none_g, after_g, before_g}) == 3 and len({after_p, before_p}) == 2 and after_p, keys
+    else:
+        assert none_g == after_g == before_g and after_p == before_p == "", keys
+
+
 # --- AC-3 -------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("home", ["archive", "spec", "rename"])
@@ -237,6 +293,16 @@ def test_escape_line_lifts(render, tmp_path):
                                for ln in out.splitlines()), (placeholder, out)
 
 
+def test_commented_escape_does_not_lift(render, tmp_path):
+    r = Repo(render, tmp_path)
+    for comment in ("<!-- tier-below-floor: a hidden reason -->\n",
+                    "<!--\ntier-below-floor: a hidden reason\n-->\n"):
+        r.add({".process-work/plans/2026-12-20-x.md": _plan(1, comment), "scripts/process/x.py": f"X = {len(comment)}\n"})
+        rc, out = r.gate()
+        assert rc == 1 and "lifted by" not in out, (comment, out)
+        assert any("tier 1 is below the floor 3" in ln and ln.startswith("  - ") for ln in out.splitlines()), out
+
+
 def _shadow(root: Path) -> dict:
     r = subprocess.run([sys.executable, str(root / "scripts/process/process_kpis.py"), "shadow", "--json"],
                        cwd=root, capture_output=True, text=True,
@@ -331,7 +397,7 @@ def update(tmp_path):
     """A project on release v1 with the floor armed, and branch `update` on release v2:
     v2 changes the gate file `scripts/process/gate.py` (`project_edit` sets the project's
     own v1 copy first, which v2 then restores to the exact release)."""
-    def make(*, project_edit: bool = False):
+    def make(*, project_edit: bool = False, precommit: bool = False):
         import copier
         source, root = tmp_path / "source", tmp_path / "project"
         _tv_init(source)
@@ -340,9 +406,13 @@ def update(tmp_path):
         _write(source, "template/scripts/process/gate.py", "# v1\n")
         _write(source, "template/scripts/process/other.py", "# other\n")
         _write(source, "CHANGELOG.md", "# Changelog\n\n## 1.0.0\n\nInitial release.\n")
+        if precommit:
+            _write(source, "template/.pre-commit-config.yaml", "repos: []  # v1\n")
         _tv_commit(source)
         _tv_git(source, "tag", "v1.0.0")
         _write(source, "template/scripts/process/gate.py", "# v2\n")
+        if precommit:
+            _write(source, "template/.pre-commit-config.yaml", "repos: []  # v2\n")
         _write(source, "CHANGELOG.md", "# Changelog\n\n## 1.1.0\n\nChanged.\n\n## 1.0.0\n\nInitial release.\n")
         new_release = _tv_commit(source)
         _tv_git(source, "tag", "v1.1.0")
@@ -400,6 +470,16 @@ def test_template_update_restored_gate_file_is_exempt(update, monkeypatch):
     root, base, verifier = update(project_edit=True)
     assert "scripts/process/gate.py" in verifier.verify(root, base)["project_delta"]
     assert _below(_check(root, monkeypatch)) == []
+
+
+def test_release_identical_pre_commit_config_is_exempt(update, monkeypatch):
+    root, base, verifier = update(precommit=True)
+    assert ".pre-commit-config.yaml" in verifier.verify(root, base, released=True)["released"]
+    assert _below(_check(root, monkeypatch)) == []
+    (root / ".pre-commit-config.yaml").write_text("repos: []  # the project's own\n", encoding="utf-8")
+    _tv_commit(root)
+    below = _below(_check(root, monkeypatch))
+    assert len(below) == 1 and ".pre-commit-config.yaml (gate code)" in below[0], below
 
 
 def _train(root: Path, passenger: dict[str, str] | None, *, chmod: str | None = None) -> None:

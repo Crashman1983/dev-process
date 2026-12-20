@@ -21,6 +21,7 @@ the flag and nothing is said. Armed, every input that cannot be read refuses.
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import sys
@@ -47,10 +48,11 @@ class Rule(NamedTuple):
 
 
 def escape_reason(text: str) -> tuple[bool, str] | None:
-    """(lifts, reason) of the plan's first `tier-below-floor:` line, read unfenced; None:
+    """(lifts, reason) of the plan's first `tier-below-floor:` line as it renders (no fenced
+    block, no HTML comment); None:
     no such line. A placeholder (`<reason>`, `tbd`, `todo`, `-`, empty) lifts nothing."""
-    from check_review import _unfenced  # noqa: PLC0415
-    m = ESCAPE.search(_unfenced(text or ""))
+    from check_review import readable  # noqa: PLC0415 — fences and HTML comments removed
+    m = ESCAPE.search(readable(text or ""))
     if m is None:
         return None
     reason = m.group("reason").strip().strip("`*_").strip()
@@ -100,6 +102,45 @@ def armed_here(root: Path) -> bool:
         return arming(root, trusted_refs(root, base))[0]
     except Exception:  # noqa: BLE001
         return False
+
+
+def _worktree_arms(root: Path) -> bool:
+    """Does the checkout's own policy (both files, on disk) arm the floor?"""
+    from attest_evidence import LOCAL_POLICY, POLICY, POLICY_KEY  # noqa: PLC0415
+    from dispatch import _merged  # noqa: PLC0415
+    data: dict = {}
+    for rel in (POLICY, LOCAL_POLICY):
+        try:
+            layer = json.loads((root / rel).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return True  # unreadable: it may arm — the stricter key
+        if isinstance(layer, dict):
+            data = _merged(data, layer)
+    rules = data.get(POLICY_KEY)
+    return isinstance(rules, dict) and rules.get(FLAG) is True
+
+
+def stamp_part(root: Path, shas: str) -> str:
+    """What a reusable green stamp must also name: the destination's old SHAs, while the
+    floor is armed at any layer (the checkout, the trusted refs, the destination commit) —
+    a green of one head with another destination covered another range. '' otherwise
+    (unarmed, or no SHA known): the stamp keys stay the base's."""
+    known = shas.split()
+    if not known:
+        return ""
+    try:
+        from check_review import merge_base  # noqa: PLC0415
+        try:
+            base = merge_base(root)
+        except Exception:  # noqa: BLE001 — an ambiguous fork: the other refs
+            base = None
+        armed = _worktree_arms(root) or arming(
+            root, trusted_refs(root, base, tuple(s for s in known if s.strip("0"))))[0]
+    except Exception:  # noqa: BLE001 — cannot tell: name the destination (no stale reuse)
+        armed = True
+    return f"floor-dest={' '.join(known)}" if armed else ""
 
 
 def project_rules(root: Path, refs: list[str]) -> tuple[list[Rule], str]:
@@ -221,8 +262,8 @@ def findings(root: Path, scope_base: str | None, *, base_error: object = None,
                               is_gate_path, plan_tier, record_kind)
     env = dict(os.environ) if env is None else env
     shas = env.get(PUSH_REMOTE_SHAS_ENV, "").split()
-    try:
-        refs = trusted_refs(root, scope_base)
+    try:  # the destination's old commits are trusted refs before anything else is decided
+        refs = trusted_refs(root, scope_base, tuple(sha for sha in shas if sha.strip("0")))
         armed, problem = arming(root, refs)
     except Exception:  # noqa: BLE001 — nothing readable arms it: the base's decision
         return [], []
@@ -239,7 +280,8 @@ def findings(root: Path, scope_base: str | None, *, base_error: object = None,
     if problem or paths is None:
         return [problem or "tier floor: the pushed range cannot be listed"], []
     if starts:  # the commits the range starts at are trusted refs too: armed more, never less
-        refs = trusted_refs(root, scope_base, tuple(starts))
+        refs = trusted_refs(root, scope_base, tuple(dict.fromkeys(
+            [*(sha for sha in shas if sha.strip("0")), *starts])))
         _armed, problem = arming(root, refs)
         if problem:
             return [f"tier_floor: {problem} — the armed tier floor cannot read its policy"], []

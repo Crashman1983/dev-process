@@ -164,6 +164,14 @@ def _remote_shas(root: Path, lines: list) -> dict[str, str]:
     return {PUSH_REMOTE_SHAS_ENV: " ".join(dict.fromkeys(shas))} if shas else {}
 
 
+def _floor_stamp(root: Path, lines: list) -> str:
+    """The armed tier floor's part of the SHA stamp key (#275): the destination's old SHAs,
+    '' while unarmed or with no SHA known — the base's key."""
+    import tier_floor  # noqa: PLC0415
+
+    return tier_floor.stamp_part(root, _remote_shas(root, lines).get(PUSH_REMOTE_SHAS_ENV, ""))
+
+
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
            lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False,
            no_cache: bool = False, home: str | None = None) -> int:
@@ -680,7 +688,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
     if tainted:
         line_suffix = None
     hp = line_suffix or ""
-    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}"
+    floor = _floor_stamp(root, lines)  # #275: '' unarmed — the base's key
+    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}" + (f" {floor}" if floor else "")
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
     tree_key = f"{tree_proof} {form_key}{hp}" if tree_proof else ""
     # #499: what a green selection run of this push proved — the configuration and

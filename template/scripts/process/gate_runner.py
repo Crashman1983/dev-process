@@ -763,6 +763,11 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
                    "destinations": destinations, **({} if reuse else {"station": station})}
         bound = {"route": route, "station": station, "destinations": destinations, "head": head,
                  "branch": branch}
+    import tier_floor  # noqa: PLC0415 — #275: '' unarmed or with no SHA known, the base's key
+
+    floor = tier_floor.stamp_part(root, env.get(check_review.PUSH_REMOTE_SHAS_ENV, ""))
+    if floor:
+        payload = {**payload, "floor_dest": floor}
     key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
     return common / STAMP_STORE, key, head, branch, mode_label, bound
 

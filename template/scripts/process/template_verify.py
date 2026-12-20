@@ -267,7 +267,7 @@ def _verify(root: Path, base: str, tip: str, *, worktree: bool = False,
                 result['identical' if exact else 'project_delta'].append(rel)
                 if fmt and rel == ANSWERS and exact and after is not None:
                     released[rel] = [after[0], _blob_id(fmt, after[1])]
-                elif fmt and rel != ANSWERS and new_render is not None and not _reserved(rel, owned):
+                elif fmt and rel != ANSWERS and new_render is not None:
                     released[rel] = [new_render[0], _blob_id(fmt, new_render[1])]
                 # Gate code exactly as released was reviewed and refuted upstream, and the
                 # owner acknowledges its behavior notes; only the project's own change to
