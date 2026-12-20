@@ -1,0 +1,97 @@
+{
+ "run": {
+  "err": [],
+  "handover": {
+   "argv": [
+    "7-seam",
+    "claude-opus-5",
+    "<text 2366 44cee736f6b7ee16>"
+   ],
+   "cwd": "<tmp>/repo",
+   "env": {
+    "PROCESS_EFFORT": "",
+    "PROCESS_ISSUE": "7",
+    "PROCESS_MODEL": "claude-opus-5",
+    "PROCESS_PHASE": "review",
+    "PROCESS_PHASE_BASE": "<sha0>",
+    "PROCESS_TRACK": "",
+    "PROCESS_WORKER": "7-seam"
+   }
+  },
+  "marked": 1,
+  "out": [
+   "dispatch: handed review for #7 on 7-seam to another host with claude-opus-5 \u2014 reports via origin (`tower.py --remote`)",
+   "  session-abc"
+  ],
+  "rc": 0,
+  "record": {
+   "branch": "7-seam",
+   "effort": null,
+   "handover": "session-abc",
+   "handover_id": "",
+   "issue": 7,
+   "model": "claude-opus-5",
+   "phase": "review",
+   "plan_review": false,
+   "remote": true,
+   "runner": "detached",
+   "started": "<n>",
+   "tier": 2,
+   "ts": "<n>"
+  }
+ },
+ "tmux": {
+  "calls": [
+   {
+    "argv": [
+     "<tmp>/start-cloud.py",
+     "7-seam",
+     "claude-opus-5",
+     "<text 2366 44cee736f6b7ee16>"
+    ],
+    "cwd": "<tmp>/repo",
+    "env": {
+     "PROCESS_EFFORT": "",
+     "PROCESS_ISSUE": "7",
+     "PROCESS_MODEL": "claude-opus-5",
+     "PROCESS_PHASE": "review",
+     "PROCESS_PHASE_BASE": "<sha0>",
+     "PROCESS_TRACK": "",
+     "PROCESS_WORKER": "7-seam"
+    },
+    "exit_file": "<tmp>/repo/.git/process-dispatch/7-seam-review-<stamp>.exit",
+    "kind": "tmux_start",
+    "launch_check": false,
+    "log": "7-seam-review-<stamp>.log",
+    "marked_at_entry": 1,
+    "session": "workers",
+    "window": "remote-7-seam"
+   }
+  ],
+  "err": [],
+  "marked": 1,
+  "out": [
+   "dispatch: handing review for #7 on 7-seam to another host with claude-opus-5 from tmux workers:remote-7-seam (@7) \u2014 watch it with `dispatch.py log 7-seam`; reports via origin (`tower.py --remote`)"
+  ],
+  "rc": 0,
+  "record": {
+   "branch": "7-seam",
+   "effort": null,
+   "exit_file": "<tmp>/repo/.git/process-dispatch/7-seam-review-<stamp>.exit",
+   "handover_id": "",
+   "issue": 7,
+   "log": "<tmp>/repo/.git/process-dispatch/7-seam-review-<stamp>.log",
+   "model": "claude-opus-5",
+   "phase": "review",
+   "plan_review": false,
+   "remote": true,
+   "runner": "tmux",
+   "started": "<n>",
+   "tier": 2,
+   "tmux_name": "remote-7-seam",
+   "tmux_session": "workers",
+   "tmux_window": "@7",
+   "ts": "<n>"
+  }
+ }
+}

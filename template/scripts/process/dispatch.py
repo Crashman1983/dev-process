@@ -3730,6 +3730,303 @@ def _spawn_mark() -> None:
         seen.append(True)
 
 
+# --- the launch seam: one `launch()` owns every spawn of `dispatch start` ----------------------
+
+# A local start's pre-launch steps, in the base's order; `launcher` is a named slot for a
+# configured launcher (a no-op here). A supervised start then runs its own pair inside its
+# `try`, so the bundle cleanup and rc 3 cover a failed step and a failed spawn alike. A
+# remote start runs none: it hands the work over from the main checkout.
+_PRE_LAUNCH_ORDER = ("sync", "delta", "umbrella_cap", "grants", "probe", "record", "launcher", "resume_recheck")
+_SUPERVISED_ORDER = ("review_bundle", "publication")
+
+
+class LaunchRefusal:
+    """A pre-launch step refused the start: `_start` prints `message` and returns `rc`, or
+    maps a refused provider probe (`provider_exc`) and an umbrella cap (`umbrella_exc`) the
+    way admission does — the provider re-route stays in `_start`. (A plain class, as is
+    `LaunchSpec`: the module is also loaded under another name, where a dataclass with
+    postponed annotations cannot resolve its module.)"""
+
+    def __init__(self, rc: int, message: str = "", provider_exc: Exception | None = None,
+                 umbrella_exc: Exception | None = None):
+        self.rc, self.message, self.provider_exc, self.umbrella_exc = rc, message, provider_exc, umbrella_exc
+
+
+Hook = Callable[["LaunchSpec"], "LaunchSpec | LaunchRefusal"]
+
+
+def _no_observation(checkout: Path, record: dict, *, head: str | None = None) -> None:
+    return None
+
+
+class LaunchSpec:
+    """What one start hands to `launch()`, filled from `_start`'s locals with no new
+    resolution. The hooks set or rewrite `worktree`, `argv`, `extra`, `rec` and `log`.
+    `launcher` and `session_id` are None unless a launcher names them."""
+
+    def __init__(self, *,
+                 phase: str,
+                 issue: int,
+                 branch: str,
+                 runner: str,
+                 remote: bool,
+                 supervised: bool,
+                 argv: list[str],
+                 extra: dict[str, str],
+                 model: str,
+                 label: str,
+                 policy: dict,
+                 hooks: tuple[tuple[str, Hook], ...] = (),
+                 rec: dict | None = None,
+                 worktree: Path | None = None,
+                 log: Path | None = None,
+                 harness: str | None = None,
+                 claim: bool = False,
+                 track: str | None = None,
+                 fallback: dict | None = None,
+                 remote_head: str | None = None,
+                 observe: Callable[..., None] = _no_observation,
+                 review_path: str | None = None,
+                 prior_records: list[dict] | None = None,
+                 resume: bool = False,
+                 probe: Callable[[Path], object] | None = None,
+                 admission: Callable[[list[str]], str | None] = runnable,
+                 launcher: str | None = None,
+                 session_id: str | None = None):
+        self.phase = phase
+        self.issue = issue
+        self.branch = branch
+        self.runner = runner  # detached | tmux
+        self.remote = remote
+        self.supervised = supervised
+        self.argv = argv
+        self.extra = extra  # the worker environment
+        self.model = model
+        self.label = label
+        self.policy = policy  # the tmux session and the timeouts
+        self.hooks = hooks
+        self.rec = rec
+        self.worktree = worktree
+        self.log = log
+        self.harness = harness  # a supervised run's harness: codex | antigravity
+        self.claim = claim  # a first start publishes its claim
+        self.track = track
+        self.fallback = fallback  # the fallback intent `_fallback_launch` rechecks
+        self.remote_head = remote_head
+        self.observe = observe  # the review-start observation
+        self.review_path = review_path  # the supervisor's review-start path, when observed
+        self.prior_records = prior_records if prior_records is not None else []
+        self.resume = resume  # an owner-answer resume keeps the prior window
+        self.probe = probe  # the provider probe, asked in the worktree
+        self.admission = admission  # checked by `_start` before the dry run
+        self.launcher = launcher
+        self.session_id = session_id
+
+
+def _probe_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
+    if spec.probe is not None:
+        try:
+            spec.probe(spec.worktree)
+        except ValueError as exc:
+            return LaunchRefusal(3, provider_exc=exc)
+    return spec
+
+
+def _launcher_step(spec: LaunchSpec) -> LaunchSpec:
+    return spec  # the configured launcher's slot: nothing to do for the built-in ones
+
+
+def _launch_fields(spec: LaunchSpec) -> None:
+    """L2: `launcher` and `session_id` only when known — absent, not null, so a start that
+    names neither writes the base's record (and the supervisor's `launch.json` copy of it)."""
+    if spec.launcher is not None:
+        spec.rec["launcher"] = spec.launcher
+    if spec.session_id is not None:
+        spec.rec["session_id"] = spec.session_id
+
+
+def _launch_handle(spec: LaunchSpec, handle) -> None:
+    """L2: the arm's own handle (pid, tmux window, supervisor invocation; the synchronous remote
+    arm knows none),
+    recorded only for a named launcher."""
+    if spec.launcher is not None:
+        spec.rec["handle"] = handle
+
+
+def _launch_order(spec: LaunchSpec) -> tuple[str, ...]:
+    if spec.remote:
+        return ()
+    return (*_PRE_LAUNCH_ORDER, *_SUPERVISED_ORDER) if spec.supervised else _PRE_LAUNCH_ORDER
+
+
+def _run_hooks(spec: LaunchSpec, hooks: tuple[tuple[str, Hook], ...]) -> LaunchSpec | LaunchRefusal:
+    for _name, hook in hooks:
+        step = hook(spec)
+        if isinstance(step, LaunchRefusal):
+            return step
+        spec = step
+    return spec
+
+
+def launch(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
+    """Start one model session: the arm's pre-launch hooks in order, then its spawn — remote
+    tmux, remote run, supervised, or local (tmux or detached). Each arm keeps its own lock
+    scope, spawn mark, record write and exit codes, and spawns inside `_fallback_launch`, so
+    the drain's veto recheck stands before every spawn. A hook set that is not the arm's
+    (missing, reordered, extra) is refused before anything runs."""
+    want, got = _launch_order(spec), tuple(name for name, _hook in spec.hooks)
+    if got != want:
+        raise ValueError(f"launch: the hooks {list(got)} are not this arm's {list(want)}")
+    if spec.remote:
+        _launch_fields(spec)
+        return _launch_remote_tmux(root, spec) if spec.runner == "tmux" else _launch_remote_run(root, spec)
+    step = _run_hooks(spec, spec.hooks[:len(_PRE_LAUNCH_ORDER)])
+    if isinstance(step, LaunchRefusal):
+        return step
+    _launch_fields(step)
+    return _launch_supervised(root, step) if step.supervised else _launch_local(root, step)
+
+
+def _launch_remote_tmux(root: Path, spec: LaunchSpec) -> int:
+    # some hand-over CLIs refuse to start without a terminal (observed
+    # downstream: a cloud-session start exited at once when detached) —
+    # the tmux window is that terminal, and stays inspectable with log/say
+    rec, branch, phase = spec.rec, spec.branch, spec.phase
+    session = str(spec.policy.get("tmux_session") or "workers")
+    window = ("remote-" + branch.replace("/", "-").replace(".", "-"))[:40]
+    log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
+    exit_file = log.with_suffix(".exit")
+    with _fallback_launch(root, rec, None):
+        _spawn_mark()  # from here a failure cannot prove that nothing started
+        window_id, why = _tmux_start(session, window, root, spec.argv, spec.extra, log, exit_file=exit_file)
+    if window_id is None:
+        print(f"dispatch: remote start failed: {why}", file=sys.stderr)
+        return 1
+    spec.observe(root, rec, head=spec.remote_head)
+    rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window,
+                "log": str(log), "exit_file": str(exit_file)})
+    _launch_handle(spec, window_id)
+    _write_record(root, branch, rec)
+    _remember_issue(root, spec.issue, branch)
+    if spec.claim:
+        _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model)
+    print(f"dispatch: handing {phase} for #{spec.issue} on {branch} to another host with {spec.label} from "
+          f"tmux {session}:{window} ({window_id}) — watch it with `dispatch.py log {branch}`; "
+          f"reports via origin (`tower.py --remote`)")
+    return 0
+
+
+def _launch_remote_run(root: Path, spec: LaunchSpec) -> int:
+    rec, branch, phase = spec.rec, spec.branch, spec.phase
+    try:
+        with _fallback_launch(root, rec, None):
+            _spawn_mark()  # a hand-over that timed out or failed may still have started the session
+            r = subprocess.run(spec.argv, cwd=root, capture_output=True, text=True, timeout=300,
+                               env=git_environment(_worker_env(spec.extra)))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"dispatch: remote start failed: {exc}", file=sys.stderr)
+        return 1
+    if r.returncode != 0:
+        print(f"dispatch: remote start command exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}",
+              file=sys.stderr)
+        return 1
+    spec.observe(root, rec, head=spec.remote_head)
+    rec["handover"] = r.stdout.strip()[-400:]  # no handle: the output is a message, not an id
+    _write_record(root, branch, rec)
+    _remember_issue(root, spec.issue, branch)
+    if spec.claim:
+        _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model)
+    print(f"dispatch: handed {phase} for #{spec.issue} on {branch} to another host with {spec.label} — "
+          f"reports via origin (`tower.py --remote`)" + (f"\n  {rec['handover']}" if rec["handover"] else ""))
+    return 0
+
+
+def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
+    import _dispatch_codex as codex_run  # noqa: PLC0415  (the one owner of supervised runs)
+
+    rec, branch, phase, issue = spec.rec, spec.branch, spec.phase, spec.issue
+    rec["harness"] = spec.harness
+    try:
+        step = _run_hooks(spec, spec.hooks[len(_PRE_LAUNCH_ORDER):])  # the bundle, the publication
+        if isinstance(step, LaunchRefusal):
+            return step
+        spec = step
+        with _fallback_launch(root, rec, spec.fallback):
+            _spawn_mark()  # the supervisor may own a worker even when the launch then fails
+            minutes = (spec.policy.get("review_timeout_minutes", 15) if phase == "review"
+                       else spec.policy.get("timeout_minutes", 120))
+            rec.update(codex_run.launch(_records_dir(root) / "codex", spec.argv, spec.worktree,
+                                        git_environment(_codex_env(spec.extra)), rec, deadline_s=60 * int(minutes),
+                                        review_start_path=spec.review_path))
+            rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
+            _launch_handle(spec, rec["invocation"])
+            _write_record(root, branch, rec)
+            _remember_issue(root, issue, branch)
+            if spec.claim and not spec.fallback:
+                _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+            codex_run.activate(rec)
+        if spec.claim and spec.fallback:
+            _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind
+            shutil.rmtree(Path(rec["schema"]).parent, ignore_errors=True)
+        if isinstance(exc, _LaunchVetoed):
+            raise
+        print(f"dispatch: {rec['harness']} launch refused — {exc}", file=sys.stderr)
+        return 3
+    print(f"dispatch: started {phase} for #{issue} on {branch} with {spec.label} under the {rec['harness']} supervisor "
+          f"(pid {rec['pid']}, invocation {rec['invocation']})"
+          + (f" — when it ends: dispatch.py handoff {branch}" if phase == "review" else ""))
+    return 0
+
+
+def _launch_local(root: Path, spec: LaunchSpec) -> int:
+    rec, branch, phase, issue, log, wt, argv = (spec.rec, spec.branch, spec.phase, spec.issue, spec.log,
+                                                spec.worktree, spec.argv)
+    with _fallback_launch(root, rec, spec.fallback):
+        if spec.runner == "tmux":
+            session = str(spec.policy.get("tmux_session") or "workers")
+            window = branch.replace("/", "-").replace(".", "-")[:40]
+            _spawn_mark()  # the window may exist even when tmux reports a failure
+            try:
+                window_id, why = _tmux_start(session, window, wt, argv, spec.extra, log)
+            except BaseException:  # a session that cannot be made exits here: no grant file stays
+                drop_grant_file(rec)
+                raise
+            if window_id is None:
+                drop_grant_file(rec)
+                print(f"dispatch: {why}", file=sys.stderr)
+                return 1
+            rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window})
+            where = f"tmux {session}:{window} ({window_id})"
+        else:
+            with log.open("ab") as fh:
+                try:
+                    proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=fh,
+                                            stderr=subprocess.STDOUT, env=git_environment(_worker_env(spec.extra)),
+                                            start_new_session=True)
+                except OSError as exc:
+                    drop_grant_file(rec)
+                    print(f"dispatch: cannot start {argv[0]!r}: {exc} — fix `command` in {POLICY}", file=sys.stderr)
+                    return 1
+            _spawn_mark()  # Popen returned: a worker runs
+            rec.update({"pid": proc.pid, "pid_start": _proc_start(proc.pid)})
+            where = f"pid {proc.pid}"
+        spec.observe(wt, rec)
+        prior = next((r for r in spec.prior_records if r.get("branch") == branch and r.get("state") == "dead"), None)
+        if not spec.resume and prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
+            _tmux("kill-window", "-t", prior["tmux_window"])
+        if prior and prior.get("grant_file") != rec.get("grant_file"):
+            drop_grant_file(prior)
+        _launch_handle(spec, rec.get("tmux_window") or rec.get("pid"))
+        _write_record(root, branch, rec)
+        _remember_issue(root, issue, branch)
+    if spec.claim:
+        _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+    print(f"dispatch: started {phase} for #{issue} on {branch} with {spec.label} ({where}, log {log.name})")
+    return 0
+
+
 BUDGET_KEYS = ("per_start", "issue", "umbrella")
 
 
@@ -4364,8 +4661,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         raise ValueError("the same-family review command no longer pins its model")
     reviewer_pinned = observe_review and claude_pinned
     review_harness = _COMMAND_HARNESS.get(cell_word, "other")
+    admission = runnable  # the launch command must be runnable here (a launcher may bring its own check)
     if not remote:
-        why = runnable(argv)
+        why = admission(argv)
         if why and not dry_run:
             policy_file = _POLICY_FILES.get(harness or "", (POLICY,))[0]
             print(f"dispatch: cannot start: {why} — fix `command` in {policy_file}",
@@ -4396,6 +4694,19 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                                         review_harness, reviewer_pinned, head=head,
                                         at=_dt.datetime.now(_dt.timezone.utc).isoformat()))
 
+    claim = first and not dry_run  # a first start publishes its claim (`_publish_claim`)
+
+    def refused(got: int | LaunchRefusal) -> int:
+        # a refused provider probe and an umbrella cap stay admission: the re-route re-enters `_start`
+        if not isinstance(got, LaunchRefusal):
+            return got
+        if got.provider_exc is not None:
+            return codex_refused(got.provider_exc)
+        if got.umbrella_exc is not None:
+            return _umbrella_refusal(got.umbrella_exc)
+        print(got.message, file=sys.stderr)
+        return got.rc
+
     if remote:
         # another host: no worktree here, the start command hands the work over
         # (a cloud session, an ssh command); its exit is the hand-over, not the
@@ -4414,255 +4725,192 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
                **({"track": track} if track else {}),
                **({"launch_id": _launch_id} if _launch_id is not None else {})}
-        if runner == "tmux":
-            # some hand-over CLIs refuse to start without a terminal (observed
-            # downstream: a cloud-session start exited at once when detached) —
-            # the tmux window is that terminal, and stays inspectable with log/say
-            session = str(policy.get("tmux_session") or "workers")
-            window = ("remote-" + branch.replace("/", "-").replace(".", "-"))[:40]
-            log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
-            exit_file = log.with_suffix(".exit")
-            with _fallback_launch(root, rec, None):
-                _spawn_mark()  # from here a failure cannot prove that nothing started
-                window_id, why = _tmux_start(session, window, root, argv, extra, log, exit_file=exit_file)
-            if window_id is None:
-                print(f"dispatch: remote start failed: {why}", file=sys.stderr)
-                return 1
-            remember_review_start(root, rec, head=remote_head)
-            rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window,
-                        "log": str(log), "exit_file": str(exit_file)})
-            _write_record(root, branch, rec)
-            _remember_issue(root, issue, branch)
-            if first and not dry_run:
-                _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-            print(f"dispatch: handing {phase} for #{issue} on {branch} to another host with {label} from "
-                  f"tmux {session}:{window} ({window_id}) — watch it with `dispatch.py log {branch}`; "
-                  f"reports via origin (`tower.py --remote`)")
-            return 0
-        try:
-            with _fallback_launch(root, rec, None):
-                _spawn_mark()  # a hand-over that timed out or failed may still have started the session
-                r = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=300,
-                                   env=git_environment(_worker_env(extra)))
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            print(f"dispatch: remote start failed: {exc}", file=sys.stderr)
-            return 1
-        if r.returncode != 0:
-            print(f"dispatch: remote start command exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}",
-                  file=sys.stderr)
-            return 1
-        remember_review_start(root, rec, head=remote_head)
-        rec["handover"] = r.stdout.strip()[-400:]
-        _write_record(root, branch, rec)
-        _remember_issue(root, issue, branch)
-        if first and not dry_run:
-            _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-        print(f"dispatch: handed {phase} for #{issue} on {branch} to another host with {label} — "
-              f"reports via origin (`tower.py --remote`)" + (f"\n  {rec['handover']}" if rec["handover"] else ""))
-        return 0
-    if _fallback:
-        wt = _worktrees(root).get(branch)
-        with _remote_heads_scope(root, fresh=True):
-            published = _remote_head_or_none(root, branch)
-        if (wt is None or _out(wt, "rev-parse", "HEAD") != _fallback["head"]
-                or published != _fallback["head"]):
-            raise ValueError("the fallback commit is no longer the local and published review head")
-        import _dispatch_codex as fallback_run
+        return refused(launch(root, LaunchSpec(
+            phase=phase, issue=issue, branch=branch, runner=runner, remote=True, supervised=supervised, argv=argv,
+            extra=extra, model=model, label=label, policy=policy, rec=rec, claim=claim, track=track,
+            remote_head=remote_head, observe=remember_review_start, admission=admission)))
 
-        if fallback_run.dirty(wt):
-            raise ValueError("the fallback worktree changed after the skip was published")
-        refusal = None
-    elif _resume is not None:
-        wt = _worktrees(root).get(branch)
-        prior = next((r for r in all_records if r.get("branch") == branch), None)
-        if (wt is None or prior is None or str(wt) != prior.get("worktree")
-                or _out(wt, "rev-parse", "HEAD") != _resume["answer"]):
-            raise _AnswerResumeChanged("the waiting worktree or its answer commit changed")
-        refusal = sync_worktree(root, wt, branch, phase, fast_forward=False)
-    else:
-        wt = (ensure_worktree(root, branch, base=umbrella_snapshot.target)
-              if binding else ensure_worktree(root, branch))
-        # a plan review reads the plan on the worktree, which need not be pushed yet
-        refusal = sync_worktree(root, wt, branch, "plan-review" if plan_review else phase)
-    if not refusal and lens and plan_blobs(wt, "HEAD", list(lens.get("plan_blobs") or {})) != lens.get("plan_blobs"):
-        refusal = "the worktree's plan text after the sync is not the one the lens binds — a new routed plan review"
-    if refusal:
-        print(f"dispatch: {refusal}", file=sys.stderr)
-        return 3
-    if delta and delta["since"] and _out(wt, "rev-parse", "HEAD") != delta_head:
-        # U5.1: the head moved between the choice and the sync — no navigation hint, one
-        # choice for the prompt and the record (code review r1-4)
-        import _dispatch_codex as codex_run  # noqa: PLC0415
-        note = " " + codex_run.delta_note(delta["since"])
-        argv = [a.replace(note, "") for a in argv]
-        delta = {"since": None, "why": "the reviewed head moved during start"}
-    if binding and binding.rounds is not None:
-        try:
-            _umbrella_cap(wt, binding, _umbrella.commit_at(wt, "HEAD"))
-        except (_umbrella.PolicyError, _review.GitReadError) as exc:
-            return _umbrella_refusal(exc)
-    if grant_path is not None:  # the run's own grants, for this worktree and branch (#491)
-        write_grant_file(root, branch, started_at, wt,
-                         agy_grants(wt, branch, cell_key, policy.get("allow_extra"),
-                                    read_dirs=(_records_dir(root),)))
-    if codex:
-        # Codex reads project configuration from its working directory: ask the
-        # catalog in the worktree the worker will run in, not in the main checkout
-        try:
-            codex_run.probe(codex_binary, wt, git_environment(_codex_env(worker_vars)), model, effort)
-        except ValueError as exc:
-            return codex_refused(exc)
-    log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
-    bind_phase_base = supervised and phase == "review" and not plan_review and not lens
-    # None when origin could not be asked: for the worker the same "" as before, but a controller
-    # publication must not bind an unread base as "not on origin" (v2.135 B3)
-    base_read = None if bind_phase_base else _remote_head_or_none(root, branch)
-    # the worker's base keeps its seam (`phase_base`, the same cached read): None reads as ""
-    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base or base_read is None
-             else phase_base(root, branch)}
-    rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
-           "worktree": str(wt), "log": str(log), "started": int(time.time()),
-           "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
-           **({"harness": harness} if harness else {}),
-           **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
-           **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
-           **({"track": track} if track else {}),
-           **({"status_file": str(wt / status_file)} if status_file else {}),
-           "harness_source": harness_source, **({"route": route} if route else {}),
-           **({"author_models": route.get("author_models", [])} if route else {}),
-           **({"lens": lens} if lens else {}), **({"plan_paths": plan_paths} if plan_review else {}),
-           **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
-           **({"grants": grants_mode} if grants_mode == "own-settings" else {}),
-           **({"delta": delta} if delta else {})}
-    rec["started"] = started_at
-    if _launch_id is not None:  # U1.2: the launch id — the invocation-bound launch evidence
-        rec["launch_id"] = _launch_id
-    if _fallback:
-        rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
-    # Q: the commit the session starts on — the rework session of an owner veto is the one
-    # whose own plans already held the open rework line here (owner_questions.veto_state)
-    if _review.GIT_SHA.fullmatch(start_head := _out(wt, "rev-parse", "HEAD")):
-        rec["start_head"] = start_head
-    if _resume is not None:
-        oq = _owner_questions()
-        line = oq.newest_block(root, branch, tuple(_resume["blocked"]), _this())
-        why = None
-        if start_head != _resume["answer"] or _out(wt, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
-            why = "the answer checkout changed before launch"
-        elif not isinstance(line, dict):
-            why = line or "blocked report changed or tied before launch"
-        elif (not oq.worker_wrote(rec, line) or line.get("question") != _resume["q"]
-              or _report.blocked_class(line) != "decision" or line.get("class_given") is not None):
-            why = "blocked report changed before launch"
-        if why:
-            drop_grant_file(rec)
-            raise _AnswerResumeChanged(why)
-    if supervised:
-        rec["harness"] = "codex" if codex else "antigravity"
-        try:
-            if phase == "review":
-                head0 = _out(wt, "rev-parse", "HEAD")
-                work = review_work(root, head0, branch, issue, plan_paths)
-                review = codex_run.prepare_review(wt, _records_dir(root) / "codex", tier=tier,
-                                                  plan_review=plan_review, plan_paths=plan_paths,
-                                                  work=None if plan_review else work,
-                                                  **({"since": delta["since"]} if delta else {}))
-                rec.update(review)
-                if review["binding"]["head"] != head0:
-                    raise ValueError("the worktree moved while the bundle was built")
-                rec["work"] = work
-                if codex:
-                    argv = [*argv[:-1], "--output-schema", review["schema"], "-o", review["result"],
-                            codex_run.review_prompt(review) + fallback_prompt]
-                else:
-                    scratch = Path(review["schema"]).parent / "scratch"
-                    scratch.mkdir()
-                    rec["scratch"] = str(scratch)
-                    argv = codex_run.agy_review_argv(argv, review["schema"],
-                                                     codex_run.review_prompt(review) + fallback_prompt, scratch)
-                if bind_phase_base:
-                    with _remote_heads_scope(root, fresh=True):
-                        published = phase_base(root, branch)
-                    if _review.GIT_SHA.fullmatch(published):
-                        extra["PROCESS_PHASE_BASE"] = published
-                        if published == head0:
-                            rec["phase_base"] = published
-            if phase == "execute":  # v2.135 U2: one publisher per invocation, chosen at launch
-                import execute_publish  # noqa: PLC0415
-                chosen, why = execute_publish.launch_plan(root, _this(), wt, harness=rec["harness"],
-                                                          phase=phase, quick=quick, warm=warm, remote=bool(remote),
-                                                          base=base_read)
-                if why:
-                    print(f"dispatch: controller publication not chosen — {why}; the worker pushes")
-                if chosen is not None:
-                    rec.update(chosen)
-                    extra[execute_publish.COMPLETION_ENV] = chosen["result"]
-                    argv = [*argv[:-1], argv[-1] + execute_publish.PROMPT]
-            with _fallback_launch(root, rec, _fallback):
-                _spawn_mark()  # the supervisor may own a worker even when the launch then fails
-                minutes = policy.get("review_timeout_minutes", 15) if phase == "review" else policy.get("timeout_minutes", 120)
-                rec.update(codex_run.launch(_records_dir(root) / "codex", argv, wt,
-                                            git_environment(_codex_env(extra)), rec, deadline_s=60 * int(minutes),
-                                            review_start_path=review_path if observe_review else None))
-                rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
-                _write_record(root, branch, rec)
-                _remember_issue(root, issue, branch)
-                if first and not dry_run and not _fallback:
-                    _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-                codex_run.activate(rec)
-            if first and not dry_run and _fallback:
-                _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-            if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind
-                shutil.rmtree(Path(rec["schema"]).parent, ignore_errors=True)
-            if isinstance(exc, _LaunchVetoed):
-                raise
-            print(f"dispatch: {rec['harness']} launch refused — {exc}", file=sys.stderr)
-            return 3
-        print(f"dispatch: started {phase} for #{issue} on {branch} with {label} under the {rec['harness']} supervisor "
-              f"(pid {rec['pid']}, invocation {rec['invocation']})"
-              + (f" — when it ends: dispatch.py handoff {branch}" if phase == "review" else ""))
-        return 0
-    with _fallback_launch(root, rec, _fallback):
-        if runner == "tmux":
-            session = str(policy.get("tmux_session") or "workers")
-            window = branch.replace("/", "-").replace(".", "-")[:40]
-            _spawn_mark()  # the window may exist even when tmux reports a failure
-            try:
-                window_id, why = _tmux_start(session, window, wt, argv, extra, log)
-            except BaseException:  # a session that cannot be made exits here: no grant file stays
-                drop_grant_file(rec)
-                raise
-            if window_id is None:
-                drop_grant_file(rec)
-                print(f"dispatch: {why}", file=sys.stderr)
-                return 1
-            rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window})
-            where = f"tmux {session}:{window} ({window_id})"
+    # the pre-launch steps (`_PRE_LAUNCH_ORDER`): closures over this start's locals; what a later
+    # step or the arm reads travels on the spec (worktree, argv, extra, rec, log)
+    bind_phase_base = False
+    base_read: str | None = None
+    start_head = ""
+
+    def sync_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
+        if _fallback:
+            wt = _worktrees(root).get(branch)
+            with _remote_heads_scope(root, fresh=True):
+                published = _remote_head_or_none(root, branch)
+            if (wt is None or _out(wt, "rev-parse", "HEAD") != _fallback["head"]
+                    or published != _fallback["head"]):
+                raise ValueError("the fallback commit is no longer the local and published review head")
+            import _dispatch_codex as fallback_run
+
+            if fallback_run.dirty(wt):
+                raise ValueError("the fallback worktree changed after the skip was published")
+            refusal = None
+        elif _resume is not None:
+            wt = _worktrees(root).get(branch)
+            prior = next((r for r in all_records if r.get("branch") == branch), None)
+            if (wt is None or prior is None or str(wt) != prior.get("worktree")
+                    or _out(wt, "rev-parse", "HEAD") != _resume["answer"]):
+                raise _AnswerResumeChanged("the waiting worktree or its answer commit changed")
+            refusal = sync_worktree(root, wt, branch, phase, fast_forward=False)
         else:
-            with log.open("ab") as fh:
-                try:
-                    proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=fh,
-                                            stderr=subprocess.STDOUT, env=git_environment(_worker_env(extra)), start_new_session=True)
-                except OSError as exc:
-                    drop_grant_file(rec)
-                    print(f"dispatch: cannot start {argv[0]!r}: {exc} — fix `command` in {POLICY}", file=sys.stderr)
-                    return 1
-            _spawn_mark()  # Popen returned: a worker runs
-            rec.update({"pid": proc.pid, "pid_start": _proc_start(proc.pid)})
-            where = f"pid {proc.pid}"
-        remember_review_start(wt, rec)
-        prior = next((r for r in all_records if r.get("branch") == branch and r.get("state") == "dead"), None)
-        if _resume is None and prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
-            _tmux("kill-window", "-t", prior["tmux_window"])
-        if prior and prior.get("grant_file") != rec.get("grant_file"):
-            drop_grant_file(prior)
-        _write_record(root, branch, rec)
-        _remember_issue(root, issue, branch)
-    if first and not dry_run:
-        _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-    print(f"dispatch: started {phase} for #{issue} on {branch} with {label} ({where}, log {log.name})")
-    return 0
+            wt = (ensure_worktree(root, branch, base=umbrella_snapshot.target)
+                  if binding else ensure_worktree(root, branch))
+            # a plan review reads the plan on the worktree, which need not be pushed yet
+            refusal = sync_worktree(root, wt, branch, "plan-review" if plan_review else phase)
+        if not refusal and lens and plan_blobs(wt, "HEAD", list(lens.get("plan_blobs") or {})) != lens.get("plan_blobs"):
+            refusal = "the worktree's plan text after the sync is not the one the lens binds — a new routed plan review"
+        if refusal:
+            return LaunchRefusal(3, f"dispatch: {refusal}")
+        spec.worktree = wt
+        return spec
+
+    def delta_step(spec: LaunchSpec) -> LaunchSpec:
+        nonlocal delta
+        if delta and delta["since"] and _out(spec.worktree, "rev-parse", "HEAD") != delta_head:
+            # U5.1: the head moved between the choice and the sync — no navigation hint, one
+            # choice for the prompt and the record (code review r1-4)
+            import _dispatch_codex as codex_run  # noqa: PLC0415
+            note = " " + codex_run.delta_note(delta["since"])
+            spec.argv = [a.replace(note, "") for a in spec.argv]
+            delta = {"since": None, "why": "the reviewed head moved during start"}
+        return spec
+
+    def umbrella_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
+        if binding and binding.rounds is not None:
+            try:
+                _umbrella_cap(spec.worktree, binding, _umbrella.commit_at(spec.worktree, "HEAD"))
+            except (_umbrella.PolicyError, _review.GitReadError) as exc:
+                return LaunchRefusal(3, umbrella_exc=exc)
+        return spec
+
+    def grants_step(spec: LaunchSpec) -> LaunchSpec:
+        if grant_path is not None:  # the run's own grants, for this worktree and branch (#491)
+            write_grant_file(root, branch, started_at, spec.worktree,
+                             agy_grants(spec.worktree, branch, cell_key, policy.get("allow_extra"),
+                                        read_dirs=(_records_dir(root),)))
+        return spec
+
+    def record_step(spec: LaunchSpec) -> LaunchSpec:
+        nonlocal bind_phase_base, base_read, start_head
+        wt = spec.worktree
+        log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
+        bind_phase_base = supervised and phase == "review" and not plan_review and not lens
+        # None when origin could not be asked: for the worker the same "" as before, but a controller
+        # publication must not bind an unread base as "not on origin" (v2.135 B3)
+        base_read = None if bind_phase_base else _remote_head_or_none(root, branch)
+        # the worker's base keeps its seam (`phase_base`, the same cached read): None reads as ""
+        spec.extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base or base_read is None
+                      else phase_base(root, branch)}
+        rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
+               "worktree": str(wt), "log": str(log), "started": int(time.time()),
+               "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
+               **({"harness": harness} if harness else {}),
+               **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
+               **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
+               **({"track": track} if track else {}),
+               **({"status_file": str(wt / status_file)} if status_file else {}),
+               "harness_source": harness_source, **({"route": route} if route else {}),
+               **({"author_models": route.get("author_models", [])} if route else {}),
+               **({"lens": lens} if lens else {}), **({"plan_paths": plan_paths} if plan_review else {}),
+               **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
+               **({"grants": grants_mode} if grants_mode == "own-settings" else {}),
+               **({"delta": delta} if delta else {})}
+        rec["started"] = started_at
+        if _launch_id is not None:  # U1.2: the launch id — the invocation-bound launch evidence
+            rec["launch_id"] = _launch_id
+        if _fallback:
+            rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
+        # Q: the commit the session starts on — the rework session of an owner veto is the one
+        # whose own plans already held the open rework line here (owner_questions.veto_state)
+        start_head = _out(wt, "rev-parse", "HEAD")
+        if _review.GIT_SHA.fullmatch(start_head):
+            rec["start_head"] = start_head
+        spec.rec, spec.log = rec, log
+        return spec
+
+    def resume_recheck_step(spec: LaunchSpec) -> LaunchSpec:
+        if _resume is not None:
+            rec, wt = spec.rec, spec.worktree
+            oq = _owner_questions()
+            line = oq.newest_block(root, branch, tuple(_resume["blocked"]), _this())
+            why = None
+            if start_head != _resume["answer"] or _out(wt, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
+                why = "the answer checkout changed before launch"
+            elif not isinstance(line, dict):
+                why = line or "blocked report changed or tied before launch"
+            elif (not oq.worker_wrote(rec, line) or line.get("question") != _resume["q"]
+                  or _report.blocked_class(line) != "decision" or line.get("class_given") is not None):
+                why = "blocked report changed before launch"
+            if why:
+                drop_grant_file(rec)
+                raise _AnswerResumeChanged(why)
+        return spec
+
+    def review_bundle_step(spec: LaunchSpec) -> LaunchSpec:
+        if phase == "review":
+            rec, wt = spec.rec, spec.worktree
+            head0 = _out(wt, "rev-parse", "HEAD")
+            work = review_work(root, head0, branch, issue, plan_paths)
+            review = codex_run.prepare_review(wt, _records_dir(root) / "codex", tier=tier,
+                                              plan_review=plan_review, plan_paths=plan_paths,
+                                              work=None if plan_review else work,
+                                              **({"since": delta["since"]} if delta else {}))
+            rec.update(review)
+            if review["binding"]["head"] != head0:
+                raise ValueError("the worktree moved while the bundle was built")
+            rec["work"] = work
+            if codex:
+                spec.argv = [*spec.argv[:-1], "--output-schema", review["schema"], "-o", review["result"],
+                             codex_run.review_prompt(review) + fallback_prompt]
+            else:
+                scratch = Path(review["schema"]).parent / "scratch"
+                scratch.mkdir()
+                rec["scratch"] = str(scratch)
+                spec.argv = codex_run.agy_review_argv(spec.argv, review["schema"],
+                                                      codex_run.review_prompt(review) + fallback_prompt, scratch)
+            if bind_phase_base:
+                with _remote_heads_scope(root, fresh=True):
+                    published = phase_base(root, branch)
+                if _review.GIT_SHA.fullmatch(published):
+                    spec.extra["PROCESS_PHASE_BASE"] = published
+                    if published == head0:
+                        rec["phase_base"] = published
+        return spec
+
+    def publication_step(spec: LaunchSpec) -> LaunchSpec:
+        if phase == "execute":  # v2.135 U2: one publisher per invocation, chosen at launch
+            import execute_publish  # noqa: PLC0415
+            chosen, why = execute_publish.launch_plan(root, _this(), spec.worktree, harness=spec.rec["harness"],
+                                                      phase=phase, quick=quick, warm=warm, remote=bool(remote),
+                                                      base=base_read)
+            if why:
+                print(f"dispatch: controller publication not chosen — {why}; the worker pushes")
+            if chosen is not None:
+                spec.rec.update(chosen)
+                spec.extra[execute_publish.COMPLETION_ENV] = chosen["result"]
+                spec.argv = [*spec.argv[:-1], spec.argv[-1] + execute_publish.PROMPT]
+        return spec
+
+    hooks: tuple[tuple[str, Hook], ...] = (
+        ("sync", sync_step), ("delta", delta_step), ("umbrella_cap", umbrella_step), ("grants", grants_step),
+        ("probe", _probe_step), ("record", record_step), ("launcher", _launcher_step),
+        ("resume_recheck", resume_recheck_step))
+    if supervised:
+        hooks += (("review_bundle", review_bundle_step), ("publication", publication_step))
+    # Codex reads project configuration from its working directory: the probe asks the
+    # catalog in the worktree the worker will run in, not in the main checkout
+    probe = ((lambda wt: codex_run.probe(codex_binary, wt, git_environment(_codex_env(worker_vars)), model, effort))
+             if codex else None)
+    return refused(launch(root, LaunchSpec(
+        phase=phase, issue=issue, branch=branch, runner=runner, remote=False, supervised=supervised, argv=argv,
+        extra=dict(worker_vars), model=model, label=label, policy=policy, hooks=hooks,
+        harness=("codex" if codex else "antigravity") if supervised else None, claim=claim, track=track,
+        fallback=_fallback, observe=remember_review_start, review_path=review_path if observe_review else None,
+        prior_records=all_records, resume=_resume is not None, probe=probe, admission=admission)))
 
 
 def _claude_pins_model(argv: list[str], model: str) -> bool:
