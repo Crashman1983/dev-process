@@ -657,6 +657,11 @@ def _stamp_context(root: Path, active: list[str], gates: dict, local: dict,
         return None
     if not _modes_cacheable(active, modes):
         return None
+    import tier_floor  # noqa: PLC0415 — #275: armed with a known destination, no stamp at all
+    from check_review import PUSH_REMOTE_SHAS_ENV  # noqa: PLC0415
+
+    if tier_floor.skips_stamps(root, env.get(PUSH_REMOTE_SHAS_ENV, "")):
+        return None
     try:
         import certificate  # noqa: PLC0415
         import check_review  # noqa: PLC0415

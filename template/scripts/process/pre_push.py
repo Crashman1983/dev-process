@@ -62,7 +62,7 @@ import merge_route  # noqa: E402
 import process_git  # noqa: E402
 import testing_config  # noqa: E402
 import umbrella  # noqa: E402
-from check_review import GitReadError, PUSH_TARGETS_ENV, integration_targets  # noqa: E402
+from check_review import GitReadError, PUSH_REMOTE_SHAS_ENV, PUSH_TARGETS_ENV, integration_targets  # noqa: E402
 
 import quiet  # noqa: E402
 from check_review import BOOKKEEPING, paths_in_flight  # noqa: E402
@@ -156,6 +156,22 @@ def _changed(root: Path, updates: list) -> set[str]:
         raise
 
 
+def _remote_shas(root: Path, lines: list) -> dict[str, str]:
+    """The destination's old SHA of every ref line to an integration branch, for the armed
+    tier floor (#275), which starts its range there; nothing else reads it."""
+    merge_targets = set(integration_targets(root))
+    shas = [ln.remote_sha for ln in lines if ln.remote_ref in merge_targets and ln.local_sha.strip("0")]
+    return {PUSH_REMOTE_SHAS_ENV: " ".join(dict.fromkeys(shas))} if shas else {}
+
+
+def _floor_skips_stamps(root: Path, lines: list) -> bool:
+    """The armed tier floor with a known destination SHA (#275): this push neither reads
+    nor writes a stamp; False — the base — while unarmed or with no SHA known."""
+    import tier_floor  # noqa: PLC0415
+
+    return tier_floor.skips_stamps(root, _remote_shas(root, lines).get(PUSH_REMOTE_SHAS_ENV, ""))
+
+
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
            lane_pins: tuple[str, str] | None = None, fresh_verdict: bool = False,
            no_cache: bool = False, home: str | None = None) -> int:
@@ -220,7 +236,8 @@ def _run_frontend_lane(root: Path, env: dict[str, str], line: merge_route.RefLin
         _say(f"frontend lane: {problem} before the gates — refused")
         return 1
     ran["gates"] = True
-    if _gates(root, {**env, "PRE_COMMIT_TO_REF": line.local_sha}, [line.remote_ref], lane_pins=pins):
+    if _gates(root, {**env, "PRE_COMMIT_TO_REF": line.local_sha, **_remote_shas(root, [line])},
+              [line.remote_ref], lane_pins=pins):
         return 1
     if problem := certificate.noop_problem() or _frontend_checkout_problem(root, line.local_sha):
         _say(f"frontend lane: {problem} before the suite — refused")
@@ -447,7 +464,7 @@ def _remote_scoped(root: Path, updates: list, targets: list[str], env: dict[str,
 
     if "gates" not in skips:
         ran["gates"] = True
-        if _gates(root, {**env, "PRE_COMMIT_TO_REF": sha}, targets):
+        if _gates(root, {**env, "PRE_COMMIT_TO_REF": sha, **_remote_shas(root, updates)}, targets):
             return 1
     if all(path.startswith(BOOKKEEPING) for path in changed):
         _say("empty or bookkeeping-only pushed range — gates only")
@@ -671,6 +688,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
     if tainted:
         line_suffix = None
     hp = line_suffix or ""
+    floor_skip = _floor_skips_stamps(root, lines)  # #275: no stamp read or written
     sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}"
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
     tree_key = f"{tree_proof} {form_key}{hp}" if tree_proof else ""
@@ -684,7 +702,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
     # a publication never reuses evidence: no stamp is read (SHA, tree, delta) and no
     # certificate is looked up below — its tests run fresh
     stamps = (_stamps(root) if not skips and suffix is not None and cacheable_base and line_suffix is not None
-              and not publish_home else set())
+              and not publish_home and not floor_skip else set())
     sha_hit = bool(head) and sha_key in stamps
     if sha_hit and not armed["reuse_gates"]:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
@@ -704,7 +722,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
         ran["gates"] = True
         with tempfile.TemporaryDirectory(prefix="process-form-receipt-") as directory:
             receipt = Path(directory) / "form"
-            gate_env = {**env, RECEIPT_ENV: str(receipt), "PRE_COMMIT_TO_REF": updates[0].local_sha}
+            gate_env = {**env, RECEIPT_ENV: str(receipt), "PRE_COMMIT_TO_REF": updates[0].local_sha,
+                        **_remote_shas(root, lines)}
             gated = _gates(root, gate_env, [ln.remote_ref for ln in lines],
                            **({"no_cache": True} if tainted else {}),
                            **({"home": publish_home} if publish_home else {}))  # the base call otherwise
@@ -802,7 +821,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
             keys += [tree_key] if tree_key else []
             if selected and not owed and reach and scope == "code" and klass == "branch":
                 keys.append(f"reach {head} branch {scope} {reach}")
-            _write_stamps(root, keys)
+            if not floor_skip:
+                _write_stamps(root, keys)
             if notes:
                 _say(f"stamp written — uncommitted notes left aside ({notes} file(s))")
     if suppressed:  # no green route at all: a publish proof reads "unknown", never "green"
@@ -909,7 +929,7 @@ def _run_armed(root: Path, lines: list, env: dict[str, str], ran: dict, raw: str
         _say("armed push: no merge_suite configured — refused")
         return 1
     ran["gates"] = True
-    if _gates(root, {**env, "PRE_COMMIT_TO_REF": new}, [ref], fresh_verdict=True):
+    if _gates(root, {**env, "PRE_COMMIT_TO_REF": new, **_remote_shas(root, lines)}, [ref], fresh_verdict=True):
         return 1
     import test_select  # noqa: PLC0415
 
