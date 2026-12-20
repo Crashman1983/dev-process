@@ -33,7 +33,6 @@ INPUT_FIELDS = ("issue", "branch", "worktree", "plans", "phase", "cell", "tier",
 # a tmux window inherits its server's environment: the declared names missing from dispatch's
 # own environment are unset in the window command (names only, never values)
 UNSET_ENV = "PROCESS_LAUNCH_UNSET"
-ISOLATION_FLAG = "--ignore-user-config"  # K3: at argv[2], right after `exec`
 
 
 def codex_isolated(root: Path) -> bool:
@@ -53,8 +52,6 @@ class Launcher:
     `resume` is stream W's hook point: None means this entry cannot continue a session; W
     sets a callable `(record, argv) -> argv` for the entries it supports."""
 
-    resume = None
-
     def __init__(self, name: str, kind: str, *, supervised: bool = False, path: str | None = None,
                  env_keys: tuple[str, ...] = ()):
         self.name, self.kind, self.supervised = name, kind, supervised
@@ -63,8 +60,12 @@ class Launcher:
 
     # --- the builtin entries' checks: `_dispatch_codex`'s functions, unchanged -------------
     def shape(self, root: Path, argv: list[str]) -> list[str]:
+        """K3: armed isolation puts `--ignore-user-config` right after `exec` — a place the
+        review schema and publication rewrites (they touch the last argument) never move."""
         if self.name == "codex" and codex_isolated(root) and len(argv) > 2 and argv[1] == "exec":
-            return [argv[0], argv[1], ISOLATION_FLAG, *argv[2:]]
+            import _dispatch_codex as codex_run  # noqa: PLC0415
+
+            return [argv[0], argv[1], codex_run.ISOLATION_FLAG, *argv[2:]]
         return argv
 
     def check(self, root: Path, argv: list[str], model: str, phase: str, effort: str | None,

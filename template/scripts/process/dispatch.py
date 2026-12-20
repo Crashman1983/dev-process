@@ -677,6 +677,34 @@ def base_phase(cell_key: str) -> str:
     return "review" if cell_key == PLAN_REVIEW_CELL else cell_key
 
 
+def pinned_harness(policy: dict, phase: str, cell: Cell) -> str | None:
+    """The harness variant a cell pinned to a harness reloads — None when the pin names the
+    harness the policy already runs (#477)."""
+    return None if cell.harness == runtime_harness(policy, phase) else cell.harness
+
+
+def effective_cell(root: Path, policy: dict, *, phase: str, tier: int | None, cell_key: str, cls: str | None,
+                   harness: str | None, harness_source: str) -> tuple[dict, dict, Cell]:
+    """(policy, phase policy, cell) one start runs: a cell pinned to a harness, or a routed
+    review, reloads that harness variant and takes its cell (#477, #478). The one resolution
+    `_start` and `dispatch policy` share (#382); the route itself stays in `_start`."""
+    if harness_source in ("cell", "route") and harness:
+        policy = load_policy(root, harness=harness)
+    return policy, phase_policy(policy, phase), cell_for(policy, tier, cell_key, cls)
+
+
+LAUNCHER_EFFORT = "{effort}"  # a command launcher passes the effort in its input file
+
+
+def launch_command(policy: dict, cell_key: str, cell: Cell) -> str:
+    """The command a cell's effort is checked against: a command launcher carries any effort
+    in its input file, so the displaced command's placeholders never decide (AC-2c)."""
+    named, _source = _launchers.explicit(policy, base_phase(cell_key), cell)
+    if _launchers.is_command(policy, named) and not phase_policy(policy, base_phase(cell_key))["remote"]:
+        return LAUNCHER_EFFORT
+    return command_of(policy, cell_key, cell)
+
+
 def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str,
                      isolated: dict | None = None) -> tuple[str | None, str | None]:
     """(the effort the run passes, a note). A cell's own effort wins (and is refused by
@@ -3403,6 +3431,9 @@ def _tmux_start(session: str, window: str, cwd: Path, argv: list[str], extra: di
     # lets the log pipe attach before the first line; exec keeps the pane
     # process = the worker, so pane_dead is the truth about liveness
     unset = [f"-u {shlex.quote(k)}" for k in os.environ if k.startswith(STRIP_ENV_PREFIXES) and k not in extra]
+    # a command launcher's declared names that dispatch's environment lacks: the running tmux
+    # server may hold an old value (#382 R3)
+    unset += [f"-u {shlex.quote(k)}" for k in (extra.get(_launchers.UNSET_ENV) or "").split()]
     if exit_file is not None:
         try:
             exit_file.unlink(missing_ok=True)
@@ -3413,7 +3444,7 @@ def _tmux_start(session: str, window: str, cwd: Path, argv: list[str], extra: di
     else:
         inner = "sleep 1; exec env " + " ".join(unset) + " \"$@\""
     shell_cmd = shlex.join(["sh", "-c", inner, "_", *argv])
-    env_args = [x for k, v in extra.items() for x in ("-e", f"{k}={v}")]
+    env_args = [x for k, v in extra.items() if k != _launchers.UNSET_ENV for x in ("-e", f"{k}={v}")]
     r = _tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", session, "-n", window, "-c", str(cwd),
               *env_args, shell_cmd)
     if r.returncode != 0:
@@ -4102,10 +4133,6 @@ def _probe_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
     return spec
 
 
-def _launcher_step(spec: LaunchSpec) -> LaunchSpec:
-    return spec  # the configured launcher's slot: nothing to do for the built-in ones
-
-
 def _launch_fields(spec: LaunchSpec) -> None:
     """L2: `launcher` and `session_id` only when known — absent, not null, so a start that
     names neither writes the base's record (and the supervisor's `launch.json` copy of it)."""
@@ -4531,7 +4558,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     elif not harness and not lens and cell.harness:
         # a cell pinned to a harness wins over the route — the base one included (#477)
         harness_source = "cell"
-        harness = None if cell.harness == runtime_harness(policy, phase) else cell.harness
+        harness = pinned_harness(policy, phase, cell)
     elif not harness and phase == "review" and not remote and not lens:
         missing: list[str] = []
         chosen = route_review(root, issue=issue, branch=branch, tier=tier, cls=cls, plan_review=plan_review,
@@ -4552,10 +4579,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 if not problem and tier is not None and tier >= rules["cross_model_from_tier"]:
                     harness = missing[0]
     if harness_source in ("cell", "route") and harness:
-        policy = load_policy(root, harness=harness)
-        pp = phase_policy(policy, phase)
+        policy, pp, cell = effective_cell(root, policy, phase=phase, tier=tier, cell_key=cell_key, cls=cls,
+                                          harness=harness, harness_source=harness_source)
         runner, remote = pp["runner"], pp["remote"]
-        cell = cell_for(policy, tier, cell_key, cls)
     elif harness_source == "flag" and phase == "review" and not remote and not lens:
         route = {"preferred": None, "chosen": harness, "reason": "steward", "author_models": [],
                  "skips": []}
@@ -4592,17 +4618,21 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if _fallback:
         if remote or plan_review != _fallback["plan_review"] or model != _fallback["model"]:
             raise ValueError("the published fallback no longer matches the normal review start")
+    # #382: the launcher the policy names is known before any command-dependent check — a command
+    # launcher displaces the command, so its placeholders and its word decide nothing
+    named, _named_source = _launchers.explicit(policy, base_phase(cell_key), cell)
+    command_launcher = _launchers.is_command(policy, named) and not remote
     isolated = None  # K3: armed `autopilot.codex_isolation`, a supervised Codex cell's effort is explicit
     if codex:
         cell, isolated, why = codex_isolation(root, policy, cell_key, cell, command_of(policy, cell_key, cell))
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
-    why = effort_refusal(policy, cell_key, cell)
+    why = None if command_launcher else effort_refusal(policy, cell_key, cell)
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
-    effort, effort_note = effective_effort(policy, cell_key, cell, command_of(policy, cell_key, cell), isolated)
+    effort, effort_note = effective_effort(policy, cell_key, cell, launch_command(policy, cell_key, cell), isolated)
     if effort_note:
         print(f"dispatch: {effort_note}")
     if isolated is not None and (why := isolation_refusal(effort, cell_key)):
@@ -4728,7 +4758,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     channel = decision_channel(root, policy)  # A1: the live lease's channel when `autopilot.lease` is armed
     # the live channel and attest.py are Claude Code's: a local cell on another
     # harness reaches neither (#175). Remote: the command is a hand-over, not the harness
-    cell_word = os.path.basename(_command_word(
+    cell_word = named if command_launcher else os.path.basename(_command_word(
         build_argv(policy, model, "", branch, issue, phase, effort, cell.command)))
     word = "" if remote else cell_word
     armed = phase == "review" and _harness_parity(root)
@@ -4759,6 +4789,15 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 print(f"dispatch: not starting — {why}", file=sys.stderr)
                 return 3
             label = labelled(model, effort)
+    if named == "codex" and not codex and not remote:
+        # F2 (#382): `launcher: "codex"` on the cell runs its `codex` word under the supervisor, as
+        # parity does for a review: the strict shape or no start, never unsupervised
+        why = (f"the {cell_key} cell names launcher `codex` but its command word is `{cell_word}`"
+               if cell_word != "codex" else _model_unclassed(root, model))
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
+        codex = True
     # U5.1: local only — a remote runner checks out the branch tip it finds, not a commit
     # pinned to the tip the delta was chosen on, so a remote hand-over gets no `since`
     delta_head = reviewed_tip(root, branch, remote=False, fetch=False) if armed and not lens and not remote \
@@ -4848,9 +4887,22 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     agy_run = cell_word == "agy" and not remote
     agy_review = agy_run and phase == "review"
     supervised = codex or agy_review  # the supervisor owns the run (`_dispatch_codex`)
+    # #382: the one launcher this start resolves (`_launchers`); every record names it
+    launcher, _launcher_source = _launchers.resolve(policy, base_phase(cell_key), cell,
+                                                    harness="codex" if codex else "antigravity",
+                                                    supervised=supervised, remote=remote, word=cell_word)
+    entry = _launchers.entry(policy, launcher)
+    if launcher == _launchers.OTHER and cell_word == "codex" and not remote:
+        print(f"dispatch: {_launchers.codex_warning(cell_key)}")
     grant_path = grant_file_path(root, branch, started_at) if agy_run and not supervised else None
     argv = build_argv(policy, model, prompt, branch, issue, phase, effort, cell.command,
                       settings=str(grant_path) if grant_path else None)
+    main_checkout = common_dir(root).parent
+    launch_input: Path | None = None
+    if entry.kind == "command":  # R3: `[<file>, <input file>]` — the prompt travels in the file
+        launch_input = (_records_dir(root) / _launchers.INPUT_DIR
+                        / f"{branch.replace('/', '__')}-{phase}-{started_at}.json")
+        argv = [str(entry.resolved(main_checkout)), str(launch_input)]
     grants_mode = None
     if grant_path is not None:
         grants_mode = "session"
@@ -4939,12 +4991,12 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return 3
 
         try:
-            codex_binary = (codex_run.executable(argv, model, phase, effort, preview=dry_run) if codex
-                            else codex_run.agy_executable(argv, model, effort, preview=dry_run))
+            argv = entry.shape(root, argv)  # the entry's own flags (K3's isolation), then its strict shape
+            codex_binary = entry.check(root, argv, model, phase, effort, preview=dry_run)
             if not codex and not shutil.which("bwrap"):
                 raise ValueError("no bwrap on this host — an agy review runs only inside the read-only sandbox")
             if codex and remote and not dry_run:  # no worktree on this host: the main checkout is all there is to ask
-                codex_run.probe(codex_binary, root, git_environment(_codex_env(worker_vars)), model, effort)
+                entry.probe(codex_binary, root, git_environment(_codex_env(worker_vars)), model, effort)
         except ValueError as exc:
             return codex_refused(exc)
         argv[0] = codex_binary
@@ -4955,12 +5007,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         raise ValueError("the same-family review command no longer pins its model")
     reviewer_pinned = observe_review and claude_pinned
     review_harness = _COMMAND_HARNESS.get(cell_word, "other")
-    admission = runnable  # the launch command must be runnable here (a launcher may bring its own check)
+    # the launch command must be runnable here; a command launcher brings its own check (R3)
+    admission = entry.admission(main_checkout) if entry.kind == "command" else runnable
     if not remote:
         why = admission(argv)
         if why and not dry_run:
             policy_file = _POLICY_FILES.get(harness or "", (POLICY,))[0]
-            print(f"dispatch: cannot start: {why} — fix `command` in {policy_file}",
+            print(f"dispatch: cannot start: {why}" + ("" if entry.kind == "command" else
+                                                      f" — fix `command` in {policy_file}"),
                   file=sys.stderr)
             return 1
         if not supervised:  # the supervisor owns a supervised run's process group
@@ -5022,7 +5076,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         return refused(launch(root, LaunchSpec(
             phase=phase, issue=issue, branch=branch, runner=runner, remote=True, supervised=supervised, argv=argv,
             extra=extra, model=model, label=label, policy=policy, rec=rec, claim=claim, track=track,
-            remote_head=remote_head, observe=remember_review_start, admission=admission)))
+            remote_head=remote_head, observe=remember_review_start, admission=admission, launcher=launcher)))
 
     # the pre-launch steps (`_PRE_LAUNCH_ORDER`): closures over this start's locals; what a later
     # step or the arm reads travels on the spec (worktree, argv, extra, rec, log)
@@ -5126,6 +5180,32 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         spec.rec, spec.log = rec, log
         return spec
 
+    def launcher_step(spec: LaunchSpec) -> LaunchSpec:
+        # R3: a command launcher's one input file (0600, outside the flat record folder) and its
+        # environment; a tmux window gets the declared names from dispatch's own environment
+        if launch_input is None:
+            return spec
+        rec = spec.rec
+        try:
+            plans = own_plans_at(root, rec["start_head"], branch) if rec.get("start_head") else []
+        except Exception:  # noqa: BLE001  (the plans are context for the runner, never a gate)
+            plans = []
+        data = {"issue": issue, "branch": branch, "worktree": str(spec.worktree), "plans": plans,
+                "phase": phase, "cell": cell_key, "tier": tier, "cls": cls, "model": model, "effort": effort,
+                "prompt": prompt, "started": rec["started"]}
+        launch_input.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(launch_input, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            json.dump(data, fh)
+        spec.extra[_launchers.INPUT_ENV] = str(launch_input)
+        if runner == "tmux":
+            missing = [k for k in entry.env_keys if k not in os.environ]
+            spec.extra.update({k: os.environ[k] for k in entry.env_keys if k in os.environ})
+            if missing:
+                spec.extra[_launchers.UNSET_ENV] = " ".join(missing)
+        return spec
+
     def resume_recheck_step(spec: LaunchSpec) -> LaunchSpec:
         if _resume is not None:
             rec, wt = spec.rec, spec.worktree
@@ -5191,20 +5271,21 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
 
     hooks: tuple[tuple[str, Hook], ...] = (
         ("sync", sync_step), ("delta", delta_step), ("umbrella_cap", umbrella_step), ("grants", grants_step),
-        ("probe", _probe_step), ("record", record_step), ("launcher", _launcher_step),
+        ("probe", _probe_step), ("record", record_step), ("launcher", launcher_step),
         ("resume_recheck", resume_recheck_step))
     if supervised:
         hooks += (("review_bundle", review_bundle_step), ("publication", publication_step))
     # Codex reads project configuration from its working directory: the probe asks the
     # catalog in the worktree the worker will run in, not in the main checkout
-    probe = ((lambda wt: codex_run.probe(codex_binary, wt, git_environment(_codex_env(worker_vars)), model, effort))
+    probe = ((lambda wt: entry.probe(codex_binary, wt, git_environment(_codex_env(worker_vars)), model, effort))
              if codex else None)
     return refused(launch(root, LaunchSpec(
         phase=phase, issue=issue, branch=branch, runner=runner, remote=False, supervised=supervised, argv=argv,
         extra=dict(worker_vars), model=model, label=label, policy=policy, hooks=hooks,
         harness=("codex" if codex else "antigravity") if supervised else None, claim=claim, track=track,
         fallback=_fallback, observe=remember_review_start, review_path=review_path if observe_review else None,
-        prior_records=all_records, resume=_resume is not None, probe=probe, admission=admission)))
+        prior_records=all_records, resume=_resume is not None, probe=probe, admission=admission,
+        launcher=launcher)))
 
 
 def _claude_pins_model(argv: list[str], model: str) -> bool:
