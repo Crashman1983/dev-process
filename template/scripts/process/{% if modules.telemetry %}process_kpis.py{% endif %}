@@ -2411,7 +2411,9 @@ def _narrow_line(rounds: list[dict]) -> str | None:
         kinds, offender = rnd.get("runs"), rnd.get("offender")
         unit = kinds.get("retry_unit") if isinstance(kinds, dict) else None
         unit_n = unit.get("n") if isinstance(unit, dict) else None
-        if (not isinstance(unit_n, int) or isinstance(unit_n, bool) or unit_n <= 0  # torn: nothing (code review r1)
+        unit_s = unit.get("suite_s") if isinstance(unit, dict) else None
+        if (not isinstance(unit_n, int) or isinstance(unit_n, bool) or unit_n <= 0  # torn: nothing (code review r1, r2)
+                or not isinstance(unit_s, (int, float)) or isinstance(unit_s, bool)
                 or any(k in kinds for k in _NARROW_WIDER) or rnd.get("red_path") == "base-red"
                 or not isinstance(offender, dict) or offender.get("rule") not in _NARROW_RULES):
             continue

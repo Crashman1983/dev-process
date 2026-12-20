@@ -130,6 +130,6 @@ def test_the_measure_changes_no_other_line(kpis, monkeypatch, capsys):
 
 def test_a_torn_retry_unit_entry_adds_no_candidate(kpis):
     """Code review r1: a `retry_unit` key with a torn entry is no unit re-run, so it adds nothing."""
-    for torn in (None, {}, {"n": 0, "suite_s": 20.0}, {"n": True, "suite_s": 20.0}, "x"):
+    for torn in (None, {}, {"n": 0, "suite_s": 20.0}, {"n": True, "suite_s": 20.0}, {"n": 1}, {"n": 1, "suite_s": None}, "x"):
         rounds = [_round("bisect", retry_unit=torn, base=_run(1, 1000.0), probe=_run(1, 800.0))]
         assert _narrow(kpis, rounds) == "", torn
