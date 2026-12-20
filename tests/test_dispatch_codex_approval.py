@@ -196,9 +196,7 @@ def test_approval_refusals(sup, capsys, monkeypatch):
     v = json.loads(pol_path.read_text())
     for phase, sandbox in (("execute", "workspace-write"), ("review", "read-only")):
         cmd = f"codex exec {APPROVE} --model {{model}} --sandbox {sandbox} {{prompt}}"
-        for approval in (False, True):
-            if phase == "execute" and approval:
-                continue  # armed: shape drops the sandbox, the flag stays once — a valid start (AC-1)
+        for approval in (False, True):  # armed execute: the shape adds a second flag, refused
             _arm(out, approval=approval)
             row = {**v, "command": cmd} if phase == "execute" else {
                 **v, "phases": {**v["phases"], "review": {**v["phases"]["review"], "command": cmd}}}
