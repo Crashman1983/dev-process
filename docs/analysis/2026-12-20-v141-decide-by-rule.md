@@ -8,7 +8,7 @@ Release plan (umbrella), 2026-12-20. Status: **plan only**. This document author
 
 | Stream | Plan | Owns |
 |---|---|---|
-| D · Decide by rule | this document, section "Stream D" | the decision table below, removal of five shadow measures, the class-3 text in `mechanisms.py` |
+| D · Decide by rule | [2026-12-20-v141-rule.md](2026-12-20-v141-rule.md), with the rule table here | the decision table below, removal of five shadow measures, the class-3 text in `mechanisms.py` |
 | G · Gates by content | [2026-12-20-v141-gates.md](2026-12-20-v141-gates.md) | #369: a scoped template gate reports `skipped` when its change has nothing for it to check |
 
 ## Goal
@@ -33,27 +33,15 @@ Applied per registry `default_mode` group; it changes no default.
 |---|---|---|
 | `blocking`, `required` | Live protections stay. Demoting one without data would be a lost protection. | unchanged |
 | `off`, `opt-in`, `opt-in install`, `default` | Unproven stays off and opt-in; nothing is armed by default. | unchanged |
+| a setting value (`flag.train.max_aboard`, default `4`) | A setting is not a mechanism to prove; its default stays. | unchanged |
+| `allowed alternative` (`rule.refute.finding_bundle`) | An alternative the route allows stays allowed. | unchanged |
 | `shadow`, `shadow --observe` (gates and checks) | Observe-only; kept while they feed an open decision or a gate. | unchanged |
 | `shadow` measures (`shadow.*`) | Kept only if they feed an open decision; removal is the owner's. | five removed (owner), four kept |
 | class-3 measures | Owner decisions recorded above. | cap stays 3; red-test field stays required, no hard rule |
 
 ## Stream D
 
-**Changes.**
-
-- D1. `process_kpis.py`: remove `_shadow_size`, `_plan_approvals`, `_shadow_approval_lead`, `_shadow_rejected_repeat`, `_shadow_two_axes`, `_shadow_slices` and their five `measure(...)` lines, plus helpers that only they use. The `shadow` command prints the four kept measures; the docstring says "four". Its exit code stays 0.
-- D2. `mechanisms.json`: remove the five `shadow.*` entries.
-- D3. `mechanisms.py`: `RED_TEST_DECIDED` reads `Decided: required field (test or reason), no hard rule`.
-- D4. `autopilot.md.jinja`: the `shadow` row says four measures.
-- D5. Tests: `tests/test_telemetry.py` drops the removed measures from `_SHADOW` and its asserts; `tests/test_mechanisms.py` follows D3.
-
-**ACs.**
-
-- D-AC1: When `process_kpis.py shadow --json` runs, it shall print exactly the four kept keys and exit 0. — red: `tests/test_telemetry.py::test_shadow_*` (the `_SHADOW` tuple).
-- D-AC2: The registry shall hold no `shadow.*` entry without a writer in `process_kpis.py`, and every kept one has one. — red: `tests/test_mechanisms.py` (registry form test).
-- D-AC3: `mechanisms.py --decisions` shall print the D3 text. — red: `tests/test_mechanisms.py::…red_test…`.
-
-**Non-goals.** No other measure, gate, check or flag changes. `autopilot.repair_conflict` stays a known key (removing it would make an existing config that sets it an unknown key).
+Plan: [2026-12-20-v141-rule.md](2026-12-20-v141-rule.md).
 
 ## Rules for every stream
 
