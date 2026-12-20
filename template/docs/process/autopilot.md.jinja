@@ -430,6 +430,43 @@ first next time, in the order they were first offered. Each run's phases row
 keeps k, the next k, the passengers, the first run's verdict, the red cause
 and the overflow under `adaptive`. The armed single-passenger route is
 unchanged, and so is every run with the flag off.
+
+## Tier floor
+
+**Tier floor (opt-in, #275).** With `"review_evidence": {"tier_floor": true}`
+in `docs/process/model-policy.local.json` on the integration branch, the
+review gate refuses a merge push whose plan declares a tier below the floor
+its pushed paths reach. A branch cannot arm the floor, or change its rules,
+for itself: both are read at the reviewed base, the integration target and
+the destination's old commit, never in the branch's own diff. A branch push
+gets the same text as a note.
+
+The floor of a push is the highest tier among the rules its paths match:
+
+- gate code (every path the review gate counts as gate code) → 3; inside a
+  template update, a gate file whose mode and blob at the pushed tip equal
+  the new release's does not raise it;
+- `docs/process/risk-paths.local.json` itself → 3;
+- the project's own rules in that file (`fnmatch` globs on the repository
+  path), for example:
+
+  ```json
+  {"rules": [
+    {"paths": ["api/openapi.yaml", "api/**/*.proto"], "tier": 2, "why": "API spec"},
+    {"paths": ["db/migrations/**"], "tier": 3, "why": "migrations"},
+    {"paths": ["src/auth/**"], "tier": 3, "why": "auth"}
+  ]}
+  ```
+
+Every plan the push carries is judged at the pushed tip, whether active,
+archived or a Spec Kit plan; a deleted plan counts for nothing. The finding
+names each raising path with its rule. A push that reaches a floor of 2 or
+more and carries no plan is refused. A plan line
+`tier-below-floor: <reason>` lifts its finding to a note. A placeholder reason
+lifts nothing, and `process_kpis.py shadow` counts the lifting lines while
+the floor is armed. An armed run also notes, for each active plan, the floor
+of the paths its prose names. A range, policy or plan the armed floor cannot
+read is refused. With the flag off, nothing changes.
 {% if modules.telemetry %}
 
 ## Shadow measures
