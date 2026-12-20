@@ -297,3 +297,16 @@ def test_a_switch_in_the_prompt_position_is_refused(sup):
             sandbox = "read-only" if phase == "review" else "workspace-write"
             argv = ["codex", "exec", "--model", m, "--sandbox", sandbox, last]
             assert _refused(lambda: codex.executable(argv, m, phase, None, preview=True, **kw)) is not None, (last, phase, kw)
+
+
+def test_an_option_in_the_prompt_slot_is_refused(sup):
+    """Code review round 2: the final argument is the prompt; a template that ends in any option
+    (a sandbox switch included) has no prompt there and is refused, armed or not."""
+    _out, _d, codex, _spy, _norm = sup()
+    m = "gpt-6-sol"
+    for last in ("--sandbox", "--sandbox=workspace-write", "-s"):
+        for kw in ({}, {"approval": True}):
+            head = ["codex", "exec", APPROVE, "--model", m] if kw else ["codex", "exec", "--model", m,
+                                                                     "--sandbox", "workspace-write"]
+            argv = [*head, last]
+            assert _refused(lambda: codex.executable(argv, m, "execute", None, preview=True, **kw)) is not None, (last, kw)

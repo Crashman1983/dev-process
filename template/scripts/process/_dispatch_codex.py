@@ -84,6 +84,8 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
     `approval` (A1) requires `--approve-for-me` at its one place (right after `exec`, after the
     isolation flag) and no `--sandbox`; a review never gets it, unarmed it is refused anywhere,
     and the sandbox bypass is always refused."""
+    if argv[-1:] and argv[-1].startswith("-"):  # the prompt slot holds an option: no prompt after it
+        raise ValueError("a Codex command ends in its prompt, not in an option")
     # the whole argv, the prompt slot included: a template that ends in a switch has no prompt after it
     if any(a == BYPASS_FLAG or a.startswith(BYPASS_FLAG + "=") for a in argv):
         raise ValueError(f"a Codex command never carries {BYPASS_FLAG}")
