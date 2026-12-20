@@ -43,6 +43,11 @@ def _plan_pass(wt: Path, model: str, tier: int = 3) -> str:
     return _commit(wt, ".process-work/journal/2026-12-19-seam.md", line, "attest the plan", append=True)
 
 
+def has_continue(d) -> None:
+    """At the base there is no continue: an assertion, not an AttributeError further down."""
+    assert callable(getattr(d, "continue_carry", None)), "this dispatcher has no continue (#558)"
+
+
 def _ledger(d, out: Path) -> list[dict]:
     return d.continue_rows(out)
 
@@ -73,6 +78,7 @@ class Flow:
     def __init__(self, lab, capsys, monkeypatch, *, tier: int = 3):
         self.out, self.d, self.codex, self.spy, _norm = lab(branch=BRANCH)
         self.capsys, self.mp, self.tier = capsys, monkeypatch, tier
+        has_continue(self.d)
         _local_policy(self.out, ARMED)
         self.mp.setattr(self.d, "plan_gates", lambda *_a, **_k: None)
         self.mp.setattr(self.d, "route_review", lambda *_a, **_k: None)  # the base (claude) reviews
@@ -166,6 +172,7 @@ def test_claude_plan_launch_chooses_session_id(lab, capsys, home):
     and the record and the ledger's `session` row carry it. Unarmed, the argv is the base's and
     no ledger file exists."""
     out, d, _codex, spy, _norm = lab(branch=BRANCH)
+    has_continue(d)
     assert _start(d, spy, capsys, root=out, issue=7, phase="plan", tier=3, branch=BRANCH)["rc"] == 0
     base_argv, base_rec = spy.calls[-1]["argv"], _record(d, out, BRANCH)
     assert "--session-id" not in base_argv and "session_id" not in base_rec
@@ -225,6 +232,40 @@ def test_claude_execute_resumes_author(lab, capsys, monkeypatch, home):
     assert rec["continue_of"]["session"] == f.session
     [row] = [r for r in _ledger(f.d, f.out) if r["kind"] == "launch"]
     assert (row["cohort"], row["session"], row["launch_id"]) == ("continued", f.session, rec["launch_id"])
+    f.spy.reap()  # the stand-in worker exited at once, without a report: the resume failed
+    f.tick()
+    f.tick()  # judged again: one row per launch, nothing retried
+    failed = [r for r in _ledger(f.d, f.out) if r["kind"] == "launch" and r["cohort"] == "resume-failed"]
+    assert [r["launch_id"] for r in failed] == [rec["launch_id"]] and f.queued() == []
+    assert [c["kind"] for c in f.spy.calls].count("popen") == 3  # plan, review, the one resumed execute
+
+
+def test_rerouted_lens_drops_superseded_author_session(lab, capsys, monkeypatch, home):
+    """AC-7: a stale second lens the drain replaces carries no `author_session` (and the review it
+    becomes records none); a pass on the replacement plan queues execute without `continue_of`."""
+    f = Flow(lab, capsys, monkeypatch)
+    entry = f.to_plan_review()
+    author = entry["author_session"]
+    f.d._queue_save(f.out, [e for e in f.d.queue_load(f.out) if e.get("branch") != BRANCH])
+    lens = {"harness": "claude", "plan_blobs": author["plan_blobs"], "work": "2026-12-19-seam",
+            "tip": _git(f.wt(), "rev-parse", "HEAD")}
+    f.d.queue_add(f.out, issue=7, phase="review", tier=3, branch=BRANCH, plan_review=True, lens=lens,
+                  author_session=author)
+    [queued] = f.queued()
+    assert queued["author_session"] == author
+    _commit(f.wt(), PLAN, "- [ ] a task the author never wrote\n", "edit the plan", append=True)
+    got = f.drain()
+    assert "is stale" in got["err"], got
+    [fresh] = f.queued()
+    assert "lens" not in fresh and "author_session" not in fresh
+    assert f.drain()["rc"] == 0
+    rec = f.rec()
+    assert rec["phase"] == "review" and "author_session" not in rec
+    _plan_pass(f.wt(), rec["model"])
+    f.report("review-pass")
+    assert f.tick() == 0, f.capsys.readouterr()
+    [execute] = f.queued()
+    assert execute["phase"] == "execute" and "continue_of" not in execute
 
 
 # --- AC-4 to AC-6, AC-11, AC-15 to AC-18: admission, on a ready author --------------------------
@@ -237,6 +278,7 @@ class Ready:
     def __init__(self, lab, capsys, *, tier: int = 3, cleared: bool = True):
         self.out, self.d, self.codex, self.spy, _norm = lab(branch=BRANCH)
         self.capsys = capsys
+        has_continue(self.d)
         _local_policy(self.out, ARMED)
         assert self.start(phase="plan", tier=tier)["rc"] == 0
         rec = _record(self.d, self.out, BRANCH)
@@ -410,7 +452,8 @@ def test_continue_refuses_plan_edited_after_queueing(ready):
     (r.wt / PLAN).write_text((r.wt / PLAN).read_text() + "- [ ] an uncommitted edit\n")
     got = r.execute()
     assert got["rc"] == 3 and r.spawned() == [], got
-    assert any("continue:" in line or "dispatch:" in line for line in got["err"])
+    assert any("a plan file differs from HEAD in the worktree" in line for line in got["err"]), got
+    assert [(x["cohort"], x["reason"]) for x in r.launches()] == [("refused", "tip-not-cleared")]
 
 
 def test_continue_drops_author_after_reviewed_scope_decision(ready):

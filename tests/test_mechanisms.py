@@ -635,6 +635,30 @@ def _code_report(out: Path, issue: int, rnd: int, *findings: str) -> None:
                            for i, sev in enumerate(findings, 1)))
 
 
+def _found_usage(out: Path, tmp_path: Path, issue: int, branch: str) -> None:
+    """A phase record and its transcript inside the phase window, as `start` and Claude Code write them."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("dispatch_for_usage", out / "scripts/process/dispatch.py")
+    d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(d)
+    wt, t0 = tmp_path / f"wt-{issue}", 1_800_000_000
+    with (out / ".git/info/exclude").open("a") as fh:
+        fh.write("docs/process/model-policy.local.json\n")
+    _write(out, "docs/process/model-policy.local.json", json.dumps({"transcripts": "{worktree}/t/*.jsonl"}))
+    d._write_record(out, branch, {"branch": branch, "issue": issue, "phase": "execute", "started": t0,
+                                  "worktree": str(wt)})
+    d._close_window(Path(_git(out, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+                    / "process-dispatch" / "phases", issue, branch, t0 + 200)
+    stamp = datetime.fromtimestamp(t0 + 10, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    _write(wt, "t/main.jsonl", json.dumps({"timestamp": stamp, "message": {
+        "id": "m1", "model": "claude-opus-5", "usage": {"input_tokens": 500, "cache_read_input_tokens": 4000,
+                                                         "cache_creation_input_tokens": 300, "output_tokens": 50}},
+        "requestId": "r1"}) + "\n")
+    (Path(_git(out, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+     / "process-dispatch" / f"{branch}.json").unlink()  # the phase history stays, the record went
+
+
 def _cohorts(out: Path) -> dict:
     row = _rows(_report(out))["flag.autopilot.continue"]
     assert "cost" in row["facts"], row
@@ -650,15 +674,21 @@ def test_continue_comparison_distinguishes_baseline_retry_and_missing_usage(rend
     assert "cost" not in flag_off["facts"]
     assert _missing(flag_off)["cost"] == "no ledger rows (writer: dispatch continue ledger, armed only)"
     _launch_rows(out, (11, "11-a", "continued"), (12, "12-b", "refused"), (12, "12-b", "fresh-ineligible"),
-                 (13, "13-c", "resume-failed"), (14, "14-d", "fresh-ineligible"))
-    for issue in (11, 12, 13, 14):
+                 (13, "13-c", "resume-failed"), (14, "14-d", "fresh-ineligible"), (15, "15-e", "continued"))
+    for issue in (11, 12, 13, 14, 15):
         _code_report(out, issue, 1, "blocker")
     _commit(out, "review: reports")
+    _found_usage(out, tmp_path, 15, "15-e")
     c = _cohorts(out)
+    found = c.pop("continued")
+    assert found["n"] == 2 and found["excluded_usage"] == 1, found  # #11 has no phase record: excluded
+    assert (found["output_tokens"], found["tokens"], found["wall_seconds"]) == (50, 4850, 200), found
+    assert [m["work"] for m in found["missing"] if m["field"] == "usage"] == ["#11 11-a"]
+    c["continued"] = {**found, "n": 1}
     assert {k: v.get("n") for k, v in c.items()} == {"continued": 1, "refused-then-fresh": 2, "fresh": 1,
                                                      "flag-off": None}
     assert c["flag-off"] == {"missing": "no ledger rows (writer: dispatch continue ledger, armed only)"}
-    for name in ("continued", "refused-then-fresh", "fresh"):
+    for name in ("refused-then-fresh", "fresh"):
         cohort = c[name]
         assert cohort["tokens"] is None and cohort["wall_seconds"] is None, cohort  # missing, not 0
         assert cohort["excluded_usage"] == cohort["n"]

@@ -9728,6 +9728,23 @@ def continue_failed(root: Path, rec: dict) -> str | None:
     return None
 
 
+def continue_dead_resume(root: Path, rec: dict) -> None:
+    """W4 (armed): a continued run whose session ended without a report failed its resume — the
+    ledger gets one `resume-failed` launch row for its launch id (the steward's dead-run hold
+    stands; nothing is retried). Visible in `continue.compare` as refused-then-fresh."""
+    lid, cont = rec.get("launch_id"), rec.get("continue_of")
+    if not (lid and isinstance(cont, dict) and rec.get("alive") is False and continue_armed(root)):
+        return
+    if any(r.get("kind") == "launch" and r.get("launch_id") == lid and r.get("cohort") == "resume-failed"
+           for r in continue_rows(root)):
+        return
+    _continue_append(root, {"kind": "launch", "cohort": "resume-failed", "reason": "resume-failed",
+                            "session": cont.get("session"), "issue": rec.get("issue"), "branch": rec.get("branch"),
+                            "launch_id": lid})
+    print(f"dispatch: {rec.get('branch')} — the resumed session ended without a report (resume-failed); "
+          "nothing is retried, the steward decides", file=sys.stderr)
+
+
 def _continue_launch_row(root: Path, state: dict, *, issue: int, branch: str, launch_id: str | None) -> None:
     _continue_append(root, {"kind": "launch", "cohort": state["cohort"], "reason": state.get("reason"),
                             "session": state.get("session"), "issue": issue, "branch": branch,
@@ -11390,6 +11407,8 @@ def judge_hold(ctx: ChainContext) -> Hold:
                     reason="unknown")
     if ctx.record.get("state") == "unknown" or (ctx.report or {}).get("state") == "unknown":
         return Hold(reason="unknown")
+    if ctx.row is not None and ctx.row.name == "no-report" and not ctx.dry_run:
+        continue_dead_resume(ctx.root, ctx.record)  # W4: a resumed claude run that died without a report
     return Hold(actor=ctx.row.actor if ctx.row is not None else "steward")
 
 

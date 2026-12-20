@@ -534,7 +534,8 @@ def _continue_data(ctx: Ctx) -> dict:
     if not works:
         raise LookupError(CONTINUE_WRITER)
     reports = pk._shadow_reports(ctx.root) if (pk := ctx.kpis) is not None else (ctx.kpis_error or TELEMETRY_OFF)
-    cohorts = {c: {"n": 0, "rounds": 0, "blockers": 0, "findings": 0, "tokens": 0, "wall_seconds": 0,
+    cohorts = {c: {"n": 0, "rounds": 0, "blockers": 0, "findings": 0, "tokens": 0, "output_tokens": 0,
+                   "wall_seconds": 0,
                    "missing": []} for c in CONTINUE_COHORTS}
     for (issue, branch), cohort in sorted(works.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
         c = cohorts[cohort]
@@ -564,14 +565,17 @@ def _continue_data(ctx: Ctx) -> dict:
         if not usage:
             c["missing"].append({"work": work, "field": "usage", "reason": why})
             continue
-        lost = [u for u in usage if u.tokens is None or u.reason != "found"]
+        lost = [u for u in usage if u.tokens is None or u.reason is not None]  # None: found, complete
         if lost:
             c["missing"].append({"work": work, "field": "usage",
                                  "reason": ", ".join(sorted({str(u.reason) for u in lost}))})
             continue
-        c["tokens"] += sum(int(u.tokens) for u in usage)
+        # every token class: a continued session's gain (or a lost cache) shows in input and cache
+        c["output_tokens"] += sum(int(u.tokens) for u in usage)
+        c["tokens"] += sum(int(u.tokens) + sum(int(x or 0) for x in (u.input_tokens, u.cache_read, u.cache_write))
+                           for u in usage)
         c["wall_seconds"] += sum(int(u.wall_seconds) for u in usage)
-    sums = {"findings": ("blockers", "findings"), "usage": ("tokens", "wall_seconds"), "rounds": ("rounds",)}
+    sums = {"findings": ("blockers", "findings"), "usage": ("tokens", "output_tokens", "wall_seconds"), "rounds": ("rounds",)}
     for c in cohorts.values():
         for field, keys in sums.items():
             c[f"excluded_{field}"] = sum(1 for m in c["missing"] if m["field"] == field)
