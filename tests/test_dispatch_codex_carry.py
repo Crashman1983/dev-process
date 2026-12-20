@@ -59,8 +59,7 @@ def test_armed_isolation_sets_explicit_effort(mods, tmp_path, monkeypatch, capsy
     mod, out = mods
     d = mod("dispatch")
     shipped = json.loads((out / "docs/process/model-policy.codex.json").read_text())
-    assert shipped.get("isolated_effort_defaults") == {k: "medium" for k in (
-        "brainstorm", "plan", "execute", "build", "fix", "review", "plan_review")}
+    assert "isolated_effort_defaults" not in shipped  # the built-in default: `medium` for every cell
     _variant(out, fake_codex(tmp_path / "bin"), placeholder=True)
     _start_env(d, out, monkeypatch, tmp_path)
     _arm(d, out, isolation=True)
@@ -71,10 +70,11 @@ def test_armed_isolation_sets_explicit_effort(mods, tmp_path, monkeypatch, capsy
     # an effort the project names still wins over the isolated default
     _arm(d, out, isolation=True, codex_overlay={"effort_defaults": {"execute": "high"}})
     assert _effort_of(_dry(d, out, capsys, "execute", harness="codex")) == "high"
-    # armed, a cell with no default anywhere is refused, never left to the user's config
+    # armed, a cell with no default anywhere (the key set, the cell left out) is refused,
+    # never left to the user's config
     variant = out / "docs/process/model-policy.codex.json"
     v = json.loads(variant.read_text())
-    v.pop("isolated_effort_defaults", None)
+    v["isolated_effort_defaults"] = {}
     variant.write_text(json.dumps(v))
     _arm(d, out, isolation=True)
     rc = d.start(out, issue=7, phase="execute", tier=2, branch="7-x", title=None, dry_run=True, harness="codex")

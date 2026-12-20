@@ -580,7 +580,8 @@ def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str,
     (a plan review also reads the `review` default) — dropped, with a note, when the
     command has no {effort} placeholder: a default never makes a project's command fail.
     `isolated` (armed `autopilot.codex_isolation` only): the Codex policy's
-    `isolated_effort_defaults`, read when neither names an effort."""
+    `isolated_effort_defaults` (built-in `medium` for every cell when unset), read when
+    neither names an effort."""
     if cell.effort:
         return cell.effort, None
     defaults = policy.get("effort_defaults") or {}
@@ -596,6 +597,7 @@ def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str,
 
 
 ISOLATED_EFFORT_KEY = "isolated_effort_defaults"  # Codex policy, read only under `autopilot.codex_isolation`
+ISOLATED_EFFORT_DEFAULT = "medium"  # every cell, when the Codex policy names no `isolated_effort_defaults`
 _ISOLATED_EFFORT_PAIR = ["-c", "model_reasoning_effort={effort}"]
 
 
@@ -634,7 +636,9 @@ def codex_isolation(root: Path, codex_policy: dict, cell_key: str, cell: Cell,
         _check_isolated_effort(codex_policy, CODEX_POLICY)
     except SystemExit as exc:
         return cell, None, str(exc).removeprefix("dispatch: ")
-    isolated = codex_policy.get(ISOLATED_EFFORT_KEY) or {}
+    isolated = codex_policy.get(ISOLATED_EFFORT_KEY)
+    if isolated is None:  # not set: the built-in default (kept out of the policy file, a byte budget)
+        isolated = dict.fromkeys(POLICY_CELLS, ISOLATED_EFFORT_DEFAULT)
     return cell._replace(command=isolated_command(command)), isolated, ""
 
 
