@@ -387,7 +387,7 @@ def test_revalidation_miss_starts_fresh(ready, monkeypatch, reason):
     elif reason == "head-moved":
         r.session_row(end_head=_other_commit(r))
     elif reason == "harness-changed":
-        r.session_row(harness="codex")
+        r.session_row(launcher="mylauncher")  # the author ran another launcher
     elif reason == "not-local-headless":
         _local_policy(r.out, {"phases": {"execute": {"runner": "tmux"}}})
     elif reason == "session-live":
