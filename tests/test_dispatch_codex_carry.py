@@ -182,3 +182,26 @@ def test_armed_isolation_passes_effort_with_prompt_inside_the_last_argument(mods
     assert argv == [str(binary), "exec", "--model", "gpt-6-sol", "--sandbox", "workspace-write",
                     "-c", "model_reasoning_effort=medium", "Project header P"], argv
     codex.executable(argv, "gpt-6-sol", "execute", "medium", preview=True)
+
+
+def test_armed_isolation_ignores_user_config_in_every_supervised_phase(mods, tmp_path, monkeypatch, capsys):
+    """AC-7: armed, every supervised Codex argv — reviews included — carries
+    `--ignore-user-config` right after `exec`, and `executable` accepts it there only; the
+    probe never carries it (`codex app-server` refuses it: a recorded narrowing). Off, no flag."""
+    mod, out = mods
+    d, codex = mod("dispatch"), mod("_dispatch_codex")
+    _variant(out, fake_codex(tmp_path / "bin"), placeholder=True)
+    _start_env(d, out, monkeypatch, tmp_path)
+    for armed in (False, True):
+        _arm(d, out, isolation=armed)
+        for phase in ("execute", "brainstorm", "plan", "review"):
+            argv = _dry(d, out, capsys, phase, harness="codex")
+            if not armed:
+                assert codex.ISOLATION_FLAG not in argv, (phase, argv)
+                continue
+            assert argv[1:3] == ["exec", codex.ISOLATION_FLAG] and argv.count(codex.ISOLATION_FLAG) == 1, argv
+            shaped = [*argv[:-1], "P"]
+            codex.executable(shaped, "gpt-6-sol", phase, "medium", preview=True, isolated=True)
+            with pytest.raises(ValueError):  # one fixed place: anywhere else is refused
+                codex.executable([*shaped[:1], *shaped[3:-1], codex.ISOLATION_FLAG, "P"], "gpt-6-sol", phase,
+                                 "medium", preview=True, isolated=True)

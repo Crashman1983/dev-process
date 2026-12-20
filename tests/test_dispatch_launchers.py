@@ -786,3 +786,39 @@ def test_admission_checks_the_argv_it_spawns(lab, capsys, monkeypatch, tmp_path)
     monkeypatch.setattr(d._launchers.Launcher, "resolved", resolved)
     run = _refused_start(d, out, capsys, spy, runs, tmp_path)
     assert "not committed in HEAD" in run["err"], run
+
+
+# --- K3 wired: isolation through the codex launcher ---------------------------------------------
+
+def _would_start(said: str) -> list[str]:
+    lines = said.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith("dispatch: would start"))
+    return ast.literal_eval(lines[at + 1].strip())
+
+
+def test_armed_isolation_reaches_the_codex_launcher_and_the_policy_print(sup, capsys, tmp_path):
+    """K3 after R: armed `autopilot.codex_isolation`, an F2 cell (`launcher: "codex"`) runs with
+    the explicit isolated effort and `--ignore-user-config` at its place, as a parity promotion
+    does; `dispatch policy` shows that effort and the one isolation line."""
+    out, d, codex, _spy, _norm = sup()
+    binary = tmp_path / "bin" / "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    cell = {"model": "gpt-6-sol", "launcher": "codex",
+            "command": f"{binary} exec --model {{model}} --sandbox workspace-write {{prompt}}"}
+    (out / d.CODEX_LOCAL_POLICY).write_text(json.dumps({"effort_defaults": {}}))
+    for armed in (False, True):
+        _local_policy(out, {"tiers": {"2": {**pol["tiers"]["2"], "plan": cell}},
+                            "autopilot": {"codex_isolation": armed}})
+        dry = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-widget", dry_run=True)
+        assert dry["rc"] == 0, dry
+        argv = _would_start(dry["out"])
+        rc, text = _policy_out(d, out, capsys, "--tier", "2")
+        plan = text.splitlines()[text.splitlines().index("plan: gpt-6-sol  via `" + cell["command"] + "`") + 1]
+        if not armed:
+            assert codex.ISOLATION_FLAG not in argv and "model_reasoning_effort=medium" not in argv, argv
+            assert "codex isolation" not in text and "effort -" in plan, (plan, text)
+            continue
+        assert argv[1:3] == ["exec", codex.ISOLATION_FLAG], argv
+        assert argv[-3:-1] == ["-c", "model_reasoning_effort=medium"], argv
+        assert rc == 0 and "launcher codex · harness codex" in plan and "effort medium (isolated)" in plan, plan
+        assert "codex isolation: on (effort medium, user config ignored)" in text.splitlines(), text
