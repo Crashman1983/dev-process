@@ -221,6 +221,7 @@ def test_a_proven_plan_block_launches_one_plan_fix(render, tmp_path):
         assert w.origin_tip() == attest
         report = _blocking_report(w)
         w.tick(drain=False)
+        assert len(w.queued()) == 1, (w.queued(), w.reasons())
         [entry] = w.queued()
         assert entry["phase"] == "plan" and entry.get("train_fix", {}).get("oid") == attest, entry
         assert entry.get("repair_flag") == "repair_plan" and entry.get("refs") == [report], entry
@@ -477,10 +478,13 @@ def test_crash_sweep_plan_block_source(render, tmp_path):
         try:
             step = pytest.MonkeyPatch()
             fired = w.wrap(name, after=after, mp=step)
-            with pytest.raises(Kill):
+            killed = False
+            try:
                 w.tick()
+            except Kill:
+                killed = True
             step.undo()
-            assert fired, point
+            assert killed and fired, point
             w.kill_workers()
             w.tick()
             w.tick()
