@@ -4640,7 +4640,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     named, _named_source = _launchers.explicit(policy, base_phase(cell_key), cell)
     command_launcher = _launchers.is_command(policy, named) and not remote
     isolated = None  # K3: armed `autopilot.codex_isolation`, a supervised Codex cell's effort is explicit
-    if codex:
+    # an F2 cell (below) is supervised too: under armed isolation its command carries the effort
+    # before the effort checks, so the project's choice (cell or `effort_defaults`) stands
+    f2_cell = (named == "codex" and not codex and not remote and phase != "review"
+               and harness_source != "flag")
+    if codex or f2_cell:
         cell, isolated, why = codex_isolation(root, policy, cell_key, cell, command_of(policy, cell_key, cell))
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)

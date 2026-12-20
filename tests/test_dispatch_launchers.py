@@ -822,3 +822,22 @@ def test_armed_isolation_reaches_the_codex_launcher_and_the_policy_print(sup, ca
         assert argv[-3:-1] == ["-c", "model_reasoning_effort=medium"], argv
         assert rc == 0 and "launcher codex · harness codex" in plan and "effort medium (isolated)" in plan, plan
         assert "codex isolation: on (effort medium, user config ignored)" in text.splitlines(), text
+
+
+def test_armed_isolation_keeps_the_project_effort_of_an_explicit_codex_launcher(sup, capsys, tmp_path):
+    """Code review round 3 (lead fix at the cap): an F2 cell with a bare `codex exec` template
+    keeps the effort the project chose — a base `effort_defaults` entry or the cell's own
+    effort — under armed isolation, instead of the isolated default or a refusal."""
+    out, d, _codex, _spy, _norm = sup()
+    binary = tmp_path / "bin" / "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    bare = {"model": "gpt-6-sol", "launcher": "codex",
+            "command": f"{binary} exec --model {{model}} --sandbox workspace-write {{prompt}}"}
+    (out / d.CODEX_LOCAL_POLICY).write_text(json.dumps({"effort_defaults": {}}))
+    for cell, extra in ((bare, {"effort_defaults": {"plan": "high"}}), ({**bare, "effort": "high"}, {})):
+        _local_policy(out, {"tiers": {"2": {**pol["tiers"]["2"], "plan": cell}},
+                            "autopilot": {"codex_isolation": True}, **extra})
+        dry = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-widget", dry_run=True)
+        assert dry["rc"] == 0, (cell, dry)
+        argv = _would_start(dry["out"])
+        assert argv[-3:-1] == ["-c", "model_reasoning_effort=high"], (cell, argv)
