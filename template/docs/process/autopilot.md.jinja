@@ -430,6 +430,32 @@ first next time, in the order they were first offered. Each run's phases row
 keeps k, the next k, the passengers, the first run's verdict, the red cause
 and the overflow under `adaptive`. The armed single-passenger route is
 unchanged, and so is every run with the flag off.
+
+## Quarantine through uv
+
+**The uv form for the quarantine (opt-in).** With
+`"checks": {"quarantine": true, "quarantine_uv": true}` in
+`docs/process/testing.local.json` (the second flag alone does not parse),
+a branch-push stack step `uv run python -m pytest …`, optionally with one
+of `--frozen` or `--locked` after `run`, counts as a direct pytest
+invocation for the quarantine. Before the decision, and without running
+anything, the step must show that uv starts the project environment's own
+interpreter:
+- POSIX only;
+- no `UV_*` variable other than `UV`, `UV_RUN_RECURSION_DEPTH`,
+  `UV_CACHE_DIR`, `UV_NO_PROGRESS`, `UV_FROZEN` and `UV_LOCKED`;
+- `VIRTUAL_ENV` unset or naming `<cwd>/.venv`, and no `PYTHONPATH`;
+- `uv` is a binary found through absolute `PATH` entries;
+- `<cwd>/pyproject.toml` exists, and there is none between `cwd` and the
+  repository root (a workspace member is refused);
+- `<cwd>/.venv/bin/<python>` exists, is executable and is a binary, and no
+  `pytest` module shadows it in `cwd`.
+
+After the run, the session's recorded interpreter must lie in
+`<cwd>/.venv/bin` and be the same file. Every other check of the quarantine
+is unchanged. `uv run pytest …`, `--no-sync`, any other uv option, `uvx`
+and `uv tool run` keep the base ladder, and so does every uv step with the
+flag off.
 {% if modules.telemetry %}
 
 ## Shadow measures
