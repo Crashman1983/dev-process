@@ -7,6 +7,7 @@ own, so the claude transcript a resume needs is a fixture file, never the host's
 import json
 import os
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -489,3 +490,174 @@ def test_failed_codex_resume_cannot_advance_from_pushed_report(ready, monkeypatc
     r.d.chain(r.out)
     assert [e for e in r.d.queue_load(r.out) if e.get("branch") == BRANCH] == [], capsys.readouterr()
     assert [h for h in r.d.open_holds(r.out) if h.get("reason") == "resume-failed"], capsys.readouterr()
+
+
+# --- AC-8 to AC-10: the codex arm (capture, resume shape, one attempt) ----------------------------
+
+REAL_POPEN = subprocess.Popen  # before any Spy: the real supervisor and worker where a test needs them
+THREAD = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001"
+
+
+def _fake_events_codex(where: Path, real: Path, mode: str = "ok") -> Path:
+    """A `codex` whose `exec` speaks `--json` (spike 2a/2c): `thread.started` first, then the
+    agent's message. A resume names the thread it continues; `fail` writes a file, then exits 1
+    with no `agent_message`. Every exec is counted; `app-server` is the catalog fake's."""
+    where.mkdir(parents=True, exist_ok=True)
+    binary = where / "codex"
+    binary.write_text(f"#!{sys.executable}\n" + f"""import json, os, pathlib, sys
+if sys.argv[1:2] != ['exec']:
+    os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
+with open({str(where / 'calls.jsonl')!r}, 'a') as fh:
+    fh.write(json.dumps(sys.argv[1:]) + '\\n')
+resume = sys.argv[2:3] == ['resume']
+print(json.dumps({{'type': 'thread.started', 'thread_id': sys.argv[-2] if resume else {THREAD!r}}}), flush=True)
+print('a plain line from the CLI', flush=True)
+if {mode!r} == 'fail' and resume:
+    pathlib.Path('touched-by-the-attempt.txt').write_text('x')
+    print(json.dumps({{'type': 'turn.failed', 'error': {{'message': 'the model is not available'}}}}), flush=True)
+    raise SystemExit(1)
+print(json.dumps({{'type': 'item.completed', 'item': {{'type': 'agent_message', 'text': 'done'}}}}), flush=True)
+""")
+    binary.chmod(0o755)
+    return binary
+
+
+def _codex_variant(d, out: Path, binary: Path) -> None:
+    p = out / d.CODEX_POLICY
+    v = json.loads(p.read_text())
+    for row in [v["default"], *v["tiers"].values(), *v["classes"].values()]:
+        for ph in row:
+            row[ph] = "gpt-6-sol"
+    v["command"] = f"{binary} exec --model {{model}} --sandbox workspace-write -c model_reasoning_effort={{effort}} {{prompt}}"
+    v["effort_defaults"] = {**v.get("effort_defaults", {}), "plan": "medium", "execute": "medium"}
+    p.write_text(json.dumps(v))
+
+
+def _supervise(codex, rec: dict, monkeypatch) -> dict:
+    """The real supervisor on the evidence the start wrote (the Spy's stand-in only slept)."""
+    evidence = Path(rec["evidence"])
+    (evidence / "go").touch()
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "Popen", REAL_POPEN)
+        codex.supervise(evidence)
+    return json.loads((evidence / "terminal.json").read_text())
+
+
+class CodexReady:
+    """A supervised codex plan session, armed: its `--json` stream captured by the real
+    supervisor, its plan committed and cleared, its ledger row written as the chain writes it,
+    the rollout on this host."""
+
+    def __init__(self, lab, capsys, monkeypatch, home: Path, *, isolation: bool = False, mode: str = "ok"):
+        self.out, self.d, self.codex, self.spy, _norm = lab(branch=BRANCH)
+        self.capsys, self.mp = capsys, monkeypatch
+        has_continue(self.d)
+        real = Path(os.environ["PATH"].split(os.pathsep)[0]) / "codex"
+        self.bin = _fake_events_codex(home.parent / "evbin", real, mode)
+        _codex_variant(self.d, self.out, self.bin)
+        _local_policy(self.out, {"autopilot": {**ARMED["autopilot"], "codex_isolation": isolation}})
+        got = self.start(phase="plan", tier=3)
+        assert got["rc"] == 0, got
+        self.plan_rec = _record(self.d, self.out, BRANCH)
+        self.plan_terminal = _supervise(self.codex, self.plan_rec, monkeypatch)
+        self.wt = Path(self.plan_rec["worktree"])
+        _commit(self.wt, PLAN, "# seam\n\ntier: 3\nissue: #7\n\n## Decisions\n", "plan")
+        author = self.d.continue_carry(self.out, self.plan_rec, {"phase": "review", "plan_review": True})
+        assert "author_session" in author, "no codex thread was captured for the plan session"
+        self.session = author["author_session"]["session"]
+        _plan_pass(self.wt, "cross", 3)
+        self.cont = {**author["author_session"], "tip": _git(self.wt, "rev-parse", "HEAD")}
+        rollout = home / ".codex/sessions/2026/12/20" / f"rollout-2026-12-20T00-00-00-{self.session}.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        rollout.write_text("{}\n")
+        self.spy.reap()
+        self.d._record_path(self.out, BRANCH).unlink()
+        self.spy.calls.clear()
+
+    def start(self, **kw) -> dict:
+        return _start(self.d, self.spy, self.capsys, root=self.out, issue=7, branch=BRANCH, harness="codex", **kw)
+
+    def execute(self) -> dict:
+        return self.start(phase="execute", tier=3, continue_of=self.cont)
+
+    def launch_argv(self) -> list[str]:
+        return json.loads((Path(_record(self.d, self.out, BRANCH)["evidence"]) / "launch.json").read_text())["argv"]
+
+    def calls(self) -> list[list[str]]:
+        path = self.bin.parent / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.fixture
+def codex_ready(lab, capsys, monkeypatch, home):
+    return lambda **kw: CodexReady(lab, capsys, monkeypatch, home, **kw)
+
+
+def _w5(argv: list[str], *, session: str, isolated: bool) -> list[str]:
+    return [argv[0], "exec", "resume", "--json", *(["--ignore-user-config"] if isolated else []),
+            "-c", "sandbox_mode=workspace-write", "-c", "model_reasoning_effort=medium", session, argv[-1]]
+
+
+def test_codex_resume_shape_pins_sandbox(codex_ready):
+    """AC-8: armed, codex: the plan argv has `--json`; the evidence has `events.jsonl` and the
+    thread id; `stdout.log` has no JSON line. The resume argv is exactly W5's shape with
+    `-c sandbox_mode=workspace-write` and no `--sandbox`."""
+    r = codex_ready()
+    plan_argv = json.loads((Path(r.plan_rec["evidence"]) / "launch.json").read_text())["argv"]
+    assert plan_argv[-2] == "--json" and plan_argv[1] == "exec", plan_argv
+    evidence = Path(r.plan_rec["evidence"])
+    events = (evidence / "events.jsonl").read_text().splitlines()
+    assert json.loads(events[0]) == {"type": "thread.started", "thread_id": THREAD}
+    assert r.codex.thread_id(evidence) == THREAD == r.session
+    text = (evidence / "stdout.log").read_text().splitlines()
+    assert text == ["a plain line from the CLI", "done"], text
+    assert r.plan_terminal["outcome"] == "completed" and "resume" not in r.plan_terminal
+    [row] = [x for x in _ledger(r.d, r.out) if x["kind"] == "session"]
+    assert (row["harness"], row["launcher"], row["session"]) == ("codex", "codex", THREAD)
+    got = r.execute()
+    assert got["rc"] == 0 and "dispatch: continue → resuming the plan author's session" in "\n".join(got["out"]), got
+    argv = r.launch_argv()
+    assert argv == _w5(argv, session=THREAD, isolated=False), argv
+    assert "--sandbox" not in argv and "-m" not in argv
+    assert _record(r.d, r.out, BRANCH)["continue_of"]["session"] == THREAD
+    assert [x["cohort"] for x in _ledger(r.d, r.out) if x["kind"] == "launch"] == ["continued"]
+
+
+def test_codex_resume_preserves_armed_isolation(codex_ready):
+    """AC-9: armed `continue` and `codex_isolation`: the resume argv carries
+    `--ignore-user-config`, once, at W5's place."""
+    r = codex_ready(isolation=True)
+    plan_argv = json.loads((Path(r.plan_rec["evidence"]) / "launch.json").read_text())["argv"]
+    assert plan_argv[1:3] == ["exec", "--ignore-user-config"] and plan_argv[-2] == "--json", plan_argv
+    got = r.execute()
+    assert got["rc"] == 0, got
+    argv = r.launch_argv()
+    assert argv == _w5(argv, session=THREAD, isolated=True), argv
+    assert argv.count("--ignore-user-config") == 1
+
+
+def test_codex_resume_with_tool_effects_holds_without_retry(codex_ready, monkeypatch):
+    """AC-10 (extends I2): armed, codex: a resume whose fake codex writes a file, then exits 1
+    with no `agent_message`, gets one attempt, a hold with `resume-failed`, one record and no
+    fresh worker."""
+    r = codex_ready(mode="fail")
+    assert r.execute()["rc"] == 0
+    rec = _record(r.d, r.out, BRANCH)
+    done = _supervise(r.codex, rec, monkeypatch)
+    assert (done["outcome"], done["attempt"], done["resume"]) == ("failed", 1, "resume-failed"), done
+    resumes = [c for c in r.calls() if c[1:2] == ["resume"]]
+    assert len(resumes) == 1 and (r.wt / "touched-by-the-attempt.txt").exists()
+    assert r.d.continue_failed(r.out, rec) is not None  # the receipt alone holds a `pushed` report
+    # the chain sees the run ended without a report: one hold, the ledger and the record say it
+    r.mp.setattr(r.d, "_same_process", lambda _rec: False)
+    r.mp.setattr(r.codex, "terminal", lambda _rec: done)
+    r.mp.setattr(r.d, "drain", lambda *_a, **_k: 0)
+    time.sleep(1.1)
+    r.d.chain(r.out)
+    said = r.capsys.readouterr()
+    assert "resume-failed" in said.err, said
+    assert [x["cohort"] for x in _ledger(r.d, r.out) if x["kind"] == "launch"] == ["continued", "resume-failed"]
+    assert _record(r.d, r.out, BRANCH)["continue_failed"] == "resume-failed"
+    assert [e for e in r.d.queue_load(r.out) if e.get("branch") == BRANCH] == []
+    assert len([c for c in r.calls() if c[1:2] == ["resume"]]) == 1
+    assert [c["kind"] for c in r.spy.calls if c["kind"] in ("popen", "supervisor", "tmux_start")] == ["supervisor"]
