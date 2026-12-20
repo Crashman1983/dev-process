@@ -137,6 +137,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling imports
 import report as _report  # noqa: E402
 import check_review as _review  # noqa: E402
 import umbrella as _umbrella  # noqa: E402
+import _launchers  # noqa: E402
 import blocked as _blocked  # noqa: E402
 
 import process_git  # noqa: E402
@@ -307,6 +308,8 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
         for ph, cell in (row.items() if isinstance(row, dict) else ()):
             if ph in POLICY_CELLS:
                 _cell(cell, f"{where}.{ph}")
+    _check_launchers(data, name, harness, rows)
+    _check_isolated_effort(data, name)  # K3: `isolated_effort_defaults`, when present
     track_refs = data.get("track_refs")
     if track_refs is not None:
         if not isinstance(track_refs, dict):
@@ -323,6 +326,108 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
             clean_track_refs[tname] = cleaned
         data["track_refs"] = clean_track_refs
     return data
+
+
+def _cell_word(policy: dict, cell_key: str, cell: Cell) -> str:
+    """The command word a cell's start runs (`claude`, `codex`, `agy`, …), '' when unreadable."""
+    try:
+        return os.path.basename(_command_word(shlex.split(command_of(policy, cell_key, cell))))
+    except ValueError:
+        return ""
+
+
+def _check_launchers(data: dict, name: str, harness: str | None, rows: list) -> None:
+    """R2 (#382): `launcher` on a cell or `phases.<p>`, `launchers` at the top level — refused
+    naming the key wherever it would reach a review, a remote phase, a harness variant, or would
+    contradict the command it replaces. Validation only: no key, no change."""
+    entries = data.get("launchers")
+    named = [(f"{where}.{ph}", ph, cell) for where, row in rows
+             for ph, cell in (row.items() if isinstance(row, dict) else ()) if ph in POLICY_CELLS]
+    phases = data.get("phases") or {}
+    if "launcher" in data:
+        raise SystemExit(f"dispatch: {name} `launcher` is not a top-level key — name a launcher on a cell "
+                         f"or on `phases.<phase>` (a top-level one would reach the reviews)")
+    if harness in _POLICY_FILES:
+        used = ["launchers"] if entries is not None else []
+        used += [f"phases.{ph}.launcher" for ph, row in phases.items() if isinstance(row, dict) and "launcher" in row]
+        used += [f"{where}.launcher" for where, _ph, cell in named if isinstance(cell, dict) and "launcher" in cell]
+        if used:
+            raise SystemExit(f"dispatch: {name} sets {', '.join(used)} — a launcher is named in the base policy "
+                             f"only, never in a harness variant")
+        return
+    if entries is not None and not isinstance(entries, dict):
+        raise SystemExit(f"dispatch: {name} `launchers` must map names to "
+                         f'{{"kind": "command", "path": "<file>", "env_keys": [...]}}')
+    for key, row in (entries or {}).items():
+        where = f"launchers.{key}"
+        if key in (*_launchers.BUILTINS, _launchers.OTHER):
+            raise SystemExit(f"dispatch: {name} `{where}` reuses a shipped name — "
+                             f"{', '.join(_launchers.BUILTINS)} and `{_launchers.OTHER}` are reserved")
+        if not isinstance(row, dict) or not set(row) <= set(_launchers.COMMAND_KEYS):
+            raise SystemExit(f"dispatch: {name} `{where}` takes only {', '.join(_launchers.COMMAND_KEYS)} "
+                             f"— no env values, args or secrets in the policy")
+        if row.get("kind") != "command":
+            raise SystemExit(f"dispatch: {name} `{where}.kind` must be \"command\", got {row.get('kind')!r}")
+        path = row.get("path")
+        if not (isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts):
+            raise SystemExit(f"dispatch: {name} `{where}.path` must be a repository-relative file without `..`, "
+                             f"got {path!r}")
+        keys = row.get("env_keys", [])
+        if not (isinstance(keys, list) and all(isinstance(k, str) and k for k in keys)):
+            raise SystemExit(f"dispatch: {name} `{where}.env_keys` must list variable names, got {keys!r}")
+        _check_env({k: "" for k in keys}, f"{where}.env_keys")
+    known = (*_launchers.BUILTINS, *(entries or {}))
+    for ph, row in phases.items():
+        if not isinstance(row, dict) or "launcher" not in row:
+            continue
+        launcher, where = row["launcher"], f"phases.{ph}.launcher"
+        if not _launchers.is_command(data, launcher):
+            raise SystemExit(f"dispatch: {name} `{where}` must name a `launchers` entry — "
+                             f"a shipped launcher ({', '.join(_launchers.BUILTINS)}) is named on a cell only, "
+                             f"got {launcher!r}")
+        if ph == "review":
+            raise SystemExit(f"dispatch: {name} `{where}`: a command launcher never starts a review")
+        if row.get("remote"):
+            raise SystemExit(f"dispatch: {name} `{where}`: a launcher never starts a remote phase")
+    for where, cell_key, raw in named:
+        cell = _cell(raw, where)
+        phase = base_phase(cell_key)
+        row = phases.get(phase) if isinstance(phases.get(phase), dict) else {}
+        if cell.command and row.get("launcher"):
+            raise SystemExit(f"dispatch: {name} `{where}.command` sits under `phases.{phase}.launcher` "
+                             f"({row['launcher']}) — the launcher replaces the command; drop one")
+        if not cell.launcher:
+            continue
+        where = f"{where}.launcher"
+        if cell.launcher not in known:
+            raise SystemExit(f"dispatch: {name} `{where}` names no launcher ({', '.join(known)}), "
+                             f"got {cell.launcher!r}")
+        if cell.harness:
+            raise SystemExit(f"dispatch: {name} `{where}` with `harness` — the harness variant names no launcher")
+        pp = phase_policy(data, phase)
+        if pp["remote"]:
+            raise SystemExit(f"dispatch: {name} `{where}`: a launcher never starts a remote phase")
+        if _launchers.is_command(data, cell.launcher):
+            if cell_key in (PLAN_REVIEW_CELL, "review"):
+                raise SystemExit(f"dispatch: {name} `{where}`: a command launcher never starts a review")
+            if cell.command:
+                raise SystemExit(f"dispatch: {name} `{where}` with the cell's own `command` — "
+                                 f"the launcher replaces it; drop one")
+            continue
+        word = _cell_word(data, cell_key, cell)
+        if cell.launcher == "codex":
+            if cell_key in (PLAN_REVIEW_CELL, "review"):
+                raise SystemExit(f"dispatch: {name} `{where}` is `codex` on a review cell — a review keeps "
+                                 f"its route, lens and parity; the launcher applies to work phases only")
+            if word != "codex":
+                raise SystemExit(f"dispatch: {name} `{where}` is `codex` but the cell's command word is "
+                                 f"`{word}` — the supervisor runs a `codex exec` command only")
+            if pp["runner"] != "detached":
+                raise SystemExit(f"dispatch: {name} `{where}` is `codex` on a `{pp['runner']}` phase — "
+                                 f"the supervisor runs detached phases only")
+        elif cell.launcher != word:
+            raise SystemExit(f"dispatch: {name} `{where}` is `{cell.launcher}` but the cell's command word is "
+                             f"`{word}` — it would not start what the launcher names")
 
 
 def _check_codex_variant(data: dict) -> None:
@@ -365,6 +470,7 @@ class Cell(NamedTuple):
     # signal for a harness that writes events but no commits (#270); relative to the worktree
     status_file: str | None = None
     harness: str | None = None  # the harness that runs this cell (`--harness` overrides it, #477)
+    launcher: str | None = None  # the launcher that starts it (`_launchers`, #382)
 
 
 def _cell(cell: object, where: str) -> Cell:
@@ -374,10 +480,12 @@ def _cell(cell: object, where: str) -> Cell:
     local overlay: the project's cells too)."""
     if isinstance(cell, str) and cell:
         return Cell(cell)
-    if (isinstance(cell, dict) and set(cell) <= {"model", "effort", "command", "status_file", "harness"}
+    if (isinstance(cell, dict) and set(cell) <= {"model", "effort", "command", "status_file", "harness", "launcher"}
             and isinstance(cell.get("model"), str) and cell["model"]):
         effort, command, status = cell.get("effort"), cell.get("command"), cell.get("status_file")
-        harness = cell.get("harness")
+        harness, launcher = cell.get("harness"), cell.get("launcher")
+        if launcher is not None and not (isinstance(launcher, str) and launcher):
+            raise SystemExit(f"dispatch: {POLICY} {where}.launcher must name a launcher, got {launcher!r}")
         if harness is not None and harness not in HARNESSES:
             raise SystemExit(f"dispatch: {POLICY} {where}.harness must be one of {', '.join(HARNESSES)}, "
                              f"got {harness!r}")
@@ -388,7 +496,7 @@ def _cell(cell: object, where: str) -> Cell:
             raise SystemExit(f"dispatch: {POLICY} {where}: effort {effort!r} is not one of {', '.join(EFFORTS)}")
         if command is not None and not (isinstance(command, str) and "{model}" in command and "{prompt}" in command):
             raise SystemExit(f"dispatch: {POLICY} {where}.command must be a string containing {{model}} and {{prompt}}")
-        return Cell(cell["model"], effort, command, status, harness)
+        return Cell(cell["model"], effort, command, status, harness, launcher)
     raise SystemExit(f"dispatch: {POLICY} {where} must be a model id or "
                      f'{{"model": "…", "effort": "{"|".join(EFFORTS)}", "command": "…"}}, got {cell!r}')
 
@@ -573,21 +681,120 @@ def base_phase(cell_key: str) -> str:
     return "review" if cell_key == PLAN_REVIEW_CELL else cell_key
 
 
-def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str) -> tuple[str | None, str | None]:
+def pinned_harness(policy: dict, phase: str, cell: Cell) -> str | None:
+    """The harness variant a cell pinned to a harness reloads — None when the pin names the
+    harness the policy already runs (#477)."""
+    return None if cell.harness == runtime_harness(policy, phase) else cell.harness
+
+
+def effective_cell(root: Path, policy: dict, *, phase: str, tier: int | None, cell_key: str, cls: str | None,
+                   harness: str | None, harness_source: str) -> tuple[dict, dict, Cell]:
+    """(policy, phase policy, cell) one start runs: a cell pinned to a harness, or a routed
+    review, reloads that harness variant and takes its cell (#477, #478). The one resolution
+    `_start` and `dispatch policy` share (#382); the route itself stays in `_start`."""
+    if harness_source in ("cell", "route") and harness:
+        policy = load_policy(root, harness=harness)
+    return policy, phase_policy(policy, phase), cell_for(policy, tier, cell_key, cls)
+
+
+LAUNCHER_EFFORT = "{effort}"  # a command launcher passes the effort in its input file
+
+
+def launch_command(policy: dict, cell_key: str, cell: Cell) -> str:
+    """The command a cell's effort is checked against: a command launcher carries any effort
+    in its input file, so the displaced command's placeholders never decide (AC-2c)."""
+    named, _source = _launchers.explicit(policy, base_phase(cell_key), cell)
+    if _launchers.is_command(policy, named) and not phase_policy(policy, base_phase(cell_key))["remote"]:
+        return LAUNCHER_EFFORT
+    return command_of(policy, cell_key, cell)
+
+
+def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str,
+                     isolated: dict | None = None) -> tuple[str | None, str | None]:
     """(the effort the run passes, a note). A cell's own effort wins (and is refused by
     `effort_refusal` when the command cannot carry it); else `effort_defaults[<cell key>]`
     (a plan review also reads the `review` default) — dropped, with a note, when the
-    command has no {effort} placeholder: a default never makes a project's command fail."""
+    command has no {effort} placeholder: a default never makes a project's command fail.
+    `isolated` (armed `autopilot.codex_isolation` only): the Codex policy's
+    `isolated_effort_defaults` (built-in `medium` for every cell when unset), read when
+    neither names an effort."""
     if cell.effort:
         return cell.effort, None
     defaults = policy.get("effort_defaults") or {}
     effort = defaults.get(cell_key) or (defaults.get("review") if cell_key == PLAN_REVIEW_CELL else None)
+    if not effort and isolated is not None:
+        effort = isolated.get(cell_key) or (isolated.get("review") if cell_key == PLAN_REVIEW_CELL else None)
     if not effort:
         return None, None
     if "{effort}" not in command:
         return None, (f"effort_defaults.{cell_key} ({effort}) not passed — the command has no "
                       f"{{effort}} placeholder; the harness default applies")
     return effort, None
+
+
+ISOLATED_EFFORT_KEY = "isolated_effort_defaults"  # Codex policy, read only under `autopilot.codex_isolation`
+ISOLATED_EFFORT_DEFAULT = "medium"  # every cell, when the Codex policy names no `isolated_effort_defaults`
+_ISOLATED_EFFORT_PAIR = ["-c", "model_reasoning_effort={effort}"]
+
+
+def _check_isolated_effort(data: dict, name: str) -> None:
+    """`isolated_effort_defaults`, when present, maps cells to efforts like `effort_defaults`."""
+    value = data.get(ISOLATED_EFFORT_KEY)
+    if value is not None and not (isinstance(value, dict) and all(
+            k in POLICY_CELLS and v in EFFORTS for k, v in value.items())):
+        raise SystemExit(f"dispatch: {name} `{ISOLATED_EFFORT_KEY}` must map cells ({'|'.join(POLICY_CELLS)}) "
+                         f"to efforts ({'|'.join(EFFORTS)}), got {value!r}")
+
+
+def isolated_command(command: str) -> str:
+    """A Codex command that carries the effort: unchanged with an `{effort}` placeholder,
+    else `-c model_reasoning_effort={effort}` put before its last argument when that one
+    holds `{prompt}` (the supervisor's accepted shape). Any other command stays as it is."""
+    if "{effort}" in command:
+        return command
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    if not words or "{prompt}" not in words[-1]:
+        return command  # the supervisor's shape ends on the prompt argument
+    return shlex.join([*words[:-1], *_ISOLATED_EFFORT_PAIR, words[-1]])
+
+
+def codex_isolation(root: Path, codex_policy: dict, cell_key: str, cell: Cell,
+                    command: str) -> tuple[Cell, dict | None, str]:
+    """Armed `autopilot.codex_isolation`, for a supervised Codex cell: (the cell with the
+    effort-carrying form of its `command`, the isolated defaults, ""), or a refusal.
+    Off: (cell, None, "")."""
+    if not autopilot_flag(root, "codex_isolation"):
+        return cell, None, ""
+    try:
+        _check_isolated_effort(codex_policy, CODEX_POLICY)
+    except SystemExit as exc:
+        return cell, None, str(exc).removeprefix("dispatch: ")
+    isolated = codex_policy.get(ISOLATED_EFFORT_KEY)
+    if isolated is None:  # not set: the built-in default (kept out of the policy file, a byte budget)
+        isolated = dict.fromkeys(POLICY_CELLS, ISOLATED_EFFORT_DEFAULT)
+    return cell._replace(command=isolated_command(command)), isolated, ""
+
+
+def codex_isolation_line(root: Path) -> str:
+    """K3's one `dispatch policy` line: armed, the isolated effort and the ignored user config."""
+    if not autopilot_flag(root, "codex_isolation"):
+        return ""
+    try:
+        isolated = load_policy(root, harness="codex").get(ISOLATED_EFFORT_KEY)
+    except SystemExit:
+        isolated = None
+    effort = ISOLATED_EFFORT_DEFAULT if isolated is None else \
+        (", ".join(f"{k} {v}" for k, v in isolated.items()) or "none named")
+    return f"codex isolation: on (effort {effort}, user config ignored)"
+
+
+def isolation_refusal(effort: str | None, cell_key: str) -> str:
+    return "" if effort else (f"`autopilot.codex_isolation` is armed but no effort is named for the "
+                              f"`{cell_key}` cell (its own, effort_defaults or {ISOLATED_EFFORT_KEY} in "
+                              f"{CODEX_POLICY}) — the user's Codex config never chooses it")
 
 
 _COMMAND_HARNESS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
@@ -3105,6 +3312,16 @@ class PhaseUsageDetail(NamedTuple):
     compactions: int | None
 
 
+def phase_starts(root: Path, issue: int, branch: str) -> list[tuple[str, int]] | None:
+    """(phase, started) of each start of `issue` on `branch`, oldest first; None without a history."""
+    history = _load_json_dict(common_dir(root) / DISPATCH_DIR / "phases" / f"{issue}.json")
+    branches = history.get("branches") if isinstance(history.get("branches"), dict) else {}
+    if not isinstance(branches.get(branch), dict):
+        return None
+    entry = _branch_entry(dict(history, branches=dict(branches)), branch)
+    return [(str(p), int(at)) for p, at in sorted(entry["starts"], key=lambda s: s[1])]
+
+
 def phase_usage_details(root: Path, issue: int, branch: str,
                         now: float | None = None) -> list[PhaseUsageDetail] | None:
     """Single-pass per-phase wall time, output/input/cache token breakdown and compaction
@@ -3241,6 +3458,9 @@ def _tmux_start(session: str, window: str, cwd: Path, argv: list[str], extra: di
     # lets the log pipe attach before the first line; exec keeps the pane
     # process = the worker, so pane_dead is the truth about liveness
     unset = [f"-u {shlex.quote(k)}" for k in os.environ if k.startswith(STRIP_ENV_PREFIXES) and k not in extra]
+    # a command launcher's declared names that dispatch's environment lacks: the running tmux
+    # server may hold an old value (#382 R3)
+    unset += [f"-u {shlex.quote(k)}" for k in (extra.get(_launchers.UNSET_ENV) or "").split()]
     if exit_file is not None:
         try:
             exit_file.unlink(missing_ok=True)
@@ -3251,7 +3471,7 @@ def _tmux_start(session: str, window: str, cwd: Path, argv: list[str], extra: di
     else:
         inner = "sleep 1; exec env " + " ".join(unset) + " \"$@\""
     shell_cmd = shlex.join(["sh", "-c", inner, "_", *argv])
-    env_args = [x for k, v in extra.items() for x in ("-e", f"{k}={v}")]
+    env_args = [x for k, v in extra.items() if k != _launchers.UNSET_ENV for x in ("-e", f"{k}={v}")]
     r = _tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", session, "-n", window, "-c", str(cwd),
               *env_args, shell_cmd)
     if r.returncode != 0:
@@ -3457,9 +3677,117 @@ def handover_session(rec: dict) -> str:
     return (m.group(1) if m.groups() else m.group(0)).strip()
 
 
+# K1 (one-runner release): a supervised run's activity — both stream logs of its evidence
+# folder, bounded and redacted; visibility only, never the run's outcome
+ACTIVITY_TAIL_BYTES = 16384  # read from the end of each stream
+ACTIVITY_LINE_CHARS = 200
+ACTIVITY_CLOCK_SLACK_S = 300  # a log time this far ahead is a wrong clock, no signal (tower's CLOCK_SKEW_SECONDS)
+_SECRET_WORDS = r"(?:password|passwd|secret|token|api[_-]?key|credential)"
+_QUOTED = r""""(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?"""  # to the closing unescaped quote (or the line end)
+# a field whose name holds a secret word, any prefix or suffix: its value masked whole
+_SECRET_VALUE = re.compile(rf"""([\w.-]*{_SECRET_WORDS}[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|[^\s"',;&]+)""",
+                           re.IGNORECASE)
+# an authorization field (any prefix or suffix): a quoted value to its closing quote, an unquoted
+# one led by a scheme word (`Basic x`, `Digest a="…", b="…"`) to the end of its line, a bare
+# token alone (so `authorization=x next=kept` keeps the next field)
+_SECRET_AUTH = re.compile(rf"""([\w.-]*authorization[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|[A-Za-z]+\s+[^\r\n]+|[^\s"',;&]+)""",
+                          re.IGNORECASE)
+_SECRET_SCHEME = re.compile(r"""(\b(?:Bearer|Basic)\s+)[^\s"',;]+""", re.IGNORECASE)
+_SECRET_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[a-z]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
+_MASK = "***"
+
+
+def _masked(m: re.Match) -> str:
+    v = m.group(2)
+    quote = v[0] if v[0] in "\"'" else ""
+    return m.group(1) + quote + _MASK + (quote if quote and len(v) > 1 and v.endswith(quote) else "")
+
+
+def redact_activity(text: str) -> str:
+    """Mask what looks like a secret in an activity line: the whole value of a field whose
+    name holds password, passwd, secret, token, api key, credential or authorization (any
+    prefix or suffix; a quoted value to its closing unescaped quote); a `Bearer`/`Basic`
+    credential; long `sk-` and GitHub keys. A floor, not a guarantee: activity is
+    visibility only."""
+    text = _SECRET_AUTH.sub(_masked, text)
+    text = _SECRET_SCHEME.sub(lambda m: m.group(1) + _MASK, text)
+    text = _SECRET_KEY.sub(_MASK, text)
+    return _SECRET_VALUE.sub(_masked, text)
+
+
+def _stream_tail(path: Path, lines: int, now: float) -> tuple[list[str], float | None, int] | None:
+    """(the last `lines` non-blank lines — ANSI stripped, each truncated, then redacted;
+    the write time, None when it lies in the future; the file size) of one stream log —
+    None when it is missing or unreadable. The write time stands even when no whole line
+    shows (one line longer than the tail)."""
+    try:
+        st = path.stat()
+        with path.open("rb") as fh:
+            fh.seek(max(0, st.st_size - ACTIVITY_TAIL_BYTES))
+            data = fh.read(ACTIVITY_TAIL_BYTES)
+    except OSError:
+        return None
+    text = data.decode("utf-8", "replace").splitlines()
+    if st.st_size > ACTIVITY_TAIL_BYTES and text:
+        text = text[1:]  # the cut first line: a fragment, maybe of a secret without its name
+    # truncate to a bounded window (the patterns backtrack), redact, then cut to the line bound
+    out = [redact_activity(_ANSI.sub("", ln)[:2 * ACTIVITY_LINE_CHARS])[:ACTIVITY_LINE_CHARS] for ln in text]
+    out = [ln for ln in out if ln.strip()][-max(lines, 1):]
+    return out, (None if st.st_mtime - now > ACTIVITY_CLOCK_SLACK_S else st.st_mtime), st.st_size
+
+
+def activity_streams(rec: dict, lines: int = 1,
+                     now: float | None = None) -> dict[str, tuple[list[str], float | None, int]]:
+    """A supervised run's readable stream logs (`stdout`, `stderr`) of its evidence folder,
+    each as `_stream_tail`. Any other run, or no evidence folder: empty."""
+    if not supervised_run(rec):
+        return {}
+    folder = rec.get("evidence") or (str(Path(rec["log"]).parent)
+                                     if rec.get("log") and Path(rec["log"]).name == "stdout.log" else "")
+    if not folder:
+        return {}
+    now = time.time() if now is None else now
+    out = {}
+    for stream in ("stdout", "stderr"):
+        tail = _stream_tail(Path(folder) / f"{stream}.log", lines, now)
+        if tail is not None:
+            out[stream] = tail
+    return out
+
+
+def last_activity(rec: dict, lines: int = 1, now: float | None = None) -> tuple[str, list[str], float | None] | None:
+    """(stream, its tail, its write time) of the newer written stream of a supervised run;
+    None when neither holds a byte. A stream with a future time is the older one."""
+    shown = [(stream, tail, mtime) for stream, (tail, mtime, size) in activity_streams(rec, lines, now).items()
+             if size]
+    if not shown:
+        return None
+    return max(shown, key=lambda s: -1.0 if s[2] is None else s[2])
+
+
+def activity_epoch(rec: dict, now: float | None = None) -> float | None:
+    """The newest write time of a supervised run's written stream logs — the tower's
+    staleness signal and episode key. None: no signal (another run, nothing written,
+    unreadable, a future time)."""
+    times = [mtime for _tail, mtime, size in activity_streams(rec, 1, now).values() if size and mtime is not None]
+    return max(times) if times else None
+
+
+def _minutes_since(mtime: float | None, now: float | None = None) -> int | None:
+    return None if mtime is None else max(0, int(((time.time() if now is None else now) - mtime) // 60))
+
+
 def last_output(rec: dict, lines: int = 1) -> tuple[str, int | None]:
     """What the worker shows: the live tmux screen for a tmux worker (escape
-    codes are not words), else the log tail; and minutes since it wrote."""
+    codes are not words), else the log tail; and minutes since it wrote. A
+    supervised run's tail is its `stdout.log` read bounded and redacted
+    (`activity_streams`) with the base's age — its stderr feeds only `list`,
+    `log` and the tower's staleness (`activity_epoch`)."""
+    if supervised_run(rec):
+        tail = activity_streams(rec, lines).get("stdout")
+        if tail is None:
+            return "", None
+        return "\n".join(tail[0]), _minutes_since(tail[1])
     log = Path(rec.get("log") or "")
     mins = int((time.time() - log.stat().st_mtime) // 60) if log.is_file() else None
     if rec.get("tmux_window") and rec.get("state") in (None, "live", "dead", "remote"):
@@ -3730,6 +4058,299 @@ def _spawn_mark() -> None:
         seen.append(True)
 
 
+# --- the launch seam: one `launch()` owns every spawn of `dispatch start` ----------------------
+
+# A local start's pre-launch steps, in the base's order; `launcher` is a named slot for a
+# configured launcher (a no-op here). A supervised start then runs its own pair inside its
+# `try`, so the bundle cleanup and rc 3 cover a failed step and a failed spawn alike. A
+# remote start runs none: it hands the work over from the main checkout.
+_PRE_LAUNCH_ORDER = ("sync", "delta", "umbrella_cap", "grants", "probe", "record", "launcher", "resume_recheck")
+_SUPERVISED_ORDER = ("review_bundle", "publication")
+
+
+class LaunchRefusal:
+    """A pre-launch step refused the start: `_start` prints `message` and returns `rc`, or
+    maps a refused provider probe (`provider_exc`) and an umbrella cap (`umbrella_exc`) the
+    way admission does — the provider re-route stays in `_start`. (A plain class, as is
+    `LaunchSpec`: the module is also loaded under another name, where a dataclass with
+    postponed annotations cannot resolve its module.)"""
+
+    def __init__(self, rc: int, message: str = "", provider_exc: Exception | None = None,
+                 umbrella_exc: Exception | None = None):
+        self.rc, self.message, self.provider_exc, self.umbrella_exc = rc, message, provider_exc, umbrella_exc
+
+
+Hook = Callable[["LaunchSpec"], "LaunchSpec | LaunchRefusal"]
+
+
+def _no_observation(checkout: Path, record: dict, *, head: str | None = None) -> None:
+    return None
+
+
+class LaunchSpec:
+    """What one start hands to `launch()`, filled from `_start`'s locals with no new
+    resolution. The hooks set or rewrite `worktree`, `argv`, `extra`, `rec` and `log`.
+    `launcher` and `session_id` are None unless a launcher names them."""
+
+    def __init__(self, *,
+                 phase: str,
+                 issue: int,
+                 branch: str,
+                 runner: str,
+                 remote: bool,
+                 supervised: bool,
+                 argv: list[str],
+                 extra: dict[str, str],
+                 model: str,
+                 label: str,
+                 policy: dict,
+                 hooks: tuple[tuple[str, Hook], ...] = (),
+                 rec: dict | None = None,
+                 worktree: Path | None = None,
+                 log: Path | None = None,
+                 harness: str | None = None,
+                 claim: bool = False,
+                 track: str | None = None,
+                 fallback: dict | None = None,
+                 remote_head: str | None = None,
+                 observe: Callable[..., None] = _no_observation,
+                 review_path: str | None = None,
+                 prior_records: list[dict] | None = None,
+                 resume: bool = False,
+                 probe: Callable[[Path], object] | None = None,
+                 admission: Callable[[list[str]], str | None] = runnable,
+                 launcher: str | None = None,
+                 session_id: str | None = None):
+        self.phase = phase
+        self.issue = issue
+        self.branch = branch
+        self.runner = runner  # detached | tmux
+        self.remote = remote
+        self.supervised = supervised
+        self.argv = argv
+        self.extra = extra  # the worker environment
+        self.model = model
+        self.label = label
+        self.policy = policy  # the tmux session and the timeouts
+        self.hooks = hooks
+        self.rec = rec
+        self.worktree = worktree
+        self.log = log
+        self.harness = harness  # a supervised run's harness: codex | antigravity
+        self.claim = claim  # a first start publishes its claim
+        self.track = track
+        self.fallback = fallback  # the fallback intent `_fallback_launch` rechecks
+        self.remote_head = remote_head
+        self.observe = observe  # the review-start observation
+        self.review_path = review_path  # the supervisor's review-start path, when observed
+        self.prior_records = prior_records if prior_records is not None else []
+        self.resume = resume  # an owner-answer resume keeps the prior window
+        self.probe = probe  # the provider probe, asked in the worktree
+        self.admission = admission  # checked by `_start` before the dry run
+        self.launcher = launcher
+        self.session_id = session_id
+
+
+def _probe_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
+    if spec.probe is not None:
+        try:
+            spec.probe(spec.worktree)
+        except ValueError as exc:
+            return LaunchRefusal(3, provider_exc=exc)
+    return spec
+
+
+def _launch_fields(spec: LaunchSpec) -> None:
+    """L2: `launcher` and `session_id` only when known — absent, not null, so a start that
+    names neither writes the base's record (and the supervisor's `launch.json` copy of it)."""
+    if spec.launcher is not None:
+        spec.rec["launcher"] = spec.launcher
+    if spec.session_id is not None:
+        spec.rec["session_id"] = spec.session_id
+
+
+def _launch_handle(spec: LaunchSpec, handle) -> None:
+    """L2: the arm's own handle (pid, tmux window, supervisor invocation; the synchronous remote
+    arm knows none),
+    recorded only for a named launcher."""
+    if spec.launcher is not None:
+        spec.rec["handle"] = handle
+
+
+def _launch_order(spec: LaunchSpec) -> tuple[str, ...]:
+    if spec.remote:
+        return ()
+    return (*_PRE_LAUNCH_ORDER, *_SUPERVISED_ORDER) if spec.supervised else _PRE_LAUNCH_ORDER
+
+
+def _run_hooks(spec: LaunchSpec, hooks: tuple[tuple[str, Hook], ...]) -> LaunchSpec | LaunchRefusal:
+    for _name, hook in hooks:
+        step = hook(spec)
+        if isinstance(step, LaunchRefusal):
+            return step
+        spec = step
+    return spec
+
+
+def launch(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
+    """Start one model session: the arm's pre-launch hooks in order, then its spawn — remote
+    tmux, remote run, supervised, or local (tmux or detached). Each arm keeps its own lock
+    scope, spawn mark, record write and exit codes, and spawns inside `_fallback_launch`, so
+    the drain's veto recheck stands before every spawn. A hook set that is not the arm's
+    (missing, reordered, extra) is refused before anything runs."""
+    want, got = _launch_order(spec), tuple(name for name, _hook in spec.hooks)
+    if got != want:
+        raise ValueError(f"launch: the hooks {list(got)} are not this arm's {list(want)}")
+    if spec.remote:
+        _launch_fields(spec)
+        return _launch_remote_tmux(root, spec) if spec.runner == "tmux" else _launch_remote_run(root, spec)
+    step = _run_hooks(spec, spec.hooks[:len(_PRE_LAUNCH_ORDER)])
+    if isinstance(step, LaunchRefusal):
+        return step
+    _launch_fields(step)
+    return _launch_supervised(root, step) if step.supervised else _launch_local(root, step)
+
+
+def _launch_remote_tmux(root: Path, spec: LaunchSpec) -> int:
+    # some hand-over CLIs refuse to start without a terminal (observed
+    # downstream: a cloud-session start exited at once when detached) —
+    # the tmux window is that terminal, and stays inspectable with log/say
+    rec, branch, phase = spec.rec, spec.branch, spec.phase
+    session = str(spec.policy.get("tmux_session") or "workers")
+    window = ("remote-" + branch.replace("/", "-").replace(".", "-"))[:40]
+    log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
+    exit_file = log.with_suffix(".exit")
+    with _fallback_launch(root, rec, None):
+        _spawn_mark()  # from here a failure cannot prove that nothing started
+        window_id, why = _tmux_start(session, window, root, spec.argv, spec.extra, log, exit_file=exit_file)
+    if window_id is None:
+        print(f"dispatch: remote start failed: {why}", file=sys.stderr)
+        return 1
+    spec.observe(root, rec, head=spec.remote_head)
+    rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window,
+                "log": str(log), "exit_file": str(exit_file)})
+    _launch_handle(spec, window_id)
+    _write_record(root, branch, rec)
+    _remember_issue(root, spec.issue, branch)
+    if spec.claim:
+        _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model)
+    print(f"dispatch: handing {phase} for #{spec.issue} on {branch} to another host with {spec.label} from "
+          f"tmux {session}:{window} ({window_id}) — watch it with `dispatch.py log {branch}`; "
+          f"reports via origin (`tower.py --remote`)")
+    return 0
+
+
+def _launch_remote_run(root: Path, spec: LaunchSpec) -> int:
+    rec, branch, phase = spec.rec, spec.branch, spec.phase
+    try:
+        with _fallback_launch(root, rec, None):
+            _spawn_mark()  # a hand-over that timed out or failed may still have started the session
+            r = subprocess.run(spec.argv, cwd=root, capture_output=True, text=True, timeout=300,
+                               env=git_environment(_worker_env(spec.extra)))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"dispatch: remote start failed: {exc}", file=sys.stderr)
+        return 1
+    if r.returncode != 0:
+        print(f"dispatch: remote start command exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}",
+              file=sys.stderr)
+        return 1
+    spec.observe(root, rec, head=spec.remote_head)
+    rec["handover"] = r.stdout.strip()[-400:]  # no handle: the output is a message, not an id
+    _write_record(root, branch, rec)
+    _remember_issue(root, spec.issue, branch)
+    if spec.claim:
+        _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model)
+    print(f"dispatch: handed {phase} for #{spec.issue} on {branch} to another host with {spec.label} — "
+          f"reports via origin (`tower.py --remote`)" + (f"\n  {rec['handover']}" if rec["handover"] else ""))
+    return 0
+
+
+def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
+    import _dispatch_codex as codex_run  # noqa: PLC0415  (the one owner of supervised runs)
+
+    rec, branch, phase, issue = spec.rec, spec.branch, spec.phase, spec.issue
+    rec["harness"] = spec.harness
+    try:
+        step = _run_hooks(spec, spec.hooks[len(_PRE_LAUNCH_ORDER):])  # the bundle, the publication
+        if isinstance(step, LaunchRefusal):
+            return step
+        spec = step
+        with _fallback_launch(root, rec, spec.fallback):
+            _spawn_mark()  # the supervisor may own a worker even when the launch then fails
+            minutes = (spec.policy.get("review_timeout_minutes", 15) if phase == "review"
+                       else spec.policy.get("timeout_minutes", 120))
+            rec.update(codex_run.launch(_records_dir(root) / "codex", spec.argv, spec.worktree,
+                                        git_environment(_codex_env(spec.extra)), rec, deadline_s=60 * int(minutes),
+                                        review_start_path=spec.review_path))
+            rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
+            _launch_handle(spec, rec["invocation"])
+            _write_record(root, branch, rec)
+            _remember_issue(root, issue, branch)
+            if spec.claim and not spec.fallback:
+                _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+            codex_run.activate(rec)
+        if spec.claim and spec.fallback:
+            _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind
+            shutil.rmtree(Path(rec["schema"]).parent, ignore_errors=True)
+        if isinstance(exc, _LaunchVetoed):
+            raise
+        print(f"dispatch: {rec['harness']} launch refused — {exc}", file=sys.stderr)
+        return 3
+    print(f"dispatch: started {phase} for #{issue} on {branch} with {spec.label} under the {rec['harness']} supervisor "
+          f"(pid {rec['pid']}, invocation {rec['invocation']})"
+          + (f" — when it ends: dispatch.py handoff {branch}" if phase == "review" else ""))
+    return 0
+
+
+def _launch_local(root: Path, spec: LaunchSpec) -> int:
+    rec, branch, phase, issue, log, wt, argv = (spec.rec, spec.branch, spec.phase, spec.issue, spec.log,
+                                                spec.worktree, spec.argv)
+    with _fallback_launch(root, rec, spec.fallback):
+        if spec.runner == "tmux":
+            session = str(spec.policy.get("tmux_session") or "workers")
+            window = branch.replace("/", "-").replace(".", "-")[:40]
+            _spawn_mark()  # the window may exist even when tmux reports a failure
+            try:
+                window_id, why = _tmux_start(session, window, wt, argv, spec.extra, log)
+            except BaseException:  # a session that cannot be made exits here: no grant file stays
+                drop_grant_file(rec)
+                raise
+            if window_id is None:
+                drop_grant_file(rec)
+                print(f"dispatch: {why}", file=sys.stderr)
+                return 1
+            rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window})
+            where = f"tmux {session}:{window} ({window_id})"
+        else:
+            with log.open("ab") as fh:
+                try:
+                    proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=fh,
+                                            stderr=subprocess.STDOUT, env=git_environment(_worker_env(spec.extra)),
+                                            start_new_session=True)
+                except OSError as exc:
+                    drop_grant_file(rec)
+                    print(f"dispatch: cannot start {argv[0]!r}: {exc} — fix `command` in {POLICY}", file=sys.stderr)
+                    return 1
+            _spawn_mark()  # Popen returned: a worker runs
+            rec.update({"pid": proc.pid, "pid_start": _proc_start(proc.pid)})
+            where = f"pid {proc.pid}"
+        spec.observe(wt, rec)
+        prior = next((r for r in spec.prior_records if r.get("branch") == branch and r.get("state") == "dead"), None)
+        if not spec.resume and prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
+            _tmux("kill-window", "-t", prior["tmux_window"])
+        if prior and prior.get("grant_file") != rec.get("grant_file"):
+            drop_grant_file(prior)
+        _launch_handle(spec, rec.get("tmux_window") or rec.get("pid"))
+        _write_record(root, branch, rec)
+        _remember_issue(root, issue, branch)
+    if spec.claim:
+        _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+    print(f"dispatch: started {phase} for #{issue} on {branch} with {spec.label} ({where}, log {log.name})")
+    return 0
+
+
 BUDGET_KEYS = ("per_start", "issue", "umbrella")
 
 
@@ -3751,7 +4372,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           refs: list[str] | tuple[str, ...] = (),
           net: ReportNetwork | None = None, lens: dict | None = None,
           umbrella: str | None = None, part: str | None = None,
-          _queued_intent: bool = False, _resume: dict | None = None, _launch_id: str | None = None) -> int:
+          _queued_intent: bool = False, _resume: dict | None = None, _launch_id: str | None = None,
+          author_session: dict | None = None, continue_of: dict | None = None) -> int:
     """Serialize real starts through worker record publication.
 
     The first-start WIP network prefetch remains outside the lock.
@@ -3771,6 +4393,10 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
         kw["_resume"] = _resume
     if _launch_id is not None:
         kw["_launch_id"] = _launch_id
+    if author_session is not None:  # continue (#558): only through the chain's queue entry
+        kw["author_session"] = author_session
+    if continue_of is not None:
+        kw["continue_of"] = continue_of
     lock = (_FileLock(_records_dir(root) / START_LOCK)
             if not dry_run or needs_wip else contextlib.nullcontext())
     observations: list[Callable[[], None]] = []
@@ -3794,7 +4420,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            umbrella: str | None = None, part: str | None = None,
            _queued_intent: bool = False, _resume: dict | None = None,
            observations: list[Callable[[], None]], _fallback: dict | None = None,
-           _launch_id: str | None = None) -> int:
+           _launch_id: str | None = None, author_session: dict | None = None,
+           continue_of: dict | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -3964,7 +4591,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     elif not harness and not lens and cell.harness:
         # a cell pinned to a harness wins over the route — the base one included (#477)
         harness_source = "cell"
-        harness = None if cell.harness == runtime_harness(policy, phase) else cell.harness
+        harness = pinned_harness(policy, phase, cell)
     elif not harness and phase == "review" and not remote and not lens:
         missing: list[str] = []
         chosen = route_review(root, issue=issue, branch=branch, tier=tier, cls=cls, plan_review=plan_review,
@@ -3985,10 +4612,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 if not problem and tier is not None and tier >= rules["cross_model_from_tier"]:
                     harness = missing[0]
     if harness_source in ("cell", "route") and harness:
-        policy = load_policy(root, harness=harness)
-        pp = phase_policy(policy, phase)
+        policy, pp, cell = effective_cell(root, policy, phase=phase, tier=tier, cell_key=cell_key, cls=cls,
+                                          harness=harness, harness_source=harness_source)
         runner, remote = pp["runner"], pp["remote"]
-        cell = cell_for(policy, tier, cell_key, cls)
     elif harness_source == "flag" and phase == "review" and not remote and not lens:
         route = {"preferred": None, "chosen": harness, "reason": "steward", "author_models": [],
                  "skips": []}
@@ -4025,15 +4651,32 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if _fallback:
         if remote or plan_review != _fallback["plan_review"] or model != _fallback["model"]:
             raise ValueError("the published fallback no longer matches the normal review start")
-    why = effort_refusal(policy, cell_key, cell)
+    # #382: the launcher the policy names is known before any command-dependent check — a command
+    # launcher displaces the command, so its placeholders and its word decide nothing
+    named, _named_source = _launchers.explicit(policy, base_phase(cell_key), cell)
+    command_launcher = _launchers.is_command(policy, named) and not remote
+    isolated = None  # K3: armed `autopilot.codex_isolation`, a supervised Codex cell's effort is explicit
+    # an F2 cell (below) is supervised too: under armed isolation its command carries the effort
+    # before the effort checks, so the project's choice (cell or `effort_defaults`) stands
+    f2_cell = (named == "codex" and not codex and not remote and phase != "review"
+               and harness_source != "flag")
+    if codex or f2_cell:
+        cell, isolated, why = codex_isolation(root, policy, cell_key, cell, command_of(policy, cell_key, cell))
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
+    why = None if command_launcher else effort_refusal(policy, cell_key, cell)
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
-    effort, effort_note = effective_effort(policy, cell_key, cell, command_of(policy, cell_key, cell))
+    effort, effort_note = effective_effort(policy, cell_key, cell, launch_command(policy, cell_key, cell), isolated)
     if effort_note:
         print(f"dispatch: {effort_note}")
-    if codex or runtime_harness(policy, phase) == "antigravity":
-        why = _model_unclassed(root, model)
+    if isolated is not None and (why := isolation_refusal(effort, cell_key)):
+        print(f"dispatch: not starting — {why}", file=sys.stderr)
+        return 3
+    if not command_launcher and (codex or runtime_harness(policy, phase) == "antigravity"):
+        why = _model_unclassed(root, model)  # a command launcher hands the model to no harness CLI
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
@@ -4152,9 +4795,26 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     channel = decision_channel(root, policy)  # A1: the live lease's channel when `autopilot.lease` is armed
     # the live channel and attest.py are Claude Code's: a local cell on another
     # harness reaches neither (#175). Remote: the command is a hand-over, not the harness
-    cell_word = os.path.basename(_command_word(
+    cell_word = named if command_launcher else os.path.basename(_command_word(
         build_argv(policy, model, "", branch, issue, phase, effort, cell.command)))
     word = "" if remote else cell_word
+
+    def isolate_supervised() -> str:
+        """K3: armed isolation re-resolves the effort of a cell the supervisor took over after
+        admission (a parity promotion, F2) from the Codex variant when admission found none the
+        command carries — an effort the project chose stands. "" or why not."""
+        nonlocal cell, isolated, effort, label
+        codex_policy = load_policy(root, harness="codex") \
+            if effort is None and autopilot_flag(root, "codex_isolation") else None
+        if codex_policy is None:
+            return ""
+        cell, isolated, why = codex_isolation(root, codex_policy, cell_key, cell, command_of(policy, cell_key, cell))
+        if not why:
+            effort, _note = effective_effort(codex_policy, cell_key, cell, command_of(policy, cell_key, cell),
+                                             isolated)
+            why = isolation_refusal(effort, cell_key)
+        label = labelled(model, effort)
+        return why
     armed = phase == "review" and _harness_parity(root)
     promoted = False  # U5.2: parity, not `--harness codex`, put this cell under the supervisor
     if armed and not codex and cell_word == "codex" and not remote:
@@ -4168,6 +4828,23 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
         codex = promoted = True
+        if (why := isolate_supervised()):
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
+    if named == "codex" and not codex and not remote and phase != "review" and harness_source != "flag":
+        # F2 (#382): `launcher: "codex"` on the cell runs its `codex` word under the supervisor, as
+        # parity does for a review: the strict shape or no start, never unsupervised. Never a
+        # review (refused at load), and `--harness` wins: the steward chose that harness
+        why = (f"the {cell_key} cell names launcher `codex` but its command word is `{cell_word}`"
+               if cell_word != "codex" else _model_unclassed(root, model))
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
+        codex = True
+        harness, harness_source = "codex", "launcher"  # the cell chose it: the chain never carries it
+        if (why := isolate_supervised()):
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
     # U5.1: local only — a remote runner checks out the branch tip it finds, not a commit
     # pinned to the tip the delta was chosen on, so a remote hand-over gets no `since`
     delta_head = reviewed_tip(root, branch, remote=False, fetch=False) if armed and not lens and not remote \
@@ -4257,9 +4934,24 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     agy_run = cell_word == "agy" and not remote
     agy_review = agy_run and phase == "review"
     supervised = codex or agy_review  # the supervisor owns the run (`_dispatch_codex`)
+    # #382: the one launcher this start resolves (`_launchers`); every record names it
+    launcher, _launcher_source = _launchers.resolve(policy, base_phase(cell_key), cell,
+                                                    harness="codex" if codex else "antigravity",
+                                                    supervised=supervised, remote=remote, word=cell_word)
+    entry = _launchers.entry(policy, launcher)
+    if launcher == _launchers.OTHER and cell_word == "codex" and not remote:
+        print(f"dispatch: {_launchers.codex_warning(cell_key)}")
     grant_path = grant_file_path(root, branch, started_at) if agy_run and not supervised else None
-    argv = build_argv(policy, model, prompt, branch, issue, phase, effort, cell.command,
-                      settings=str(grant_path) if grant_path else None)
+    main_checkout = common_dir(root).parent
+    launch_input: Path | None = None
+    if entry.kind == "command":  # R3: `[<file>, <input file>]` — the prompt travels in the file;
+        # the displaced template is never parsed, so it cannot refuse the start
+        launch_input = (_records_dir(root) / _launchers.INPUT_DIR
+                        / f"{branch.replace('/', '__')}-{phase}-{started_at}.json")
+        argv = [str(entry.resolved(main_checkout)), str(launch_input)]
+    else:
+        argv = build_argv(policy, model, prompt, branch, issue, phase, effort, cell.command,
+                          settings=str(grant_path) if grant_path else None)
     grants_mode = None
     if grant_path is not None:
         grants_mode = "session"
@@ -4269,6 +4961,37 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             grant_path = None
             print("dispatch: the agy command passes its own --settings — the run's grants are NOT applied "
                   "(put {settings} into the command and the extra grants into allow_extra)")
+    # continue (#558, `autopilot.continue`): a plan session chooses its id; the execute after a
+    # cleared plan review resumes it, or starts fresh with the visible reason
+    session_id: str | None = None
+    continuing: dict | None = None
+    if continue_armed(root):
+        if phase == "plan" and not remote and launcher == "claude" and runner == "detached" \
+                and entry.resume is not None:
+            # W1, through the entry's `resume` slot: the plan session chooses its id
+            chosen = str(uuid.uuid4())
+            captured = entry.resume({"capture": True, "session": chosen}, argv)
+            if captured is None:
+                print("dispatch: continue — the plan command brings its own session flags "
+                      "(own-session-flags); no session id chosen")
+            else:
+                argv, session_id = captured, chosen
+        elif phase == "execute":
+            continuing = continue_admission(
+                root, continue_of, issue=issue, branch=branch, argv=argv, launcher=launcher,
+                resumable=entry.resume is not None, remote=remote, runner=runner,
+                plain=not (quick or warm or fix_round or _resume is not None),
+                records_now=all_records)
+            if continuing["cohort"] == "refused":
+                if not dry_run:
+                    _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
+                print(f"dispatch: not starting — continue: {continuing['why']}; a continued execute runs only "
+                      "on a cleared plan", file=sys.stderr)
+                return 3
+            if continuing["cohort"] == "continued":  # the slot shapes the argv after the sync (W4/W5)
+                print(f"dispatch: continue → resuming the plan author's session {continuing['session']}")
+            elif continue_of is not None:
+                print(f"dispatch: continue → fresh ({continuing['reason']})")
     why = override_refusal(root, phase, model, argv, branch, remote)
     if not why and warm and phase == "execute":
         why = override_refusal(root, "plan", model, argv, branch, remote)
@@ -4337,7 +5060,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             if reroute:
                 # the routed provider refused at launch: one more pass of the route without it
                 print(f"dispatch: {harness} refused ({exc}) — routing on")
-                return _start(root, **{**again, "_launch_id": _launch_id},
+                # a re-routed review drops its plan author (continue, #558): another reviewer's pass
+                return _start(root, **{**again, "_launch_id": _launch_id, "author_session": None},
                               route_exclude=(*route_exclude, str(harness)),
                               route_skips=(*route_skips, f"unavailable:{harness}#{row}"))
             work = review_work(root, head or "", branch, issue, plan_paths) if phase == "review" else None
@@ -4348,12 +5072,12 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return 3
 
         try:
-            codex_binary = (codex_run.executable(argv, model, phase, effort, preview=dry_run) if codex
-                            else codex_run.agy_executable(argv, model, effort, preview=dry_run))
+            argv = entry.shape(root, argv)  # the entry's own flags (K3's isolation), then its strict shape
+            codex_binary = entry.check(root, argv, model, phase, effort, preview=dry_run)
             if not codex and not shutil.which("bwrap"):
                 raise ValueError("no bwrap on this host — an agy review runs only inside the read-only sandbox")
             if codex and remote and not dry_run:  # no worktree on this host: the main checkout is all there is to ask
-                codex_run.probe(codex_binary, root, git_environment(_codex_env(worker_vars)), model, effort)
+                entry.probe(codex_binary, root, git_environment(_codex_env(worker_vars)), model, effort)
         except ValueError as exc:
             return codex_refused(exc)
         argv[0] = codex_binary
@@ -4364,11 +5088,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         raise ValueError("the same-family review command no longer pins its model")
     reviewer_pinned = observe_review and claude_pinned
     review_harness = _COMMAND_HARNESS.get(cell_word, "other")
+    # the launch command must be runnable here; a command launcher brings its own check (R3)
+    admission = entry.admission(main_checkout) if entry.kind == "command" else runnable
     if not remote:
-        why = runnable(argv)
-        if why and not dry_run:
+        why = admission(argv)
+        if why and (not dry_run or entry.kind == "command"):  # a launcher's dry run admits as its start
             policy_file = _POLICY_FILES.get(harness or "", (POLICY,))[0]
-            print(f"dispatch: cannot start: {why} — fix `command` in {policy_file}",
+            print(f"dispatch: cannot start: {why}" + ("" if entry.kind == "command" else
+                                                      f" — fix `command` in {policy_file}"),
                   file=sys.stderr)
             return 1
         if not supervised:  # the supervisor owns a supervised run's process group
@@ -4383,6 +5110,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             remote_note = f" (remote: {', '.join(sorted(remote_test_lanes))})"
         print(f"dispatch: lane rule allowed — held: {', '.join(sorted(held)) or 'none'}, phase {phase}"
               + remote_note)
+        if continuing is not None and continuing["cohort"] == "continued":  # the resume the hook would give
+            argv = continue_resume_argv(root, entry, continuing, argv, model=model, effort=effort) or argv
         shown = [a if a != prompt else f"<prompt {len(prompt)} chars>" for a in argv]
         print(f"dispatch: would start {phase} for #{issue} on {branch} with {label} "
               f"({'remote, ' if remote else ''}{runner}):\n  {shown}")
@@ -4395,6 +5124,19 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             observations.append(partial(_record_review_start, root, checkout, record, review_path,
                                         review_harness, reviewer_pinned, head=head,
                                         at=_dt.datetime.now(_dt.timezone.utc).isoformat()))
+
+    claim = first and not dry_run  # a first start publishes its claim (`_publish_claim`)
+
+    def refused(got: int | LaunchRefusal) -> int:
+        # a refused provider probe and an umbrella cap stay admission: the re-route re-enters `_start`
+        if not isinstance(got, LaunchRefusal):
+            return got
+        if got.provider_exc is not None:
+            return codex_refused(got.provider_exc)
+        if got.umbrella_exc is not None:
+            return _umbrella_refusal(got.umbrella_exc)
+        print(got.message, file=sys.stderr)
+        return got.rc
 
     if remote:
         # another host: no worktree here, the start command hands the work over
@@ -4414,255 +5156,308 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
                **({"track": track} if track else {}),
                **({"launch_id": _launch_id} if _launch_id is not None else {})}
-        if runner == "tmux":
-            # some hand-over CLIs refuse to start without a terminal (observed
-            # downstream: a cloud-session start exited at once when detached) —
-            # the tmux window is that terminal, and stays inspectable with log/say
-            session = str(policy.get("tmux_session") or "workers")
-            window = ("remote-" + branch.replace("/", "-").replace(".", "-"))[:40]
-            log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
-            exit_file = log.with_suffix(".exit")
-            with _fallback_launch(root, rec, None):
-                _spawn_mark()  # from here a failure cannot prove that nothing started
-                window_id, why = _tmux_start(session, window, root, argv, extra, log, exit_file=exit_file)
-            if window_id is None:
-                print(f"dispatch: remote start failed: {why}", file=sys.stderr)
-                return 1
-            remember_review_start(root, rec, head=remote_head)
-            rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window,
-                        "log": str(log), "exit_file": str(exit_file)})
-            _write_record(root, branch, rec)
-            _remember_issue(root, issue, branch)
-            if first and not dry_run:
-                _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-            print(f"dispatch: handing {phase} for #{issue} on {branch} to another host with {label} from "
-                  f"tmux {session}:{window} ({window_id}) — watch it with `dispatch.py log {branch}`; "
-                  f"reports via origin (`tower.py --remote`)")
-            return 0
-        try:
-            with _fallback_launch(root, rec, None):
-                _spawn_mark()  # a hand-over that timed out or failed may still have started the session
-                r = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=300,
-                                   env=git_environment(_worker_env(extra)))
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            print(f"dispatch: remote start failed: {exc}", file=sys.stderr)
-            return 1
-        if r.returncode != 0:
-            print(f"dispatch: remote start command exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}",
-                  file=sys.stderr)
-            return 1
-        remember_review_start(root, rec, head=remote_head)
-        rec["handover"] = r.stdout.strip()[-400:]
-        _write_record(root, branch, rec)
-        _remember_issue(root, issue, branch)
-        if first and not dry_run:
-            _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-        print(f"dispatch: handed {phase} for #{issue} on {branch} to another host with {label} — "
-              f"reports via origin (`tower.py --remote`)" + (f"\n  {rec['handover']}" if rec["handover"] else ""))
-        return 0
-    if _fallback:
-        wt = _worktrees(root).get(branch)
-        with _remote_heads_scope(root, fresh=True):
-            published = _remote_head_or_none(root, branch)
-        if (wt is None or _out(wt, "rev-parse", "HEAD") != _fallback["head"]
-                or published != _fallback["head"]):
-            raise ValueError("the fallback commit is no longer the local and published review head")
-        import _dispatch_codex as fallback_run
+        if continuing is not None:  # a remote execute never resumes (no checkout pin)
+            _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
+        return refused(launch(root, LaunchSpec(
+            phase=phase, issue=issue, branch=branch, runner=runner, remote=True, supervised=supervised, argv=argv,
+            extra=extra, model=model, label=label, policy=policy, rec=rec, claim=claim, track=track,
+            remote_head=remote_head, observe=remember_review_start, admission=admission, launcher=launcher)))
 
-        if fallback_run.dirty(wt):
-            raise ValueError("the fallback worktree changed after the skip was published")
-        refusal = None
-    elif _resume is not None:
-        wt = _worktrees(root).get(branch)
-        prior = next((r for r in all_records if r.get("branch") == branch), None)
-        if (wt is None or prior is None or str(wt) != prior.get("worktree")
-                or _out(wt, "rev-parse", "HEAD") != _resume["answer"]):
-            raise _AnswerResumeChanged("the waiting worktree or its answer commit changed")
-        refusal = sync_worktree(root, wt, branch, phase, fast_forward=False)
-    else:
-        wt = (ensure_worktree(root, branch, base=umbrella_snapshot.target)
-              if binding else ensure_worktree(root, branch))
-        # a plan review reads the plan on the worktree, which need not be pushed yet
-        refusal = sync_worktree(root, wt, branch, "plan-review" if plan_review else phase)
-    if not refusal and lens and plan_blobs(wt, "HEAD", list(lens.get("plan_blobs") or {})) != lens.get("plan_blobs"):
-        refusal = "the worktree's plan text after the sync is not the one the lens binds — a new routed plan review"
-    if refusal:
-        print(f"dispatch: {refusal}", file=sys.stderr)
-        return 3
-    if delta and delta["since"] and _out(wt, "rev-parse", "HEAD") != delta_head:
-        # U5.1: the head moved between the choice and the sync — no navigation hint, one
-        # choice for the prompt and the record (code review r1-4)
-        import _dispatch_codex as codex_run  # noqa: PLC0415
-        note = " " + codex_run.delta_note(delta["since"])
-        argv = [a.replace(note, "") for a in argv]
-        delta = {"since": None, "why": "the reviewed head moved during start"}
-    if binding and binding.rounds is not None:
-        try:
-            _umbrella_cap(wt, binding, _umbrella.commit_at(wt, "HEAD"))
-        except (_umbrella.PolicyError, _review.GitReadError) as exc:
-            return _umbrella_refusal(exc)
-    if grant_path is not None:  # the run's own grants, for this worktree and branch (#491)
-        write_grant_file(root, branch, started_at, wt,
-                         agy_grants(wt, branch, cell_key, policy.get("allow_extra"),
-                                    read_dirs=(_records_dir(root),)))
-    if codex:
-        # Codex reads project configuration from its working directory: ask the
-        # catalog in the worktree the worker will run in, not in the main checkout
-        try:
-            codex_run.probe(codex_binary, wt, git_environment(_codex_env(worker_vars)), model, effort)
-        except ValueError as exc:
-            return codex_refused(exc)
-    log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
-    bind_phase_base = supervised and phase == "review" and not plan_review and not lens
-    # None when origin could not be asked: for the worker the same "" as before, but a controller
-    # publication must not bind an unread base as "not on origin" (v2.135 B3)
-    base_read = None if bind_phase_base else _remote_head_or_none(root, branch)
-    # the worker's base keeps its seam (`phase_base`, the same cached read): None reads as ""
-    extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base or base_read is None
-             else phase_base(root, branch)}
-    rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
-           "worktree": str(wt), "log": str(log), "started": int(time.time()),
-           "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
-           **({"harness": harness} if harness else {}),
-           **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
-           **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
-           **({"track": track} if track else {}),
-           **({"status_file": str(wt / status_file)} if status_file else {}),
-           "harness_source": harness_source, **({"route": route} if route else {}),
-           **({"author_models": route.get("author_models", [])} if route else {}),
-           **({"lens": lens} if lens else {}), **({"plan_paths": plan_paths} if plan_review else {}),
-           **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
-           **({"grants": grants_mode} if grants_mode == "own-settings" else {}),
-           **({"delta": delta} if delta else {})}
-    rec["started"] = started_at
-    if _launch_id is not None:  # U1.2: the launch id — the invocation-bound launch evidence
-        rec["launch_id"] = _launch_id
-    if _fallback:
-        rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
-    # Q: the commit the session starts on — the rework session of an owner veto is the one
-    # whose own plans already held the open rework line here (owner_questions.veto_state)
-    if _review.GIT_SHA.fullmatch(start_head := _out(wt, "rev-parse", "HEAD")):
-        rec["start_head"] = start_head
-    if _resume is not None:
-        oq = _owner_questions()
-        line = oq.newest_block(root, branch, tuple(_resume["blocked"]), _this())
-        why = None
-        if start_head != _resume["answer"] or _out(wt, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
-            why = "the answer checkout changed before launch"
-        elif not isinstance(line, dict):
-            why = line or "blocked report changed or tied before launch"
-        elif (not oq.worker_wrote(rec, line) or line.get("question") != _resume["q"]
-              or _report.blocked_class(line) != "decision" or line.get("class_given") is not None):
-            why = "blocked report changed before launch"
-        if why:
-            drop_grant_file(rec)
-            raise _AnswerResumeChanged(why)
-    if supervised:
-        rec["harness"] = "codex" if codex else "antigravity"
-        try:
-            if phase == "review":
-                head0 = _out(wt, "rev-parse", "HEAD")
-                work = review_work(root, head0, branch, issue, plan_paths)
-                review = codex_run.prepare_review(wt, _records_dir(root) / "codex", tier=tier,
-                                                  plan_review=plan_review, plan_paths=plan_paths,
-                                                  work=None if plan_review else work,
-                                                  **({"since": delta["since"]} if delta else {}))
-                rec.update(review)
-                if review["binding"]["head"] != head0:
-                    raise ValueError("the worktree moved while the bundle was built")
-                rec["work"] = work
-                if codex:
-                    argv = [*argv[:-1], "--output-schema", review["schema"], "-o", review["result"],
-                            codex_run.review_prompt(review) + fallback_prompt]
-                else:
-                    scratch = Path(review["schema"]).parent / "scratch"
-                    scratch.mkdir()
-                    rec["scratch"] = str(scratch)
-                    argv = codex_run.agy_review_argv(argv, review["schema"],
-                                                     codex_run.review_prompt(review) + fallback_prompt, scratch)
-                if bind_phase_base:
-                    with _remote_heads_scope(root, fresh=True):
-                        published = phase_base(root, branch)
-                    if _review.GIT_SHA.fullmatch(published):
-                        extra["PROCESS_PHASE_BASE"] = published
-                        if published == head0:
-                            rec["phase_base"] = published
-            if phase == "execute":  # v2.135 U2: one publisher per invocation, chosen at launch
-                import execute_publish  # noqa: PLC0415
-                chosen, why = execute_publish.launch_plan(root, _this(), wt, harness=rec["harness"],
-                                                          phase=phase, quick=quick, warm=warm, remote=bool(remote),
-                                                          base=base_read)
-                if why:
-                    print(f"dispatch: controller publication not chosen — {why}; the worker pushes")
-                if chosen is not None:
-                    rec.update(chosen)
-                    extra[execute_publish.COMPLETION_ENV] = chosen["result"]
-                    argv = [*argv[:-1], argv[-1] + execute_publish.PROMPT]
-            with _fallback_launch(root, rec, _fallback):
-                _spawn_mark()  # the supervisor may own a worker even when the launch then fails
-                minutes = policy.get("review_timeout_minutes", 15) if phase == "review" else policy.get("timeout_minutes", 120)
-                rec.update(codex_run.launch(_records_dir(root) / "codex", argv, wt,
-                                            git_environment(_codex_env(extra)), rec, deadline_s=60 * int(minutes),
-                                            review_start_path=review_path if observe_review else None))
-                rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
-                _write_record(root, branch, rec)
-                _remember_issue(root, issue, branch)
-                if first and not dry_run and not _fallback:
-                    _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-                codex_run.activate(rec)
-            if first and not dry_run and _fallback:
-                _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-            if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind
-                shutil.rmtree(Path(rec["schema"]).parent, ignore_errors=True)
-            if isinstance(exc, _LaunchVetoed):
-                raise
-            print(f"dispatch: {rec['harness']} launch refused — {exc}", file=sys.stderr)
-            return 3
-        print(f"dispatch: started {phase} for #{issue} on {branch} with {label} under the {rec['harness']} supervisor "
-              f"(pid {rec['pid']}, invocation {rec['invocation']})"
-              + (f" — when it ends: dispatch.py handoff {branch}" if phase == "review" else ""))
-        return 0
-    with _fallback_launch(root, rec, _fallback):
-        if runner == "tmux":
-            session = str(policy.get("tmux_session") or "workers")
-            window = branch.replace("/", "-").replace(".", "-")[:40]
-            _spawn_mark()  # the window may exist even when tmux reports a failure
-            try:
-                window_id, why = _tmux_start(session, window, wt, argv, extra, log)
-            except BaseException:  # a session that cannot be made exits here: no grant file stays
-                drop_grant_file(rec)
-                raise
-            if window_id is None:
-                drop_grant_file(rec)
-                print(f"dispatch: {why}", file=sys.stderr)
-                return 1
-            rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window})
-            where = f"tmux {session}:{window} ({window_id})"
+    # the pre-launch steps (`_PRE_LAUNCH_ORDER`): closures over this start's locals; what a later
+    # step or the arm reads travels on the spec (worktree, argv, extra, rec, log)
+    bind_phase_base = False
+    base_read: str | None = None
+    start_head = ""
+
+    def sync_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
+        if _fallback:
+            wt = _worktrees(root).get(branch)
+            with _remote_heads_scope(root, fresh=True):
+                published = _remote_head_or_none(root, branch)
+            if (wt is None or _out(wt, "rev-parse", "HEAD") != _fallback["head"]
+                    or published != _fallback["head"]):
+                raise ValueError("the fallback commit is no longer the local and published review head")
+            import _dispatch_codex as fallback_run
+
+            if fallback_run.dirty(wt):
+                raise ValueError("the fallback worktree changed after the skip was published")
+            refusal = None
+        elif _resume is not None:
+            wt = _worktrees(root).get(branch)
+            prior = next((r for r in all_records if r.get("branch") == branch), None)
+            if (wt is None or prior is None or str(wt) != prior.get("worktree")
+                    or _out(wt, "rev-parse", "HEAD") != _resume["answer"]):
+                raise _AnswerResumeChanged("the waiting worktree or its answer commit changed")
+            refusal = sync_worktree(root, wt, branch, phase, fast_forward=False)
         else:
-            with log.open("ab") as fh:
-                try:
-                    proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=fh,
-                                            stderr=subprocess.STDOUT, env=git_environment(_worker_env(extra)), start_new_session=True)
-                except OSError as exc:
-                    drop_grant_file(rec)
-                    print(f"dispatch: cannot start {argv[0]!r}: {exc} — fix `command` in {POLICY}", file=sys.stderr)
-                    return 1
-            _spawn_mark()  # Popen returned: a worker runs
-            rec.update({"pid": proc.pid, "pid_start": _proc_start(proc.pid)})
-            where = f"pid {proc.pid}"
-        remember_review_start(wt, rec)
-        prior = next((r for r in all_records if r.get("branch") == branch and r.get("state") == "dead"), None)
-        if _resume is None and prior and prior.get("tmux_window") and prior.get("tmux_window") != rec.get("tmux_window"):
-            _tmux("kill-window", "-t", prior["tmux_window"])
-        if prior and prior.get("grant_file") != rec.get("grant_file"):
-            drop_grant_file(prior)
-        _write_record(root, branch, rec)
-        _remember_issue(root, issue, branch)
-    if first and not dry_run:
-        _publish_claim(root, issue=issue, branch=branch, track=track, model=model)
-    print(f"dispatch: started {phase} for #{issue} on {branch} with {label} ({where}, log {log.name})")
-    return 0
+            wt = (ensure_worktree(root, branch, base=umbrella_snapshot.target)
+                  if binding else ensure_worktree(root, branch))
+            # a plan review reads the plan on the worktree, which need not be pushed yet
+            refusal = sync_worktree(root, wt, branch, "plan-review" if plan_review else phase)
+        if not refusal and lens and plan_blobs(wt, "HEAD", list(lens.get("plan_blobs") or {})) != lens.get("plan_blobs"):
+            refusal = "the worktree's plan text after the sync is not the one the lens binds — a new routed plan review"
+        if refusal:
+            return LaunchRefusal(3, f"dispatch: {refusal}")
+        spec.worktree = wt
+        return spec
+
+    def delta_step(spec: LaunchSpec) -> LaunchSpec:
+        nonlocal delta
+        if delta and delta["since"] and _out(spec.worktree, "rev-parse", "HEAD") != delta_head:
+            # U5.1: the head moved between the choice and the sync — no navigation hint, one
+            # choice for the prompt and the record (code review r1-4)
+            import _dispatch_codex as codex_run  # noqa: PLC0415
+            note = " " + codex_run.delta_note(delta["since"])
+            spec.argv = [a.replace(note, "") for a in spec.argv]
+            delta = {"since": None, "why": "the reviewed head moved during start"}
+        return spec
+
+    def umbrella_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
+        if binding and binding.rounds is not None:
+            try:
+                _umbrella_cap(spec.worktree, binding, _umbrella.commit_at(spec.worktree, "HEAD"))
+            except (_umbrella.PolicyError, _review.GitReadError) as exc:
+                return LaunchRefusal(3, umbrella_exc=exc)
+        return spec
+
+    def grants_step(spec: LaunchSpec) -> LaunchSpec:
+        if grant_path is not None:  # the run's own grants, for this worktree and branch (#491)
+            write_grant_file(root, branch, started_at, spec.worktree,
+                             agy_grants(spec.worktree, branch, cell_key, policy.get("allow_extra"),
+                                        read_dirs=(_records_dir(root),)))
+        return spec
+
+    def record_step(spec: LaunchSpec) -> LaunchSpec:
+        nonlocal bind_phase_base, base_read, start_head
+        wt = spec.worktree
+        log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
+        bind_phase_base = supervised and phase == "review" and not plan_review and not lens
+        # None when origin could not be asked: for the worker the same "" as before, but a controller
+        # publication must not bind an unread base as "not on origin" (v2.135 B3)
+        base_read = None if bind_phase_base else _remote_head_or_none(root, branch)
+        # the worker's base keeps its seam (`phase_base`, the same cached read): None reads as ""
+        spec.extra = {**worker_vars, "PROCESS_PHASE_BASE": "" if bind_phase_base or base_read is None
+                      else phase_base(root, branch)}
+        rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort,
+               "worktree": str(wt), "log": str(log), "started": int(time.time()),
+               "ts": _dt.datetime.now().isoformat(timespec="seconds"), "runner": runner, "plan_review": plan_review,
+               **({"harness": harness} if harness else {}),
+               **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
+               **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
+               **({"track": track} if track else {}),
+               **({"status_file": str(wt / status_file)} if status_file else {}),
+               "harness_source": harness_source, **({"route": route} if route else {}),
+               **({"author_models": route.get("author_models", [])} if route else {}),
+               **({"lens": lens} if lens else {}), **({"plan_paths": plan_paths} if plan_review else {}),
+               **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
+               **({"grants": grants_mode} if grants_mode == "own-settings" else {}),
+               **({"delta": delta} if delta else {})}
+        rec["started"] = started_at
+        if _launch_id is not None:  # U1.2: the launch id — the invocation-bound launch evidence
+            rec["launch_id"] = _launch_id
+        if _fallback:
+            rec.update(work=_fallback["work"], fallback_row=_fallback["id"])
+        if plan_review and (author := _valid_author(author_session)) and continue_armed(root):
+            rec["author_session"] = author  # continue (#558): the plan author rides along, never resumed
+        if continuing is not None and continuing["cohort"] == "continued":
+            rec["continue_of"] = continuing["cont"]
+        # Q: the commit the session starts on — the rework session of an owner veto is the one
+        # whose own plans already held the open rework line here (owner_questions.veto_state)
+        start_head = _out(wt, "rev-parse", "HEAD")
+        if _review.GIT_SHA.fullmatch(start_head):
+            rec["start_head"] = start_head
+        spec.rec, spec.log = rec, log
+        return spec
+
+    def launcher_step(spec: LaunchSpec) -> LaunchSpec:
+        # R3: a command launcher's one input file (0600, outside the flat record folder) and its
+        # environment; a tmux window gets the declared names from dispatch's own environment
+        if launch_input is None:
+            return spec
+        rec = spec.rec
+        try:
+            plans = own_plans_at(root, rec["start_head"], branch) if rec.get("start_head") else []
+        except Exception:  # noqa: BLE001  (the plans are context for the runner, never a gate)
+            plans = []
+        data = {"issue": issue, "branch": branch, "worktree": str(spec.worktree), "plans": plans,
+                "phase": phase, "cell": cell_key, "tier": tier, "cls": cls, "model": model, "effort": effort,
+                "prompt": prompt, "started": rec["started"]}
+        launch_input.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(launch_input, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            json.dump(data, fh)
+        spec.extra[_launchers.INPUT_ENV] = str(launch_input)
+        # declared keys: dispatch's current value in every runner, over a same-named policy
+        # `env` entry; absent from dispatch's environment, unset (tmux: `-u` via the marker)
+        missing = [k for k in entry.env_keys if k not in os.environ]
+        for k in missing:
+            spec.extra.pop(k, None)
+        spec.extra.update({k: os.environ[k] for k in entry.env_keys if k in os.environ})
+        if runner == "tmux" and missing:
+            spec.extra[_launchers.UNSET_ENV] = " ".join(missing)
+        return spec
+
+    def resume_recheck_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
+        if _resume is not None:
+            rec, wt = spec.rec, spec.worktree
+            oq = _owner_questions()
+            line = oq.newest_block(root, branch, tuple(_resume["blocked"]), _this())
+            why = None
+            if start_head != _resume["answer"] or _out(wt, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
+                why = "the answer checkout changed before launch"
+            elif not isinstance(line, dict):
+                why = line or "blocked report changed or tied before launch"
+            elif (not oq.worker_wrote(rec, line) or line.get("question") != _resume["q"]
+                  or _report.blocked_class(line) != "decision" or line.get("class_given") is not None):
+                why = "blocked report changed before launch"
+            if why:
+                drop_grant_file(rec)
+                raise _AnswerResumeChanged(why)
+        if continuing is not None:  # continue (#558): the stop rule again on the synced HEAD, then the slot
+            if continuing["cohort"] == "continued":
+                why = continue_recheck(root, continuing, spec.worktree, branch)
+                shaped = None if why else continue_resume_argv(root, entry, continuing, spec.argv,
+                                                               model=model, effort=effort)
+                if shaped is None:  # never a fresh argv under a `continued` row
+                    _continue_launch_row(root, {**continuing, "cohort": "refused",
+                                                "reason": "tip-not-cleared" if why else "own-session-flags"},
+                                         issue=issue, branch=branch, launch_id=_launch_id)
+                    return LaunchRefusal(3, f"dispatch: not starting — continue: "
+                                            f"{why or 'the launcher cannot resume this argv'}; nothing resumed")
+                spec.argv = shaped
+            _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
+        return spec
+
+    def review_bundle_step(spec: LaunchSpec) -> LaunchSpec:
+        if phase == "review":
+            rec, wt = spec.rec, spec.worktree
+            head0 = _out(wt, "rev-parse", "HEAD")
+            work = review_work(root, head0, branch, issue, plan_paths)
+            review = codex_run.prepare_review(wt, _records_dir(root) / "codex", tier=tier,
+                                              plan_review=plan_review, plan_paths=plan_paths,
+                                              work=None if plan_review else work,
+                                              **({"since": delta["since"]} if delta else {}))
+            rec.update(review)
+            if review["binding"]["head"] != head0:
+                raise ValueError("the worktree moved while the bundle was built")
+            rec["work"] = work
+            if codex:
+                spec.argv = [*spec.argv[:-1], "--output-schema", review["schema"], "-o", review["result"],
+                             codex_run.review_prompt(review) + fallback_prompt]
+            else:
+                scratch = Path(review["schema"]).parent / "scratch"
+                scratch.mkdir()
+                rec["scratch"] = str(scratch)
+                spec.argv = codex_run.agy_review_argv(spec.argv, review["schema"],
+                                                      codex_run.review_prompt(review) + fallback_prompt, scratch)
+            if bind_phase_base:
+                with _remote_heads_scope(root, fresh=True):
+                    published = phase_base(root, branch)
+                if _review.GIT_SHA.fullmatch(published):
+                    spec.extra["PROCESS_PHASE_BASE"] = published
+                    if published == head0:
+                        rec["phase_base"] = published
+        return spec
+
+    def publication_step(spec: LaunchSpec) -> LaunchSpec:
+        if phase == "execute":  # v2.135 U2: one publisher per invocation, chosen at launch
+            import execute_publish  # noqa: PLC0415
+            chosen, why = execute_publish.launch_plan(root, _this(), spec.worktree, harness=spec.rec["harness"],
+                                                      phase=phase, quick=quick, warm=warm, remote=bool(remote),
+                                                      base=base_read)
+            if why:
+                print(f"dispatch: controller publication not chosen — {why}; the worker pushes")
+            if chosen is not None:
+                spec.rec.update(chosen)
+                spec.extra[execute_publish.COMPLETION_ENV] = chosen["result"]
+                spec.argv = [*spec.argv[:-1], spec.argv[-1] + execute_publish.PROMPT]
+        return spec
+
+    hooks: tuple[tuple[str, Hook], ...] = (
+        ("sync", sync_step), ("delta", delta_step), ("umbrella_cap", umbrella_step), ("grants", grants_step),
+        ("probe", _probe_step), ("record", record_step), ("launcher", launcher_step),
+        ("resume_recheck", resume_recheck_step))
+    if supervised:
+        hooks += (("review_bundle", review_bundle_step), ("publication", publication_step))
+    # Codex reads project configuration from its working directory: the probe asks the
+    # catalog in the worktree the worker will run in, not in the main checkout
+    probe = ((lambda wt: entry.probe(codex_binary, wt, git_environment(_codex_env(worker_vars)), model, effort))
+             if codex else None)
+    return refused(launch(root, LaunchSpec(
+        phase=phase, issue=issue, branch=branch, runner=runner, remote=False, supervised=supervised, argv=argv,
+        extra=dict(worker_vars), model=model, label=label, policy=policy, hooks=hooks,
+        harness=("codex" if codex else "antigravity") if supervised else None, claim=claim, track=track,
+        fallback=_fallback, observe=remember_review_start, review_path=review_path if observe_review else None,
+        prior_records=all_records, resume=_resume is not None, probe=probe, admission=admission,
+        launcher=launcher, session_id=session_id)))
+
+
+def policy_details(root: Path, policy: dict, cell_key: str, cell: Cell, *, tier: int | None, cls: str | None,
+                   harness: str | None, parity: bool) -> list[str]:
+    """R5 (#382): what one cell really runs — launcher, harness, model, effort and its source —
+    through the functions `_start` uses (`pinned_harness`, `effective_cell`, `launch_command`,
+    `effective_effort`, `_launchers.resolve`). A review whose harness the route picks at start
+    says `harness route`."""
+    phase = base_phase(cell_key)
+    source = "flag" if harness else "base"
+    routed = False
+    if not harness and cell.harness:
+        source, harness = "cell", pinned_harness(policy, phase, cell)
+    elif not harness and phase == "review" and not phase_policy(policy, phase)["remote"]:
+        routed = True
+    try:
+        policy, pp, cell = effective_cell(root, policy, phase=phase, tier=tier, cell_key=cell_key, cls=cls,
+                                          harness=harness, harness_source=source)
+    except SystemExit as exc:  # display only: the base line stands, a start refuses as before
+        why = str(exc.code or "").removeprefix("dispatch: ")
+        return [f"harness {harness} cannot resolve this cell: {why}"]
+    remote = pp["remote"]
+    effort, note = effective_effort(policy, cell_key, cell, launch_command(policy, cell_key, cell))
+    named, _src = _launchers.explicit(policy, phase, cell)
+    command_launcher = _launchers.is_command(policy, named) and not remote
+    try:
+        word = named if command_launcher else os.path.basename(_command_word(
+            build_argv(policy, cell.model, "", "", None, phase, effort, cell.command)))
+    except ValueError:
+        word = ""
+    codex = harness == "codex" or (not remote and word == "codex" and (
+        (named == "codex" and phase != "review" and source != "flag") or (parity and phase == "review")))
+    agy_review = word == "agy" and phase == "review" and not remote
+    supervised = codex or agy_review
+    launcher, _how = _launchers.resolve(policy, phase, cell, harness="codex" if codex else "antigravity",
+                                        supervised=supervised, remote=remote, word=word)
+    shown = ("route" if routed else "codex" if codex else "antigravity" if agy_review
+             else "command" if command_launcher else _COMMAND_HARNESS.get(word, "other"))
+    origin = "cell" if cell.effort else "effort_defaults" if effort else "none"
+    refused = ""
+    if codex:  # K3, as `_start`: armed isolation names the supervised cell's effort explicitly
+        try:  # the Codex variant itself, or (a promotion, F2) its defaults when none was found
+            codex_policy = policy if harness == "codex" else load_policy(root, harness="codex") \
+                if effort is None and autopilot_flag(root, "codex_isolation") else None
+        except SystemExit as exc:
+            codex_policy, refused = None, str(exc.code or "").removeprefix("dispatch: ")
+        if codex_policy is not None:
+            iso_cell, isolated, refused = codex_isolation(root, codex_policy, cell_key, cell,
+                                                          command_of(policy, cell_key, cell))
+            if isolated is not None and not refused:
+                found = effort
+                effort, note = effective_effort(codex_policy, cell_key, iso_cell,
+                                                command_of(policy, cell_key, iso_cell), isolated)
+                refused = isolation_refusal(effort, cell_key)
+                if effort and not cell.effort and found is None:
+                    defaults = codex_policy.get("effort_defaults") or {}
+                    named_default = defaults.get(cell_key) or (
+                        defaults.get("review") if cell_key == PLAN_REVIEW_CELL else None)
+                    origin = "effort_defaults" if named_default else "isolated"
+    out = [f"launcher {launcher} · harness {shown} · model {cell.model} · effort {effort or '-'} ({origin})"]
+    if note:
+        out.append(note)
+    if refused:
+        out.append(f"a start refuses this cell: {refused}")
+    if launcher == _launchers.OTHER and word == "codex" and not remote:
+        out.append(_launchers.codex_warning(cell_key))
+    return out
 
 
 def _claude_pins_model(argv: list[str], model: str) -> bool:
@@ -5214,9 +6009,15 @@ def list_sessions(root: Path) -> int:
         where = ("another host" if r.get("remote") else
                  f"{r.get('tmux_session')}:{r.get('tmux_name')}" if r.get("tmux_window") else f"pid {r.get('pid')}")
         sid = handover_session(r)
+        tail = f" · {since} min ago: {last[-120:]}" if last else ""
+        act = last_activity(r, now=now)
+        if act is not None:  # K1: a supervised run's newer stream, named
+            ago = _minutes_since(act[2], now)
+            tail = (f" · activity {'' if ago is None else f'{ago} min ago '}({act[0]})"
+                    + (f": {act[1][-1]}" if act[1] else " (no whole line)"))
         print(f"- {r['branch']}: {r['phase']} #{r.get('issue')} {r.get('model')} {where} "
               f"{r.get('outcome', r['state']).upper()} ({mins} min)" + (f" · session: {sid}" if sid else "")
-              + (f" · {since} min ago: {last[-120:]}" if last else ""))
+              + tail)
     return 0
 
 
@@ -5259,10 +6060,24 @@ def show_log(root: Path, branch: str, lines: int) -> int:
         print(f"dispatch: no record for {branch}", file=sys.stderr)
         return 2
     _p, rec = found
-    text, mins = last_output(rec, lines)
     head = f"{branch} — {rec.get('phase')} #{rec.get('issue')} {rec.get('model')} — {rec['state']}"
     if sid := handover_session(rec):
         head += f" — session {sid}"
+    if supervised_run(rec):
+        # K1: both streams as activity; the outcome stays the receipt's, a review's result its file's
+        now = time.time()
+        streams = activity_streams(rec, lines, now)
+        print(head + (f" — outcome {rec['outcome']}" if rec.get("outcome") else ""))
+        print("activity — not the outcome")
+        for stream in ("stdout", "stderr"):
+            tail, mtime, _size = streams.get(stream, ([], None, 0))
+            ago = _minutes_since(mtime, now)
+            print(f"{stream}" + (f" ({ago} min ago)" if ago is not None and stream in streams else "")
+                  + (":" if stream in streams else ": (no log)"))
+            if stream in streams:
+                print("\n".join(f"  {ln}" for ln in tail) if tail else "  (nothing yet)")
+        return 0
+    text, mins = last_output(rec, lines)
     print(head + (f" — last write {mins} min ago" if mins is not None else ""))
     print(text or "(nothing yet)")
     return 0
@@ -5947,6 +6762,12 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
                          **{k: lens[k] for k in ("work", "tip") if isinstance(lens.get(k), str) and lens[k]}}
     if not _handoff_fields(e, entry):
         return None
+    # continue (#558): the plan author on a plan review, `continue_of` on an execute; a malformed
+    # one is dropped (the start runs fresh, as the base), never trusted — admission re-validates
+    if entry.get("plan_review") and (author := _valid_author(e.get("author_session"))):
+        entry["author_session"] = author
+    if phase == "execute" and (cont := _valid_continue_of(e.get("continue_of"))):
+        entry["continue_of"] = cont
     if "resume" in e:
         if not _valid_resume(e["resume"], entry):
             return None
@@ -6207,7 +7028,8 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               resume: dict | None = None, resume_check=None,
               launch_id: str | None = None, source: dict | None = None, train_fix: dict | None = None,
               drop_report: dict | None = None, repair_flag: str | None = None, _locked: bool = False,
-              _before_save: Callable[[], None] | None = None) -> bool:
+              _before_save: Callable[[], None] | None = None,
+              author_session: dict | None = None, continue_of: dict | None = None) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
@@ -6264,6 +7086,10 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
             entry["lens"] = lens
             if _valid_entry(entry, root=root) is None:
                 raise SystemExit(f"dispatch: not queued — an invalid plan-review lens {lens!r}")
+        if author_session is not None:  # continue (#558): the chain's carry, never a CLI flag
+            entry["author_session"] = author_session
+        if continue_of is not None:
+            entry["continue_of"] = continue_of
         if resume is not None:
             if resume_check is None or not _valid_resume(resume, entry):
                 raise SystemExit("dispatch: not queued — invalid owner-answer resume")
@@ -6483,7 +7309,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
             if e.get("lens") and e.get("branch") and lens_changed(root, e["branch"], e["lens"]):
                 # the plan moved since the first lens passed: this lens would read another plan —
                 # replaced, in this same save, by a plain plan review of the new text
-                fresh = {k: v for k, v in e.items() if k not in ("lens", "harness")}  # routed anew
+                # routed anew; the plan author is dropped too (continue: another plan text)
+                fresh = {k: v for k, v in e.items() if k not in ("lens", "harness", "author_session")}
                 at = entries.index(e)
                 entries[at:at + 1] = [] if any("intent" not in x and _same_line(fresh, x) for x in entries) else [fresh]
                 _queue_save(root, entries)
@@ -6506,7 +7333,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
                                warm=bool(e.get("warm")), fix=bool(e.get("fix")),
                                brief=e.get("brief"), refs=e.get("refs") or (), net=net,
                                lens=e.get("lens"), **({"_resume": e["resume"]} if "resume" in e else {}),
-                               **({"_launch_id": e["launch_id"]} if bound else {}))
+                               **({"_launch_id": e["launch_id"]} if bound else {}),
+                               **{k: e[k] for k in ("author_session", "continue_of") if k in e})
             except _AnswerResumeChanged as exc:
                 if bound and spawned:  # a runner was invoked: the launch evidence stays, held
                     sys.stderr.write(said.getvalue())
@@ -8596,7 +9424,13 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # Group B (off until each task lands; the validator knows them first)
                    "repair", "budget", "execute_publish", "next_package",
                    # stream A of the prove-or-remove release (docs/process/autopilot.md)
-                   "lease", "cold_start", "repair_review", "repair_conflict")
+                   "lease", "cold_start", "repair_review", "repair_conflict",
+                   # one-runner release, stream K3: every supervised Codex phase runs with an explicit
+                   # effort (`isolated_effort_defaults` of the Codex policy) and `--ignore-user-config`
+                   # (the codex launcher adds it; the provider probe never carries it)
+                   "codex_isolation",
+                   # the one-runner release, stream W: continue the plan author's session (#558)
+                   "continue")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
@@ -8639,6 +9473,9 @@ def _check_autopilot(block: object, name: str) -> None:
         else:
             raise SystemExit(f"dispatch: {name} `autopilot.{key}` is not a known key "
                              f"({'|'.join((*AUTOPILOT_FLAGS, *AUTOPILOT_SETTINGS))})")
+    if block.get("continue") is True and block.get("repair") is not True:
+        # a resumed launch runs only under the drain's pre-spawn veto check (`autopilot.repair`)
+        raise SystemExit(f"dispatch: {name} `autopilot.continue` requires `autopilot.repair`")
 
 
 UMBRELLA_FLAGS = ("cap_roll", "authoritative_integration")  # v2.135 U3.6, off by default
@@ -8674,6 +9511,344 @@ def autopilot_settings(root: Path) -> dict:
 
 def autopilot_flag(root: Path, name: str) -> bool:
     return autopilot_settings(root).get(name) is True
+
+
+# --- continue (`autopilot.continue`, #558): the execute after a cleared plan review resumes the
+# plan author's own session. Off (absent): no argv flag, field, ledger row, check or refusal.
+CONTINUE_FILE = "continue.jsonl"  # in the records folder: `session` and `launch` rows, append-only
+CONTINUE_HARNESSES = ("claude",)  # the codex arm is cut: an armed codex execute starts fresh
+CONTINUE_COHORTS = ("continued", "fresh-ineligible", "refused", "resume-failed")
+_OWN_SESSION_FLAGS = ("--session-id", "--resume", "-r", "-c", "--continue")
+_SESSION_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{7,79}")
+
+
+def continue_armed(root: Path) -> bool:
+    """`autopilot.continue`, which the policy load allows only beside `autopilot.repair` (so
+    every resumed launch runs under the drain's pre-spawn veto check). Unreadable: off."""
+    try:
+        block = autopilot_settings(root)
+    except (Exception, SystemExit):  # noqa: BLE001
+        return False
+    return block.get("continue") is True and block.get("repair") is True
+
+
+def continue_rows(root: Path) -> list[dict]:
+    """The continue ledger's rows; a torn line costs its own row only."""
+    try:
+        data = (common_dir(root) / DISPATCH_DIR / CONTINUE_FILE).read_bytes()
+    except OSError:
+        return []
+    rows = []
+    for line in data.split(b"\n"):
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("kind") in ("session", "launch"):
+            rows.append(row)
+    return rows
+
+
+def _continue_append(root: Path, row: dict) -> None:
+    path = _records_dir(root) / CONTINUE_FILE
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({**row, "ts": time.time()}, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _binary_word(argv: list[str], word: str) -> int | None:
+    """The index of the CLI's own word in argv (`claude`, also behind `env X=1` or `npx`)."""
+    return next((i for i, a in enumerate(argv) if Path(a).name == word), None)
+
+
+def own_session_flags(argv: list[str]) -> bool:
+    """The command template already chooses or resumes a session: the dispatcher adds none."""
+    return any(a in _OWN_SESSION_FLAGS or a.split("=", 1)[0] in ("--session-id", "--resume") for a in argv)
+
+
+def continue_session_argv(argv: list[str], flag: str, session: str) -> list[str] | None:
+    """`claude … ` with `--session-id <id>` (a plan session) or `--resume <id>` (its execute)
+    after the binary word; None when the argv has no claude word or brings its own session flags."""
+    at = _binary_word(argv, "claude")
+    if at is None or own_session_flags(argv):
+        return None
+    return [*argv[:at + 1], flag, session, *argv[at + 1:]]
+
+
+def _valid_author(value: object) -> dict | None:
+    """An `author_session` as the queue carries it: the ledger row's session id and the plan blobs
+    the author wrote; anything else is no author (a fresh start)."""
+    if not (isinstance(value, dict) and isinstance(value.get("session"), str)
+            and _SESSION_ID.fullmatch(value["session"]) and isinstance(value.get("plan_blobs"), dict)
+            and value["plan_blobs"] and all(isinstance(k, str) and k and isinstance(v, str)
+                                            and _review.GIT_SHA.fullmatch(v) for k, v in value["plan_blobs"].items())):
+        return None
+    return {"session": value["session"], "plan_blobs": dict(value["plan_blobs"])}
+
+
+def _valid_continue_of(value: object) -> dict | None:
+    author = _valid_author(value)
+    if author is None or not (isinstance(value.get("tip"), str) and _review.GIT_SHA.fullmatch(value["tip"])):
+        return None
+    return {**author, "tip": value["tip"]}
+
+
+def _continue_session_row(root: Path, rec: dict) -> dict | None:
+    """W1: the ledger's `session` row of a plan record that chose a session id, written when the
+    chain hands the plan to its review — from the record and the worktree, never the queue. Its
+    `author_session` (the id and the plan blobs at the session's end head), None when either
+    cannot be read. The same row is not written twice (a redone handoff)."""
+    session, wt = rec.get("session_id"), rec.get("worktree")
+    if not (isinstance(session, str) and _SESSION_ID.fullmatch(session) and isinstance(wt, str) and wt):
+        return None
+    branch = str(rec.get("branch") or "")
+    end_head = _out(Path(wt), "rev-parse", "HEAD")
+    if not (branch and _review.GIT_SHA.fullmatch(end_head)):
+        return None
+    try:
+        paths = uncleared_plans(root, end_head, branch)
+    except Exception:  # noqa: BLE001 — unreadable evidence: no row, the execute starts fresh
+        return None
+    try:
+        files = continue_plan_files(root, end_head, branch, paths) if paths else []
+    except (OSError, ValueError):
+        return None
+    blobs = plan_blobs(root, end_head, files) if files else {}
+    if not blobs or not all(blobs.values()):
+        return None
+    row = {"kind": "session", "session": session, "issue": rec.get("issue"), "branch": branch, "worktree": wt,
+           "harness": "claude", "launcher": rec.get("launcher"),
+           "model": rec.get("model"), "start_head": rec.get("start_head"), "end_head": end_head,
+           "plan_blobs": blobs, "launch_id": rec.get("launch_id")}
+    same = ("session", "end_head", "plan_blobs", "branch")
+    if not any(r.get("kind") == "session" and all(r.get(k) == row[k] for k in same) for r in continue_rows(root)):
+        _continue_append(root, row)
+    return {"session": session, "plan_blobs": blobs}
+
+
+def continue_plan_files(root: Path, head: str, branch: str, plans: list[str] | None = None) -> list[str]:
+    """Every file of the reviewed plans at `head` — what a continued execute binds: the Tier 2+
+    plans (`plans`, else each own one with a tier), every own plan file (Spec Kit's `tasks.md`
+    too) and, in a Spec Kit plan's directory, each file the branch's range touches. Raises
+    ValueError when git cannot say (the caller fails closed)."""
+    paths = set(plans) if plans is not None else {rel for t, rel, _ok in _plan_states(root, head, branch) if t >= 2}
+    paths |= set(own_plans_at(root, head, branch, include_base=True))
+    dirs = sorted({rel.rsplit("/", 1)[0] for rel in paths if rel.startswith("specs/") and rel.count("/") == 2})
+    if dirs:
+        base = _integration_base(root, head)
+        got = _git(root, "diff", "--name-only", "--diff-filter=d", f"{base}...{head}", "--", *dirs) \
+            if base else None
+        if got is None or got.returncode != 0:
+            raise ValueError(f"the files of {', '.join(dirs)} at {head[:12]} cannot be listed")
+        paths |= {line for line in got.stdout.splitlines() if line}
+    return sorted(paths)
+
+
+def continue_carry(root: Path, rec: dict, successor: dict | None) -> dict:
+    """W2: the continue fields the chain's successor carries across a plan review (armed only).
+
+    - the plan review queued from a plan session: `author_session` (its ledger row is written here);
+    - a first lens's second lens: the same `author_session`;
+    - the execute after the final lens: `continue_of` = the author plus `tip`, the reviewer
+      worktree's HEAD — only while the plan blobs there are exactly the author's (any appended
+      record, a DECISION too, drops the author: the execute starts fresh).
+    Anything else, or the flag off: nothing."""
+    if not successor or not continue_armed(root):
+        return {}
+    phase, plan_review = successor.get("phase"), bool(successor.get("plan_review"))
+    if rec.get("phase") == "plan" and phase == "review" and plan_review and not successor.get("lens"):
+        author = _continue_session_row(root, rec)
+        return {"author_session": author} if author else {}
+    author = _valid_author(rec.get("author_session"))
+    if author is None or rec.get("phase") != "review" or not rec.get("plan_review"):
+        return {}
+    if phase == "review" and plan_review and successor.get("lens"):
+        return {"author_session": author}
+    if phase != "execute":
+        return {}
+    wt = rec.get("worktree")
+    tip = _out(Path(wt), "rev-parse", "HEAD") if isinstance(wt, str) and wt else ""
+    if not _review.GIT_SHA.fullmatch(tip):
+        return {}
+    if plan_blobs(root, tip, list(author["plan_blobs"])) != author["plan_blobs"]:
+        print(f"dispatch: {rec.get('branch')} — continue: the reviewed plan is not the author's text "
+              "(plan-changed); the execute starts fresh")
+        return {}
+    return {"continue_of": {**author, "tip": tip}}
+
+
+def _continue_cleared(root: Path, head: str, branch: str) -> str | None:
+    """The stop rule: why a continued execute may not run on `head`, None when its committed plan
+    is cleared. No plan, an uncleared Tier 2+ plan and a read that raises all refuse."""
+    try:
+        tier, cleared = plan_review_state_at(root, head, branch)
+    except Exception as exc:  # noqa: BLE001 — an unreadable plan state refuses
+        return f"the plan review state at {head[:12]} cannot be read ({exc})"
+    if tier is None:
+        return f"no committed plan at {head[:12]}"
+    if not cleared:
+        return f"the Tier {tier} plan at {head[:12]} is not cleared by a plan review"
+    return None
+
+
+def _continue_transcript(row: dict) -> bool:
+    """The author's claude transcript is on this host, under its project directory (the
+    worktree's slug)."""
+    session = str(row.get("session") or "")
+    return row.get("harness") == "claude" and any(
+        glob.glob(os.path.expanduser(f"~/.claude/projects/{slug}/{glob.escape(session)}.jsonl"))
+        for slug in _slug_globs(str(row.get("worktree") or "")))
+
+
+def continue_admission(root: Path, cont: object, *, issue: int, branch: str, argv: list[str], launcher: str,
+                       resumable: bool, remote: bool, runner: str, plain: bool, records_now: list[dict]) -> dict:
+    """W3 (armed, execute): the cohort of this start. `refused` (rc 3, nothing spawned): a
+    `continue_of` whose committed plan is not cleared at its tip. A re-validation miss is
+    `fresh-ineligible` with its reason, the base's fresh start; every check reads state the
+    queue entry cannot forge. `continued` carries the session and the ledger row. `launcher` is
+    the one this start resolved (`_launchers.resolve`), `resumable` whether its entry has a
+    `resume` slot."""
+    out = {"cohort": "fresh-ineligible", "reason": "no-session-id", "session": None, "cont": None, "row": None}
+    if cont is None:
+        return out
+    cont = _valid_continue_of(cont)
+    if cont is None:
+        return {**out, "reason": "invalid-continue-of"}
+    out.update(session=cont["session"])
+    why = _continue_cleared(root, cont["tip"], branch)
+    if why:
+        return {**out, "cohort": "refused", "reason": "plan-not-cleared", "why": why}
+
+    def miss(reason: str) -> dict:
+        return {**out, "reason": reason}
+    rows = [r for r in continue_rows(root) if r.get("kind") == "session" and r.get("session") == cont["session"]]
+    if not rows:
+        return miss("no-ledger-row")
+    row = rows[-1]
+    if row.get("issue") != issue or row.get("branch") != branch:
+        return miss("issue-or-branch")
+    if row.get("harness") not in CONTINUE_HARNESSES:
+        return miss("harness-unsupported")
+    if remote or runner != "detached" or not plain:
+        return miss("not-local-headless")
+    wt = _worktrees(root).get(branch)
+    if wt is None or str(wt) != row.get("worktree"):
+        return miss("worktree")
+    try:
+        files = continue_plan_files(root, cont["tip"], branch)
+    except (OSError, ValueError):
+        files = None
+    if (row.get("plan_blobs") != cont["plan_blobs"] or files is None or set(files) != set(cont["plan_blobs"])
+            or plan_blobs(root, cont["tip"], list(cont["plan_blobs"])) != cont["plan_blobs"]):
+        return miss("plan-changed")
+    end = row.get("end_head")
+    if not (isinstance(end, str) and _review.GIT_SHA.fullmatch(end)
+            and _git(root, "merge-base", "--is-ancestor", end, cont["tip"]).returncode == 0):
+        return miss("head-moved")
+    # the author's launcher, as R's `resolve` named it on the plan's record, must be this start's
+    if launcher != row.get("launcher") or launcher != row.get("harness"):
+        return miss("harness-changed")
+    if not resumable:
+        return miss("harness-unsupported")
+    if any(r.get("alive") and r.get("session_id") == cont["session"] for r in records_now):
+        return miss("session-live")
+    if own_session_flags(argv):
+        return miss("own-session-flags")
+    if not _continue_transcript(row):
+        return miss("transcript-missing")
+    return {**out, "cohort": "continued", "reason": None, "cont": cont, "row": row}
+
+
+def continue_resume_argv(root: Path, entry, state: dict, argv: list[str], *, model: str,
+                        effort: str | None) -> list[str] | None:
+    """W4/W5: the entry's `resume` slot on the admitted session; None when it cannot."""
+    if entry.resume is None:
+        return None
+    return entry.resume({"session": state["session"], "model": model, "author_model": state["row"].get("model"),
+                         "effort": effort, "root": str(root)}, argv)
+
+
+def continue_failed(root: Path, rec: dict) -> str | None:
+    """Armed: why the run of `rec` cannot advance — its continue ledger says `resume-failed`
+    (the resumed worker's effects in the checkout are unknown). None otherwise."""
+    lid = rec.get("launch_id")
+    if not lid or not continue_armed(root):
+        return None
+    if any(r.get("kind") == "launch" and r.get("launch_id") == lid and "resume-failed" in (r.get("cohort"), r.get("reason"))
+           for r in continue_rows(root)):
+        return f"its resumed session failed (resume-failed, launch {lid[:12]})"
+    return None
+
+
+def continue_dead_resume(root: Path, rec: dict) -> None:
+    """W4 (armed): a continued run whose session ended without a report failed its resume — the
+    ledger gets one `resume-failed` launch row for its launch id (the steward's dead-run hold
+    stands; nothing is retried). Visible in `continue.compare` as refused-then-fresh."""
+    lid, cont = rec.get("launch_id"), rec.get("continue_of")
+    if not (lid and isinstance(cont, dict) and rec.get("alive") is False and continue_armed(root)):
+        return
+    if _continue_failed_row(root, rec):
+        print(f"dispatch: {rec.get('branch')} — the resumed session ended without a report (resume-failed); "
+              "nothing is retried, the steward decides", file=sys.stderr)
+
+
+def _continue_failed_row(root: Path, rec: dict) -> bool:
+    """One `resume-failed` launch row for the run's launch id, and the field on its record —
+    both under the start lock and the branch's review slot lock (the one `stop` holds), so a
+    replacement start's record is never overwritten and a stopped one never restored. Busy: not
+    now (the next tick writes it; the hold stands either way). True when written now."""
+    lid, cont = rec.get("launch_id"), rec.get("continue_of")
+    if not (lid and isinstance(cont, dict)):
+        return False
+    slot = _record_path(root, str(rec.get("branch") or "")).with_suffix(".review.lock")
+    try:
+        # the order `start` takes them in (start lock, then the slot in `_fallback_launch`)
+        with _FileLock(_records_dir(root) / START_LOCK, nonblocking=True), _FileLock(slot, nonblocking=True):
+            if any(r.get("kind") == "launch" and r.get("launch_id") == lid and r.get("cohort") == "resume-failed"
+                   for r in continue_rows(root)):
+                return False
+            on_disk = _read_optional_json(_record_path(root, str(rec.get("branch") or "")))
+            if isinstance(on_disk, dict) and on_disk.get("launch_id") == lid:  # the record says it too
+                _write_record(root, rec["branch"], {**on_disk, "continue_failed": "resume-failed"})
+            _continue_append(root, {"kind": "launch", "cohort": "resume-failed", "reason": "resume-failed",
+                                    "session": cont.get("session"), "issue": rec.get("issue"),
+                                    "branch": rec.get("branch"), "launch_id": lid})
+            return True
+    except BlockingIOError:
+        return False
+
+
+def _continue_launch_row(root: Path, state: dict, *, issue: int, branch: str, launch_id: str | None) -> None:
+    _continue_append(root, {"kind": "launch", "cohort": state["cohort"], "reason": state.get("reason"),
+                            "session": state.get("session"), "issue": issue, "branch": branch,
+                            "launch_id": launch_id})
+
+
+def continue_recheck(root: Path, state: dict, worktree: Path, branch: str) -> str | None:
+    """The stop rule again, after the worktree sync, on the HEAD the worktree actually has: it
+    must be the admitted tip, carry the author's plan blobs exactly with no edit in the worktree,
+    and its committed plan must be cleared. Why not, else None."""
+    cont = state["cont"]
+    head = _out(worktree, "rev-parse", "HEAD")
+    if head != cont["tip"]:
+        return f"the worktree's HEAD {head[:12] or '(none)'} is not the admitted tip {cont['tip'][:12]}"
+    paths = list(cont["plan_blobs"])
+    dirs = sorted({p.rsplit("/", 1)[0] for p in paths if p.startswith("specs/") and p.count("/") == 2})
+    status = _git(worktree, "status", "--porcelain", "--untracked-files=all", "--", *paths, *dirs)
+    if status.returncode != 0:  # an unreadable worktree is no clean one
+        return f"the worktree's status cannot be read ({(status.stderr or '').strip() or status.returncode})"
+    if status.stdout.strip():
+        return f"a plan file differs from HEAD in the worktree ({', '.join(paths)})"
+    try:
+        files = continue_plan_files(root, head, branch)
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    if set(files) != set(paths):
+        return "the reviewed plan's files at HEAD are not the author's"
+    if plan_blobs(worktree, "HEAD", paths) != cont["plan_blobs"]:
+        return "the plan text at HEAD is not the author's"
+    return _continue_cleared(root, head, branch)
 
 
 class _TickLog:
@@ -10316,6 +11491,8 @@ def judge_hold(ctx: ChainContext) -> Hold:
                     reason="unknown")
     if ctx.record.get("state") == "unknown" or (ctx.report or {}).get("state") == "unknown":
         return Hold(reason="unknown")
+    if ctx.row is not None and ctx.row.name == "no-report" and not ctx.dry_run:
+        continue_dead_resume(ctx.root, ctx.record)  # W4: a resumed claude run that died without a report
     return Hold(actor=ctx.row.actor if ctx.row is not None else "steward")
 
 
@@ -10451,6 +11628,9 @@ def judge_pushed(ctx: ChainContext) -> Hold | Advance:
     root, branch = ctx.root, ctx.record["branch"]
     if dry_run(ctx):
         return Hold(f"dispatch: would check {branch} on origin (tasks done, code beyond the attestation)")
+    if (why := continue_failed(root, ctx.record)) is not None:
+        return Hold(f"dispatch: {branch} reported pushed, but {why}; not queuing a review — the steward decides",
+                    "stderr", reason="resume-failed")
     done, code = work_complete_on_origin(root, branch), new_code_on_origin(root, branch)
     if code is None or done is None:
         return Hold(f"dispatch: {branch} reported pushed — cannot read its plan or code on origin; "
@@ -11264,6 +12444,7 @@ def _chain_handoff(state: ChainProgress) -> ChainProgress | None:
                      "harness": carried if lens is None else
                      (None if lens["harness"] == runtime_harness(load_policy(root), "review") else lens["harness"]),
                      "cls": rec.get("cls"), "lens": lens}
+        successor.update(continue_carry(root, rec, successor))
     try:
         handoff_step(root, rec, successor, offer_tip=adv.offer_tip if successor is None else None)
     except HandoffRefused as exc:
@@ -11286,10 +12467,11 @@ def _chain_queue(state: ChainProgress) -> ChainProgress:
         # Only a steward-selected harness travels with the work, and it
         # never crosses a code review. The task class travels with the work.
         carried = carried_harness(rec, nxt)
+        carry = continue_carry(root, rec, {"phase": nxt, "plan_review": plan_review, "lens": lens})
         queue_add(root, issue=issue, phase=nxt, tier=tier, branch=branch, plan_review=plan_review,
                   harness=carried if lens is None else
                   (None if lens["harness"] == runtime_harness(load_policy(root), "review")
-                   else lens["harness"]), cls=rec.get("cls"), lens=lens)
+                   else lens["harness"]), cls=rec.get("cls"), lens=lens, **carry)
     except (OSError, SystemExit) as exc:
         command = (f"dispatch.py queue add --issue {issue} --phase {nxt}"
                    + (" --plan-review" if plan_review else "")
@@ -11772,11 +12954,25 @@ def main(argv: list[str]) -> int:
         if ((cls_row or {}).get(opt) or (tier_row or {}).get(opt)
                 or (policy.get("default") or {}).get(opt)):
             shown_phases.append(opt)
-    for ph in shown_phases:
+    parity = _harness_parity(root)
+    for ph in [*shown_phases, PLAN_REVIEW_CELL]:
         cell = cell_for(policy, a.tier, ph, a.cls)
-        why = effort_refusal(policy, ph, cell)
+        why = None if launch_command(policy, ph, cell) == LAUNCHER_EFFORT else effort_refusal(policy, ph, cell)
         print(f"{ph}: {labelled(cell.model, cell.effort)}" + (f"  via `{cell.command}`" if cell.command else "")
               + (f"  WARNING: {why}" if why else ""))
+        for line in policy_details(root, policy, ph, cell, tier=a.tier, cls=a.cls, harness=a.harness,
+                                   parity=parity):
+            print(f"  {line}")
+    for ph, row in (policy.get("phases") or {}).items():
+        pp = phase_policy(policy, ph)
+        print(f"phases.{ph}: command {pp['command']} (runner {pp['runner']}{', remote' if pp['remote'] else ''})"
+              + (f" · launcher {row['launcher']}" if isinstance(row, dict) and row.get("launcher") else ""))
+    for name in (policy.get("launchers") or {}):
+        why = _launchers.command_refusal(_launchers.entry(policy, name), common_dir(root).parent)
+        if why:
+            print(f"WARNING: {why} — a start through it is refused")
+    if (line := codex_isolation_line(root)):
+        print(line)
     if policy.get("decision_channel"):
         print(f"decision_channel: {policy['decision_channel']}")
     print(f"command: {policy['command']}  (runner {policy.get('runner', 'detached')}, "

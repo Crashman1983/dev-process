@@ -158,6 +158,32 @@ it as any queued successor.
 this release: armed or not, a dropped conflict holds `drop-conflict` and a
 pushed conflict keeps the `judge_pushed` hold, as before.
 
+## Continue
+
+**Continue (`autopilot.continue`, off by default; needs `autopilot.repair`,
+refused at policy load without it).** Armed, a claude plan session on the
+detached runner chooses its session id (`--session-id`), and the record carries
+it. When the chain hands the plan to its dispatched plan review, the ledger
+`continue.jsonl` (in the git common directory's dispatch folder) gets a `session` row (the issue, branch,
+worktree, harness, model, end head and the plan blobs there). The plan review
+and its second lens carry the author along and never resume it; a rerouted or
+replaced review drops it. The execute after the final lens is queued with
+`continue_of` only while the cleared plan is exactly the author's text (any
+appended record, a DECISION too, means a fresh execute). The start refuses a
+`continue_of` execute (rc 3, nothing spawned) unless the committed plan at its
+tip is cleared, and checks again after the worktree sync on the HEAD the
+worktree has, with no plan edit in the worktree. Every other miss (no ledger
+row, another issue, branch, worktree, plan, harness or launcher, a moved head, a
+remote, quick, warm, fix, tmux or answer start, a live session, a missing
+transcript) starts fresh as before and prints `continue → fresh (<reason>)`.
+A continued claude execute runs `--resume <id>` with the execute cell's model.
+Every armed execute writes one `launch` row (`continued`, `fresh-ineligible`,
+`refused`); a `pushed` report from a run the ledger marks `resume-failed` holds
+the chain (`resume-failed`). `mechanisms.py` compares the cohorts
+(`continue.compare`): numbers only, missing usage or findings named, never 0.
+The fix arm, agy, codex and remote runs never continue: an armed codex execute
+starts fresh, as without the flag.
+
 ## Controller publication
 
 **Controller publication (`autopilot.execute_publish`, off by default).**

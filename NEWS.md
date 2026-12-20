@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.137.0 — One runner: every phase starts through one launch seam
+
+Every model session now starts through one place in the dispatcher, and the record names which launcher started it. A project can pick per phase how a session starts, add its own launcher by configuration, and run a Codex cell under the supervisor by name. Codex runs show their activity from every output stream, and an opt-in isolation keeps the user's own Codex configuration out of a phase while carrying the project's effort. Also opt-in: after a passed plan review, the execute can continue the plan author's Claude session instead of starting fresh, and the outcome is logged for comparison.
+
+Known limits: continue covers Claude only; Codex and Antigravity start fresh, and the fix after a blocked code review always starts fresh. The harness carry across hand-overs, packet binding, the Codex approval selection and the exit-code report were rolled to the next release; the rule for the blocker field waits for its first data window.
+
 ## v2.136.0 — Prove or remove: every mechanism shows its catch and its cost
 
 A new read-only report lists every gate, check, flag, required record and review rule of the process with what it caught, what it cost, and which writer is still missing where there is no data, so mechanisms can be kept or removed on numbers instead of memory. Four items from the previous release are now available, each switched on one at a time per project: a quarantine for known flaky tests on a branch push, a controller lease, a visible one-command cold start for an unanswered question, and an automatic repair after a blocked supervised review. Reviews can require a second model family for gate code and a minimum reviewer, and a blocker now names a red test or says why there is none.

@@ -68,13 +68,22 @@ def _missing_binary(word: str, reason: str) -> ValueError:
 
 # --- the CLI and its provider ------------------------------------------------------
 
-def executable(argv: list[str], model: str, phase: str, effort: str | None, preview: bool = False) -> str:
+ISOLATION_FLAG = "--ignore-user-config"  # K3: armed `autopilot.codex_isolation`, right after `exec`
+
+
+def executable(argv: list[str], model: str, phase: str, effort: str | None, preview: bool = False,
+               *, isolated: bool = False) -> str:
     """The resolved `codex` binary — only for the verified CLI shape
     `codex exec --model M --sandbox read-only|workspace-write [-c model_reasoning_effort=E] <prompt>`:
-    no provider override, profile or wrapper, read-only for a review."""
+    no provider override, profile or wrapper, read-only for a review. `isolated` (K3) requires
+    `--ignore-user-config` at its one place, right after `exec`; otherwise it is refused."""
     sandbox = "read-only" if phase == "review" else "workspace-write"
     expected = ["exec", "--model", model, "--sandbox", sandbox]
     tail = argv[1:-1]
+    if isolated:
+        if tail[1:2] != [ISOLATION_FLAG]:
+            raise ValueError(f"an isolated Codex command carries {ISOLATION_FLAG} right after `exec`")
+        tail = tail[:1] + tail[2:]
     if effort:
         setting = ["-c", f"model_reasoning_effort={effort}"]
         if tail[-2:] == setting:

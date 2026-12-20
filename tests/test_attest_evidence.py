@@ -5066,10 +5066,14 @@ def test_journal_cross_model_skip_from_the_form_writer_passes_attest_and_gate(re
     w = subprocess.run([sys.executable, "scripts/process/form.py", "skip", "--journal", "--kind", "cross-model",
                         "--work", "widget", "--reason", "reviewer unavailable"], cwd=repo, capture_output=True,
                        text=True)
-    assert w.returncode == 0 and SHARD in w.stdout, w.stderr
+    # the shard is the writer's today, read from its output: a module-level date taken at
+    # collection is yesterday's when the run crosses midnight
+    shard = SHARD.rsplit("/", 1)[0] + "/" + dt.date.today().isoformat() + ".md"
+    assert w.returncode == 0 and (SHARD in w.stdout or shard in w.stdout), w.stderr
+    shard = SHARD if SHARD in w.stdout else shard
     r = _attest(repo, "--with", _report(repo), "--commit", independence=SINGLE)
     assert r.returncode == 0 and JOURNAL_SKIP in r.stderr, r.stderr
-    assert JOURNAL_SKIP in _git(repo, "show", f"HEAD:{SHARD}")
+    assert JOURNAL_SKIP in _git(repo, "show", f"HEAD:{shard}")
     gate = subprocess.run([sys.executable, "scripts/process/check_review.py", "."], cwd=repo,
                           capture_output=True, text=True)
     assert gate.returncode == 0, gate.stdout + gate.stderr
