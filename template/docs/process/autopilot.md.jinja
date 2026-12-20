@@ -414,6 +414,41 @@ destination, or an edited local gate script runs them. A push whose exact commit
 asks the gate runner instead of stopping early. Two overlapping callers
 may both run the gates.
 
+## Merges of main
+
+Arm both flags together: with only the first, D8 can still stop a
+fallback merge.
+
+**`finish` merge fallback (opt-in).** With
+`"checks": {"finish_merge": true}` in `testing.local.json`, `finish --apply`
+reads main's tip once, right after its fetch. Without a remote, it reads
+the local default instead.
+- **A conflicting rebase.** If the rebase onto that tip stops on unmerged
+  paths, `finish` aborts it and checks that the branch is back where it
+  was. If git's own merge of main is clean, `finish` commits that merge
+  on the branch (`merge: <default> into <branch> (finish fallback)`). The
+  gates then judge the branch again, as after a rebase. If the merge
+  conflicts too, `finish` stops and the branch is unchanged.
+- **The first-parent rule.** Main moves only from the tip `finish` read,
+  through a lease push, or a compare-and-swap of the ref without a remote.
+  A branch whose first-parent chain holds that tip fast-forwards main. A
+  branch that merged main lands as
+  `merge: <branch> into <default> (finish)`, with the old tip as first
+  parent and the branch's own tree.
+- **When it stops.** It stops when main moved during the run, when the
+  branch lacks the tip, and when the default is checked out in another
+  checkout without a remote.
+
+An umbrella landing keeps its own lease push.
+
+**D8 across a clean merge of main (opt-in).** With
+`"checks": {"d8_clean_merge": true}` committed at the push's fork point, an
+ordinary push keeps the branch's latest `ui-check: n/a` across later
+merges of main. Every commit after it must be a merge of integration
+commits whose tree is git's own clean merge of its two parents, and no
+commit of the push may carry `usability: not usable`. Any other shape, a
+train leg, and the merge push of the `finish` landing keep D8 as before.
+
 ## Adaptive train
 
 **Adaptive size (opt-in).** With `"train": {"adaptive": true}` in
