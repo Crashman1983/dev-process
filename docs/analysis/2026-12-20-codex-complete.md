@@ -26,7 +26,7 @@ A steward who starts a work on Codex keeps Codex through every hand-over, and ke
 ## Owner's scope (as given)
 
 DECISION 2026-12-20 owner: "A → B → C (Empfohlen)": this release finishes Codex; the next release takes gates and evidence; the one after takes data decisions.
-DECISION 2026-12-20 owner: "Autonom weiter": the lead runs this release end to end; at a cap the lead takes the recommended option and records it as a lead decision.
+DECISION 2026-12-20 owner: "Autonom weiter": the lead runs this release autonomously.
 
 The scope is the five items the previous release cut under the cut rule:
 1. harness and class carry across every hand-over, with the model and effort overrides (#284 AC-3), stream C;
@@ -60,8 +60,8 @@ Two previous findings lost a stop or held a good run, because the outcome was re
 
 1. **One writer.** The run's receipt is written once, by the process that saw the exit: the Codex supervisor (`terminal.json`) or the exit wrapper (`exit.json`). For a resumed Codex run the supervisor folds the resume check into the receipt's `outcome`. That check is exit zero plus a `thread.started` id equal to the admitted id. Every existing receipt reader (publication, the exit hold, `outcome`) then fails closed unchanged.
 2. **Bound at launch.** The record names the receipt and the role at launch (`continue_bind`, `exit_receipt`). No judge asks whether the flag is on now.
-3. **One reader before advance.** A pure function of record and receipt, `pending | ok | failed(reason) | unknown`, is asked before any judge that advances or reports. Pending holds and stops nothing, on the `pushed` row and the `no-report` row alike. Only `ok` falls through to the normal judges. No report path decides a resume's outcome.
-4. **No stored verdict, no record rewrite.** The chain writes no record field after launch. Ledger rows are measurement only, append-only and keyed by launch id, and no judge reads them. So no writer races `dispatch stop`.
+3. **One reader before advance.** A pure function of record and receipt, `pending | ok | failed(reason) | unknown`, is asked before any judge that advances, queues or reports, right after the owner-veto row. Pending holds and stops nothing, on the `pushed` row and the `no-report` row alike. Only `ok` falls through to the normal judges. No report path decides a resume's outcome.
+4. **No stored verdict, no record rewrite.** For a receipt-backed run (a Codex resume, a wrapped local run) the chain writes no record field after launch. Ledger rows are measurement only, append-only and keyed by launch id, and no judge of such a run reads them. So no writer races `dispatch stop`. The claude arm of continue keeps its ledger hold from the previous release, because a claude worker reports before it exits, so a death with no report is final. W0 removes its record rewrite.
 5. **Stop always wins.** No gate blocks `dispatch stop` or the owner-veto return row.
 
 ## Seams
@@ -74,7 +74,8 @@ Two previous findings lost a stop or held a good run, because the outcome was re
 | `_launchers.py` | A: `Launcher.shape`/`check`, `codex_auto_approved`. W: `_RESUME["codex"]` | — |
 | `resume_recheck` hook in `_start` | W (continue). A adds one packet-recheck line before W's block | — |
 | `LaunchSpec`, `_launch_local`, `_stop` local arms | X | the others do not edit them |
-| `CHAIN_ROWS` | lead | W adds `resume.receipt`, X adds `no-report.exit`; both sit after the owner rows and before `no-report` (W's first) |
+| `CHAIN_ROWS` | lead | W adds `resume.receipt` right after `owner-veto.return`, before the owner-proceed and owner-answer rows; X adds `no-report.exit` right before `no-report` |
+| The record build in `_start` (D:5249–5263) | C | each stream adds its own keys in one line, written only when set, so L's goldens hold: `carry` (C), `packet` and `approval` (A), `exit_receipt` and `exit_pgid` (X), `continue_bind` (W) |
 | `review_block_fix` | C | it calls W's `continue_carry` with one line, as `_chain_handoff` does already; W fills the fix arm inside that function |
 | `AUTOPILOT_FLAGS` | each stream | one line per flag |
 | `docs/process/autopilot.md.jinja` | each stream | one section per flag |
