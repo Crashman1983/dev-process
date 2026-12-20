@@ -1,7 +1,7 @@
 """Stream K3 of the one-runner release, effort part: armed `autopilot.codex_isolation`, every
 supervised Codex phase runs with an explicit effort the project chose — never one the
-user's own Codex configuration sets. Flags off, the argv is the base's. (K2, the carry,
-is cut; the argv part of K3 and K4 wait for the launcher stream.)"""
+user's own Codex configuration sets, and (AC-7, through the codex launcher) the user's
+config is ignored. Flags off, the argv is the base's. (K2, the carry, is cut.)"""
 import ast
 import json
 from pathlib import Path
@@ -113,7 +113,8 @@ def test_armed_isolation_sets_effort_for_parity_promoted_codex_review(review_rep
     assert _effort_of(base) is None  # parity alone: the base's argv, the effort left to the CLI
     armed = review(codex_isolation=True)
     assert _effort_of(armed) == "medium" and armed[-3:-1] == EFFORT, armed
-    assert [a for a in armed[:-1] if a not in EFFORT] == base[:-1]  # the prompt names the effort
+    assert armed[1:3] == ["exec", "--ignore-user-config"], armed  # AC-7: armed, the user config is ignored
+    assert [a for a in armed[:-1] if a not in [*EFFORT, "--ignore-user-config"]] == base[:-1]
 
 
 def test_armed_isolation_passes_effort_with_bare_codex_command(mods, tmp_path, monkeypatch, capsys):
@@ -125,10 +126,10 @@ def test_armed_isolation_passes_effort_with_bare_codex_command(mods, tmp_path, m
     _start_env(d, out, monkeypatch, tmp_path)
     _arm(d, out, isolation=True, codex_overlay={"effort_defaults": {"execute": "high"}})
     argv = _dry(d, out, capsys, "execute", harness="codex")
-    assert argv[:-1] == [str(binary), "exec", "--model", "gpt-6-sol", "--sandbox", "workspace-write",
-                         "-c", "model_reasoning_effort=high"], argv
+    assert argv[:-1] == [str(binary), "exec", codex.ISOLATION_FLAG, "--model", "gpt-6-sol", "--sandbox",
+                         "workspace-write", "-c", "model_reasoning_effort=high"], argv
     # the supervisor's strict shape takes it as it is
-    codex.executable([*argv[:-1], "PROMPT"], "gpt-6-sol", "execute", "high", preview=True)
+    codex.executable([*argv[:-1], "PROMPT"], "gpt-6-sol", "execute", "high", preview=True, isolated=True)
     _arm(d, out, isolation=True)  # no project default: the isolated one
     assert _effort_of(_dry(d, out, capsys, "execute", harness="codex")) == "medium"
 

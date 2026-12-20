@@ -309,10 +309,7 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
             if ph in POLICY_CELLS:
                 _cell(cell, f"{where}.{ph}")
     _check_launchers(data, name, harness, rows)
-    # K's need: one line for `isolated_effort_defaults` (stream K's `_check_isolated_effort`, not on
-    # this base); late-bound so the lead's merge of K's function is never shadowed here
-    if (check_isolated := globals().get("_check_isolated_effort")) is not None:
-        check_isolated(data, name)
+    _check_isolated_effort(data, name)  # K3: `isolated_effort_defaults`, when present
     track_refs = data.get("track_refs")
     if track_refs is not None:
         if not isinstance(track_refs, dict):
@@ -779,6 +776,19 @@ def codex_isolation(root: Path, codex_policy: dict, cell_key: str, cell: Cell,
     if isolated is None:  # not set: the built-in default (kept out of the policy file, a byte budget)
         isolated = dict.fromkeys(POLICY_CELLS, ISOLATED_EFFORT_DEFAULT)
     return cell._replace(command=isolated_command(command)), isolated, ""
+
+
+def codex_isolation_line(root: Path) -> str:
+    """K3's one `dispatch policy` line: armed, the isolated effort and the ignored user config."""
+    if not autopilot_flag(root, "codex_isolation"):
+        return ""
+    try:
+        isolated = load_policy(root, harness="codex").get(ISOLATED_EFFORT_KEY)
+    except SystemExit:
+        isolated = None
+    effort = ISOLATED_EFFORT_DEFAULT if isolated is None else \
+        (", ".join(f"{k} {v}" for k, v in isolated.items()) or "none named")
+    return f"codex isolation: on (effort {effort}, user config ignored)"
 
 
 def isolation_refusal(effort: str | None, cell_key: str) -> str:
@@ -4768,6 +4778,23 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     cell_word = named if command_launcher else os.path.basename(_command_word(
         build_argv(policy, model, "", branch, issue, phase, effort, cell.command)))
     word = "" if remote else cell_word
+
+    def isolate_supervised() -> str:
+        """K3: armed isolation re-resolves the effort of a cell the supervisor took over after
+        admission (a parity promotion, F2) from the Codex variant when admission found none the
+        command carries — an effort the project chose stands. "" or why not."""
+        nonlocal cell, isolated, effort, label
+        codex_policy = load_policy(root, harness="codex") \
+            if effort is None and autopilot_flag(root, "codex_isolation") else None
+        if codex_policy is None:
+            return ""
+        cell, isolated, why = codex_isolation(root, codex_policy, cell_key, cell, command_of(policy, cell_key, cell))
+        if not why:
+            effort, _note = effective_effort(codex_policy, cell_key, cell, command_of(policy, cell_key, cell),
+                                             isolated)
+            why = isolation_refusal(effort, cell_key)
+        label = labelled(model, effort)
+        return why
     armed = phase == "review" and _harness_parity(root)
     promoted = False  # U5.2: parity, not `--harness codex`, put this cell under the supervisor
     if armed and not codex and cell_word == "codex" and not remote:
@@ -4781,21 +4808,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
         codex = promoted = True
-        # K3: armed isolation re-resolves the promoted review's effort from the Codex variant when
-        # admission found none the command carries (an effort the project chose stands)
-        codex_policy = load_policy(root, harness="codex") \
-            if effort is None and autopilot_flag(root, "codex_isolation") else None
-        if codex_policy is not None:
-            cell, isolated, why = codex_isolation(root, codex_policy, cell_key, cell,
-                                                  command_of(policy, cell_key, cell))
-            if not why:
-                effort, _note = effective_effort(codex_policy, cell_key, cell, command_of(policy, cell_key, cell),
-                                                 isolated)
-                why = isolation_refusal(effort, cell_key)
-            if why:
-                print(f"dispatch: not starting — {why}", file=sys.stderr)
-                return 3
-            label = labelled(model, effort)
+        if (why := isolate_supervised()):
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
     if named == "codex" and not codex and not remote and phase != "review" and harness_source != "flag":
         # F2 (#382): `launcher: "codex"` on the cell runs its `codex` word under the supervisor, as
         # parity does for a review: the strict shape or no start, never unsupervised. Never a
@@ -4807,6 +4822,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return 3
         codex = True
         harness, harness_source = "codex", "launcher"  # the cell chose it: the chain never carries it
+        if (why := isolate_supervised()):
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
     # U5.1: local only — a remote runner checks out the branch tip it finds, not a commit
     # pinned to the tip the delta was chosen on, so a remote hand-over gets no `since`
     delta_head = reviewed_tip(root, branch, remote=False, fetch=False) if armed and not lens and not remote \
@@ -5339,9 +5357,31 @@ def policy_details(root: Path, policy: dict, cell_key: str, cell: Cell, *, tier:
     shown = ("route" if routed else "codex" if codex else "antigravity" if agy_review
              else "command" if command_launcher else _COMMAND_HARNESS.get(word, "other"))
     origin = "cell" if cell.effort else "effort_defaults" if effort else "none"
+    refused = ""
+    if codex:  # K3, as `_start`: armed isolation names the supervised cell's effort explicitly
+        try:  # the Codex variant itself, or (a promotion, F2) its defaults when none was found
+            codex_policy = policy if harness == "codex" else load_policy(root, harness="codex") \
+                if effort is None and autopilot_flag(root, "codex_isolation") else None
+        except SystemExit as exc:
+            codex_policy, refused = None, str(exc.code or "").removeprefix("dispatch: ")
+        if codex_policy is not None:
+            iso_cell, isolated, refused = codex_isolation(root, codex_policy, cell_key, cell,
+                                                          command_of(policy, cell_key, cell))
+            if isolated is not None and not refused:
+                found = effort
+                effort, note = effective_effort(codex_policy, cell_key, iso_cell,
+                                                command_of(policy, cell_key, iso_cell), isolated)
+                refused = isolation_refusal(effort, cell_key)
+                if effort and not cell.effort and found is None:
+                    defaults = codex_policy.get("effort_defaults") or {}
+                    named_default = defaults.get(cell_key) or (
+                        defaults.get("review") if cell_key == PLAN_REVIEW_CELL else None)
+                    origin = "effort_defaults" if named_default else "isolated"
     out = [f"launcher {launcher} · harness {shown} · model {cell.model} · effort {effort or '-'} ({origin})"]
     if note:
         out.append(note)
+    if refused:
+        out.append(f"a start refuses this cell: {refused}")
     if launcher == _launchers.OTHER and word == "codex" and not remote:
         out.append(_launchers.codex_warning(cell_key))
     return out
@@ -9300,9 +9340,8 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # stream A of the prove-or-remove release (docs/process/autopilot.md)
                    "lease", "cold_start", "repair_review", "repair_conflict",
                    # one-runner release, stream K3: every supervised Codex phase runs with an explicit
-                   # effort (`isolated_effort_defaults` of the Codex policy); this release lands the
-                   # effort part only — the user's `~/.codex/config.toml` is still read until the
-                   # launcher stream adds `--ignore-user-config`
+                   # effort (`isolated_effort_defaults` of the Codex policy) and `--ignore-user-config`
+                   # (the codex launcher adds it; the provider probe never carries it)
                    "codex_isolation")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
@@ -12496,7 +12535,7 @@ def main(argv: list[str]) -> int:
         why = _launchers.command_refusal(_launchers.entry(policy, name), common_dir(root).parent)
         if why:
             print(f"WARNING: {why} — a start through it is refused")
-    if (line := _launchers.isolation_line(root)):
+    if (line := codex_isolation_line(root)):
         print(line)
     if policy.get("decision_channel"):
         print(f"decision_channel: {policy['decision_channel']}")

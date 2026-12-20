@@ -36,17 +36,11 @@ UNSET_ENV = "PROCESS_LAUNCH_UNSET"
 
 
 def codex_isolated(root: Path) -> bool:
-    """K's `codex_isolated(root)` (armed `autopilot.codex_isolation`). Stream K wires it at
-    integration — this body becomes `import dispatch; return dispatch.autopilot_flag(root,
-    "codex_isolation")` (imported at call time, as `_dispatch_codex` imports it) or the lead
-    points it at K's function; until then it is off, so the Codex argv and `executable` equal
-    the base."""
-    return False
+    """K3: armed `autopilot.codex_isolation` (`dispatch.autopilot_flag`, imported at call time
+    as `_dispatch_codex` imports it) — the codex entry then adds `--ignore-user-config`."""
+    import dispatch  # noqa: PLC0415
 
-
-def isolation_line(root: Path) -> str:
-    """K's one `dispatch policy` line (`codex isolation: on …`); "" until stream K wires it."""
-    return ""
+    return dispatch.autopilot_flag(root, "codex_isolation")
 
 
 class Launcher:
