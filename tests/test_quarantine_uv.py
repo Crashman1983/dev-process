@@ -423,3 +423,16 @@ def test_a_nonregular_lock_keeps_the_ladder_bounded(tmp_path):
     (tmp_path / "real.lock").write_text("x")
     os.symlink(tmp_path / "real.lock", root / "uv.lock")
     assert flakes.uv_state(ARGV, root, root=root) is None
+
+
+def test_a_fifo_launcher_on_path_is_refused_without_blocking(tmp_path):
+    """Code review r3: an executable FIFO named `uv` on PATH is not a binary; the check
+    returns at once and the step takes the ladder."""
+    _arm()
+    flakes = _mod("flakes")
+    root, env = _tree(tmp_path)
+    tools = Path(env["PATH"])
+    (tools / "uv").unlink()
+    os.mkfifo(tools / "uv")
+    (tools / "uv").chmod(0o755)
+    assert flakes._is_binary(tools / "uv") is False

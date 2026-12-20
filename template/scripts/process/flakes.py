@@ -1408,8 +1408,12 @@ def _resolve(word: str, env: dict, cwd: Path) -> tuple[Path | None, str | None]:
 
 
 def _is_binary(path: Path) -> bool:
+    real = os.path.realpath(path)
     try:
-        with open(os.path.realpath(path), "rb") as fh:
+        if not stat.S_ISREG(os.stat(real).st_mode):  # a FIFO never blocks the hook (code review r3)
+            return False
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
             head = fh.read(4)
     except OSError:
         return False
