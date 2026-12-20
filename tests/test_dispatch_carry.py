@@ -15,6 +15,7 @@ import pytest
 
 from test_dispatch import _fake_command, _load_dispatch, _repo
 from test_dispatch_codex import review_repo as review_repo  # noqa: F401  (AC-15's fallback)
+from test_dispatch_launch_seam import sup as sup  # noqa: F401  (the F2 case)
 
 FAKE_LINE = ('echo "$PROCESS_PHASE|$PROCESS_MODEL|$PROCESS_EFFORT|$(printf \'%s \' "$@" | tr \'\\n\' \' \' | cut -c1-200)"'
              ' >> {launches}\nexit 0\n')
@@ -321,6 +322,7 @@ def _blocked_review(lab, monkeypatch):
     attest = d._out(lab.out, "rev-parse", "HEAD")
     proof = {"attest": attest, "reviewed": attest, "line": "REVIEW work=5 verdict=block", "fields": {}}
     monkeypatch.setattr(d, "_review_block_proof", lambda *_a, **_k: ("", "", proof))
+    monkeypatch.setattr(d, "review_block_due", lambda *_a, **_k: True)  # a supervised review's own block
     lab.report("blocked")
 
 
@@ -335,6 +337,8 @@ def test_review_block_fix_carries_only_on_a_local_route(lab, monkeypatch):
     assert fix.get("fix") is True and fix.get("repair_flag") == "repair_review"
     assert fix.get("carry") == CARRY and "harness" not in fix
     monkeypatch.setattr(d, "_standing_review", lambda *_a, **_k: (None, False))
+    monkeypatch.setattr(d, "_train_fix_pin", lambda *_a, **_k: None)  # the pin reads origin, absent here
+    monkeypatch.setattr(d, "_the_train_drop", lambda *_a, **_k: True)  # the proven block is the review's own line
     said = []
     real_start = d.start
     monkeypatch.setattr(d, "start", lambda *a, **k: said.append(k) or real_start(*a, **k))
@@ -580,7 +584,7 @@ def test_enqueue_refuses_overrides_and_reads_legacy_intents(lab, capsys):
     payload.update({k: False for k in d._INTENT_BOOLS})
     payload.update(issue=5, phase="execute", tier=2, branch="b5", refs=[])
     assert d._enqueue_start(lab.out, payload) == 0
-    assert d.main(["--root", str(lab.out), "queue", "drain", "--queued-starts"]) == 0
+    assert d.drain(lab.out, queued_starts=True) == 0
     time.sleep(0.3)
     assert lab.rec()["phase"] == "execute" and "model_source" not in lab.rec()
 
@@ -606,9 +610,10 @@ def test_disarming_after_carried_execute_restores_base_veto_argv(lab, monkeypatc
     """AC-21"""
     d = lab.d
     lab.arm()
-    assert lab.start("plan", harness=AGY) == 0
+    assert lab.start("plan", carry=CARRY) == 0  # a carried plan: its successor's plain harness is the base's
     lab.report("planned")
     lab.tick("judge_planned", d.Advance("execute"))
+    assert "harness" not in lab.queued()[0]
     assert lab.drain() == 0
     ex = lab.rec()
     assert ex.get("harness") == AGY and ex.get("harness_source") == "carry"
@@ -638,10 +643,11 @@ def test_stale_lens_does_not_transfer_carry_to_another_branch(lab, monkeypatch, 
     for kept in ({"branch": "b6"}, {"branch": "b5", "carry": other}):
         started = _stale_lens_queue(lab, monkeypatch, kept=kept)
         err = capsys.readouterr().err
-        got = sorted((k["branch"], json.dumps(k.get("carry"), sort_keys=True)) for k in started)
-        assert got == sorted([("b5", json.dumps(CARRY, sort_keys=True)),
-                              (kept["branch"], json.dumps(kept.get("carry"), sort_keys=True))]), (kept, started)
-        assert "carry" in err and "both" in err, err
+        # the kept row starts unchanged; the lens's replacement stays queued with its carry
+        assert [(k["branch"], k.get("carry")) for k in started] == [(kept["branch"], kept.get("carry"))], started
+        left = [(e["branch"], e.get("carry"), bool(e.get("lens"))) for e in lab.d.queue_load(lab.out)]
+        assert left == [("b5", CARRY, False)], (kept, left)
+        assert "carry" in err and "both rows stay" in err, err
 
 
 def _stale_lens_queue(lab, monkeypatch, *, kept: dict) -> list[dict]:
@@ -698,11 +704,11 @@ def test_carried_successor_keeps_veto_recheck(lab, monkeypatch):
     """AC-14: the veto lands after the drain's gate; the pre-spawn recheck refuses the carried start."""
     d = lab.d
     lab.arm()
-    assert lab.start("plan", harness=AGY) == 0
+    assert lab.start("plan", carry=CARRY) == 0
     lab.report("planned")
     lab.tick("judge_planned", d.Advance("execute"))
     [execute] = lab.queued()
-    assert execute.get("carry") == CARRY
+    assert execute.get("carry") == CARRY and "harness" not in execute
     before = len(lab.lines())
     real_verdict = d._launch_verdict
     calls = []
@@ -816,3 +822,25 @@ def test_flag_off_equals_base(lab, monkeypatch):
     lab.policy({})
     base = _dry_argv(lab, "execute")
     assert base.startswith("dispatch: would start") and _dry_argv(lab, "execute", carry=CARRY) == base
+
+
+def test_a_carried_harness_wins_over_the_codex_launcher_as_the_flag_does(sup, capsys, tmp_path):
+    """The F2 sites read `carry` as `flag`: the steward's carried `claude` is not re-claimed by a
+    `launcher: codex` cell (no supervisor), and the record says `carry`, which the base rule ignores."""
+    from test_dispatch_launch_seam import _local_policy, _record
+    from test_dispatch_launchers import _go, _spawned
+    out, d, _codex, spy, _norm = sup()
+    binary = tmp_path / "bin" / "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    cell = {"model": "gpt-6-sol", "launcher": "codex",
+            "command": f"{binary} exec --model {{model}} --sandbox workspace-write {{prompt}}"}
+    _local_policy(out, {"tiers": {"2": {**pol["tiers"]["2"], "plan": cell}},
+                        "autopilot": {"repair": True, "carry": True}})
+    run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-widget",
+              carry={"harness": "claude", "model": None, "effort": None})
+    assert run["rc"] == 0, run
+    rec = _record(d, out, "7-widget") or {}
+    assert [c["kind"] for c in _spawned(spy)] == ["popen"] and rec.get("launcher") == "other", (rec, run)
+    assert rec.get("harness") == "claude" and rec.get("harness_source") == "carry" and rec.get("carried") is True
+    assert d.carried_harness(rec, "execute") is None
+    spy.reap()

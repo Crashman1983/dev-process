@@ -1673,7 +1673,8 @@ def _requeue(ctx, d, phase: str, brief: str, bind: dict | None = None) -> dict |
         tier = highest_tier(own_plan_texts(ctx.worktree, "HEAD", branch, d) or [])
     try:
         d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=tier, branch=branch, plan_review=False,
-                    brief=brief, cls=rec.get("cls"), harness=d.carried_harness(rec, phase))
+                    brief=brief, cls=rec.get("cls"), harness=d.carried_harness(rec, phase),
+                    **d.carry_successor(rec, {}))  # stream C: the record's carry (the handoff step adds it too)
     except (OSError, SystemExit) as exc:
         command = (f"dispatch.py queue add --issue {ctx.issue} --phase {phase}"
                    + (f" --tier {tier}" if tier is not None else "") + f" --branch {branch} --brief "
@@ -1875,7 +1876,8 @@ def answer_resume(ctx, d) -> None:
     try:
         added = d.queue_add(ctx.root, issue=ctx.issue, phase=phase, tier=rec.get("tier"), branch=branch,
                             brief=answer_brief(state, phase), cls=rec.get("cls"), track=rec.get("track"),
-                            harness=d.carried_harness(rec, phase), resume=resume, resume_check=recheck)
+                            harness=d.carried_harness(rec, phase), resume=resume, resume_check=recheck,
+                            **d.carry_successor(rec, {}))
         if not added:
             return  # the same answer is already queued; the drain still verifies it
         if not any(row.get("resume") == resume and row.get("branch") == branch for row in d.queue_load(ctx.root)):
@@ -2129,6 +2131,11 @@ def held_command(root: Path, branch: str, wt: Path, texts: list[tuple[str, str]]
     harness = d.carried_harness(rec, phase) if rec is not None else None
     if harness:
         args += ["--harness", harness]
+    carry = d._valid_carry((rec or {}).get("carry")) if d.autopilot_flag(root, "carry") else None
+    if carry:  # stream C, armed: the author's choices the record carries, as the steward's own options
+        args += [*(("--harness", carry["harness"]) if carry["harness"] and not harness else ()),
+                 *(("--model", carry["model"]) if carry["model"] else ()),
+                 *(("--effort", carry["effort"]) if carry["effort"] else ())]
     cmd = shlex.join([*args, "--brief", brief])
     if rec is None:
         return cmd, ""

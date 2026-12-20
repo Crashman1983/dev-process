@@ -956,6 +956,136 @@ def carried_harness(rec: dict, nxt: str) -> str | None:
     return rec.get("harness")
 
 
+# --- the carry (`autopilot.carry`, stream C of the Codex-complete release) ------------------
+# The steward's own choices (`--harness`, `--model`, `--effort`) travel as data with the work:
+# entry → record → successor entry, only in the `carry` field. `_start` applies it, armed, to an
+# author phase on a local route; a review copies it and never applies it. No class, no mode.
+CARRY_PARTS = ("harness", "model", "effort")
+AUTHOR_PHASES = ("brainstorm", "plan", "execute")
+
+
+def _valid_carry(value: object) -> dict | None:
+    """The carry's one shape — exactly its three parts, each null or valid — else None."""
+    if not isinstance(value, dict) or set(value) != set(CARRY_PARTS):
+        return None
+    harness, model, effort = (value[k] for k in CARRY_PARTS)
+    if harness is not None and harness not in HARNESSES:
+        return None
+    if model is not None and not (isinstance(model, str) and model.strip() and model.isprintable()):
+        return None
+    if effort is not None and effort not in EFFORTS:
+        return None
+    return {"harness": harness, "model": model, "effort": effort}
+
+
+def carry_successor(rec: dict | None, successor: dict | None) -> dict | None:
+    """The source record's `carry` onto the successor's `carry` field, and nothing else: a
+    review successor keeps its route or lens harness, the plain fields stay the base's."""
+    carry = _valid_carry((rec or {}).get("carry"))
+    if successor is None or carry is None or not any(carry.values()):
+        return successor
+    return {**successor, "carry": carry}
+
+
+def carry_line(carry: object) -> str:
+    """` carry codex · model M · effort E` for `list` and the queue print; '' without one."""
+    c = _valid_carry(carry)
+    if c is None or not any(c.values()):
+        return ""
+    parts = [p for p in (c["harness"], c["model"] and f"model {c['model']}",
+                         c["effort"] and f"effort {c['effort']}") if p]
+    return " carry " + " · ".join(parts)
+
+
+def _route_remote(root: Path, phase: str, tier: int | None, cls: str | None, harness: str | None,
+                  cell_keys: tuple[str, ...]) -> bool:
+    """The route a start of `phase` takes with `harness` (None: the base), the cell's own pin
+    included, is remote — or cannot be read (fail closed: remote)."""
+    try:
+        policy = load_policy(root, harness=harness) if harness else load_policy(root)
+        for key in cell_keys:
+            pol = policy
+            cell = cell_for(pol, tier, key, cls)
+            if not harness and cell.harness and cell.harness != runtime_harness(pol, phase):
+                pol = load_policy(root, harness=cell.harness)
+            if phase_policy(pol, phase)["remote"]:
+                return True
+    except (SystemExit, Exception):  # noqa: BLE001 — unknown is remote
+        return True
+    return False
+
+
+def _override_slot_refusal(command: str, *, model: bool, effort: bool) -> str | None:
+    """C2's placeholder rule: an override is accepted only when the command template carries
+    that value solely through its one slot — `{model}` as its own argument after `--model`/`-m`,
+    `{effort}` as its own argument after `--effort`, as the exact word `--effort={effort}` or as
+    the exact `-c model_reasoning_effort={effort}` value — with no other literal of it. None:
+    accepted."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return "the command template cannot be read"
+    problems = []
+    if model:
+        slots = [i for i, w in enumerate(words) if "{model}" in w]
+        literals = [i for i, w in enumerate(words) if w in ("--model", "-m") or w.startswith("--model=")]
+        ok = (len(slots) == 1 and words[slots[0]] == "{model}" and slots[0] > 0
+              and words[slots[0] - 1] in ("--model", "-m") and literals == [slots[0] - 1])
+        if not ok:
+            problems.append("a model override needs the one `{model}` slot after `--model` (or `-m`) and no "
+                            "other model literal in the command")
+    if effort:
+        slots = [i for i, w in enumerate(words) if "{effort}" in w]
+        literals = [i for i, w in enumerate(words)
+                    if w == "--effort" or w.startswith("--effort=") or "model_reasoning_effort=" in w]
+        one = slots[0] if len(slots) == 1 else None
+        ok = one is not None and (
+            (words[one] == "{effort}" and one > 0 and words[one - 1] == "--effort" and literals == [one - 1])
+            or (words[one] == "--effort={effort}" and literals == [one])  # the shipped claude form
+            or (words[one] == "model_reasoning_effort={effort}" and one > 0 and words[one - 1] == "-c"
+                and literals == [one]))
+        if not ok:
+            problems.append("an effort override needs the one `{effort}` slot (after `--effort`, "
+                            "`--effort={effort}` or `-c model_reasoning_effort={effort}`) and no other effort "
+                            "literal in the command")
+    return "; ".join(problems) or None
+
+
+def _argv_values(argv: list[str], flags: tuple[str, ...], prefixes: tuple[str, ...]) -> list[str]:
+    """Every value the argv gives one option: `<flag> V`, `<prefix>V`."""
+    out = []
+    for i, a in enumerate(argv):
+        if a in flags and i + 1 < len(argv):
+            out.append(argv[i + 1])
+        for pre in prefixes:
+            if a.startswith(pre):
+                out.append(a[len(pre):])
+    return out
+
+
+def _override_argv_refusal(argv: list[str], model: str | None, effort: str | None) -> str | None:
+    """The built argv names exactly the overridden model and effort, once each."""
+    if model is not None and _argv_values(argv, ("--model", "-m"), ("--model=",)) != [model]:
+        return f"the built command does not name exactly the override model {model!r}"
+    if effort is not None and _argv_values(argv, ("--effort",), ("--effort=", "model_reasoning_effort=")) != [effort]:
+        return f"the built command does not name exactly the override effort {effort!r}"
+    return None
+
+
+def _policy_models(policy: dict) -> list[str]:
+    """Every model a cell of this policy variant names (default, tiers, classes)."""
+    rows = [policy.get("default") or {}, *(policy.get("tiers") or {}).values(),
+            *(policy.get("classes") or {}).values()]
+    found = set()
+    for row in rows:
+        for where, cell in (row.items() if isinstance(row, dict) else ()):
+            try:
+                found.add(_cell(cell, str(where)).model)
+            except SystemExit:
+                continue
+    return sorted(found)
+
+
 NO_EXECUTE = "execute not queued"
 
 
@@ -4373,7 +4503,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           net: ReportNetwork | None = None, lens: dict | None = None,
           umbrella: str | None = None, part: str | None = None,
           _queued_intent: bool = False, _resume: dict | None = None, _launch_id: str | None = None,
-          author_session: dict | None = None, continue_of: dict | None = None) -> int:
+          author_session: dict | None = None, continue_of: dict | None = None,
+          carry: dict | None = None, model: str | None = None, effort: str | None = None) -> int:
     """Serialize real starts through worker record publication.
 
     The first-start WIP network prefetch remains outside the lock.
@@ -4397,6 +4528,12 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
         kw["author_session"] = author_session
     if continue_of is not None:
         kw["continue_of"] = continue_of
+    if carry is not None:  # stream C: the entry's carry, applied by `_start` only while armed
+        kw["carry"] = carry
+    if model is not None:  # C2: the steward's override of one author start
+        kw["override_model"] = model
+    if effort is not None:
+        kw["override_effort"] = effort
     lock = (_FileLock(_records_dir(root) / START_LOCK)
             if not dry_run or needs_wip else contextlib.nullcontext())
     observations: list[Callable[[], None]] = []
@@ -4421,7 +4558,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            _queued_intent: bool = False, _resume: dict | None = None,
            observations: list[Callable[[], None]], _fallback: dict | None = None,
            _launch_id: str | None = None, author_session: dict | None = None,
-           continue_of: dict | None = None) -> int:
+           continue_of: dict | None = None, carry: dict | None = None,
+           override_model: str | None = None, override_effort: str | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -4458,6 +4596,35 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
     track = track or history_track(previous if isinstance(previous, dict) else {})
+    # stream C: the overrides (C2) are refused off an author phase; the carry (C1) is applied,
+    # armed, to an author phase on a local route — before the harness's policy loads
+    review_like = phase == "review" or plan_review or lens is not None or _fallback is not None
+    if (override_model is not None or override_effort is not None) and review_like:
+        print("dispatch: not starting — an override never reaches a review (--model/--effort: author phases "
+              "only)", file=sys.stderr)
+        return 2
+    if override_effort is not None and override_effort not in EFFORTS:
+        print(f"dispatch: not starting — effort {override_effort!r} is not one of {', '.join(EFFORTS)}",
+              file=sys.stderr)
+        return 2
+    carry_armed = carry is not None and autopilot_flag(root, "carry")
+    carry_in = _valid_carry(carry) if carry_armed else None
+    model_source = "override" if override_model is not None else None
+    effort_source = "override" if override_effort is not None else None
+    harness_carried = carried = False
+    if carry_in and any(carry_in.values()) and not review_like and phase in AUTHOR_PHASES:
+        keys = ("build",) if warm else (("execute", "fix") if phase == "execute" else (phase,))
+        via = harness or carry_in["harness"]
+        if _route_remote(root, phase, tier, cls, None, keys) or (via and _route_remote(root, phase, tier, cls,
+                                                                                         via, keys)):
+            print(f"dispatch: carry not applied — the {phase} route is remote or unreadable; the base start")
+        else:
+            if harness is None and carry_in["harness"]:
+                harness, harness_carried, carried = carry_in["harness"], True, True
+            if override_model is None and carry_in["model"]:
+                override_model, model_source, carried = carry_in["model"], "carry", True
+            if override_effort is None and carry_in["effort"]:
+                override_effort, effort_source, carried = carry_in["effort"], "carry", True
     codex = harness == "codex"
     policy = load_policy(root, harness=harness)
     if track:
@@ -4584,7 +4751,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     cell_key = "build" if warm else ("fix" if fix_round else (PLAN_REVIEW_CELL if plan_review else phase))
     cell = cell_for(policy, tier, cell_key, cls)  # the task class picks the cell, as `policy --class` (#270)
     # which harness runs it: `--harness`, else the cell's, else (a local review) the route (#477, #478)
-    harness_source = "flag" if harness else "base"
+    harness_source = "carry" if harness_carried else "flag" if harness else "base"
     route: dict | None = None
     if _fallback:
         harness_source = "family-fallback"
@@ -4647,6 +4814,15 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         print(f"dispatch: not starting — this plan-review lens belongs to {lens.get('harness')}, not "
               f"{harness or 'the base harness'}", file=sys.stderr)
         return 3
+    if override_model is not None or override_effort is not None:
+        # C2: a model some cell of the variant that runs this start names; the cell takes both
+        allowed = _policy_models(policy)
+        if override_model is not None and override_model not in allowed:
+            print(f"dispatch: not starting — model {override_model!r} is not named by a cell of the "
+                  f"{harness or 'base'} policy (allowed: {', '.join(allowed)})", file=sys.stderr)
+            return 2
+        cell = cell._replace(**{k: v for k, v in (("model", override_model), ("effort", override_effort))
+                                if v is not None})
     model, status_file = cell.model, cell.status_file
     if _fallback:
         if remote or plan_review != _fallback["plan_review"] or model != _fallback["model"]:
@@ -4659,12 +4835,21 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # an F2 cell (below) is supervised too: under armed isolation its command carries the effort
     # before the effort checks, so the project's choice (cell or `effort_defaults`) stands
     f2_cell = (named == "codex" and not codex and not remote and phase != "review"
-               and harness_source != "flag")
+               and harness_source not in ("flag", "carry"))
     if codex or f2_cell:
         cell, isolated, why = codex_isolation(root, policy, cell_key, cell, command_of(policy, cell_key, cell))
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
+    if override_model is not None or override_effort is not None:
+        # C2's placeholder rule, on the command as it will be built (K3's pair included)
+        why = ("a command launcher carries the model in its input file — an override needs a command template"
+               if command_launcher else _override_slot_refusal(
+                   command_of(policy, cell_key, cell), model=override_model is not None,
+                   effort=override_effort is not None))
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 2
     why = None if command_launcher else effort_refusal(policy, cell_key, cell)
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
@@ -4831,7 +5016,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if (why := isolate_supervised()):
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
-    if named == "codex" and not codex and not remote and phase != "review" and harness_source != "flag":
+    if named == "codex" and not codex and not remote and phase != "review" \
+            and harness_source not in ("flag", "carry"):
         # F2 (#382): `launcher: "codex"` on the cell runs its `codex` word under the supervisor, as
         # parity does for a review: the strict shape or no start, never unsupervised. Never a
         # review (refused at load), and `--harness` wins: the steward chose that harness
@@ -4845,6 +5031,17 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if (why := isolate_supervised()):
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
+    # stream C: what this start's record carries on, armed — an author's own choices (its
+    # `--harness`, `--model`, `--effort`, or what it took from the carry); a review its entry's
+    rec_carry = None
+    if carry_armed or autopilot_flag(root, "carry"):
+        rec_carry = (carry_in if review_like or phase not in AUTHOR_PHASES else
+                     {"harness": harness if harness_source in ("flag", "carry") else None,
+                      "model": override_model, "effort": override_effort})
+        rec_carry = rec_carry if rec_carry and any(rec_carry.values()) else None
+    carry_keys = {**({"carry": rec_carry} if rec_carry else {}), **({"carried": True} if carried else {}),
+                  **({"model_source": model_source} if model_source else {}),
+                  **({"effort_source": effort_source} if effort_source else {})}
     # U5.1: local only — a remote runner checks out the branch tip it finds, not a commit
     # pinned to the tip the delta was chosen on, so a remote hand-over gets no `since`
     delta_head = reviewed_tip(root, branch, remote=False, fetch=False) if armed and not lens and not remote \
@@ -5020,7 +5217,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                        "plan_paths": plan_paths, "tier": tier, "cls": cls, "track": track,
                        "model": model, "harness": failed_harness, "start_head": head,
                        "invocation": uuid.uuid4().hex, "started": started_at, "runner": runner,
-                       "work": review_work(root, head, branch, issue, plan_paths), "launch_refusal": True}
+                       "work": review_work(root, head, branch, issue, plan_paths), "launch_refusal": True,
+                       **carry_keys}
                 try:
                     base = _integration_base(root, head)
                     rules, problem = _fallback_policy(root, base)
@@ -5081,6 +5279,10 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         except ValueError as exc:
             return codex_refused(exc)
         argv[0] = codex_binary
+    if (override_model is not None or override_effort is not None) and \
+            (why := _override_argv_refusal(argv, override_model, override_effort)):
+        print(f"dispatch: not starting — {why}", file=sys.stderr)
+        return 2
     # Check the original Claude argv before adding the dispatcher's own nice/env wrapper.
     observe_review = phase == "review" and Path(__file__).with_name("observe_events.py").is_file()
     claude_pinned = not remote and not supervised and _claude_pins_model(argv, model)
@@ -5112,6 +5314,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
               + remote_note)
         if continuing is not None and continuing["cohort"] == "continued":  # the resume the hook would give
             argv = continue_resume_argv(root, entry, continuing, argv, model=model, effort=effort) or argv
+        if model_source or effort_source or carried:
+            print("dispatch: " + ", ".join(
+                [*([f"model {model_source} ({model})"] if model_source else []),
+                 *([f"effort {effort_source} ({effort})"] if effort_source else []),
+                 *([f"harness carry ({harness})"] if harness_carried else [])]))
         shown = [a if a != prompt else f"<prompt {len(prompt)} chars>" for a in argv]
         print(f"dispatch: would start {phase} for #{issue} on {branch} with {label} "
               f"({'remote, ' if remote else ''}{runner}):\n  {shown}")
@@ -5155,7 +5362,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
                **({"fix_round": True} if fix_round else {}), **({"cls": cls} if cls else {}),
                **({"track": track} if track else {}),
-               **({"launch_id": _launch_id} if _launch_id is not None else {})}
+               **({"launch_id": _launch_id} if _launch_id is not None else {}), **carry_keys}
         if continuing is not None:  # a remote execute never resumes (no checkout pin)
             _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
         return refused(launch(root, LaunchSpec(
@@ -5251,7 +5458,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"lens": lens} if lens else {}), **({"plan_paths": plan_paths} if plan_review else {}),
                **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
                **({"grants": grants_mode} if grants_mode == "own-settings" else {}),
-               **({"delta": delta} if delta else {})}
+               **({"delta": delta} if delta else {}), **carry_keys}
         rec["started"] = started_at
         if _launch_id is not None:  # U1.2: the launch id — the invocation-bound launch evidence
             rec["launch_id"] = _launch_id
@@ -5827,7 +6034,8 @@ def fallback(root: Path, work: str, *, plan_review: bool = False) -> int:
                             title=None, dry_run=False, owner_approved=False, plan_review=plan_review,
                             stale_plan_ok=False, harness=harness, cls=rec.get("cls"), track=rec.get("track"),
                             over_wip=None, settings=steering_settings(root), observations=observations,
-                            _fallback={**row, "head": tip, "model": model})
+                            _fallback={**row, "head": tip, "model": model},
+                            **({"carry": rec["carry"]} if "carry" in rec else {}))
         for observe in observations:
             observe()
         if rc:
@@ -6017,7 +6225,7 @@ def list_sessions(root: Path) -> int:
                     + (f": {act[1][-1]}" if act[1] else " (no whole line)"))
         print(f"- {r['branch']}: {r['phase']} #{r.get('issue')} {r.get('model')} {where} "
               f"{r.get('outcome', r['state']).upper()} ({mins} min)" + (f" · session: {sid}" if sid else "")
-              + tail)
+              + (f" ·{carry_line(r.get('carry'))}" if r.get("carry") else "") + tail)
     return 0
 
 
@@ -6762,6 +6970,8 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
                          **{k: lens[k] for k in ("work", "tip") if isinstance(lens.get(k), str) and lens[k]}}
     if not _handoff_fields(e, entry):
         return None
+    if not _carry_fields(e, entry):
+        return None
     # continue (#558): the plan author on a plan review, `continue_of` on an execute; a malformed
     # one is dropped (the start runs fresh, as the base), never trusted — admission re-validates
     if entry.get("plan_review") and (author := _valid_author(e.get("author_session"))):
@@ -6777,6 +6987,35 @@ def _valid_entry(e: object, root: Path | None = None) -> dict | None:
                 return None
             entry["resume_wait"] = e["resume_wait"]
     return entry
+
+
+def _carry_fields(e: dict, entry: dict) -> bool:
+    """Stream C: the `carry` (its one shape) and an author start's `model`/`effort` overrides.
+    Absent: the base entry. A malformed one makes the entry invalid."""
+    if "carry" in e:
+        carry = _valid_carry(e["carry"])
+        if carry is None:
+            return False
+        entry["carry"] = carry
+    for key in ("model", "effort"):
+        if e.get(key) is None:
+            continue
+        value = e[key]
+        if (entry["phase"] not in AUTHOR_PHASES or entry.get("plan_review") or entry.get("lens")
+                or not isinstance(value, str) or not value.strip()
+                or (key == "effort" and value not in EFFORTS)):
+            return False
+        entry[key] = value
+    return True
+
+
+def _carry_merge(kept: dict, stale: dict) -> bool:
+    """Stream C: the stale lens's `carry` into the kept plain review of the same branch that has
+    none or the same one (True); another branch or another carry is refused (False)."""
+    if kept.get("branch") != stale.get("branch") or kept.get("carry") not in (None, stale["carry"]):
+        return False
+    kept["carry"] = dict(stale["carry"])
+    return True
 
 
 def _handoff_fields(e: dict, entry: dict) -> bool:
@@ -7029,11 +7268,21 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
               launch_id: str | None = None, source: dict | None = None, train_fix: dict | None = None,
               drop_report: dict | None = None, repair_flag: str | None = None, _locked: bool = False,
               _before_save: Callable[[], None] | None = None,
-              author_session: dict | None = None, continue_of: dict | None = None) -> bool:
+              author_session: dict | None = None, continue_of: dict | None = None,
+              carry: dict | None = None, model: str | None = None, effort: str | None = None) -> bool:
     phase, warm = _normalize_phase_warm(phase, warm)
     why = _warm_refusal(phase, tier, warm)
     if why:
         raise SystemExit(f"dispatch: not queued — {why}")
+    if (model is not None or effort is not None) and (phase not in AUTHOR_PHASES or plan_review or lens):
+        raise SystemExit("dispatch: not queued — an override never reaches a review (--model/--effort: "
+                         "author phases only)")
+    if effort is not None and effort not in EFFORTS:
+        raise SystemExit(f"dispatch: not queued — effort {effort!r} is not one of {', '.join(EFFORTS)}")
+    if model is not None and not (isinstance(model, str) and model.strip()):
+        raise SystemExit("dispatch: not queued — --model needs a model id")
+    if carry is not None and _valid_carry(carry) is None:
+        raise SystemExit(f"dispatch: not queued — an invalid carry {carry!r}")
     if fix and (phase != "execute" or warm):
         raise SystemExit("dispatch: not queued — --fix is only valid with non-warm `--phase execute`")
     clean_brief, why = _validate_brief(brief, phase)
@@ -7088,6 +7337,9 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
                 raise SystemExit(f"dispatch: not queued — an invalid plan-review lens {lens!r}")
         if author_session is not None:  # continue (#558): the chain's carry, never a CLI flag
             entry["author_session"] = author_session
+        if carry is not None and any(carry.values()):  # stream C: the steward's choice, only here
+            entry["carry"] = _valid_carry(carry)
+        entry.update({k: v for k, v in (("model", model), ("effort", effort)) if v is not None})
         if continue_of is not None:
             entry["continue_of"] = continue_of
         if resume is not None:
@@ -7312,7 +7564,13 @@ def _drain(root: Path, queued_starts: bool) -> int:
                 # routed anew; the plan author is dropped too (continue: another plan text)
                 fresh = {k: v for k, v in e.items() if k not in ("lens", "harness", "author_session")}
                 at = entries.index(e)
-                entries[at:at + 1] = [] if any("intent" not in x and _same_line(fresh, x) for x in entries) else [fresh]
+                kept = [x for x in entries if "intent" not in x and _same_line(fresh, x)]
+                if kept and fresh.get("carry") and not _carry_merge(kept[0], fresh):
+                    kept = []  # stream C: a carry is never dropped nor given to another work
+                    print(f"dispatch: queued #{e['issue']} plan-review lens carries{carry_line(fresh['carry'])}; the "
+                          "queued plan review is for another branch or carries another — both rows stay, the "
+                          "steward decides", file=sys.stderr)
+                entries[at:at + 1] = [] if kept else [fresh]
                 _queue_save(root, entries)
                 print(f"dispatch: queued #{e['issue']} plan-review lens ({e['lens']['harness']}) is stale — "
                       "the plan changed; replaced by a new plan review", file=sys.stderr)
@@ -7334,7 +7592,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
                                brief=e.get("brief"), refs=e.get("refs") or (), net=net,
                                lens=e.get("lens"), **({"_resume": e["resume"]} if "resume" in e else {}),
                                **({"_launch_id": e["launch_id"]} if bound else {}),
-                               **{k: e[k] for k in ("author_session", "continue_of") if k in e})
+                               **{k: e[k] for k in ("author_session", "continue_of", "carry", "model", "effort")
+                                  if k in e})
             except _AnswerResumeChanged as exc:
                 if bound and spawned:  # a runner was invoked: the launch evidence stays, held
                     sys.stderr.write(said.getvalue())
@@ -7697,6 +7956,7 @@ def _launch_gate(root: Path, entries: list[dict], e: dict) -> bool:
         fresh = {"issue": e["issue"], "phase": state.target, "tier": e.get("tier"), "branch": branch,
                  **({"cls": e["cls"]} if e.get("cls") else {}),
                  **({"track": e["track"]} if e.get("track") else {}),
+                 **({"carry": e["carry"]} if e.get("carry") else {}),  # stream C: never a lens's harness
                  "brief": oq.return_brief(state.vetoes), "launch_id": uuid.uuid4().hex, "source": dict(src)}
         twin = [x for x in entries if x is not e and "intent" not in x and x.get("source") == src
                 and x["phase"] == fresh["phase"] and x.get("brief") == fresh["brief"]]
@@ -9430,7 +9690,9 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # (the codex launcher adds it; the provider probe never carries it)
                    "codex_isolation",
                    # the one-runner release, stream W: continue the plan author's session (#558)
-                   "continue")
+                   "continue",
+                   # Codex complete, stream C: the steward's harness, model and effort travel (`carry`)
+                   "carry")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
@@ -9476,6 +9738,9 @@ def _check_autopilot(block: object, name: str) -> None:
     if block.get("continue") is True and block.get("repair") is not True:
         # a resumed launch runs only under the drain's pre-spawn veto check (`autopilot.repair`)
         raise SystemExit(f"dispatch: {name} `autopilot.continue` requires `autopilot.repair`")
+    if block.get("carry") is True and block.get("repair") is not True:
+        # a carried successor runs only through the handoff step and the drain's veto check
+        raise SystemExit(f"dispatch: {name} `autopilot.carry` requires `autopilot.repair`")
 
 
 UMBRELLA_FLAGS = ("cap_roll", "authoritative_integration")  # v2.135 U3.6, off by default
@@ -12379,6 +12644,7 @@ def _handoff_locked(root: Path, rec: dict, successor: dict | None, *, retire: bo
         if recheck is not None and (why := recheck(found[1])):
             raise HandoffRefused(why)
         added = None
+        successor = carry_successor(found[1], successor)  # stream C: the re-read record's carry
         if successor is not None:
             src = {"started": rec["started"], "phase": rec.get("phase"),
                    **{k: rec[k] for k in ("invocation", "worktree") if isinstance(rec.get(k), str)},
@@ -12468,6 +12734,7 @@ def _chain_queue(state: ChainProgress) -> ChainProgress:
         # never crosses a code review. The task class travels with the work.
         carried = carried_harness(rec, nxt)
         carry = continue_carry(root, rec, {"phase": nxt, "plan_review": plan_review, "lens": lens})
+        carry.update(carry_successor(rec, {}) or {})  # stream C: the record's `carry`, if any
         queue_add(root, issue=issue, phase=nxt, tier=tier, branch=branch, plan_review=plan_review,
                   harness=carried if lens is None else
                   (None if lens["harness"] == runtime_harness(load_policy(root), "review")
@@ -12741,6 +13008,8 @@ def main(argv: list[str]) -> int:
                    help="codex (model-policy.codex.json) or antigravity (model-policy.antigravity.json)")
     s.add_argument("--class", dest="cls", metavar="CLASS",
                    help="task class (mechanical, design, …): its cell wins over the tier's, as for `policy`")
+    s.add_argument("--model", help="author phases: run this model (one some cell of the policy names)")
+    s.add_argument("--effort", help=f"author phases: run this effort ({'|'.join(EFFORTS)})")
     s.add_argument("--warm", action="store_true",
                    help="Tier 1–2 warm combined plan+execute in one session (alias: --phase build)")
     s.add_argument("--fix", action="store_true",
@@ -12803,6 +13072,8 @@ def main(argv: list[str]) -> int:
     qa.add_argument("--branch")
     qa.add_argument("--plan-review", action="store_true", help="with --phase review: a plan review")
     qa.add_argument("--class", dest="cls", metavar="CLASS", help="task class, chosen once at queue time")
+    qa.add_argument("--model", help="author phases: the model of this start (passed to start)")
+    qa.add_argument("--effort", help=f"author phases: the effort of this start ({'|'.join(EFFORTS)})")
     qa.add_argument("--warm", action="store_true", help="Tier 1–2 warm combined plan+execute")
     qa.add_argument("--fix", action="store_true", help="with --phase execute: use the policy `fix` cell")
     qa.add_argument("--brief", help="compact Steward brief appended to the worker prompt")
@@ -12859,9 +13130,14 @@ def main(argv: list[str]) -> int:
             p.error(f"--{name.replace('_', '-')} needs a value")
     if a.command == "start":
         payload = {name: getattr(a, name) for name in _START_INPUTS}
+        overrides = {k: getattr(a, k) for k in ("model", "effort") if getattr(a, k) is not None}
         if a.enqueue and not a.dry_run:
+            if overrides:  # C2: `_START_INPUTS` stays the base's, so a queued intent stays readable
+                print("dispatch: not queued — --model/--effort are not deferred: `start --enqueue` takes "
+                      "neither (use `queue add --model/--effort` or a foreground start)", file=sys.stderr)
+                return 2
             return _enqueue_start(root, payload)
-        return start(root, dry_run=a.dry_run, **payload)
+        return start(root, dry_run=a.dry_run, **payload, **overrides)
     if a.command == "track":
         return set_track(root, a.issue, a.track)
     if a.command == "handoff":
@@ -12916,7 +13192,7 @@ def main(argv: list[str]) -> int:
             queue_add(root, issue=a.issue, phase=a.phase, tier=a.tier, branch=a.branch,
                       plan_review=a.plan_review and a.phase == "review", harness=a.harness, cls=a.cls,
                       track=a.track, over_wip=a.over_wip, warm=a.warm, fix=a.fix,
-                      brief=a.brief, refs=a.refs)
+                      brief=a.brief, refs=a.refs, model=a.model, effort=a.effort)
             entries = queue_load(root, read_only=True)
         else:
             entries = queue_load(root, read_only=True)
@@ -12935,6 +13211,9 @@ def main(argv: list[str]) -> int:
                   + (f" on {e['branch']}" if e.get("branch") else "")
                   + (f" class {e['cls']}" if e.get("cls") else "")
                   + (f" track {e['track']}" if e.get("track") else "")
+                  + (f" model {e['model']}" if e.get("model") else "")
+                  + (f" effort {e['effort']}" if e.get("effort") else "")
+                  + carry_line(e.get("carry"))
                   + (f" over the WIP limit: {e['over_wip']}" if e.get("over_wip") else ""))
         return 0
     if a.command == "drain":
