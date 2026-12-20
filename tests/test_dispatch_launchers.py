@@ -628,3 +628,113 @@ def test_isolation_seam_puts_the_flag_at_its_one_place(sup, capsys, monkeypatch)
     with pytest.raises(ValueError):
         codex.executable(argv, "gpt-6-sol", "execute", None, preview=True)  # not armed: refused
     spy.reap()
+
+
+# --- code review round 1 ------------------------------------------------------------------------
+
+def test_policy_class_the_pinned_variant_lacks_still_prints(sup, capsys):
+    """r1-1: flags off, `dispatch policy --class X` exits 0 when a class cell is pinned to a
+    harness variant that has no class X: the base line, then a short note."""
+    out, d, _codex, _spy, _norm = sup()
+    _local_policy(out, {"classes": {"research": {"execute": {"model": "claude-opus-5", "harness": "codex"}}}})
+    rc, text = _policy_out(d, out, capsys, "--tier", "2", "--class", "research")
+    lines = text.splitlines()
+    assert rc == 0 and "execute: claude-opus-5" in lines, text
+    note = lines[lines.index("execute: claude-opus-5") + 1]
+    assert note.startswith("  harness codex cannot resolve this cell"), note
+    assert any(ln.startswith("command: ") for ln in lines)
+
+
+def test_codex_launcher_never_applies_to_a_review(lab):
+    """r1-2: `launcher: "codex"` on a review or plan-review cell is refused at load — a review
+    keeps its route, lens and parity exactly as on the base."""
+    out, d, _codex, _spy, _norm = lab()
+    cell = {"model": "gpt-6-sol", "launcher": "codex",
+            "command": "codex exec --model {model} --sandbox read-only {prompt}"}
+    for key, where in (("review", "tiers.2.review.launcher"), ("plan_review", "tiers.2.plan_review.launcher")):
+        _local_policy(out, {"tiers": {"2": {key: cell}}})
+        why = _load_refusal(d, out)
+        assert why and where in why, (key, why)
+        (out / "docs/process/model-policy.local.json").unlink()
+
+
+def test_a_harness_flag_wins_over_the_codex_launcher(sup, capsys, tmp_path):
+    """r1-3: `--harness claude` wins over F2 (no supervisor, no `codex` label); F2 itself
+    records `harness_source: launcher`, which the chain does not carry."""
+    out, d, _codex, spy, _norm = sup()
+    binary = tmp_path / "bin" / "codex"
+    pol = json.loads((out / "docs/process/model-policy.json").read_text())
+    cell = {"model": "gpt-6-sol", "launcher": "codex",
+            "command": f"{binary} exec --model {{model}} --sandbox workspace-write {{prompt}}"}
+    _local_policy(out, {"tiers": {"2": {**pol["tiers"]["2"], "plan": cell}}})
+    run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-widget", harness="claude")
+    assert run["rc"] == 0, run
+    rec = _record(d, out, "7-widget") or {}
+    assert [c["kind"] for c in _spawned(spy)] == ["popen"] and rec.get("launcher") == "other", (rec, run)
+    assert d.carried_harness(rec, "execute") in (None, "claude")
+    spy.reap()
+    d._record_path(out, "7-widget").unlink()
+    spy.calls.clear()
+    run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-widget")
+    assert run["rc"] == 0, run
+    rec = _record(d, out, "7-widget") or {}
+    assert rec.get("harness") == "codex" and rec.get("harness_source") == "launcher", rec
+    assert d.carried_harness(rec, "execute") is None
+    spy.reap()
+
+
+def test_a_displaced_template_is_never_parsed(lab, capsys, monkeypatch, tmp_path):
+    """r1-4: with a command launcher selected, an unparseable displaced template refuses
+    neither the dry run nor the start."""
+    out, d, _codex, _spy, _norm = lab()
+    _runner(out, tmp_path)
+    _command_launcher(out, extra={"phases": {"plan": {"command": 'claude -p "{prompt} --model {model}'}}})
+    runs = Runs(d, monkeypatch, "run-model.sh")
+    dry = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam", dry_run=True)
+    assert dry["rc"] == 0 and "run-model.sh" in dry["out"], dry
+    run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
+    assert run["rc"] == 0 and len(runs.calls) == 1, run
+
+
+def test_declared_keys_come_from_dispatch_in_a_detached_run(lab, capsys, monkeypatch, tmp_path):
+    """r1-5: a declared key takes dispatch's current value over a same-named policy `env`
+    entry in a detached run; absent from dispatch's environment, it is unset."""
+    out, d, _codex, _spy, _norm = lab()
+    _runner(out, tmp_path)
+    _command_launcher(out, env_keys=["OPENROUTER_API_KEY"],
+                      extra={"env": {"OPENROUTER_API_KEY": "policy-value"}})
+    monkeypatch.setenv("OPENROUTER_API_KEY", SENTINEL)
+    run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
+    assert run["rc"] == 0, run
+    _wait_for(tmp_path / "seen.env")
+    env = (tmp_path / "seen.env").read_text()
+    assert f"OPENROUTER_API_KEY={SENTINEL}" in env and "policy-value" not in env, env
+    _dispatch_stop(d, out)
+    (tmp_path / "seen.env").unlink()
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
+    assert run["rc"] == 0, run
+    _wait_for(tmp_path / "seen.env")
+    assert "OPENROUTER_API_KEY" not in (tmp_path / "seen.env").read_text()
+
+
+def _dispatch_stop(d, out: Path) -> None:
+    deadline = time.time() + 10
+    while time.time() < deadline and any(r["branch"] == "7-seam" and r["alive"] for r in d.records(out)):
+        time.sleep(0.2)
+    d._record_path(out, "7-seam").unlink()
+
+
+def test_a_tree_in_head_is_no_committed_runner(lab, capsys, monkeypatch, tmp_path):
+    """r1-6: the entry's path in HEAD must be a blob — a directory there, an executable in the
+    working tree, is refused."""
+    out, d, _codex, spy, _norm = lab()
+    runs = Runs(d, monkeypatch, "run-model")
+    (out / "tools/run-model.sh").mkdir(parents=True)
+    (out / "tools/run-model.sh/a.txt").write_text("x\n")
+    _git(out, "add", "tools/run-model.sh/a.txt")
+    _git(out, "commit", "-q", "-m", "a tree")
+    shutil.rmtree(out / "tools/run-model.sh")
+    _runner(out, tmp_path, commit=False)
+    _command_launcher(out)
+    assert "not committed in HEAD" in _refused_start(d, out, capsys, spy, runs, tmp_path)["err"]
