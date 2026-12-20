@@ -227,6 +227,11 @@ def _open_window(w) -> dict:
     return due
 
 
+def _armed_brief(hold) -> Path:
+    """The window's own brief (the automatic turn's), apart from the manual command's."""
+    return Path(hold["detail"].get("launch_brief") or hold["detail"]["brief"])
+
+
 def _launched(w, n=1) -> list[dict]:
     got = _wait_started(w, n)
     assert len(got) == n, got
@@ -329,9 +334,9 @@ def test_replacement_windows_get_fresh_deadlines_and_matching_briefs(cw):
         assert second["id"] != first["id"] and second["detail"]["launch_id"] != first["detail"]["launch_id"]
         wins = _launch_rows(w, "window")
         assert len(wins) == 2 and wins[1]["deadline"] == w.now[0] + 3600
-        brief2 = Path(second["detail"]["brief"])
+        brief2 = _armed_brief(second)
         assert brief2.name == f"{second['detail']['launch_id']}.md" and second["detail"]["launch_id"] in brief2.read_text()
-        assert Path(first["detail"]["brief"]).name == f"{first['detail']['launch_id']}.md"
+        assert _armed_brief(first).name == f"{first['detail']['launch_id']}.md"
         w.now[0] += 31 * 60  # past the first deadline, not the second
         _tick(w)
         assert _started(w) == [] and _launch_rows(w, "intent") == []
@@ -348,7 +353,7 @@ def test_replacement_windows_get_fresh_deadlines_and_matching_briefs(cw):
         _tick(w)
         [fourth] = _due(w)
         assert fourth["detail"]["launches_at"] == w.now[0] + 300
-        Path(fourth["detail"]["brief"]).write_text("tampered\n")
+        _armed_brief(fourth).write_text("tampered\n")
         _past(w, 6)
         _tick(w)
         _tick(w)
@@ -934,7 +939,7 @@ def test_launch_recheck_refusal_preserves_source_grant_file(cw, monkeypatch, cas
             def tampered(*a, **k):
                 calls[0] += 1
                 if calls[0] == 1:
-                    Path(due["detail"]["brief"]).write_text("tampered\n")
+                    _armed_brief(due).write_text("tampered\n")
                 return real(*a, **k)
             if real:
                 monkeypatch.setattr(w.d, "_cold_start_part_a", tampered)
@@ -1014,5 +1019,85 @@ def test_the_veto_always_takes_the_branch_lock(cw, monkeypatch):
         _launched(w)
         assert res[0][0] == 3 and "too late" in res[0][1]
         assert order[:2] == ["branch", "lease"], order
+    finally:
+        _kill_launches(w.launches_marker)
+
+
+# --- code review r1 ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("change", ["command", "cold_start", "lease"])
+def test_the_last_check_rereads_the_whole_policy(cw, monkeypatch, change):
+    """r1 B1: the command, `cold_start` or `lease` revoked at the last pause: no spawn, `failed`,
+    the lease released."""
+    w = cw
+    _world(w)
+    try:
+        _open_window(w)
+        _past(w)
+        act = {"command": lambda: _arm(w, command=[*w.command, "--other"]),
+               "cold_start": lambda: _arm(w, cold_start=False), "lease": lambda: _arm(w, lease=False)}[change]
+        _seam(monkeypatch, w, "_cold_start_leased", lambda *_a, **_k: act())
+        _tick(w)
+        time.sleep(0.3)
+        assert _started(w) == [] and _launch_rows(w, "spawned") == []
+        assert len(_launch_rows(w, "failed")) == 1 and _read_lease(w)["released"] is True
+    finally:
+        _kill_launches(w.launches_marker)
+
+
+def test_an_unreadable_record_keeps_the_unknown_outcome_shown(cw, monkeypatch):
+    """r1 B2: a live lease, an unresolved intent and a torn worker record: the unproven hold stays."""
+    w = cw
+    _world(w)
+    try:
+        _open_window(w)
+        _past(w)
+
+        def kill(*_a, **_k):
+            raise SystemExit("killed (fixture)")
+        _seam(monkeypatch, w, "_cold_start_leased", kill)
+        with pytest.raises(SystemExit):
+            w.d.autopilot(w.out)
+        _seam(monkeypatch, w, "_cold_start_leased", lambda *_a, **_k: None)
+        _tick(w)
+        [first] = _cold(w)
+        assert first["reason"] == "cold-start-unproven"
+        rec_path = w.d._record_path(w.out, "b5")
+        rec_path.write_text(rec_path.read_text()[:20])
+        _tick(w)
+        assert [h["id"] for h in _cold(w)] == [first["id"]]
+    finally:
+        _kill_launches(w.launches_marker)
+
+
+def test_a_refused_launch_replaces_the_countdown(cw):
+    """r1 B3: a launch refused past its deadline (a changed brief) leaves no due notice with an
+    expired `launches_at`; the board names the refusal."""
+    w = cw
+    _world(w)
+    try:
+        due = _open_window(w)
+        _armed_brief(due).write_text("tampered\n")
+        _past(w)
+        _tick(w)
+        assert _started(w) == []
+        shown = _cold(w)
+        assert not [h for h in shown if (h.get("detail") or {}).get("launches_at", w.now[0] + 1) <= w.now[0]], shown
+        assert any("brief changed" in str((h.get("detail") or {}).get("why")) for h in shown), shown
+    finally:
+        _kill_launches(w.launches_marker)
+
+
+def test_the_manual_command_works_by_hand(cw):
+    """r1 B4: the due hold's command names a brief that claims the lease itself — no automated
+    credential, no claim already made."""
+    w = cw
+    _world(w)
+    try:
+        due = _open_window(w)
+        brief = due["detail"]["command"].split()[-1]
+        text = Path(brief).read_text()
+        assert "lease claim" in text and "PROCESS_LEASE_CREDENTIAL" not in text and "already claimed" not in text
+        assert _armed_brief(due) != Path(brief) and "PROCESS_LEASE_CREDENTIAL" in _armed_brief(due).read_text()
     finally:
         _kill_launches(w.launches_marker)

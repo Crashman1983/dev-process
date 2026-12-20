@@ -10941,7 +10941,11 @@ def _cold_start_unproven_holds(root: Path, hold: Callable[..., None], dry_run: b
                 hold(h["scope"], h["reason"], h.get("detail"), h.get("stamp"))
         return
     try:
-        on_file = {(r.get("branch"), r.get("started"), r.get("invocation")) for r in records(root)}
+        with _strict_record_reads():
+            snapshot = records(root)
+        if getattr(snapshot, "scan_error", None) or getattr(snapshot, "invalid", None):
+            raise ValueError("the record scan is not clean")
+        on_file = {(r.get("branch"), r.get("started"), r.get("invocation")) for r in snapshot}
     except Exception:  # noqa: BLE001 — unknown records: show every unknown outcome
         on_file = None
     for key in dict.fromkeys(r["key"] for r in rows if r["kind"] == "intent"):
@@ -11017,15 +11021,27 @@ def _cold_start_auto(root: Path, rec: dict, rep: dict, question: str, command: l
         with _lease_lock(root):  # the window first, the notice second (plan cap 1)
             _append_launch(root, row)
         hold(scope, "cold-start-due",
-             {**shown, "brief": str(brief), "command": shlex.join([*command, str(brief)]), "auto": "due",
+             {**shown, "brief": str(shipped), "command": shlex.join([*command, str(shipped)]),
+              "launch_brief": str(brief), "auto": "due",
               "launch_id": launch_id, "launches_at": row["deadline"], "veto": f"dispatch.py cold-start veto {key}",
               "why": f"no live controller hears {branch}'s decision: it starts by itself at "
                      f"{_dt.datetime.fromtimestamp(row['deadline'], _dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ} "
                      f"unless vetoed; or run the command"}, armed)
         return
-    hold(scope, "cold-start-due", on_file.get("detail"), armed)  # the same notice: nothing written
-    if _cold_start_now() >= current["deadline"]:
-        launch(root, _cold_start_spec(root, current))
+    if _cold_start_now() < current["deadline"]:
+        hold(scope, "cold-start-due", on_file.get("detail"), armed)  # the same notice: nothing written
+        return
+    spec = _cold_start_spec(root, current)
+    if launch(root, spec) == 0 or not (why := spec.rec.get("cold_start_refusal")):
+        hold(scope, "cold-start-due", on_file.get("detail"), armed)
+        return
+    try:
+        intended = _launch_history(_read_launches(root), key)["intent"] is not None
+    except _LaunchesUnreadable:
+        intended = True
+    if not intended:  # refused before its intent: no expired countdown stays shown; the next tick
+        # opens a fresh window (a new brief, a new deadline) while the question stays eligible
+        manual("refused", f"the automatic start was refused ({why}); run the command yourself", refusal=why)
 
 
 def _cold_start_spec(root: Path, win: dict) -> LaunchSpec:
@@ -11170,6 +11186,7 @@ def _launch_cold_start(root: Path, spec: LaunchSpec) -> int:
 
     def refused(why: str) -> int:
         print(f"dispatch: cold start for {branch} not started — {why}", file=sys.stderr)
+        spec.rec["cold_start_refusal"] = why  # the tick shows it in place of the countdown
         return 1
     with _review_slot_lock(root, branch):
         rows, error = _cold_start_tick_rows(root)
@@ -11194,7 +11211,7 @@ def _launch_cold_start(root: Path, spec: LaunchSpec) -> int:
                                       "at": int(time.time())})
                 return refused(line)
             _cold_start_leased(key)
-            if why := (_cold_start_part_a(root, win) or _cold_start_policy_check(root, win, full=False)):
+            if why := (_cold_start_part_a(root, win) or _cold_start_policy_check(root, win, full=True)):
                 _append_launch(root, {"kind": "failed", "key": key, "launch_id": launch_id, "error": why,
                                       "at": int(time.time())})
                 _cold_start_release(root, lease)
