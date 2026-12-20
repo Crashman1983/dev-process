@@ -35,6 +35,9 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 
 **Update.** `template_update.py` as usual. Arm one flag at a time per project, each for a 14-day window: `autopilot.codex_isolation`; `autopilot.continue` (with `autopilot.repair`); an own launcher. Rollback is unsetting the flag or the key. A pure update: no project step beyond `template_update.py`.
 
+**Changed sections.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms), `docs/process/tower.md` (# The tower — situation table for parallel work; ## Dispatch and the model policy)
+
 **Details.** Umbrella plan [docs/analysis/2026-12-19-one-runner.md](docs/analysis/2026-12-19-one-runner.md) with the stream plans `2026-12-19-v137-{seam,launchers,codex,continue}.md`; #382, #284, #558.
 
 ## v2.136.0 — Prove or remove: every mechanism shows its catch and its cost · 2026-12-19
