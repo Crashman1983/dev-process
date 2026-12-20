@@ -4645,8 +4645,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if isolated is not None and (why := isolation_refusal(effort, cell_key)):
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
-    if codex or runtime_harness(policy, phase) == "antigravity":
-        why = _model_unclassed(root, model)
+    if not command_launcher and (codex or runtime_harness(policy, phase) == "antigravity"):
+        why = _model_unclassed(root, model)  # a command launcher hands the model to no harness CLI
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
@@ -5022,7 +5022,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     admission = entry.admission(main_checkout) if entry.kind == "command" else runnable
     if not remote:
         why = admission(argv)
-        if why and not dry_run:
+        if why and (not dry_run or entry.kind == "command"):  # a launcher's dry run admits as its start
             policy_file = _POLICY_FILES.get(harness or "", (POLICY,))[0]
             print(f"dispatch: cannot start: {why}" + ("" if entry.kind == "command" else
                                                       f" — fix `command` in {policy_file}"),

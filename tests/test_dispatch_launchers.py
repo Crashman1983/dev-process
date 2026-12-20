@@ -745,14 +745,14 @@ def test_a_tree_in_head_is_no_committed_runner(lab, capsys, monkeypatch, tmp_pat
 def test_a_displaced_agy_command_admits_nothing(lab, capsys, monkeypatch, tmp_path):
     """r2-1: on an Antigravity-only policy a command launcher's start runs no check derived from
     the displaced `agy` command — no reviewer classification of a model it never hands to agy."""
-    out, d, _codex, _spy, _norm = lab(AGY_ONLY)
+    out, d, _codex, spy, _norm = lab(AGY_ONLY)
     _runner(out, tmp_path)
     _command_launcher(out, cell={"model": "or-unclassed-9", "launcher": "or"})
-    runs = Runs(d, monkeypatch, "run-model.sh")
     dry = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam", dry_run=True)
     assert dry["rc"] == 0 and "run-model.sh" in dry["out"], dry
     run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
-    assert run["rc"] == 0 and len(runs.calls) == 1, run
+    spawned = _spawned(spy)
+    assert run["rc"] == 0 and len(spawned) == 1 and "run-model.sh" in str(spawned[0]), (run, spawned)
 
 
 def test_a_dry_run_admits_the_launcher_as_a_start(lab, capsys, monkeypatch, tmp_path):

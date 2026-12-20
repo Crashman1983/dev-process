@@ -96,16 +96,18 @@ class Launcher:
     def admission(self, main: Path):
         """The admission callable (L's Needs (d)) of a command entry: None when the file can
         start, else why not — never asks for the displaced base command's binary."""
-        def check(_argv: list[str]) -> str | None:
-            return command_refusal(self, main)
+        def check(argv: list[str]) -> str | None:
+            # exactly the file selected for spawn (`argv[0]`, resolved once) — never a second resolve
+            return command_refusal(self, main, Path(argv[0]))
         return check
 
 
-def command_refusal(entry: Launcher, main: Path) -> str | None:
-    """Why a command entry's file cannot start, None when it can."""
+def command_refusal(entry: Launcher, main: Path, target: Path | None = None) -> str | None:
+    """Why a command entry's file cannot start, None when it can; `target` is the resolved
+    file a start spawns (default: resolve the entry now)."""
     where = f"launcher `{entry.name}` ({entry.path})"
     base = Path(os.path.realpath(main))
-    target = entry.resolved(main)
+    target = entry.resolved(main) if target is None else target
     if target != base and base not in target.parents:
         return f"{where} resolves outside the main checkout"
     if not (main / entry.path).exists():
