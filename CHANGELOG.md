@@ -10,6 +10,32 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.138.0 — Codex complete: the steward's choice travels, Codex approves in writable phases · 2026-12-20
+
+**Why.** The eighth roadmap release. The previous release put every phase behind one launch seam but cut what Codex still lacked: a steward's harness, model and effort choice was lost at the next hand-over, and a supervised Codex worker could not approve its own actions in a writable phase. The owner set the order of the next releases: Codex first, then gates and evidence, then decisions on data.
+
+**What changes.** Everything that changes a decision is opt-in, one flag per mechanism (Update). With every flag off, the argv and the decisions equal the previous release.
+- [optional] **Carry** (`autopilot.carry`, needs `autopilot.repair`, #284). Armed, the steward's own `--harness`, `--model` and `--effort` of an author start travel with the work as one `carry` field: the chain's next phase, the plan review and its lens, the fix after a proven code-review block, the owner returns and the drain's replacements get it. A review copies it and never applies it. It is applied only while the flag is armed at that start and only when both routes are local; a carried launch records `harness_source: "carry"`, so after disarming every later start is the base's.
+- [optional] **Model and effort overrides** (`start` / `queue add --model M --effort E`; the option is the opt-in). Author phases only. The command must carry each value through its one slot (`{model}` after `--model`; `{effort}` after `--effort`, as `--effort={effort}`, or for Codex as `-c model_reasoning_effort={effort}`), with no other literal, and the built argv must name exactly that value; otherwise rc 2 and nothing spawns. `start --enqueue` refuses overrides, in a dry run too.
+- [optional] **Codex approval** (`autopilot.codex_auto_approval`). Armed, a supervised Codex worker in a writable phase runs `codex exec --approve-for-me`, which replaces `--sandbox workspace-write`. Reviews, the provider probe and an unsupervised `codex` word never get it. The record carries `approval: "automatic"`.
+
+**Effect.** A steward who picks a model for a piece of work keeps that pick through the chain, and a Codex execute can run without stopping on approval prompts.
+
+**Owner decisions.** Order of the next releases: "A → B → C (Empfohlen)" — Codex now, gates and evidence next, decisions on data after the 14-day windows. "Autonom weiter": the lead ran this release end to end.
+
+**Known limitations — roadmap deviations.** Cut by the lead at the plan cap and rolled to a later release: Codex session continue (`exec resume`; it leaked again in both plan rounds — the next attempt puts capture, resume, outcome, stop and veto inside the supervisor), the exit-code report (wrapping the worker broke the stop and veto contracts — the next attempt takes the exit code from the process that already owns the run), and packet binding (#284 AC-1/2). Narrowed: the class is not carried; nothing is carried after a train drop, after a veto return with no record left, into the steward's printed veto-return command, when a remote execute cell turns the start into a fix, or when `launcher: "codex"` replaces a carried harness — each starts as on the base. An approved Codex run is never continued. Rolled again: continue for the fix after a code-review block and for Antigravity.
+
+**Residuals.** A carried model refused at start stays queued with a `launch-refused` hold until the steward acts. A refused stale-lens merge leaves two rows for the steward. A real armed approval run with a model has not been exercised; the argv shape is checked against the installed CLI's parser.
+
+**Flags-off differences.** `start` takes `--model` and `--effort` (and `--e` stays the abbreviation of `--enqueue`); `queue add` takes them too. A Codex command that ends in `--approve-for-me` or in the sandbox bypass is refused, also with every flag off (fail-closed hardening). `autopilot.carry` and `autopilot.codex_auto_approval` are new known policy keys; unset, they change nothing.
+
+**Update.** `template_update.py` as usual. Arm one flag at a time per project, each for a 14-day window: `autopilot.carry` (with `autopilot.repair`); `autopilot.codex_auto_approval`. Rollback is unsetting the flag. A pure update: no project step beyond `template_update.py`.
+
+**Changed sections.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
+
+**Details.** Umbrella plan [docs/analysis/2026-12-20-codex-complete.md](docs/analysis/2026-12-20-codex-complete.md) with the stream plans `2026-12-20-v138-{carry,approval,exit,continue}.md`; #284, #558.
+
 ## v2.137.0 — One runner: every phase starts through one launch seam · 2026-12-20
 
 **Why.** The seventh roadmap release. Every phase started through its own branch of the dispatcher, so a project could neither pick how a phase is launched nor rely on Codex runs carrying effort, activity and configuration the same way as Claude runs. The owner moved three items here from the previous release: a local runner per phase (#382), the Codex package lifecycle (#284) and the continuous worker (#558).

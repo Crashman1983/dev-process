@@ -9,6 +9,61 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.138.0 — Codex fertig: die Wahl des Stewards reist mit, Codex gibt in schreibenden Phasen selbst frei · 2026-12-20
+
+**Warum.** Das achte Roadmap-Release. Das Vorrelease hat jede Phase hinter eine Launch-Naht gelegt. Gestrichen wurde dabei, was Codex noch fehlte: Wählte der Steward Harness, Modell und Effort, ging diese Wahl bei der nächsten Übergabe verloren. Und ein überwachter Codex-Worker konnte in einer schreibenden Phase seine Aktionen nicht selbst freigeben. Der Owner hat die Reihenfolge der nächsten Releases festgelegt: zuerst Codex, dann Gates und Belege, dann Entscheidungen auf Daten.
+
+**Was sich ändert.** Alles, was eine Entscheidung ändert, ist opt-in, mit einem Flag pro Mechanismus (siehe Update). Sind alle Flags aus, sind argv und Entscheidungen gleich wie im Vorrelease.
+- [optional] **Übertrag** (`autopilot.carry`, braucht `autopilot.repair`, #284). Ist das Flag scharf, reisen `--harness`, `--model` und `--effort` eines Autoren-Starts als ein Feld `carry` mit der Arbeit mit, sofern der Steward sie selbst gewählt hat. Es bekommen ihn: die nächste Phase der Kette, das Plan-Review mit seiner Linse, der Fix nach einem belegten Code-Review-Block, die Owner-Rückgaben und die Ersetzungen beim Drain. Ein Review kopiert den Übertrag, wendet ihn aber nie an. Angewendet wird er nur, wenn das Flag beim Start scharf ist und beide Routen lokal sind. Ein übertragener Start wird als `harness_source: "carry"` erfasst. Nach dem Ausschalten startet daher alles Weitere wie im Vorrelease.
+- [optional] **Overrides für Modell und Effort** (`start` / `queue add --model M --effort E`; die Option selbst ist das Opt-in). Sie gelten nur für Autoren-Phasen. Der Befehl muss jeden Wert über genau einen Platzhalter tragen: `{model}` nach `--model`; `{effort}` nach `--effort`, als `--effort={effort}` oder, nur bei Codex, als `-c model_reasoning_effort={effort}`. Ein weiteres Literal darf nicht vorkommen, und der gebaute argv muss genau diesen Wert nennen. Sonst gibt es rc 2, und nichts startet. `start --enqueue` lehnt Overrides ab, auch im Dry-Run.
+- [optional] **Codex-Freigabe** (`autopilot.codex_auto_approval`). Ist das Flag scharf, läuft ein überwachter Codex-Worker in einer schreibenden Phase mit `codex exec --approve-for-me`. Das ersetzt `--sandbox workspace-write`. Reviews, der Provider-Probe und ein unüberwachtes `codex`-Wort bekommen es nie. Der Record trägt `approval: "automatic"`.
+
+**Wirkung.** Wählt der Steward für eine Arbeit ein Modell, bleibt diese Wahl über die ganze Kette erhalten. Ein Codex-Execute läuft durch, ohne an Freigabe-Rückfragen anzuhalten.
+
+**Owner-Entscheidungen.**
+- Reihenfolge der nächsten Releases: „A → B → C (Empfohlen)“. Jetzt kommt Codex, danach Gates und Belege, nach den 14-Tage-Fenstern die Entscheidungen auf Daten.
+- „Autonom weiter“: Der Lead hat dieses Release von Anfang bis Ende geführt.
+
+**Bekannte Grenzen und Roadmap-Abweichungen.**
+
+Vom Lead an der Plan-Grenze gestrichen und auf ein späteres Release verschoben:
+- **Codex-Session fortsetzen** (`exec resume`): Es war in beiden Plan-Runden erneut undicht. Im nächsten Versuch übernimmt der Supervisor Erfassen, Fortsetzen, Ergebnis, Stopp und Veto selbst.
+- **Exit-Code-Bericht:** Ein Wrapper um den Worker brach die Verträge für Stopp und Veto. Im nächsten Versuch kommt der Exit-Code von dem Prozess, dem der Lauf ohnehin gehört.
+- **Paketbindung** (#284 AC-1/2).
+
+Eingeengt:
+- Die Klasse wird nicht übertragen.
+- In diesen Fällen wird nichts übertragen, und der Start läuft wie im Vorrelease:
+  - nach einem Train-Drop;
+  - nach einer Veto-Rückgabe ohne verbliebenen Record;
+  - in den Veto-Rückgabe-Befehl, den der Steward ausgedruckt bekommt;
+  - wenn eine Remote-Execute-Zelle den Start in einen Fix verwandelt;
+  - wenn `launcher: "codex"` einen übertragenen Harness ersetzt.
+- Ein Codex-Lauf mit Freigabe wird nie fortgesetzt.
+
+Erneut verschoben: das Fortsetzen nach einem Code-Review-Block und das Fortsetzen für Antigravity.
+
+**Restpunkte.**
+- Wird ein übertragenes Modell beim Start abgelehnt, bleibt der Eintrag mit dem Hold `launch-refused` in der Queue, bis der Steward handelt.
+- Wird eine Stale-Lens-Zusammenführung abgelehnt, bleiben zwei Zeilen für den Steward stehen.
+- Ein echter Lauf mit scharfer Freigabe und einem Modell wurde noch nicht durchgespielt. Die argv-Form ist gegen den Parser des installierten CLI geprüft.
+
+**Unterschiede bei Flags aus.**
+- `start` nimmt `--model` und `--effort` an, `queue add` ebenso. `--e` bleibt die Abkürzung für `--enqueue`.
+- Ein Codex-Befehl, der auf `--approve-for-me` oder auf den Sandbox-Bypass endet, wird abgelehnt, auch bei ausgeschalteten Flags. Das ist eine Härtung nach dem Prinzip „im Zweifel ablehnen“.
+- `autopilot.carry` und `autopilot.codex_auto_approval` sind neue bekannte Policy-Schlüssel. Solange sie nicht gesetzt sind, ändern sie nichts.
+
+**Update.** `template_update.py` wie gewohnt. Pro Projekt wird jeweils ein Flag scharf geschaltet, jedes für ein 14-Tage-Fenster:
+- `autopilot.carry` (zusammen mit `autopilot.repair`);
+- `autopilot.codex_auto_approval`.
+
+Rückbau heißt, das Flag wieder zu entfernen. Es ist ein reines Update: Außer `template_update.py` braucht das Projekt keinen weiteren Schritt.
+
+**Geänderte Abschnitte.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
+
+**Details.** Umbrella-Plan [docs/analysis/2026-12-20-codex-complete.md](docs/analysis/2026-12-20-codex-complete.md) mit den Stream-Plänen `2026-12-20-v138-{carry,approval,exit,continue}.md`; #284, #558.
+
 ## v2.137.0 — Ein Startweg: jede Phase startet über eine Launch-Naht · 2026-12-20
 
 **Warum.** Das siebte Roadmap-Release. Bisher startete jede Phase über einen eigenen Zweig des Dispatchers. Ein Projekt konnte daher nicht wählen, wie eine Phase gestartet wird. Es konnte sich auch nicht darauf verlassen, dass Codex-Läufe Effort, Aktivität und Konfiguration so tragen wie Claude-Läufe. Der Owner hat drei Punkte aus dem Vorrelease hierher verschoben: einen lokalen Runner pro Phase (#382), den Codex-Paketlebenszyklus (#284) und den durchgehenden Worker (#558).
