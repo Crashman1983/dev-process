@@ -233,6 +233,13 @@ def _verify(root: Path, base: str, tip: str, *, worktree: bool = False,
                 changed |= {os.fsdecode(p) for p in git(root, 'ls-files', '--others',
                                                         '--exclude-standard', '-z').split(b'\0') if p}
             owned = owned_patterns(root)
+            # the new release's tree entry per path (mode, blob id), for the armed tier floor
+            # only (`verify(released=True)`): a gate path whose entry at the pushed tip equals it
+            # is released code (#275); `verify` drops the map for every other caller
+            released: dict[str, list[str]] = {}
+            fmt = _object_format(root)
+            if fmt:
+                result['released'] = released
             old_owned = _entry(root, base, OWNED_FILE)
             if old_owned:
                 owned += [ln.strip() for ln in old_owned[1].decode().splitlines()
@@ -258,6 +265,10 @@ def _verify(root: Path, base: str, tip: str, *, worktree: bool = False,
                              {k: v for k, v in new_record.items() if k != '_commit'}
                              and not is_owned(rel, owned))
                 result['identical' if exact else 'project_delta'].append(rel)
+                if fmt and rel == ANSWERS and exact and after is not None:
+                    released[rel] = [after[0], _blob_id(fmt, after[1])]
+                elif fmt and rel != ANSWERS and new_render is not None and not _reserved(rel, owned):
+                    released[rel] = [new_render[0], _blob_id(fmt, new_render[1])]
                 # Gate code exactly as released was reviewed and refuted upstream, and the
                 # owner acknowledges its behavior notes; only the project's own change to
                 # it migrates enforcement here (downstream, every release made every
@@ -298,7 +309,22 @@ def _verify(root: Path, base: str, tip: str, *, worktree: bool = False,
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         result['errors'].append(str(exc))
         result['identical'] = []  # any failure withdraws every exemption
+        result.pop('released', None)
     return result
+
+
+def _object_format(root: Path) -> str:
+    """`sha1` or `sha256`; '' when git cannot tell (the floor then exempts nothing)."""
+    try:
+        fmt = git(root, 'rev-parse', '--show-object-format').decode().strip()
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return ''
+    return fmt if fmt in ('sha1', 'sha256') else ''
+
+
+def _blob_id(fmt: str, data: bytes) -> str:
+    """The id git gives `data` as a blob in object format `fmt`."""
+    return hashlib.new(fmt, b'blob %d\0' % len(data) + data).hexdigest()
 
 
 _FULL_SHA = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
@@ -426,7 +452,18 @@ def _worktree_key(root: Path, base: str, tip: str) -> tuple:
     return str(root), base, tip, _digest(root, dirty | {ANSWERS, ACK, OWNED_FILE})
 
 
-def verify(root: Path, base: str, tip: str = 'HEAD', *, worktree: bool = False) -> dict:
+def verify(root: Path, base: str, tip: str = 'HEAD', *, worktree: bool = False,
+           released: bool = False) -> dict:
+    """The update `tip` carries over the fork point with `base`. `released` (the armed tier
+    floor only) keeps the `released` map: path -> [mode, blob id] of the new release's
+    entry; without it the result is the base's, key for key."""
+    result = _verify_any(root, base, tip, worktree=worktree)
+    if not released:
+        result.pop('released', None)
+    return result
+
+
+def _verify_any(root: Path, base: str, tip: str, *, worktree: bool) -> dict:
     root = root.resolve()
     base_sha = git(root, 'rev-parse', '--verify', base + '^{commit}').decode().strip()
     tip_sha = git(root, 'rev-parse', '--verify', tip + '^{commit}').decode().strip()

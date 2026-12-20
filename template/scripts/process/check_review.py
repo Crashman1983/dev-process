@@ -1511,6 +1511,10 @@ def integration_targets(root: Path) -> tuple[str, ...]:
 # its pre-push stage without any wiring — both are read, the explicit one first
 PUSH_TARGETS_ENV = "PROCESS_PUSH_TARGETS"
 PRE_COMMIT_TARGET_ENV = "PRE_COMMIT_REMOTE_BRANCH"
+# the destination's old SHA per ref line to an integration branch (`<remote_sha>` of git's
+# ref lines, space-separated), exported by the pre-push hook; only the armed tier floor
+# (`tier_floor.py`, #275) reads it, to start its range where the remote stands
+PUSH_REMOTE_SHAS_ENV = "PROCESS_PUSH_REMOTE_SHAS"
 # The issue numbers a push CLAIMS, not every `#N` it mentions. A cross-reference
 # ("see #12", "Merge pull request #34") claims nothing — read as a claim it
 # makes a foreign Tier 3 plan this push's proof to produce and reds a branch that
@@ -4824,6 +4828,15 @@ def check(root: Path) -> tuple[list[str], list[str]]:
                 clearing_passes(root, passes, tier, scope_base), ids, tier):
             # its merge is now, as for a plan archived by this push (#241)
             presence(own_family_missing(rel, tier, own_from))
+
+    # #275: the tier floor, opt-in (`review_evidence.tier_floor`); unarmed it reads its
+    # flag and answers nothing — not even a phase line
+    import tier_floor  # noqa: PLC0415 — sibling; it imports this module lazily
+    floor_hard, floor_notes = tier_floor.findings(root, scope_base, base_error=base_error,
+                                                  phase=lambda: phases.enter("tier_floor"))
+    for finding in floor_hard:
+        presence(finding)
+    soft.extend(floor_notes)
 
     # one bare-issue REVIEW line clears every plan declaring that issue (`_plan_work_ids`):
     # say so where this push carries one of them or adds the line (downstream #3282 AC-2; a
