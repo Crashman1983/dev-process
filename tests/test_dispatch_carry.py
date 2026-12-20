@@ -821,3 +821,96 @@ def test_flag_off_equals_base(lab, monkeypatch):
     lab.policy({})
     base = _dry_argv(lab, "execute")
     assert base.startswith("dispatch: would start") and _dry_argv(lab, "execute", carry=CARRY) == base
+
+
+# --- code review round 1 ---------------------------------------------------------------------
+
+def _cli(lab, *argv) -> int:
+    try:
+        return lab.d.main(["--root", str(lab.out), *argv])
+    except SystemExit as exc:
+        return exc.code
+
+
+def test_disarmed_stale_lens_dedupe_equals_base(lab, monkeypatch):
+    """R1-1: a lens left by an armed run, drained after disarming: the base dedupe (the stale
+    lens is dropped for the matching plain review, whatever its carry or branch)."""
+    lab.policy({})
+    started = _stale_lens_queue(lab, monkeypatch, kept={"branch": "b6"})
+    assert [k["branch"] for k in started] == ["b6"], started
+    assert lab.d.queue_load(lab.out) == [], lab.d.queue_load(lab.out)
+
+
+def test_veto_return_command_after_disarming_runs_the_base(lab, capsys, monkeypatch):
+    """R1-2: the steward's veto-return command, executed after disarming, starts as on the base."""
+    import shlex
+    d = lab.d
+    oq = d._owner_questions()
+    monkeypatch.setattr(oq, "return_brief", lambda _v: "the owner's words")  # no veto text in this lab
+    lab.arm()
+    assert lab.start("plan", carry={"harness": AGY, "model": _agy_model(lab, "plan"), "effort": None}) == 0
+    rec = lab.rec()
+    assert rec.get("harness_source") == "carry"
+    cmd, _ = oq.held_command(lab.out, "b5", lab.out, [], "plan", rec, d, ended=True)
+    assert "--model" not in cmd and "--effort" not in cmd and AGY not in cmd, cmd
+    lab.policy({})
+    for part in cmd.split(" && "):
+        words = shlex.split(part)
+        assert words[0] == "dispatch.py"
+        assert _cli(lab, *words[1:]) == 0, capsys.readouterr().err
+    [entry] = lab.queued()
+    assert not {"harness", "model", "effort", "carry"} & set(entry), entry
+    assert lab.drain() == 0
+    plan = lab.rec()
+    assert plan["phase"] == "plan" and plan.get("harness") is None and "carried" not in plan, plan
+    assert lab.last("plan")["model"] == _base_model(lab, "plan")
+
+
+def test_a_remote_fix_cell_keeps_the_carry_of_an_ordinary_execute(lab):
+    """R1-3: the route of the cell that runs decides; a remote pin on the unused fix cell does not."""
+    lab.arm()
+    pol = json.loads((lab.out / "docs/process/model-policy.json").read_text())
+    fix = {"model": "gpt-6-sol", "harness": "codex"}
+    lab.policy({"repair": True, "carry": True}, tiers={"2": {**pol["tiers"]["2"], "fix": fix}})
+    (lab.out / "docs/process/model-policy.codex.local.json").write_text(
+        json.dumps({"phases": {"execute": {"remote": True}}}))
+    argv = _dry_argv(lab, "execute", carry=CARRY)
+    assert _agy_model(lab, "execute") in argv, argv
+
+
+def test_queue_add_refuses_a_conflicting_override(lab, capsys):
+    """R1-4: an already queued phase with other overrides: rc 2 and a line, never a silent duplicate."""
+    base = ("queue", "add", "--issue", "5", "--phase", "execute", "--tier", "2", "--branch", "b5")
+    assert _cli(lab, *base) == 0
+    capsys.readouterr()
+    assert _cli(lab, *base, "--effort", "high") == 2
+    err = capsys.readouterr().err
+    assert "already queued" in err, err
+    [row] = lab.queued()
+    assert "effort" not in row
+    assert _cli(lab, *base) == 0  # the base duplicate stays as on the base
+    assert len(lab.queued()) == 1
+
+
+def test_override_slot_after_the_option_terminator_is_refused(lab, capsys):
+    """R1-5: a `{model}`/`{effort}` slot after `--` is a positional argument, never the option."""
+    fake = lab.out.parent / "fake-session.sh"
+    for command, kw in ((f"{fake} -- --model {{model}} {{prompt}}", {"model": "claude-opus-5"}),
+                        (f"{fake} --model {{model}} -- --effort {{effort}} {{prompt}}", {"effort": "high"})):
+        lab.policy(None, command=command)
+        assert lab.start("execute", **kw) == 2, (command, capsys.readouterr())
+        assert "slot" in capsys.readouterr().err
+    assert lab.rec() is None and lab.lines() == []
+
+
+def test_start_e_still_enqueues(lab, capsys):
+    """R1-6: the base resolves `start --e` to `--enqueue`; flags off it parses exactly the same."""
+    lab.policy({})
+    start = ("start", "--issue", "5", "--phase", "execute", "--tier", "2", "--branch", "b5")
+    outcomes = []
+    for flag in ("--enqueue", "--e"):
+        lab.d._queue_save(lab.out, [])
+        rc = _cli(lab, *start, flag)
+        err = capsys.readouterr().err
+        outcomes.append((rc, [sorted(e) for e in lab.d.queue_load(lab.out)], "ambiguous" in err))
+    assert outcomes[0] == outcomes[1] and outcomes[0][1], outcomes

@@ -1025,6 +1025,8 @@ def _override_slot_refusal(command: str, *, model: bool, effort: bool) -> str | 
         words = shlex.split(command)
     except ValueError:
         return "the command template cannot be read"
+    if "--" in words:  # after the option terminator a slot is a positional argument, never the option
+        words = [w if i < words.index("--") else "\0" + w for i, w in enumerate(words)]
     problems = []
     if model:
         slots = [i for i, w in enumerate(words) if "{model}" in w]
@@ -1064,7 +1066,9 @@ def _argv_values(argv: list[str], flags: tuple[str, ...], prefixes: tuple[str, .
 
 
 def _override_argv_refusal(argv: list[str], model: str | None, effort: str | None) -> str | None:
-    """The built argv names exactly the overridden model and effort, once each."""
+    """The built argv names exactly the overridden model and effort, once each — before any
+    `--` option terminator (after it, a value is positional)."""
+    argv = argv[:argv.index("--")] if "--" in argv else argv
     if model is not None and _argv_values(argv, ("--model", "-m"), ("--model=",)) != [model]:
         return f"the built command does not name exactly the override model {model!r}"
     if effort is not None and _argv_values(argv, ("--effort",), ("--effort=", "model_reasoning_effort=")) != [effort]:
@@ -4613,7 +4617,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     effort_source = "override" if override_effort is not None else None
     harness_carried = carried = False
     if carry_in and any(carry_in.values()) and not review_like and phase in AUTHOR_PHASES:
-        keys = ("build",) if warm else (("execute", "fix") if phase == "execute" else (phase,))
+        # the cell that runs: a standing review block making it a fix round is checked below
+        keys = ("build",) if warm else ("fix",) if (fix and phase == "execute") else (phase,)
         via = harness or carry_in["harness"]
         if _route_remote(root, phase, tier, cls, None, keys) or (via and _route_remote(root, phase, tier, cls,
                                                                                          via, keys)):
@@ -4708,6 +4713,11 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if phase == "execute" and not quick and not warm:
         review_block, ambiguous_review = _standing_review(root, branch, issue, tip=branch_tip)
         fix_round = bool(fix) or review_block is not None
+        if carried and fix_round and not fix and _route_remote(root, phase, tier, cls, None, ("fix",)):
+            # stream C: the fix cell runs and its route is remote — the start as without the carry
+            print(f"dispatch: carry not applied — the {phase} route is remote or unreadable; the base start")
+            return _start(root, **{**again, "carry": None, "route_exclude": route_exclude,
+                                   "route_skips": route_skips})
     plan_review = plan_review and phase == "review"
     plan_paths: list[str] = []
     if phase == "review" and not plan_review:
@@ -7354,7 +7364,14 @@ def queue_add(root: Path, *, issue: int, phase: str, tier: int | None, branch: s
             if why := resume_check():
                 raise SystemExit(f"dispatch: not queued — {why}")
             entry["resume"] = resume
-        if not any("intent" not in e and _same_line(entry, e) for e in entries):
+        same = [e for e in entries if "intent" not in e and _same_line(entry, e)]
+        if same and (model is not None or effort is not None) and any(
+                (e.get("model"), e.get("effort")) != (model, effort) for e in same):
+            print(f"dispatch: not queued — #{issue} {phase} is already queued with other overrides (model "
+                  f"{same[0].get('model') or '-'}, effort {same[0].get('effort') or '-'}); "
+                  "`dispatch.py queue drop` it first", file=sys.stderr)
+            raise SystemExit(2)
+        if not same:
             if _before_save is not None:  # A3: `consumed` only once the entry was validated and is new
                 _before_save()
             entries.append(entry)
@@ -7564,7 +7581,7 @@ def _drain(root: Path, queued_starts: bool) -> int:
                 fresh = {k: v for k, v in e.items() if k not in ("lens", "harness", "author_session")}
                 at = entries.index(e)
                 kept = [x for x in entries if "intent" not in x and _same_line(fresh, x)]
-                if kept and fresh.get("carry") and not _carry_merge(kept[0], fresh):
+                if kept and fresh.get("carry") and autopilot_flag(root, "carry") and not _carry_merge(kept[0], fresh):
                     kept = []  # stream C: a carry is never dropped nor given to another work
                     print(f"dispatch: queued #{e['issue']} plan-review lens carries{carry_line(fresh['carry'])}; the "
                           "queued plan review is for another branch or carries another — both rows stay, the "
@@ -12995,7 +13012,8 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("start")
     s.add_argument("--issue", type=int, required=True)
-    s.add_argument("--enqueue", action="store_true", help="queue one deferred attempt for a local runner")
+    # `--e`: the base's abbreviation of `--enqueue`, kept explicit since `--effort` shares the prefix
+    s.add_argument("--enqueue", "--e", action="store_true", help="queue one deferred attempt for a local runner")
     s.add_argument("--phase", choices=(*PHASES, "build"), required=True)
     s.add_argument("--owner-approved", action="store_true", help="owner approved the brainstorm; start plan")
     s.add_argument("--tier", type=int)

@@ -2131,11 +2131,6 @@ def held_command(root: Path, branch: str, wt: Path, texts: list[tuple[str, str]]
     harness = d.carried_harness(rec, phase) if rec is not None else None
     if harness:
         args += ["--harness", harness]
-    carry = d._valid_carry((rec or {}).get("carry")) if d.autopilot_flag(root, "carry") else None
-    if carry:  # stream C, armed: the author's choices the record carries, as the steward's own options
-        args += [*(("--harness", carry["harness"]) if carry["harness"] and not harness else ()),
-                 *(("--model", carry["model"]) if carry["model"] else ()),
-                 *(("--effort", carry["effort"]) if carry["effort"] else ())]
     cmd = shlex.join([*args, "--brief", brief])
     if rec is None:
         return cmd, ""
