@@ -4955,13 +4955,15 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # cleared plan review resumes it, or starts fresh with the visible reason
     session_id: str | None = None
     continuing: dict | None = None
+    codex_capture = False  # W1: a codex plan streams `--json` (added once its template is checked)
     if continue_armed(root):
-        if (phase == "plan" and not remote and entry.resume is not None
-                and (supervised if launcher == "codex" else runner == "detached")):
-            # W1, through the entry's `resume` slot: claude chooses its id, codex streams `--json`
-            chosen = str(uuid.uuid4()) if launcher == "claude" else None
-            captured = entry.resume({"capture": True, "session": chosen}, argv) \
-                if not own_session_flags(argv, launcher) else None
+        if phase == "plan" and not remote and launcher == "codex" and supervised and entry.resume is not None:
+            codex_capture = True
+        elif phase == "plan" and not remote and launcher == "claude" and runner == "detached" \
+                and entry.resume is not None:
+            # W1, through the entry's `resume` slot: the plan session chooses its id
+            chosen = str(uuid.uuid4())
+            captured = entry.resume({"capture": True, "session": chosen}, argv)
             if captured is None:
                 print("dispatch: continue — the plan command brings its own session flags "
                       "(own-session-flags); no session id chosen")
@@ -5072,6 +5074,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         except ValueError as exc:
             return codex_refused(exc)
         argv[0] = codex_binary
+        if codex_capture:  # the entry's `resume` slot on the checked argv: `executable` never sees `--json`
+            argv = entry.resume({"capture": True}, argv) or argv
     # Check the original Claude argv before adding the dispatcher's own nice/env wrapper.
     observe_review = phase == "review" and Path(__file__).with_name("observe_events.py").is_file()
     claude_pinned = not remote and not supervised and _claude_pins_model(argv, model)

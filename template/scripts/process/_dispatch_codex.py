@@ -80,8 +80,6 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
     sandbox = "read-only" if phase == "review" else "workspace-write"
     expected = ["exec", "--model", model, "--sandbox", sandbox]
     tail = argv[1:-1]
-    if phase != "review" and tail[-1:] == [JSON_FLAG]:  # W1: the continue slot's capture marker
-        tail = tail[:-1]
     if isolated:
         if tail[1:2] != [ISOLATION_FLAG]:
             raise ValueError(f"an isolated Codex command carries {ISOLATION_FLAG} right after `exec`")
@@ -437,14 +435,14 @@ def gate_code(cwd: Path, base: str, head: str) -> bool:
 
 # --- continue (#558, `autopilot.continue`): the plan's thread, then its resume --------------
 # Only the codex launcher's `resume` slot (`_launchers`) writes these shapes; off, no argv has them.
-JSON_FLAG = "--json"  # the capture marker: right before the prompt of a supervised non-review run
+JSON_FLAG = "--json"  # added by the slot after `executable` checked the template, which never carries it
 EVENTS = "events.jsonl"  # in the evidence: the raw `--json` stream; `stdout.log` keeps plain text
 THREAD = "thread.json"  # beside `started.json`: the first `thread.started` id
 RESUME_FAILED = "resume-failed"
 
 
 def capture_argv(argv: list[str]) -> list[str]:
-    """W1: the plan's `codex exec …` with the capture marker, so the thread id can be read."""
+    """W1: the plan's checked `codex exec …` streaming `--json`, so the thread id can be read."""
     return [*argv[:-1], JSON_FLAG, argv[-1]]
 
 
