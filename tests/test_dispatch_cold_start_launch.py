@@ -1097,7 +1097,75 @@ def test_the_manual_command_works_by_hand(cw):
         due = _open_window(w)
         brief = due["detail"]["command"].split()[-1]
         text = Path(brief).read_text()
-        assert "lease claim" in text and "PROCESS_LEASE_CREDENTIAL" not in text and "already claimed" not in text
-        assert _armed_brief(due) != Path(brief) and "PROCESS_LEASE_CREDENTIAL" in _armed_brief(due).read_text()
+        # one brief for both: run by hand it claims the lease; the automatic turn knows itself by its env
+        assert "lease claim" in text and "Run by hand, claim the lease" in text
+        assert f"Only when `PROCESS_COLD_START_LAUNCH` is `{due['detail']['launch_id']}`" in text
+        assert "already claimed" not in text and Path(brief) == _armed_brief(due)
+    finally:
+        _kill_launches(w.launches_marker)
+
+
+# --- code review r2 ---------------------------------------------------------------------------
+
+def test_the_text_board_shows_the_start_and_the_veto(cw):
+    """r2 B1: the default tower board prints the automatic start's time, its exact command and
+    the veto command with its key."""
+    from test_dispatch_lease import _tower
+    w = cw
+    _world(w)
+    try:
+        due = _open_window(w)
+        board = _tower(w)
+        auto = due["detail"]["launch_brief"]
+        assert f"dispatch.py cold-start veto {due['detail']['key']}" in board, board
+        assert auto in board and w.command[1] in board, board
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(due["detail"]["launches_at"]))
+        assert when in board, board
+    finally:
+        _kill_launches(w.launches_marker)
+
+
+@pytest.mark.parametrize("change", ["stopped", "newer_report"])
+def test_a_refusal_after_the_input_changed_shows_no_command(cw, monkeypatch, change):
+    """r2 B2: the eligibility changed between the tick's snapshot and part A: the refusal
+    publishes no fresh command; the cold-start hold closes."""
+    w = cw
+    _world(w)
+    try:
+        _open_window(w)
+        _past(w)
+        real = w.d._cold_start_part_a
+        calls = [0]
+
+        def changed(*a, **k):
+            calls[0] += 1
+            if calls[0] == 1:
+                if change == "stopped":
+                    w.d._record_path(w.out, "b5").unlink()
+                else:
+                    _report_from(w, w.wt5, "started", 5, "--note", "back at work")
+            return real(*a, **k)
+        monkeypatch.setattr(w.d, "_cold_start_part_a", changed)
+        _tick(w)
+        assert _started(w) == [] and calls[0] >= 1
+        assert [h for h in _cold(w) if (h.get("detail") or {}).get("command")] == []
+    finally:
+        _kill_launches(w.launches_marker)
+
+
+def test_a_torn_journal_under_a_live_lease_warns(cw):
+    """r2 B3: a live lease and a torn launch journal: an unknown-outcome hold is raised, never
+    only the due notice removed."""
+    w = cw
+    _world(w)
+    try:
+        _open_window(w)
+        _past(w)
+        _tick(w)
+        _launched(w)
+        with _launches_path(w).open("a") as fh:
+            fh.write('{"kind": "spawned", "ke')
+        _tick(w)
+        assert [h["reason"] for h in _cold(w)] == ["cold-start-unproven"], _cold(w)
     finally:
         _kill_launches(w.launches_marker)

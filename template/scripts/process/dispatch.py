@@ -10909,11 +10909,12 @@ def _strict_open_hold(root: Path, hid: str, *, dry_run: bool = False) -> dict | 
 
 def _cold_start_armed_brief(rec: dict, rep: dict, question: str, launch_id: str) -> str:
     return _cold_start_brief_text(rec, rep, question) + (
-        f"\nThis turn was started automatically (launch `{launch_id}`) after the hold's launch window. "
-        f"The controller lease is already claimed for it; its credential is in `PROCESS_LEASE_CREDENTIAL` "
-        f"(renew and release with it; do not claim again). First re-read the branch's plan, its newest "
-        f"report and the lease (`dispatch.py lease show`), and end without acting if the decision was "
-        f"answered or the lease moved.\n")
+        f"\nOnly when `PROCESS_COLD_START_LAUNCH` is `{launch_id}` in your environment was this turn started "
+        f"automatically after the hold's launch window: then the controller lease is claimed for it and "
+        f"its credential is in `PROCESS_LEASE_CREDENTIAL` (renew and release with it; do not claim it "
+        f"again). Run by hand, claim the lease as above. Either way, first re-read the branch's plan, its "
+        f"newest report and the lease (`dispatch.py lease show`), and end without acting if the decision "
+        f"was answered or the lease moved.\n")
 
 
 def _cold_start_unproven_hold(hist: dict) -> tuple[str, str, dict, list] | None:
@@ -10936,6 +10937,9 @@ def _cold_start_unproven_holds(root: Path, hold: Callable[..., None], dry_run: b
     keeps the shown ones)."""
     rows, error = _cold_start_tick_rows(root, dry_run=dry_run)
     if error is not None:
+        hold("repo:cold-start", "cold-start-unproven",
+             {"why": f"the launch record is unreadable ({error}): an automatic start may have happened; "
+                     f"outcome unknown, never retried — look at the `cold-start/` folder"}, ["unreadable", error])
         for h in open_holds(root):
             if h.get("source") == "cold_start" and h.get("reason") == "cold-start-unproven":
                 hold(h["scope"], h["reason"], h.get("detail"), h.get("stamp"))
@@ -11021,12 +11025,13 @@ def _cold_start_auto(root: Path, rec: dict, rep: dict, question: str, command: l
         with _lease_lock(root):  # the window first, the notice second (plan cap 1)
             _append_launch(root, row)
         hold(scope, "cold-start-due",
-             {**shown, "brief": str(shipped), "command": shlex.join([*command, str(shipped)]),
+             {**shown, "brief": str(brief), "command": shlex.join([*command, str(brief)]),
               "launch_brief": str(brief), "auto": "due",
               "launch_id": launch_id, "launches_at": row["deadline"], "veto": f"dispatch.py cold-start veto {key}",
-              "why": f"no live controller hears {branch}'s decision: it starts by itself at "
-                     f"{_dt.datetime.fromtimestamp(row['deadline'], _dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ} "
-                     f"unless vetoed; or run the command"}, armed)
+              # the board prints `why` (cut at 160) and the command: the time and the veto come first
+              "why": f"runs itself at "
+                     f"{_dt.datetime.fromtimestamp(row['deadline'], _dt.timezone.utc):%Y-%m-%dT%H:%M:%SZ} unless "
+                     f"`dispatch.py cold-start veto {key}`"}, armed)
         return
     if _cold_start_now() < current["deadline"]:
         hold(scope, "cold-start-due", on_file.get("detail"), armed)  # the same notice: nothing written
@@ -11039,9 +11044,27 @@ def _cold_start_auto(root: Path, rec: dict, rep: dict, question: str, command: l
         intended = _launch_history(_read_launches(root), key)["intent"] is not None
     except _LaunchesUnreadable:
         intended = True
-    if not intended:  # refused before its intent: no expired countdown stays shown; the next tick
+    if not intended and _cold_start_still_asked(root, current):  # refused before its intent: no expired countdown stays shown; the next tick
         # opens a fresh window (a new brief, a new deadline) while the question stays eligible
         manual("refused", f"the automatic start was refused ({why}); run the command yourself", refusal=why)
+
+
+def _cold_start_still_asked(root: Path, win: dict) -> bool:
+    """Fresh, after a refusal: the record, its newest report and its question are still the
+    window's. Else nothing is shown again (the tick's close takes the hold down)."""
+    try:
+        with _strict_record_reads():
+            found = _load_record(root, win["branch"])
+        if found is None or (found[1].get("started"), found[1].get("invocation")) != (win.get("started"),
+                                                                                       win.get("invocation")):
+            return False
+        rec = found[1]
+        rep = session_report(rec, _report.read_reports(root, remote=True, strict=True))
+        if not rep or report_identity(rep) != win.get("report"):
+            return False
+        return _cold_start_question(root, rec, load_policy(root)) == (None, win.get("question"))
+    except (Exception, SystemExit):  # noqa: BLE001 — unknown is not asked
+        return False
 
 
 def _cold_start_spec(root: Path, win: dict) -> LaunchSpec:
