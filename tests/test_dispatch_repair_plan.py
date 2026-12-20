@@ -869,3 +869,26 @@ def test_a_staged_plan_fix_holds_at_the_umbrella_cap(render, tmp_path):
         assert w.plans() == 0 and w.holds("round-cap") and len(w.repairs()) == 1, w.reasons()
     finally:
         w.close()
+
+
+# --- code review r2 -------------------------------------------------------------------------------
+
+def test_bound_plan_review_with_rated_refute_queues_execute(render, tmp_path):
+    """r2 finding 1: the bound review's pass stands when the plan only gained an evidence record
+    after its reviewed head (a rated REFUTE line riding the attestation) — the base's own
+    records-only rule, so the chain queues execute."""
+    w = plan_block_world(render, tmp_path)
+    try:
+        w.tick()
+        _fix_reports_planned(w, TIER3_PLAN + "\n## Failure modes\n\n- none found\n")
+        w.tick(drain=False)
+        [entry] = w.queued()
+        w.d._queue_save(w.out, [e for e in w.d.queue_load(w.out) if e.get("branch") != RB])
+        _pass_bound_review(w, entry)
+        refuted = (w.out / PLAN_REL).read_text() + "\nREFUTE work=7 round=1: survives: one constant, no reader\n"
+        w.commit(PLAN_REL, refuted, "docs: refute record")
+        assert w.d.plan_review_state(w.out, w.out, RB)[1] is True  # the base still counts the pass
+        w.tick(drain=False)
+        assert [e["phase"] for e in w.queued()] == ["execute"], (w.queued(), w.reasons())
+    finally:
+        w.close()

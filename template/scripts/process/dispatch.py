@@ -9134,6 +9134,34 @@ def _has_tier2_light_plan_skip(tier: int, plan_text: str, ids: set[str], *,
     return False
 
 
+def _plan_reviewed_at(root: Path, at: str, rel: str, head: str, now: str) -> bool:
+    """The plan at `at` is the plan at `head` (blob `now`), or the plan now is it plus records
+    appended after its last line (`check_review.records_only`) other than a DECISION — a REFUTE
+    or skip line riding the plan-review attestation does not make it due again (#225 refute: an
+    appended `skipped cross-model` reopened every gate-code plan)."""
+    import check_review as _review  # noqa: PLC0415
+    then = _out(root, "rev-parse", f"{at}:{rel}")
+    if not then:
+        return False
+    if then == now:
+        return True
+    r_then, r_now = _git(root, "show", f"{at}:{rel}"), _git(root, "show", f"{head}:{rel}")
+    if r_then.returncode or r_now.returncode or not _review.records_only(r_then.stdout, r_now.stdout):
+        return False
+    # a DECISION binds the executor and a REPLAN … rebuild invalidates the prior
+    # plan review (mandatory rule 4) — read through `readable()` so fenced examples
+    # or HTML comments do not trigger false positives
+    before = Counter(_review.readable(r_then.stdout).splitlines())
+    added = Counter(_review.readable(r_now.stdout).splitlines()) - before
+    for ln in added:
+        if _review.DECISION_LINE.match(ln):
+            return False
+        m = _review.REPLAN_LINE.match(ln)
+        if m and m.group("mode") == "rebuild":
+            return False
+    return True
+
+
 def _plan_states(root: Path, head: str, branch: str = "", *, allow_cap: bool = False) -> list[tuple[int, str, bool]]:
     """(tier, path, cleared) of each own plan with a tier at `head`."""
     import check_review as _review  # noqa: PLC0415
@@ -9162,31 +9190,7 @@ def _plan_states(root: Path, head: str, branch: str = "", *, allow_cap: bool = F
     passes = _review.review_passes(root, journal_texts, head)
 
     def reviewed(at: str, rel: str, now: str) -> bool:
-        """The plan at `at` is the plan now, or the plan now is it plus records
-        appended after its last line (`check_review.records_only`) other than a
-        DECISION — a REFUTE or skip line riding the plan-review attestation does
-        not make it due again (#225 refute: an appended `skipped cross-model`
-        reopened every gate-code plan)."""
-        then = _out(root, "rev-parse", f"{at}:{rel}")
-        if not then:
-            return False
-        if then == now:
-            return True
-        r_then, r_now = _git(root, "show", f"{at}:{rel}"), _git(root, "show", f"{head}:{rel}")
-        if r_then.returncode or r_now.returncode or not _review.records_only(r_then.stdout, r_now.stdout):
-            return False
-        # a DECISION binds the executor and a REPLAN … rebuild invalidates the prior
-        # plan review (mandatory rule 4) — read through `readable()` so fenced examples
-        # or HTML comments do not trigger false positives
-        before = Counter(_review.readable(r_then.stdout).splitlines())
-        added = Counter(_review.readable(r_now.stdout).splitlines()) - before
-        for ln in added:
-            if _review.DECISION_LINE.match(ln):
-                return False
-            m = _review.REPLAN_LINE.match(ln)
-            if m and m.group("mode") == "rebuild":
-                return False
-        return True
+        return _plan_reviewed_at(root, at, rel, head, now)
 
     capped: set[str] | None = None
 
@@ -12035,7 +12039,7 @@ def _plan_fix_review_miss(root: Path, rec: dict, wt: Path, branch: str) -> str |
         return f"the repaired plan `{path}` is no Tier 2+ plan at the reviewed head"
     if not any(r.get("work") in {f"{i}-plan" for i in ids} and str(r.get("tier", "")).isdigit()
                and int(r["tier"]) >= tier and r.get("head")
-               and _out(root, "rev-parse", f"{r['head']}:{path}") == now for r in passes):
+               and _plan_reviewed_at(root, r["head"], path, head, now) for r in passes):
         return f"no passing plan review attests the repaired plan `{path}` as it stands"
     return None
 
