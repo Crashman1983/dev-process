@@ -296,13 +296,15 @@ def test_abort_must_restore_the_tip(render, tmp_path):
 @pytest.mark.parametrize("site", ["1", "2", "3", "4"])
 def test_first_parent_rule_per_site(render, tmp_path, site):
     """AC-5: a branch that merged main by hand lands on `L` (first parent T, second the branch
-    tip, same tree) on sites 1, 2 and 4; site 3 refuses by name."""
+    tip, same tree) on sites 1 and 2. Sites 3–4 (no remote) are cut and keep the base: main
+    fast-forwards onto the branch."""
     out, bare = _site(render, tmp_path, site)
     t = _merge_main_by_hand(out, bare, tmp_path, site)
     r = _land(out, site)
-    if site == "3":
-        assert r.returncode == 1 and "is checked out in" in r.stdout + r.stderr, r.stdout + r.stderr
-        assert _main(out, bare, site) == t
+    if site in ("3", "4"):
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert _main(out, bare, site) == _rev(out, "HEAD") and len(_parents(out, "HEAD")) == 1
+        assert t not in _first_parents(out, "HEAD")[:1]
         return
     assert r.returncode == 0, r.stdout + r.stderr
     landed = _main(out, bare, site)
@@ -312,12 +314,10 @@ def test_first_parent_rule_per_site(render, tmp_path, site):
 
 @pytest.mark.parametrize("site", ["1", "2", "3", "4"])
 def test_linear_branch_fast_forwards(render, tmp_path, site):
-    """AC-6: a linear branch lands by fast-forward through the conditional update; site 3 refuses."""
+    """AC-6: a linear branch lands by fast-forward through the conditional update; sites 3–4
+    (cut) keep the base fast-forward."""
     out, bare = _site(render, tmp_path, site)
     r = _land(out, site)
-    if site == "3":
-        assert r.returncode == 1 and "is checked out in" in r.stdout + r.stderr, r.stdout + r.stderr
-        return
     assert r.returncode == 0, r.stdout + r.stderr
     landed = _main(out, bare, site)
     assert len(_parents(out, landed)) == 1
@@ -379,17 +379,6 @@ def test_moved_main_refuses_the_landing(render, tmp_path):
     tip = _rev(out, "feature")
     assert _remote(bare) == tip and len(_parents(out, tip)) == 1  # the racer's push, no L
     assert _git(out, "status", "--porcelain").stdout == ""
-
-
-def test_local_landing_is_compare_and_swap(render, tmp_path):
-    """AC-9: site 4, the local default moves right before the update of main: the
-    compare-and-swap refuses and nothing moves."""
-    out, _bare = _site(render, tmp_path, "4")
-    env = _fake_git(tmp_path, 'if [ "$1" = update-ref ] && [ "$2" = refs/heads/main ]; then '
-                              '"$REAL" update-ref refs/heads/main HEAD~1; fi')
-    r = _land(out, "4", env=env)
-    assert r.returncode == 1 and "is no longer at" in r.stderr, r.stdout + r.stderr
-    assert _rev(out, "refs/heads/main") == _rev(out, "feature~1")
 
 
 # --- M1: the landing through the real merge push ---------------------------------------
@@ -500,11 +489,13 @@ def test_the_validated_oid_is_pushed_not_a_moving_ref(render, tmp_path):
     assert t in _first_parents(out, _remote(bare))
 
 
-def test_local_landing_refuses_a_tree_the_suite_dirtied(render, tmp_path):
-    """r1 #4: site 4, the suite rewrites a tracked file and passes: main does not move."""
-    out, _bare = _site(render, tmp_path, "4")
-    t = _rev(out, "refs/heads/main")
-    script = _script(tmp_path, "echo 'w = 2' > app/widget.py\n")
-    r = _land(out, "4", script)
-    assert r.returncode == 1 and "not clean" in r.stdout + r.stderr, r.stdout + r.stderr
-    assert _rev(out, "refs/heads/main") == t
+def test_rollback_keeps_work_made_during_the_push(render, tmp_path):
+    """r2 #2: site 1, the leased push fails while a commit lands on the branch: finish does not
+    reset the branch over that commit, and says what is left."""
+    out, bare = _site(render, tmp_path, "1")
+    _merge_main_by_hand(out, bare, tmp_path, "1")
+    env = _fake_git(tmp_path, 'case "$*" in *force-with-lease*) '
+                              '"$REAL" commit -q --allow-empty -m concurrent; exit 1;; esac')
+    r = _land(out, "1", env=env)
+    assert r.returncode == 1 and "not reset" in r.stderr, r.stdout + r.stderr
+    assert _git(out, "log", "-1", "--format=%s", "feature").stdout.strip() == "concurrent"

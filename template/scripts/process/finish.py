@@ -744,8 +744,9 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
               "suite: pass --tests <command> (nothing applied)")
         return 1
     upstream = landing.snapshot.target_ref if landing else _upstream(default, local_only)
-    # v2.139 M1 (#536, #394 for finish): armed, never on an umbrella landing (its lease push is the base)
-    armed_merge = landing is None and _finish_merge_armed(root)
+    # v2.139 M1 (#536, #394 for finish): armed, never on an umbrella landing (its lease push is the
+    # base) and never without a remote (sites 3–4 cut at code review round 2: the local landing is the base)
+    armed_merge = landing is None and not local_only and _finish_merge_armed(root)
     tip_t: str | None = None  # main's tip T, taken once after the fetch (armed only)
     # 1. archive the branch-owned plans ON the branch
     to_archive = list(getattr(check, "last_archive", []))
@@ -782,11 +783,11 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         if not local_only and not _sh(root, ["git", "fetch", "-q", "origin", default]):
             return 1
         if armed_merge:
-            tip_t = _git("rev-parse", "--verify", "--quiet", _main_ref(default, local_only))
+            tip_t = _git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{default}")
         onto = tip_t or upstream
         behind = _git("rev-list", "--count", f"{branch}..{onto}")
         if behind and behind != "0":
-            saved = _git("rev-parse", "--verify", "HEAD") if armed_merge and not local_only else None
+            saved = _git("rev-parse", "--verify", "HEAD") if armed_merge else None
             if not _sh(root, ["git", "rebase", "-q", onto]):
                 if saved and tip_t and _rebase_conflicted(root):
                     if not _merge_fallback(root, branch, default, saved, tip_t):
@@ -993,8 +994,7 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
     elsewhere = integration_checkout is not None and integration_checkout.resolve() != root.resolve()
     armed_merge = armed_merge and landing is None  # an umbrella landing found late keeps the base
     if local_only:
-        return _merge_locally(root, branch, default, integration_checkout if elsewhere else None,
-                              tip=tip_t if armed_merge else None, armed=armed_merge)
+        return _merge_locally(root, branch, default, integration_checkout if elsewhere else None)
     if not landing and not _landing_hold_clear(root, branch):
         return 1
     if armed_merge:
@@ -1085,11 +1085,6 @@ def _finish_merge_armed(root: Path) -> bool:
     return bool(((cfg or {}).get("checks") or {}).get("finish_merge"))
 
 
-def _main_ref(default: str, local_only: bool) -> str:
-    """Where main's tip T is read: origin's tracking ref, or the local default without a remote."""
-    return f"refs/heads/{default}" if local_only else f"refs/remotes/origin/{default}"
-
-
 def _rebase_conflicted(root: Path) -> bool:
     """The failed rebase stopped on unmerged paths: a rebase is in progress and git names one."""
     gitdir = _git("rev-parse", "--absolute-git-dir")
@@ -1157,7 +1152,7 @@ def _land_from_tip(root: Path, branch: str, default: str, tip: str | None, other
     if tip is None:
         print(f"finish: origin/{default}'s tip was not read after the fetch — nothing merged", file=sys.stderr)
         return False
-    if _git("rev-parse", "--verify", "--quiet", _main_ref(default, False)) != tip:
+    if _git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{default}") != tip:
         print("finish: main moved during the run — run finish again (nothing merged)", file=sys.stderr)
         return False
     target = _landing_target(branch, default, tip)
@@ -1169,6 +1164,13 @@ def _land_from_tip(root: Path, branch: str, default: str, tip: str | None, other
             return False
         if not _push_landing(root, default, tip, target, route):
             if target != head:
+                now = _git("rev-parse", "--verify", "HEAD")
+                if now != target or _git("status", "--porcelain") != "":
+                    print(f"finish: {branch} moved or the checkout changed during the push (HEAD is "
+                          f"{(now or 'unreadable')[:12]}, the landing was {target[:12]}) — not reset; "
+                          f"{branch} keeps what is there, its tip before the landing was {head[:12]}",
+                          file=sys.stderr)
+                    return False
                 _sh(root, ["git", "reset", "-q", "--keep", head])
             print(f"finish: {branch} is back at its tip", file=sys.stderr)
             return False
@@ -1194,8 +1196,8 @@ def _origin_tip(default: str) -> str | None:
 
 def _push_landing(root: Path, default: str, tip: str, target: str, route: dict[str, str]) -> bool:
     """Push exactly the validated `target` OID to origin's `default`, leased on `tip`. True only
-    when origin was at `tip`, the push updated the ref (never `up to date`), and a fresh
-    `ls-remote` reads `target` afterwards; anything else refuses with nothing recorded."""
+    when origin was at `tip` and git reports the ref updated (` ` or `+`): that is the landing.
+    `up to date` and a failed push refuse with nothing recorded."""
     dest = f"refs/heads/{default}"
     refused = "the landing is refused: no landing recorded, nothing deleted"
     if (now := _origin_tip(default)) != tip:
@@ -1215,10 +1217,6 @@ def _push_landing(root: Path, default: str, tip: str, target: str, route: dict[s
     if proc.returncode != 0 or flags not in ([" "], ["+"]):
         print(f"finish: the push of {default} from {tip[:12]} did not update it (origin moved, it was "
               f"already published, or its push hook refused) — {refused}", file=sys.stderr)
-        return False
-    if (now := _origin_tip(default)) != target:
-        print(f"finish: origin's {default} is not the validated {target[:12]} after the push (it reads "
-              f"{(now or 'nothing')[:12]}) — {refused}", file=sys.stderr)
         return False
     return True
 
@@ -1357,8 +1355,7 @@ def _by_hand() -> str:
             + "".join(f"\nfinish: then $ {step}" for step in steps))
 
 
-def _merge_locally(root: Path, branch: str, default: str, other: Path | None, *,
-                   tip: str | None = None, armed: bool = False) -> int:
+def _merge_locally(root: Path, branch: str, default: str, other: Path | None) -> int:
     """The merge of a repository without a remote (#330). Nothing is pushed, so no
     pre-push runs the gates: they run here first, with the merge target, as the
     push to main would run them — red merges nothing; a green check() of this
@@ -1367,9 +1364,6 @@ def _merge_locally(root: Path, branch: str, default: str, other: Path | None, *,
     checkout that holds `default` when it is not this one: the fast-forward
     happens there, and this branch stays (it is checked out here)."""
     target = f"refs/heads/{default}"
-    if armed and other is not None:  # M1 site 3: no conditional update under another checkout's index
-        print(f"finish: {default} is checked out in {other} — land from there (nothing merged)", file=sys.stderr)
-        return 1
     if _seen_green(target):
         print(f"finish: the gates ran green in this run on this HEAD with the merge target "
               f"{target}, on a clean tree — not run again")
@@ -1384,27 +1378,7 @@ def _merge_locally(root: Path, branch: str, default: str, other: Path | None, *,
     if not _landing_hold_clear(root, branch):
         return 1
     previous = _git("rev-parse", "--verify", target)
-    if armed:  # M1 site 4: a compare-and-swap on the ref from `tip`, while the branch is checked out
-        if _git("status", "--porcelain", "--untracked-files=no") != "":
-            print(f"finish: the worktree is not clean after the suite — {default} does not move "
-                  "(nothing merged)", file=sys.stderr)
-            return 1
-        if tip is None or previous != tip:
-            print("finish: main moved during the run — run finish again (nothing merged)", file=sys.stderr)
-            return 1
-        landing = _landing_target(branch, default, tip)
-        if landing is None:
-            return 1
-        if not _sh(root, ["git", "update-ref", target, landing, tip]):
-            print(f"finish: {default} is no longer at {tip[:12]} — nothing merged", file=sys.stderr)
-            return 1
-        if not _sh(root, ["git", "checkout", "-q", default]):
-            return 1
-        _observe_landing(root, tip, landing, branch)
-        _done(root, branch)
-        kept = "" if _sh(root, ["git", "branch", "-d", branch]) else (
-            f" `git branch -d {branch}` failed — it is checked out in another worktree; delete it there.")
-    elif other is not None:
+    if other is not None:
         if _git("merge-base", "--is-ancestor", default, "HEAD") is None:
             print(f"finish: {default} is not an ancestor of HEAD — rebase onto {default} "
                   f"and retry", file=sys.stderr)

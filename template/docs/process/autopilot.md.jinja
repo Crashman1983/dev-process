@@ -421,8 +421,8 @@ fallback merge.
 
 **`finish` merge fallback (opt-in).** With
 `"checks": {"finish_merge": true}` in `testing.local.json`, `finish --apply`
-reads main's tip once, right after its fetch. Without a remote, it reads
-the local default instead.
+reads main's tip once, right after its fetch. Without a remote, `finish`
+lands as before.
 - **A conflicting rebase.** If the rebase onto that tip stops on unmerged
   paths, `finish` aborts it and checks that the branch is back where it
   was. If git's own merge of main is clean, `finish` commits that merge
@@ -430,14 +430,13 @@ the local default instead.
   gates then judge the branch again, as after a rebase. If the merge
   conflicts too, `finish` stops and the branch is unchanged.
 - **The first-parent rule.** Main moves only from the tip `finish` read,
-  through a lease push, or a compare-and-swap of the ref without a remote.
+  through a lease push of the exact commit it checked.
   A branch whose first-parent chain holds that tip fast-forwards main. A
   branch that merged main lands as
   `merge: <branch> into <default> (finish)`, with the old tip as first
   parent and the branch's own tree.
 - **When it stops.** It stops when main moved during the run, when the
-  branch lacks the tip, and when the default is checked out in another
-  checkout without a remote.
+  branch lacks the tip, and when the push does not update main.
 
 An umbrella landing keeps its own lease push.
 
