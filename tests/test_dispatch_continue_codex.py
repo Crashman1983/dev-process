@@ -837,3 +837,79 @@ class CodexWork:
                 "holds": sorted(str(h.get("reason")) for h in self.d.open_holds(self.out)
                                 if json.dumps(h, sort_keys=True) not in mark),
                 "record": None if rec is None else {k: rec.get(k) for k in keep}}
+
+
+# --- AC-13: end to end on the shipped Codex policy -------------------------------------------------
+
+@pytest.mark.parametrize("case", ["tier2", "tier3", "tier3-model", "tier2-no-carry"])
+def test_tier3_codex_plan_review_execute_resumes_with_documented_flags(lab, capsys, home, monkeypatch, case):
+    """AC-13: the shipped Codex model policy through the real drain and model resolution, armed with
+    `repair`, `continue`, `continue_codex` and `carry`: (a) a Tier 2 `plan --harness codex` resumes at
+    its execute; (b) Tier 3 starts fresh (`model-changed`, the shipped models differ); (c) Tier 3 with
+    `--model <the execute model>` at the plan resumes (`carry` takes the model along); (d) without
+    `carry`, Tier 2 starts fresh (`harness-changed`)."""
+    out, d, codex, spy, _norm = lab(branch=BRANCH)
+    fake_codex(Path(os.environ["PATH"].split(os.pathsep)[0]), models=("gpt-6-sol", "gpt-6-astra", "gpt-6-luna"))
+    flags = {"repair": True, "continue": True, "continue_codex": True, "carry": case != "tier2-no-carry",
+             "tier2_review": True}  # a Tier 2 plan reaches a dispatched plan review only with it
+    _local_policy(out, {"autopilot": flags})
+    monkeypatch.setattr(d, "plan_gates", lambda *_a, **_k: None)
+    monkeypatch.setattr(d, "route_review", lambda *_a, **_k: None)
+    tier = 3 if case.startswith("tier3") else 2
+    kw = {"model": "gpt-6-sol"} if case == "tier3-model" else {}
+    got = _start(d, spy, capsys, root=out, issue=7, branch=BRANCH, phase="plan", tier=tier, harness="codex", **kw)
+    assert got["rc"] == 0, got
+    rec = _record(d, out, BRANCH)
+    wt = Path(rec["worktree"])
+    head = _commit(wt, PLAN, f"# seam\n\ntier: {tier}\nissue: #7\n\n## Decisions\n", "plan")
+    (Path(rec["evidence"]) / "capture.json").write_text(json.dumps(
+        {"invocation": rec["invocation"], "pid": rec["pid"], "pid_start": rec["pid_start"], "thread_id": THREAD,
+         "head_alive": head}))
+    day = home / ".codex/sessions/2026/12/20"
+    day.mkdir(parents=True)
+    (day / f"rollout-2026-12-20T16-19-58-{THREAD}.jsonl").write_text("{}\n")
+
+    def tick():
+        real = d.drain
+        monkeypatch.setattr(d, "drain", lambda *_a, **_k: 0)
+        try:
+            assert d.chain(out) == 0, capsys.readouterr()
+        finally:
+            monkeypatch.setattr(d, "drain", real)
+
+    def report(state):
+        time.sleep(1.1)
+        d._report.write_report(out, state, issue=7, note="", worker=BRANCH)
+
+    def ended(r):  # the supervisor ended: its stand-in gone, its receipt written
+        spy.reap()
+        if r.get("evidence"):
+            (Path(r["evidence"]) / "terminal.json").write_text(json.dumps(
+                {"invocation": r["invocation"], "pid": r["pid"], "pid_start": r["pid_start"], "exit_code": 0,
+                 "outcome": "completed", "attempt": 1}))
+
+    report("planned")
+    ended(rec)
+    tick()
+    [review] = [e for e in d.queue_load(out) if e.get("branch") == BRANCH]
+    assert review["phase"] == "review" and review["author_session"]["session"] == THREAD, review
+    d.drain(out)
+    rrec = _record(d, out, BRANCH)
+    assert rrec["phase"] == "review", rrec
+    _plan_pass(wt, rrec["model"], tier)
+    report("review-pass")
+    ended(rrec)
+    tick()
+    [execute] = [e for e in d.queue_load(out) if e.get("branch") == BRANCH]
+    assert execute["phase"] == "execute" and execute.get("continue_of"), execute
+    capsys.readouterr()
+    d.drain(out)
+    said = capsys.readouterr().out
+    erec = _record(d, out, BRANCH)
+    assert erec is not None and erec["phase"] == "execute", said
+    if case in ("tier2", "tier3-model"):
+        argv = json.loads((Path(erec["evidence"]) / "launch.json").read_text())["argv"]
+        assert argv[1:3] == ["exec", "resume"] and argv[-2] == THREAD and erec["resumed"] is True, (argv, said)
+    else:
+        why = "model-changed" if case == "tier3" else "harness-changed"
+        assert f"continue → fresh ({why})" in said, said
