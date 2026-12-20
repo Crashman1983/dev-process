@@ -4415,7 +4415,8 @@ def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
                        else spec.policy.get("timeout_minutes", 120))
             rec.update(codex_run.launch(_records_dir(root) / "codex", spec.argv, spec.worktree,
                                         git_environment(_codex_env(spec.extra)), rec, deadline_s=60 * int(minutes),
-                                        review_start_path=spec.review_path))
+                                        review_start_path=spec.review_path,
+                                        **({"bind": spec.bind} if getattr(spec, "bind", None) else {})))
             rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
             _launch_handle(spec, rec["invocation"])
             _write_record(root, branch, rec)
@@ -5171,6 +5172,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # cleared plan review resumes it, or starts fresh with the visible reason
     session_id: str | None = None
     continuing: dict | None = None
+    codex_capture = False  # the Codex arm: the supervisor captures a plan's thread (W2)
     if continue_armed(root):
         if phase == "plan" and not remote and launcher == "claude" and runner == "detached" \
                 and entry.resume is not None:
@@ -5182,12 +5184,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                       "(own-session-flags); no session id chosen")
             else:
                 argv, session_id = captured, chosen
+        elif phase == "plan" and not remote and launcher == "codex" and runner == "detached":
+            codex_capture = continue_codex_armed(root) and not _launchers.codex_auto_approved(root, "plan")
         elif phase == "execute":
             continuing = continue_admission(
                 root, continue_of, issue=issue, branch=branch, argv=argv, launcher=launcher,
                 resumable=entry.resume is not None, remote=remote, runner=runner,
                 plain=not (quick or warm or fix_round or _resume is not None),
-                records_now=all_records)
+                records_now=all_records, model=model)
             if continuing["cohort"] == "refused":
                 if not dry_run:
                     _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
@@ -5195,6 +5199,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                       "on a cleared plan", file=sys.stderr)
                 return 3
             if continuing["cohort"] == "continued":  # the slot shapes the argv after the sync (W4/W5)
+                if continuing["row"].get("harness") == "codex":
+                    session_id = continuing["session"]  # the record names the thread (`session-live`)
                 print(f"dispatch: continue → resuming the plan author's session {continuing['session']}")
             elif continue_of is not None:
                 print(f"dispatch: continue → fresh ({continuing['reason']})")
@@ -5279,8 +5285,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return 3
 
         try:
-            argv = entry.shape(root, argv, phase)  # the entry's own flags (K3, A1), then its strict shape
-            codex_binary = entry.check(root, argv, model, phase, effort, preview=dry_run)
+            cap = {"capture": True} if codex_capture else {}  # #558: `--json` on a captured Codex plan
+            argv = entry.shape(root, argv, phase, **cap)  # the entry's own flags (K3, A1), then its strict shape
+            codex_binary = entry.check(root, argv, model, phase, effort, preview=dry_run, **cap)
             if not codex and not shutil.which("bwrap"):
                 raise ValueError("no bwrap on this host — an agy review runs only inside the read-only sandbox")
             if codex and remote and not dry_run:  # no worktree on this host: the main checkout is all there is to ask
@@ -5478,7 +5485,13 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if plan_review and (author := _valid_author(author_session)) and continue_armed(root):
             rec["author_session"] = author  # continue (#558): the plan author rides along, never resumed
         if continuing is not None and continuing["cohort"] == "continued":
-            rec["continue_of"] = continuing["cont"]
+            if continuing["row"].get("harness") == "codex":  # the supervisor proves the thread (W6)
+                rec["resumed"] = True  # no `continue_of`: the claude failure writers never see it
+                spec.bind = {"resume": continuing["session"]}
+            else:
+                rec["continue_of"] = continuing["cont"]
+        if codex_capture:
+            spec.bind = {"capture": True}  # W2: `launch.json`'s continue key, never the record
         # Q: the commit the session starts on — the rework session of an owner veto is the one
         # whose own plans already held the open rework line here (owner_questions.veto_state)
         start_head = _out(wt, "rev-parse", "HEAD")
@@ -9714,7 +9727,9 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # Codex complete, stream C: the steward's harness, model and effort travel (`carry`)
                    "carry",
                    # Codex complete, stream A1: `--approve-for-me` in writable supervised Codex phases
-                   "codex_auto_approval")
+                   "codex_auto_approval",
+                   # close the chain, stream W: continue the Codex plan author's thread (#558)
+                   "continue_codex")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
@@ -9760,6 +9775,8 @@ def _check_autopilot(block: object, name: str) -> None:
     if block.get("continue") is True and block.get("repair") is not True:
         # a resumed launch runs only under the drain's pre-spawn veto check (`autopilot.repair`)
         raise SystemExit(f"dispatch: {name} `autopilot.continue` requires `autopilot.repair`")
+    if block.get("continue_codex") is True and block.get("continue") is not True:
+        raise SystemExit(f"dispatch: {name} `autopilot.continue_codex` requires `autopilot.continue`")
     if block.get("carry") is True and block.get("repair") is not True:
         # a carried successor runs only through the handoff step and the drain's veto check
         raise SystemExit(f"dispatch: {name} `autopilot.carry` requires `autopilot.repair`")
@@ -9803,7 +9820,7 @@ def autopilot_flag(root: Path, name: str) -> bool:
 # --- continue (`autopilot.continue`, #558): the execute after a cleared plan review resumes the
 # plan author's own session. Off (absent): no argv flag, field, ledger row, check or refusal.
 CONTINUE_FILE = "continue.jsonl"  # in the records folder: `session` and `launch` rows, append-only
-CONTINUE_HARNESSES = ("claude",)  # the codex arm is cut: an armed codex execute starts fresh
+CONTINUE_HARNESSES = ("claude",)  # plus `codex` while `autopilot.continue_codex` is armed
 CONTINUE_COHORTS = ("continued", "fresh-ineligible", "refused", "resume-failed")
 _OWN_SESSION_FLAGS = ("--session-id", "--resume", "-r", "-c", "--continue")
 _SESSION_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{7,79}")
@@ -9817,6 +9834,14 @@ def continue_armed(root: Path) -> bool:
     except (Exception, SystemExit):  # noqa: BLE001
         return False
     return block.get("continue") is True and block.get("repair") is True
+
+
+def continue_codex_armed(root: Path) -> bool:
+    """`autopilot.continue_codex` beside an armed `continue` (the policy load refuses it alone)."""
+    try:
+        return continue_armed(root) and autopilot_settings(root).get("continue_codex") is True
+    except (Exception, SystemExit):  # noqa: BLE001
+        return False
 
 
 def continue_rows(root: Path) -> list[dict]:
@@ -9887,10 +9912,26 @@ def _continue_session_row(root: Path, rec: dict) -> dict | None:
     `author_session` (the id and the plan blobs at the session's end head), None when either
     cannot be read. The same row is not written twice (a redone handoff)."""
     session, wt = rec.get("session_id"), rec.get("worktree")
-    if not (isinstance(session, str) and _SESSION_ID.fullmatch(session) and isinstance(wt, str) and wt):
+    harness = "claude"
+    if rec.get("harness") == "codex" and not rec.get("approval"):
+        # the Codex arm (W3): the thread and the head the supervisor saw the worker alive at, only
+        # while live HEAD is still that head — any later commit gives no row (a fresh execute)
+        if not continue_codex_armed(root):
+            return None
+        import _dispatch_codex as codex_run  # noqa: PLC0415
+
+        got = codex_run.capture(rec)
+        if got is None or not (isinstance(wt, str) and wt):
+            return None
+        session, harness = got["thread_id"], "codex"
+        end_head = _out(Path(wt), "rev-parse", "HEAD")
+        if end_head != got["head_alive"]:
+            return None
+    elif not (isinstance(session, str) and _SESSION_ID.fullmatch(session) and isinstance(wt, str) and wt):
         return None
+    else:
+        end_head = _out(Path(wt), "rev-parse", "HEAD")
     branch = str(rec.get("branch") or "")
-    end_head = _out(Path(wt), "rev-parse", "HEAD")
     if not (branch and _review.GIT_SHA.fullmatch(end_head)):
         return None
     try:
@@ -9905,7 +9946,7 @@ def _continue_session_row(root: Path, rec: dict) -> dict | None:
     if not blobs or not all(blobs.values()):
         return None
     row = {"kind": "session", "session": session, "issue": rec.get("issue"), "branch": branch, "worktree": wt,
-           "harness": "claude", "launcher": rec.get("launcher"),
+           "harness": harness, "launcher": rec.get("launcher"),
            "model": rec.get("model"), "start_head": rec.get("start_head"), "end_head": end_head,
            "plan_blobs": blobs, "launch_id": rec.get("launch_id")}
     same = ("session", "end_head", "plan_blobs", "branch")
@@ -9989,7 +10030,8 @@ def _continue_transcript(row: dict) -> bool:
 
 
 def continue_admission(root: Path, cont: object, *, issue: int, branch: str, argv: list[str], launcher: str,
-                       resumable: bool, remote: bool, runner: str, plain: bool, records_now: list[dict]) -> dict:
+                       resumable: bool, remote: bool, runner: str, plain: bool, records_now: list[dict],
+                       model: str | None = None) -> dict:
     """W3 (armed, execute): the cohort of this start. `refused` (rc 3, nothing spawned): a
     `continue_of` whose committed plan is not cleared at its tip. A re-validation miss is
     `fresh-ineligible` with its reason, the base's fresh start; every check reads state the
@@ -10015,7 +10057,7 @@ def continue_admission(root: Path, cont: object, *, issue: int, branch: str, arg
     row = rows[-1]
     if row.get("issue") != issue or row.get("branch") != branch:
         return miss("issue-or-branch")
-    if row.get("harness") not in CONTINUE_HARNESSES:
+    if row.get("harness") not in (*CONTINUE_HARNESSES, *(("codex",) if continue_codex_armed(root) else ())):
         return miss("harness-unsupported")
     if remote or runner != "detached" or not plain:
         return miss("not-local-headless")
@@ -10040,11 +10082,36 @@ def continue_admission(root: Path, cont: object, *, issue: int, branch: str, arg
         return miss("harness-unsupported")
     if any(r.get("alive") and r.get("session_id") == cont["session"] for r in records_now):
         return miss("session-live")
+    if row.get("harness") == "codex":  # W4: the Codex arm's own checks
+        if _launchers.codex_auto_approved(root, "execute"):
+            return miss("approval-on-resume")
+        if model != row.get("model"):
+            return miss("model-changed")
+        if codex_own_session_flags(argv):
+            return miss("own-session-flags")
+        if not _codex_rollout(cont["session"]):
+            return miss("transcript-missing")
+        return {**out, "cohort": "continued", "reason": None, "cont": cont, "row": row}
     if own_session_flags(argv):
         return miss("own-session-flags")
     if not _continue_transcript(row):
         return miss("transcript-missing")
     return {**out, "cohort": "continued", "reason": None, "cont": cont, "row": row}
+
+
+def codex_own_session_flags(argv: list[str]) -> bool:
+    """A Codex template that already resumes (`resume` right after `exec`) or picks `--last`;
+    `-c key=value` is a setting, not a session flag."""
+    at = _binary_word(argv, "codex")
+    return any(a == "--last" for a in argv) or (at is not None and argv[at + 1:at + 3] == ["exec", "resume"])
+
+
+def _codex_rollout(thread: str) -> bool:
+    """The thread's rollout is on this host (`$CODEX_HOME/sessions`, default `~/.codex`)."""
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    return bool(_SESSION_ID.fullmatch(thread)) and any(
+        glob.iglob(os.path.join(glob.escape(home), "sessions", "**", f"rollout-*-{glob.escape(thread)}.jsonl"),
+                   recursive=True))
 
 
 def continue_resume_argv(root: Path, entry, state: dict, argv: list[str], *, model: str,
@@ -12881,7 +12948,7 @@ def _chain(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> 
                          dry_run=dry_run)
             continue
         row, ctx = _chain_context(root, rec, reports, dry_run, service_tick=service_tick)
-        result = globals()[row.judge](ctx)
+        result = _resume_unproven(row, ctx) or globals()[row.judge](ctx)
         if isinstance(result, Hold):
             if result.msg:
                 print(result.msg, file=sys.stderr if result.stream == "stderr" else sys.stdout)
@@ -12891,6 +12958,29 @@ def _chain(root: Path, *, dry_run: bool = False, service_tick: bool = False) -> 
     if not dry_run and _repair_armed_quiet(root):
         repair_train_drops(root)  # U1.4 train.dropped rows, before the drain launches
     return 0 if dry_run else drain(root, True)
+
+
+# the rows a resumed Codex run's proof check comes after (W6): the owner veto still wins
+_BEFORE_PROOF = ("remote.review", "remote", "unknown", "owner-veto.return")
+
+
+def _resume_unproven(row: Row, ctx: ChainContext) -> Hold | None:
+    """The pre-row proof check (#558, W6): a record that names a resume (`resumed`, written before
+    its spawn) with any report is judged only once the supervisor's `proof.json` names its bound
+    thread. A missing or unreadable binding is no proof. It holds and writes, stops and queues nothing;
+    a record without `resumed` is judged as on the base."""
+    if ctx.record.get("resumed") is not True or ctx.report is None or row.name in _BEFORE_PROOF:
+        return None
+    import _dispatch_codex as codex_run  # noqa: PLC0415
+
+    try:
+        proven = codex_run.proven(ctx.record)
+    except Exception:  # noqa: BLE001 — unreadable evidence is no proof
+        proven = False
+    if proven:
+        return None
+    return Hold(f"dispatch: {ctx.record.get('branch')} — resume-unproven: the supervisor has not proven the "
+                "resumed thread; nothing advances (the steward looks)", "stderr", "resume-unproven", "steward")
 
 
 def _same_chain_session(root: Path, rec: dict, *, for_offer: bool, for_remote_review: bool = False) -> bool:

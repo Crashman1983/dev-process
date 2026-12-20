@@ -561,7 +561,7 @@ def test_resumed_run_is_judged_as_a_fresh_execute(lab, capsys, home, monkeypatch
             if what == "report":
                 c.report(arg)
             elif what == "receipt":
-                c.receipt("completed" if arg == 0 else "failed", arg, verified=True)
+                c.end("completed" if arg == 0 else "failed", arg, verified=True)  # the supervisor ended
             elif what == "vanish":
                 c.spy.reap()
                 c.mp.setattr(c.d, "_same_process", lambda _r: False)
