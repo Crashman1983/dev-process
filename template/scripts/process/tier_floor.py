@@ -115,32 +115,32 @@ def _worktree_arms(root: Path) -> bool:
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
-            return True  # unreadable: it may arm — the stricter key
+            continue  # no JSON: it arms nothing, as the review gate reads it
         if isinstance(layer, dict):
             data = _merged(data, layer)
     rules = data.get(POLICY_KEY)
     return isinstance(rules, dict) and rules.get(FLAG) is True
 
 
-def stamp_part(root: Path, shas: str) -> str:
-    """What a reusable green stamp must also name: the destination's old SHAs, while the
-    floor is armed at any layer (the checkout, the trusted refs, the destination commit) —
-    a green of one head with another destination covered another range. '' otherwise
-    (unarmed, or no SHA known): the stamp keys stay the base's."""
+def skips_stamps(root: Path, shas: str) -> bool:
+    """Does this push bypass the reusable green stamps (#275, code review round 2)? Yes
+    while the floor is armed at any readable layer (the checkout, the trusted refs, the
+    destination commit) and the destination's old SHA is known: a green of one head says
+    nothing about another range or other trusted rules. No otherwise — the base's stamps.
+    What cannot be read here arms nothing, as in the review gate."""
     known = shas.split()
     if not known:
-        return ""
+        return False
     try:
         from check_review import merge_base  # noqa: PLC0415
         try:
             base = merge_base(root)
         except Exception:  # noqa: BLE001 — an ambiguous fork: the other refs
             base = None
-        armed = _worktree_arms(root) or arming(
+        return _worktree_arms(root) or arming(
             root, trusted_refs(root, base, tuple(s for s in known if s.strip("0"))))[0]
-    except Exception:  # noqa: BLE001 — cannot tell: name the destination (no stale reuse)
-        armed = True
-    return f"floor-dest={' '.join(known)}" if armed else ""
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def project_rules(root: Path, refs: list[str]) -> tuple[list[Rule], str]:

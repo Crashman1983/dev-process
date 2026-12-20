@@ -164,12 +164,12 @@ def _remote_shas(root: Path, lines: list) -> dict[str, str]:
     return {PUSH_REMOTE_SHAS_ENV: " ".join(dict.fromkeys(shas))} if shas else {}
 
 
-def _floor_stamp(root: Path, lines: list) -> str:
-    """The armed tier floor's part of the SHA stamp key (#275): the destination's old SHAs,
-    '' while unarmed or with no SHA known — the base's key."""
+def _floor_skips_stamps(root: Path, lines: list) -> bool:
+    """The armed tier floor with a known destination SHA (#275): this push neither reads
+    nor writes a stamp; False — the base — while unarmed or with no SHA known."""
     import tier_floor  # noqa: PLC0415
 
-    return tier_floor.stamp_part(root, _remote_shas(root, lines).get(PUSH_REMOTE_SHAS_ENV, ""))
+    return tier_floor.skips_stamps(root, _remote_shas(root, lines).get(PUSH_REMOTE_SHAS_ENV, ""))
 
 
 def _gates(root: Path, env: dict[str, str], targets: list[str], *,
@@ -688,8 +688,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
     if tainted:
         line_suffix = None
     hp = line_suffix or ""
-    floor = _floor_stamp(root, lines)  # #275: '' unarmed — the base's key
-    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}" + (f" {floor}" if floor else "")
+    floor_skip = _floor_skips_stamps(root, lines)  # #275: no stamp read or written
+    sha_key = f"sha {head} {klass} {scope} {proved} {form_key}{hp}"
     tree_proof = f"tree {tree} {klass} {scope} {proved}" if tree else ""
     tree_key = f"{tree_proof} {form_key}{hp}" if tree_proof else ""
     # #499: what a green selection run of this push proved — the configuration and
@@ -702,7 +702,7 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
     # a publication never reuses evidence: no stamp is read (SHA, tree, delta) and no
     # certificate is looked up below — its tests run fresh
     stamps = (_stamps(root) if not skips and suffix is not None and cacheable_base and line_suffix is not None
-              and not publish_home else set())
+              and not publish_home and not floor_skip else set())
     sha_hit = bool(head) and sha_key in stamps
     if sha_hit and not armed["reuse_gates"]:
         _say(f"{head[:10]} passed this push before ({klass}, {scope}) — nothing to run")
@@ -821,7 +821,8 @@ def _run(root: Path, lines: list, env: dict[str, str], ran: dict, url: str | Non
             keys += [tree_key] if tree_key else []
             if selected and not owed and reach and scope == "code" and klass == "branch":
                 keys.append(f"reach {head} branch {scope} {reach}")
-            _write_stamps(root, keys)
+            if not floor_skip:
+                _write_stamps(root, keys)
             if notes:
                 _say(f"stamp written — uncommitted notes left aside ({notes} file(s))")
     if suppressed:  # no green route at all: a publish proof reads "unknown", never "green"

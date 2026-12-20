@@ -151,39 +151,48 @@ def key(shas):
         env["PROCESS_PUSH_REMOTE_SHAS"] = shas
     ctx = g._stamp_context(Path("."), ["probe"], {"probe": (None, [sys.executable, "scripts/probe.py"])},
                            {"probe": {"command": ["scripts/probe.py"]}}, {}, env, None)
-    return ctx[1]
+    return ctx and ctx[1]
 
 def line(sha):
     return merge_route.RefLine("refs/heads/feature", "f" * 40, "refs/heads/main", sha)
 
-a, b = sys.argv[1], sys.argv[2]
-print(json.dumps({"gate": [key(""), key(a), key(b)],
-                  "push": [pre_push._floor_stamp(Path("."), []), pre_push._floor_stamp(Path("."), [line(a)]),
-                           pre_push._floor_stamp(Path("."), [line(b)])]}))
+sha = sys.argv[1]
+print(json.dumps({"gate": [key(""), key(sha)],
+                  "push": [pre_push._floor_skips_stamps(Path("."), []),
+                           pre_push._floor_skips_stamps(Path("."), [line(sha)])]}))
 """
 
 
-@pytest.mark.parametrize("armed", [True, False])
-def test_cached_green_does_not_cover_a_different_destination_range(render, tmp_path, armed):
-    """A green stamp of one head, taken with the destination after a gate change, must not
-    answer a push of that head whose destination stands before it: both stamp keys name
-    the destination's old SHA while the floor is armed, and are the base's otherwise."""
-    r = Repo(render, tmp_path, policy=ARM if armed else None)
-    before = r.add({"scripts/probe.py": "print('ok')\n"}, "chore: probe")
-    after = r.add({"scripts/process/x.py": "X = 1\n"}, "feat: gate")
+def _stamp_keys(root: Path, sha: str) -> dict:
     clean = {k: v for k, v in os.environ.items()
              if not k.startswith(("CI", "GITHUB_", "PROCESS_", "PRE_COMMIT_")) and k != "SKIP_SBOM"}
-    p = subprocess.run([sys.executable, "-c", _STAMP_KEYS, after, before], cwd=r.root, capture_output=True,
-                       text=True, env=clean)
+    p = subprocess.run([sys.executable, "-c", _STAMP_KEYS, sha], cwd=root, capture_output=True, text=True, env=clean)
     assert p.returncode == 0, p.stderr
-    keys = json.loads(p.stdout)
-    none_g, after_g, before_g = keys["gate"]
-    none_p, after_p, before_p = keys["push"]
-    assert none_p == "" and none_g
-    if armed:
-        assert len({none_g, after_g, before_g}) == 3 and len({after_p, before_p}) == 2 and after_p, keys
+    return json.loads(p.stdout)
+
+
+@pytest.mark.parametrize("policy", ["armed", "absent", "invalid-json"])
+def test_cached_green_does_not_cover_a_different_destination_range(render, tmp_path, policy):
+    """Armed with a destination SHA known, the push neither reads nor writes the pre-push SHA
+    stamp nor the gate-runner stamp: a green of one head covered another range or other
+    trusted rules. Unarmed (an absent policy, or one that is no JSON: unarmed, as the
+    review gate reads it), both stamps and their keys are the base's."""
+    r = Repo(render, tmp_path, policy={"armed": ARM, "absent": None, "invalid-json": "{not json"}[policy])
+    r.add({"scripts/probe.py": "print('ok')\n"}, "chore: probe")
+    destination = r.add({"scripts/process/x.py": "X = 1\n"}, "feat: gate")
+    keys = _stamp_keys(r.root, destination)
+    no_sha, with_sha = keys["gate"]
+    assert no_sha and keys["push"][0] is False, keys
+    if policy == "armed":
+        assert with_sha is None and keys["push"][1] is True, keys
+        # a stricter rule at the integration target, HEAD, fork point and destination fixed
+        _git(r.root, "checkout", "-q", "main")
+        r.add({RISK_PATHS: json.dumps(MIGRATIONS)}, "chore: stricter rule")
+        _git(r.root, "checkout", "-q", "feature")
+        keys = _stamp_keys(r.root, destination)
+        assert keys["gate"][1] is None and keys["push"][1] is True, keys
     else:
-        assert none_g == after_g == before_g and after_p == before_p == "", keys
+        assert with_sha == no_sha and keys["push"][1] is False, keys
 
 
 # --- AC-3 -------------------------------------------------------------------------------
