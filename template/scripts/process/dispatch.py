@@ -4835,7 +4835,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # an F2 cell (below) is supervised too: under armed isolation its command carries the effort
     # before the effort checks, so the project's choice (cell or `effort_defaults`) stands
     f2_cell = (named == "codex" and not codex and not remote and phase != "review"
-               and harness_source not in ("flag", "carry"))
+               and harness_source != "flag")
     if codex or f2_cell:
         cell, isolated, why = codex_isolation(root, policy, cell_key, cell, command_of(policy, cell_key, cell))
         if why:
@@ -5016,8 +5016,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if (why := isolate_supervised()):
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
-    if named == "codex" and not codex and not remote and phase != "review" \
-            and harness_source not in ("flag", "carry"):
+    if named == "codex" and not codex and not remote and phase != "review" and harness_source != "flag":
         # F2 (#382): `launcher: "codex"` on the cell runs its `codex` word under the supervisor, as
         # parity does for a review: the strict shape or no start, never unsupervised. Never a
         # review (refused at load), and `--harness` wins: the steward chose that harness

@@ -15,7 +15,6 @@ import pytest
 
 from test_dispatch import _fake_command, _load_dispatch, _repo
 from test_dispatch_codex import review_repo as review_repo  # noqa: F401  (AC-15's fallback)
-from test_dispatch_launch_seam import sup as sup  # noqa: F401  (the F2 case)
 
 FAKE_LINE = ('echo "$PROCESS_PHASE|$PROCESS_MODEL|$PROCESS_EFFORT|$(printf \'%s \' "$@" | tr \'\\n\' \' \' | cut -c1-200)"'
              ' >> {launches}\nexit 0\n')
@@ -822,25 +821,3 @@ def test_flag_off_equals_base(lab, monkeypatch):
     lab.policy({})
     base = _dry_argv(lab, "execute")
     assert base.startswith("dispatch: would start") and _dry_argv(lab, "execute", carry=CARRY) == base
-
-
-def test_a_carried_harness_wins_over_the_codex_launcher_as_the_flag_does(sup, capsys, tmp_path):
-    """The F2 sites read `carry` as `flag`: the steward's carried `claude` is not re-claimed by a
-    `launcher: codex` cell (no supervisor), and the record says `carry`, which the base rule ignores."""
-    from test_dispatch_launch_seam import _local_policy, _record
-    from test_dispatch_launchers import _go, _spawned
-    out, d, _codex, spy, _norm = sup()
-    binary = tmp_path / "bin" / "codex"
-    pol = json.loads((out / "docs/process/model-policy.json").read_text())
-    cell = {"model": "gpt-6-sol", "launcher": "codex",
-            "command": f"{binary} exec --model {{model}} --sandbox workspace-write {{prompt}}"}
-    _local_policy(out, {"tiers": {"2": {**pol["tiers"]["2"], "plan": cell}},
-                        "autopilot": {"repair": True, "carry": True}})
-    run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-widget",
-              carry={"harness": "claude", "model": None, "effort": None})
-    assert run["rc"] == 0, run
-    rec = _record(d, out, "7-widget") or {}
-    assert [c["kind"] for c in _spawned(spy)] == ["popen"] and rec.get("launcher") == "other", (rec, run)
-    assert rec.get("harness") == "claude" and rec.get("harness_source") == "carry" and rec.get("carried") is True
-    assert d.carried_harness(rec, "execute") is None
-    spy.reap()
