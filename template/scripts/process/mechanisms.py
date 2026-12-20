@@ -526,6 +526,29 @@ def _report_issue(ctx: Ctx, work: str, issue: int) -> bool:
     return bool(text) and any(line.strip() == f"issue: #{issue}" for line in text.splitlines())
 
 
+def _on_branch(ctx: Ctx, head: str | None, branch: str) -> bool:
+    """The reviewed commit is on `branch` (its local or origin ref)."""
+    import dispatch  # noqa: PLC0415
+
+    if not head:
+        return False
+    return any(dispatch._git(ctx.root, "merge-base", "--is-ancestor", head, ref).returncode == 0
+               for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
+               if dispatch._git(ctx.root, "rev-parse", "--verify", "-q", ref).returncode == 0)
+
+
+def _code_rounds(ctx: Ctx, issue: int, branch: str) -> int | None:
+    """The code-review starts of `issue` on `branch` after its first execute (the phase history);
+    None when that history has no execute."""
+    import dispatch  # noqa: PLC0415
+
+    starts = dispatch.phase_starts(ctx.root, int(issue), str(branch))
+    first = next((at for phase, at in starts or () if phase == "execute"), None)
+    if first is None:
+        return None
+    return sum(1 for phase, at in starts if phase == "review" and at > first)
+
+
 def _continue_data(ctx: Ctx) -> dict:
     import dispatch  # noqa: PLC0415
 
@@ -537,6 +560,7 @@ def _continue_data(ctx: Ctx) -> dict:
     cohorts = {c: {"n": 0, "rounds": 0, "blockers": 0, "findings": 0, "tokens": 0, "output_tokens": 0,
                    "wall_seconds": 0,
                    "missing": []} for c in CONTINUE_COHORTS}
+    shared = {i for i in {w[0] for w in works} if sum(1 for w in works if w[0] == i) > 1}
     for (issue, branch), cohort in sorted(works.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
         c = cohorts[cohort]
         c["n"] += 1
@@ -545,17 +569,18 @@ def _continue_data(ctx: Ctx) -> dict:
             c["missing"].append({"work": work, "field": "findings", "reason": reports})
         else:
             own = [r for r in reports if not r.unreadable and any(_report_issue(ctx, w, issue) for w in r.works)]
+            if issue in shared:  # one issue, several branches: a report counts for the branch it reviewed
+                own = [r for r in own if _on_branch(ctx, r.head, str(branch))]
             if not own:  # never zero: a work whose reports are elsewhere (a branch) is not counted
                 c["missing"].append({"work": work, "field": "findings", "reason": NO_FINDINGS})
             else:
                 c["blockers"] += sum(1 for r in own for f in r.findings if f.get("sev") == "blocker")
                 c["findings"] += sum(len(r.findings) for r in own)
-                code = [r.round for r in own if r.round is not None
-                        and not any(w.endswith("-plan") for w in r.works)]
-                if code:
-                    c["rounds"] += max(code)
-                else:
-                    c["missing"].append({"work": work, "field": "rounds", "reason": "no numbered code-review report"})
+        rounds = _code_rounds(ctx, issue, branch)
+        if rounds is None:
+            c["missing"].append({"work": work, "field": "rounds", "reason": "no execute in the phase history"})
+        else:
+            c["rounds"] += rounds
         try:
             usage = dispatch.phase_usage_details(ctx.root, int(issue), str(branch))
         except (Exception, SystemExit) as exc:  # noqa: BLE001 — missing, never zero

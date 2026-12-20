@@ -487,6 +487,15 @@ def resume_failed(evidence: Path) -> bool:
     return isinstance(row, dict) and row.get("resume") == RESUME_FAILED
 
 
+def resume_ok(evidence: Path) -> bool:
+    """The receipt verifies the resume: exit zero and the admitted thread (`resume: ok`)."""
+    try:
+        row = json.loads((Path(evidence) / "terminal.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(row, dict) and row.get("resume") == "ok"
+
+
 def _render(line: bytes) -> bytes:
     """One `--json` event as plain text for `stdout.log`: the agent's messages and errors; any
     other event nothing; a line that is no JSON object verbatim."""

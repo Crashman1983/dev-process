@@ -3312,6 +3312,16 @@ class PhaseUsageDetail(NamedTuple):
     compactions: int | None
 
 
+def phase_starts(root: Path, issue: int, branch: str) -> list[tuple[str, int]] | None:
+    """(phase, started) of each start of `issue` on `branch`, oldest first; None without a history."""
+    history = _load_json_dict(common_dir(root) / DISPATCH_DIR / "phases" / f"{issue}.json")
+    branches = history.get("branches") if isinstance(history.get("branches"), dict) else {}
+    if not isinstance(branches.get(branch), dict):
+        return None
+    entry = _branch_entry(dict(history, branches=dict(branches)), branch)
+    return [(str(p), int(at)) for p, at in sorted(entry["starts"], key=lambda s: s[1])]
+
+
 def phase_usage_details(root: Path, issue: int, branch: str,
                         now: float | None = None) -> list[PhaseUsageDetail] | None:
     """Single-pass per-phase wall time, output/input/cache token breakdown and compaction
@@ -9611,7 +9621,11 @@ def _continue_session_row(root: Path, rec: dict) -> dict | None:
         paths = uncleared_plans(root, end_head, branch)
     except Exception:  # noqa: BLE001 — unreadable evidence: no row, the execute starts fresh
         return None
-    blobs = plan_blobs(root, end_head, paths) if paths else {}
+    try:
+        files = continue_plan_files(root, end_head, branch, paths) if paths else []
+    except (OSError, ValueError):
+        return None
+    blobs = plan_blobs(root, end_head, files) if files else {}
     if not blobs or not all(blobs.values()):
         return None
     row = {"kind": "session", "session": session, "issue": rec.get("issue"), "branch": branch, "worktree": wt,
@@ -9622,6 +9636,24 @@ def _continue_session_row(root: Path, rec: dict) -> dict | None:
     if not any(r.get("kind") == "session" and all(r.get(k) == row[k] for k in same) for r in continue_rows(root)):
         _continue_append(root, row)
     return {"session": session, "plan_blobs": blobs}
+
+
+def continue_plan_files(root: Path, head: str, branch: str, plans: list[str] | None = None) -> list[str]:
+    """Every file of the reviewed plans at `head` — what a continued execute binds: the Tier 2+
+    plans (`plans`, else each own one with a tier), every own plan file (Spec Kit's `tasks.md`
+    too) and, in a Spec Kit plan's directory, each file the branch's range touches. Raises
+    ValueError when git cannot say (the caller fails closed)."""
+    paths = set(plans) if plans is not None else {rel for t, rel, _ok in _plan_states(root, head, branch) if t >= 2}
+    paths |= set(own_plans_at(root, head, branch, include_base=True))
+    dirs = sorted({rel.rsplit("/", 1)[0] for rel in paths if rel.startswith("specs/") and rel.count("/") == 2})
+    if dirs:
+        base = _integration_base(root, head)
+        got = _git(root, "diff", "--name-only", "--diff-filter=d", f"{base}...{head}", "--", *dirs) \
+            if base else None
+        if got is None or got.returncode != 0:
+            raise ValueError(f"the files of {', '.join(dirs)} at {head[:12]} cannot be listed")
+        paths |= {line for line in got.stdout.splitlines() if line}
+    return sorted(paths)
 
 
 def continue_carry(root: Path, rec: dict, successor: dict | None) -> dict:
@@ -9716,7 +9748,11 @@ def continue_admission(root: Path, cont: object, *, issue: int, branch: str, arg
     wt = _worktrees(root).get(branch)
     if wt is None or str(wt) != row.get("worktree"):
         return miss("worktree")
-    if (row.get("plan_blobs") != cont["plan_blobs"]
+    try:
+        files = continue_plan_files(root, cont["tip"], branch)
+    except (OSError, ValueError):
+        files = None
+    if (row.get("plan_blobs") != cont["plan_blobs"] or files is None or set(files) != set(cont["plan_blobs"])
             or plan_blobs(root, cont["tip"], list(cont["plan_blobs"])) != cont["plan_blobs"]):
         return miss("plan-changed")
     end = row.get("end_head")
@@ -9746,6 +9782,16 @@ def continue_resume_argv(root: Path, entry, state: dict, argv: list[str], *, mod
                          "effort": effort, "root": str(root)}, argv)
 
 
+def continue_pending(root: Path, rec: dict) -> str | None:
+    """Armed: why a resumed supervised run's outcome is not known yet — its supervisor wrote no
+    terminal receipt (the exit code and the thread are unverified). None otherwise."""
+    if not (isinstance(rec.get("continue_of"), dict) and rec.get("evidence") and continue_armed(root)):
+        return None
+    if (Path(rec["evidence"]) / "terminal.json").exists():
+        return None
+    return "its resumed session has no terminal receipt yet (exit code and thread unverified)"
+
+
 def continue_failed(root: Path, rec: dict) -> str | None:
     """Armed: why the run of `rec` cannot advance — its continue ledger says `resume-failed`
     (the resumed worker's effects in the checkout are unknown). None otherwise."""
@@ -9754,7 +9800,7 @@ def continue_failed(root: Path, rec: dict) -> str | None:
         return None
     if isinstance(rec.get("continue_of"), dict) and rec.get("evidence"):  # W5: the receipt, before any row
         import _dispatch_codex as codex_run  # noqa: PLC0415
-        if codex_run.resume_failed(Path(rec["evidence"])):
+        if not codex_run.resume_ok(Path(rec["evidence"])):  # a receipt that verifies no resume holds
             return f"its resumed session failed (resume-failed, launch {lid[:12]})"
     if any(r.get("kind") == "launch" and r.get("launch_id") == lid and "resume-failed" in (r.get("cohort"), r.get("reason"))
            for r in continue_rows(root)):
@@ -9769,18 +9815,32 @@ def continue_dead_resume(root: Path, rec: dict) -> None:
     lid, cont = rec.get("launch_id"), rec.get("continue_of")
     if not (lid and isinstance(cont, dict) and rec.get("alive") is False and continue_armed(root)):
         return
-    if any(r.get("kind") == "launch" and r.get("launch_id") == lid and r.get("cohort") == "resume-failed"
-           for r in continue_rows(root)):
-        return
-    path = _record_path(root, str(rec.get("branch") or ""))
-    on_disk = _read_optional_json(path)
-    if isinstance(on_disk, dict) and on_disk.get("launch_id") == lid:  # the record says it too
-        _write_record(root, rec["branch"], {**on_disk, "continue_failed": "resume-failed"})
-    _continue_append(root, {"kind": "launch", "cohort": "resume-failed", "reason": "resume-failed",
-                            "session": cont.get("session"), "issue": rec.get("issue"), "branch": rec.get("branch"),
-                            "launch_id": lid})
-    print(f"dispatch: {rec.get('branch')} — the resumed session ended without a report (resume-failed); "
-          "nothing is retried, the steward decides", file=sys.stderr)
+    if _continue_failed_row(root, rec):
+        print(f"dispatch: {rec.get('branch')} — the resumed session ended without a report (resume-failed); "
+              "nothing is retried, the steward decides", file=sys.stderr)
+
+
+def _continue_failed_row(root: Path, rec: dict) -> bool:
+    """One `resume-failed` launch row for the run's launch id, and the field on its record —
+    both under the start lock, so a replacement start's record is never overwritten. Busy: not
+    now (the next tick writes it; the hold stands either way). True when written now."""
+    lid, cont = rec.get("launch_id"), rec.get("continue_of")
+    if not (lid and isinstance(cont, dict)):
+        return False
+    try:
+        with _FileLock(_records_dir(root) / START_LOCK, nonblocking=True):
+            if any(r.get("kind") == "launch" and r.get("launch_id") == lid and r.get("cohort") == "resume-failed"
+                   for r in continue_rows(root)):
+                return False
+            on_disk = _read_optional_json(_record_path(root, str(rec.get("branch") or "")))
+            if isinstance(on_disk, dict) and on_disk.get("launch_id") == lid:  # the record says it too
+                _write_record(root, rec["branch"], {**on_disk, "continue_failed": "resume-failed"})
+            _continue_append(root, {"kind": "launch", "cohort": "resume-failed", "reason": "resume-failed",
+                                    "session": cont.get("session"), "issue": rec.get("issue"),
+                                    "branch": rec.get("branch"), "launch_id": lid})
+            return True
+    except BlockingIOError:
+        return False
 
 
 def _continue_launch_row(root: Path, state: dict, *, issue: int, branch: str, launch_id: str | None) -> None:
@@ -9798,8 +9858,18 @@ def continue_recheck(root: Path, state: dict, worktree: Path, branch: str) -> st
     if head != cont["tip"]:
         return f"the worktree's HEAD {head[:12] or '(none)'} is not the admitted tip {cont['tip'][:12]}"
     paths = list(cont["plan_blobs"])
-    if _out(worktree, "status", "--porcelain", "--untracked-files=all", "--", *paths):
+    dirs = sorted({p.rsplit("/", 1)[0] for p in paths if p.startswith("specs/") and p.count("/") == 2})
+    status = _git(worktree, "status", "--porcelain", "--untracked-files=all", "--", *paths, *dirs)
+    if status.returncode != 0:  # an unreadable worktree is no clean one
+        return f"the worktree's status cannot be read ({(status.stderr or '').strip() or status.returncode})"
+    if status.stdout.strip():
         return f"a plan file differs from HEAD in the worktree ({', '.join(paths)})"
+    try:
+        files = continue_plan_files(root, head, branch)
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    if set(files) != set(paths):
+        return "the reviewed plan's files at HEAD are not the author's"
     if plan_blobs(worktree, "HEAD", paths) != cont["plan_blobs"]:
         return "the plan text at HEAD is not the author's"
     return _continue_cleared(root, head, branch)
@@ -11582,7 +11652,10 @@ def judge_pushed(ctx: ChainContext) -> Hold | Advance:
     root, branch = ctx.root, ctx.record["branch"]
     if dry_run(ctx):
         return Hold(f"dispatch: would check {branch} on origin (tasks done, code beyond the attestation)")
+    if (why := continue_pending(root, ctx.record)) is not None:  # wait: nothing advances or stops it
+        return Hold(f"dispatch: {branch} reported pushed, but {why}; waiting for it")
     if (why := continue_failed(root, ctx.record)) is not None:
+        _continue_failed_row(root, ctx.record)  # the cohort's row, as the dead-run hold writes it
         return Hold(f"dispatch: {branch} reported pushed, but {why}; not queuing a review — the steward decides",
                     "stderr", reason="resume-failed")
     done, code = work_complete_on_origin(root, branch), new_code_on_origin(root, branch)

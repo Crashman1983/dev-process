@@ -629,8 +629,10 @@ def _launch_rows(out: Path, *rows: tuple) -> None:
                                  "issue": issue, "branch": branch, "launch_id": "0" * 32, "ts": 1.0}) + "\n")
 
 
-def _code_report(out: Path, issue: int, rnd: int, *findings: str) -> None:
-    _review_report(out, f"{issue}-r{rnd}.md", f"review: x\nwork: #{issue}\nround: {rnd}",
+def _code_report(out: Path, issue: int, rnd: int, *findings: str, head: str | None = None,
+                 name: str | None = None) -> None:
+    artifact = f"\nartifact: head={head}" if head else ""
+    _review_report(out, name or f"{issue}-r{rnd}.md", f"review: x\nwork: #{issue}\nround: {rnd}{artifact}",
                    "".join(f"FINDING sev={sev} action=fix issue=- at=a.py:{i} finding {i}\n"
                            for i, sev in enumerate(findings, 1)))
 
@@ -693,7 +695,8 @@ def test_continue_comparison_distinguishes_baseline_retry_and_missing_usage(rend
         assert cohort["tokens"] is None and cohort["wall_seconds"] is None, cohort  # missing, not 0
         assert cohort["excluded_usage"] == cohort["n"]
         assert {m["reason"] for m in cohort["missing"] if m["field"] == "usage"} == {"no phase record"}
-        assert cohort["blockers"] == cohort["n"] and cohort["rounds"] == cohort["n"]
+        assert cohort["blockers"] == cohort["n"]
+        assert cohort["rounds"] is None and cohort["excluded_rounds"] == cohort["n"]  # no phase history
 
 
 def test_continue_comparison_reports_review_findings_by_cohort(render_git, tmp_path):
@@ -704,6 +707,8 @@ def test_continue_comparison_reports_review_findings_by_cohort(render_git, tmp_p
     _code_report(out, 21, 1, "blocker", "major", "minor")
     _code_report(out, 22, 1, "minor")
     _commit(out, "review: reports")
+    _starts(out, 21, "21-a", "plan", "review", "execute", "review")
+    _starts(out, 22, "22-b", "plan", "review", "execute", "review")
     c = _cohorts(out)
     assert c["continued"]["rounds"] == c["fresh"]["rounds"] == 1
     assert (c["continued"]["blockers"], c["continued"]["findings"]) == (1, 3)
@@ -726,3 +731,47 @@ def test_continue_comparison_counts_branch_review_before_integration(render_git,
     assert [m for m in c["missing"] if m["field"] == "findings"] == [
         {"work": "#32 32-b", "field": "findings",
          "reason": "no review report of this work is reachable from the integration checkout"}]
+
+
+def _starts(out: Path, issue: int, branch: str, *phases: str) -> None:
+    """The phase history of `issue` on `branch`: one start per phase, in order, as `start` notes it."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("dispatch_for_starts", out / "scripts/process/dispatch.py")
+    d = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(d)
+    phases_dir = Path(_git(out, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "process-dispatch" / "phases"
+    for i, phase in enumerate(phases):
+        d._note_phase(phases_dir, issue, branch, {"phase": phase, "started": 1_800_000_000 + 100 * i})
+
+
+def test_continue_comparison_matches_reports_by_issue_and_branch(render_git, tmp_path):
+    """Review r1 finding 5a: two branches of one issue in two cohorts — a report reviewed on one
+    branch counts for that branch only; the other lists its findings missing, never borrowed."""
+    out = _continue_repo(render_git, tmp_path)
+    _git(out, "checkout", "-q", "-b", "41-a")
+    _write(out, "a.txt", "a\n")
+    head = _commit(out, "feat: the continued branch's work")
+    _git(out, "checkout", "-q", "main")
+    _git(out, "branch", "41-b")
+    _launch_rows(out, (41, "41-a", "continued"), (41, "41-b", "fresh-ineligible"))
+    _code_report(out, 41, 1, "blocker", "major", head=head)
+    _commit(out, "review: the report of 41-a")
+    c = _cohorts(out)
+    assert (c["continued"]["blockers"], c["continued"]["findings"]) == (1, 2), c["continued"]
+    assert c["fresh"]["findings"] is None and c["fresh"]["excluded_findings"] == 1, c["fresh"]
+    assert [m["work"] for m in c["fresh"]["missing"] if m["field"] == "findings"] == ["#41 41-b"]
+
+
+def test_continue_comparison_counts_code_review_starts_as_rounds(render_git, tmp_path):
+    """Review r1 finding 5b: rounds are the code-review starts after the first execute (the phase
+    history), not the highest report round; without that history they read missing."""
+    out = _continue_repo(render_git, tmp_path)
+    _launch_rows(out, (51, "51-a", "continued"), (52, "52-b", "continued"))
+    _starts(out, 51, "51-a", "plan", "review", "execute", "review", "execute", "review")
+    _code_report(out, 51, 5, "minor")
+    _code_report(out, 52, 3, "minor")
+    _commit(out, "review: reports")
+    c = _cohorts(out)["continued"]
+    assert c["rounds"] == 2 and c["excluded_rounds"] == 1, c
+    assert [m["work"] for m in c["missing"] if m["field"] == "rounds"] == ["#52 52-b"]

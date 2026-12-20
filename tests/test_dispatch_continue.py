@@ -18,6 +18,7 @@ from test_dispatch_launch_seam import Spy, _local_policy, _record, _start, lab a
 
 BRANCH = "7-seam"
 PLAN = ".process-work/plans/2026-12-19-seam.md"
+SPEC_PLAN, SPEC_TASKS = "specs/007-seam/plan.md", "specs/007-seam/tasks.md"
 ARMED = {"autopilot": {"repair": True, "continue": True}}
 
 
@@ -36,10 +37,10 @@ def _commit(wt: Path, rel: str, text: str, msg: str, *, append: bool = False, pu
     return _git(wt, "rev-parse", "HEAD")
 
 
-def _plan_pass(wt: Path, model: str, tier: int = 3) -> str:
+def _plan_pass(wt: Path, model: str, tier: int = 3, work: str = "2026-12-19-seam-plan") -> str:
     base = _git(wt, "merge-base", "origin/main", "HEAD")
     head = _git(wt, "rev-parse", "HEAD")
-    line = (f"REVIEW work=2026-12-19-seam-plan tier={tier} reviewer=fresh model={model} "
+    line = (f"REVIEW work={work} tier={tier} reviewer=fresh model={model} "
             f"independence=bundle,non-implementing verdict=pass round=1 base={base} head={head}\n")
     return _commit(wt, ".process-work/journal/2026-12-19-seam.md", line, "attest the plan", append=True)
 
@@ -276,7 +277,7 @@ class Ready:
     plan review unless `cleared=False`), its ledger row written as the chain's handoff writes it,
     and the transcript on this host: a `continue_of` as the chain would queue it."""
 
-    def __init__(self, lab, capsys, *, tier: int = 3, cleared: bool = True):
+    def __init__(self, lab, capsys, *, tier: int = 3, cleared: bool = True, spec_kit: bool = False):
         self.out, self.d, self.codex, self.spy, _norm = lab(branch=BRANCH)
         self.capsys = capsys
         has_continue(self.d)
@@ -285,10 +286,13 @@ class Ready:
         rec = _record(self.d, self.out, BRANCH)
         self.wt = Path(rec["worktree"])
         self.session = rec["session_id"]
-        _commit(self.wt, PLAN, f"# seam\n\ntier: {tier}\nissue: #7\n\n## Decisions\n", "plan")
+        self.plan = SPEC_PLAN if spec_kit else PLAN
+        if spec_kit:  # a Spec Kit plan: its tasks live beside it in `tasks.md`
+            _commit(self.wt, SPEC_TASKS, "- [ ] T1 the seam\n", "tasks", push=False)
+        _commit(self.wt, self.plan, f"# seam\n\ntier: {tier}\nissue: #7\n\n## Decisions\n", "plan")
         author = self.d.continue_carry(self.out, rec, {"phase": "review", "plan_review": True})["author_session"]
         if cleared:
-            _plan_pass(self.wt, "cross", tier)
+            _plan_pass(self.wt, "cross", tier, work="007-seam-plan" if spec_kit else "2026-12-19-seam-plan")
         self.cont = {**author, "tip": _git(self.wt, "rev-parse", "HEAD")}
         self.transcript = _transcript(self.d, self.wt, self.session)
         self.d._record_path(self.out, BRANCH).unlink()  # the plan record was replaced long ago
@@ -661,3 +665,114 @@ def test_codex_resume_with_tool_effects_holds_without_retry(codex_ready, monkeyp
     assert [e for e in r.d.queue_load(r.out) if e.get("branch") == BRANCH] == []
     assert len([c for c in r.calls() if c[1:2] == ["resume"]]) == 1
     assert [c["kind"] for c in r.spy.calls if c["kind"] in ("popen", "supervisor", "tmux_start")] == ["supervisor"]
+
+
+# --- code review round 1 ---------------------------------------------------------------------------
+
+def _pushed_facts(monkeypatch, d) -> None:
+    for name, value in (("work_complete_on_origin", True), ("new_code_on_origin", True),
+                        ("_tip_on_origin", "a" * 40), ("rebuild_needs_plan_review", []),
+                        ("review_conflict", None)):
+        monkeypatch.setattr(d, name, lambda *_a, _v=value, **_k: _v)
+
+
+def test_pushed_report_waits_for_the_resume_receipt(codex_ready, monkeypatch):
+    """Review r1 finding 1: a `pushed` report that arrives while the resumed codex run has no
+    terminal receipt yet neither advances the chain nor stops the supervisor — it waits."""
+    r = codex_ready()
+    _pushed_facts(monkeypatch, r.d)
+    assert r.execute()["rc"] == 0
+    rec = _record(r.d, r.out, BRANCH)
+    assert not (Path(rec["evidence"]) / "terminal.json").exists()
+    stopped: list = []
+    monkeypatch.setattr(r.d, "stop", lambda *a, **k: stopped.append(a) or 0)
+    monkeypatch.setattr(r.codex, "stop_owned", lambda *a, **k: stopped.append(a) or True)
+    monkeypatch.setattr(r.d, "drain", lambda *_a, **_k: 0)
+    time.sleep(1.1)
+    r.d._report.write_report(r.out, "pushed", issue=7, note="", worker=BRANCH)
+    r.d.chain(r.out)
+    said = r.capsys.readouterr()
+    assert [e for e in r.d.queue_load(r.out) if e.get("branch") == BRANCH] == [], said
+    assert stopped == [] and _record(r.d, r.out, BRANCH)["invocation"] == rec["invocation"], said
+    assert "no terminal receipt" in said.out + said.err, said
+
+
+def test_failed_resume_receipt_on_pushed_report_writes_the_ledger_row(codex_ready, monkeypatch):
+    """Review r1 finding 4: the judge's pushed-report hold on a failed resume receipt writes the
+    `resume-failed` launch row itself (the comparison's cohort), once."""
+    r = codex_ready(mode="fail")
+    _pushed_facts(monkeypatch, r.d)
+    assert r.execute()["rc"] == 0
+    rec = _record(r.d, r.out, BRANCH)
+    _supervise(r.codex, rec, monkeypatch)
+    monkeypatch.setattr(r.d, "drain", lambda *_a, **_k: 0)
+    time.sleep(1.1)
+    r.d._report.write_report(r.out, "pushed", issue=7, note="", worker=BRANCH)
+    r.d.chain(r.out)
+    r.d.chain(r.out)
+    said = r.capsys.readouterr()
+    assert [e for e in r.d.queue_load(r.out) if e.get("branch") == BRANCH] == [], said
+    assert [x["cohort"] for x in _ledger(r.d, r.out) if x["kind"] == "launch"] == ["continued", "resume-failed"]
+
+
+def test_post_sync_check_refuses_when_git_status_fails(ready, monkeypatch):
+    """Review r1 finding 2a: a `git status` that fails in the worktree refuses (rc 3), never
+    reads as a clean worktree."""
+    r = ready()
+    real = r.d._git
+
+    def failing(root, *args):
+        if args[:1] == ("status",) and str(root) == str(r.wt):
+            return subprocess.CompletedProcess(args, 128, "", "fatal: index file corrupt")
+        return real(root, *args)
+    monkeypatch.setattr(r.d, "_git", failing)
+    got = r.execute()
+    assert got["rc"] == 3 and r.spawned() == [], got
+    assert [(x["cohort"], x["reason"]) for x in r.launches()] == [("refused", "tip-not-cleared")]
+
+
+def test_post_sync_check_covers_spec_kit_tasks(ready):
+    """Review r1 finding 2b: the bound plan files are every file of the reviewed plan, Spec Kit's
+    `tasks.md` too — a tasks edit after queueing refuses the resume (rc 3)."""
+    r = ready(spec_kit=True)
+    assert SPEC_TASKS in r.cont["plan_blobs"] and SPEC_PLAN in r.cont["plan_blobs"], r.cont
+    (r.wt / SPEC_TASKS).write_text((r.wt / SPEC_TASKS).read_text() + "- [ ] T2 an uncommitted task\n")
+    got = r.execute()
+    assert got["rc"] == 3 and r.spawned() == [], got
+    assert any("a plan file differs from HEAD in the worktree" in line for line in got["err"]), got
+
+
+def test_dead_resume_record_update_keeps_a_replacement_start(ready):
+    """Review r1 finding 3: the launch-id check and the record rewrite run under the start lock:
+    a replacement start that publishes its record meanwhile is never overwritten."""
+    import threading
+
+    r = ready()
+    assert r.execute()["rc"] == 0
+    rec = {**_record(r.d, r.out, BRANCH), "alive": False}
+    path = r.d._record_path(r.out, BRANCH)
+    newer = {**rec, "launch_id": "f" * 32, "started": rec["started"] + 5, "continue_of": None}
+    newer.pop("alive")
+    real = r.d._read_optional_json
+    starter: list[threading.Thread] = []
+
+    def replacement() -> None:
+        with r.d._FileLock(r.d._records_dir(r.out) / r.d.START_LOCK):
+            r.d._write_record(r.out, BRANCH, newer)
+
+    def read(p):
+        got = real(p)
+        if Path(p) == path and not starter:  # a start publishes its record right after this read
+            starter.append(threading.Thread(target=replacement))
+            starter[0].start()
+            starter[0].join(timeout=0.5)
+        return got
+    r.d._read_optional_json = read
+    try:
+        r.d.continue_dead_resume(r.out, rec)
+    finally:
+        r.d._read_optional_json = real
+        for t in starter:
+            t.join(timeout=10)
+    assert starter, "the record was never read"
+    assert json.loads(path.read_text())["launch_id"] == "f" * 32
