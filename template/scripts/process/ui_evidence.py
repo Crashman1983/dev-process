@@ -1175,10 +1175,12 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
         # point (lead rulings L-D2, L-D3): a later leg's start already carries the earlier legs,
         # and leg 1's verdict must not change when a later passenger rides behind it
         fork = _commit_id(root, base, "the fork point")
+        clean_merge = _clean_merge_armed(root, base)  # v2.139 M2: the fork point's committed config
         for frm, to, label in leg_list:
             findings += _leg_findings(root, frm, to, label, globs, check_review, check_ui, fork=fork,
                                       fixture=fixture if fixture and "generator" in fixture else None,
-                                      touched=touched, accepted=accepted, notes=notes)
+                                      touched=touched, accepted=accepted, notes=notes,
+                                      clean_merge=clean_merge and label == "this push")
         if accepted:
             final = {p: (mode, sha, p) for mode, sha, p in tree_entries(root, tip)}
             for label, rel, raw, fork, passed, to, pairs, tracked in accepted:
@@ -1204,7 +1206,8 @@ def d8_findings(root: Path, base: str, tip: str = "HEAD") -> tuple[list[str], li
 
 def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *, fork: str | None = None,
                   fixture: dict | None = None, touched: list | None = None,
-                  accepted: list | None = None, notes: list | None = None) -> list[str]:
+                  accepted: list | None = None, notes: list | None = None,
+                  clean_merge: bool = False) -> list[str]:
     def is_ui(p: str) -> bool:
         return _is_ui_path(globs, p)
 
@@ -1266,7 +1269,7 @@ def _leg_findings(root, frm, to, label, globs, check_review, check_ui, *, fork: 
                 and any(re.search(r"\w", r) for _l, r in opt_outs):
             continue  # its UI is only carried along (main's own n/a): the planless rule decides
         owing.append((rel, text, max(tier, _plan_tier(text))))
-    commits = _Commits(root, frm, to, set(ui), train=label.startswith("train merge"))
+    commits = _Commits(root, frm, to, set(ui), train=label.startswith("train merge"), clean_merge=clean_merge)
     claimed: set[str] = set()
     plans = None
     for rel, raw, tier in owing:
@@ -1352,8 +1355,10 @@ class _Commits:
     later change). The changed paths are cached per commit, the comparison is not: the
     judged AFTERs grow per plan."""
 
-    def __init__(self, root: Path, frm: str, to: str, leg_ui: set[str], *, train: bool = False) -> None:
+    def __init__(self, root: Path, frm: str, to: str, leg_ui: set[str], *, train: bool = False,
+                 clean_merge: bool = False) -> None:
         self.root, self.frm, self.to, self.leg_ui = root, frm, to, leg_ui
+        self.clean_merge = clean_merge  # v2.139 M2: an ordinary "this push" leg, armed
         self._bodies: list[tuple[str, str]] | None = None
         self._later: dict[str, set[str]] = {}
         self._side: tuple[str, set[str]] | None = self._train_side() if train else None
@@ -1401,7 +1406,55 @@ class _Commits:
         return None
 
     def covering_na(self, after: set[str] | frozenset[str] = frozenset()) -> bool:
-        return any(_has_reasoned_na(body) and self.covers(sha, after) for sha, body in self.bodies())
+        if any(_has_reasoned_na(body) and self.covers(sha, after) for sha, body in self.bodies()):
+            return True
+        if not self.clean_merge:
+            return False
+        try:
+            return self._clean_merge_na(after)
+        except Exception:  # noqa: BLE001 — git cannot answer: the base exactly
+            return False
+
+    def _clean_merge_na(self, after: set[str] | frozenset[str]) -> bool:
+        """v2.139 M2 (#537): the newest reasoned `n/a` commit C covers the leg when, after it,
+        the branch adds nothing but git's own merges of integration commits — every commit
+        on the first-parent chain C..to is a two-parent merge whose first parent is C or the
+        merge before it, whose second parent and every other commit of C..to are ancestors of
+        an integration ref, and whose tree equals `git merge-tree --write-tree` of its own two
+        parents with no conflict — and no commit of the leg carries `usability: not usable`.
+        Any other shape, or a question git cannot answer, is False (the base)."""
+        import check_review  # noqa: PLC0415
+
+        bodies = self.bodies()
+        c = next((sha for sha, body in bodies if _has_reasoned_na(body)), None)
+        if c is None or any(re.match(r"^[*_]*not[ \t]+usable\b", v, re.IGNORECASE)
+                            for _sha, body in bodies for v in self._verdict_lines(body)):
+            return False
+        if any(p in after for p in _changed(self.root, c, self.to)):
+            return False
+        walk = _git(self.root, "rev-list", "--first-parent", "--parents", self.to, f"^{c}", "--")
+        if walk is None:
+            return False
+        chain = [ln.split() for ln in walk.decode("utf-8", "replace").splitlines() if ln.strip()]
+        if not chain or any(len(m) != 3 for m in chain) \
+                or any(chain[i][1] != chain[i + 1][0] for i in range(len(chain) - 1)) or chain[-1][1] != c:
+            return False
+        refs = [r for r in check_review.integration_refs(self.root)
+                if _git(self.root, "rev-parse", "--verify", "-q", "--end-of-options", f"{r}^{{commit}}") is not None]
+        if not refs:
+            return False
+        for _merge, _first, second in chain:
+            if not any(_git(self.root, "merge-base", "--is-ancestor", second, r) is not None for r in refs):
+                return False
+        rest = _git(self.root, "rev-list", self.to, f"^{c}", *(f"^{r}" for r in refs), "--")
+        if rest is None or set(rest.decode().split()) - {m[0] for m in chain}:
+            return False
+        for merge, first, second in chain:
+            auto = _git(self.root, "merge-tree", "--write-tree", first, second)
+            own = _git(self.root, "rev-parse", "--verify", f"{merge}^{{tree}}")
+            if auto is None or own is None or auto.decode().split("\n", 1)[0].strip() != own.decode().strip():
+                return False
+        return True
 
     def verdict_problems(self, pairs: list[Pair]) -> list[str]:
         """The implementer's verdict at Tier 0–1: the newest covering commit with a
@@ -1559,6 +1612,16 @@ def _reviewed_plans(root: Path, frm: str, to: str, check_review, *, scope: _Scop
         for rel, text in hits:
             found[rel] = (text, max(t, found.get(rel, ("", 0))[1]))
     return [(rel, text, t) for rel, (text, t) in sorted(found.items())], unresolved
+
+
+def _clean_merge_armed(root: Path, base: str) -> bool:
+    """`checks.d8_clean_merge` in the fork point's committed testing config (v2.139 M2), so a
+    branch cannot arm it for itself; unreadable is off."""
+    try:
+        cfg = _strict_config(root, base)
+    except Exception:  # noqa: BLE001 — unreadable is off
+        return False
+    return bool(((cfg or {}).get("checks") or {}).get("d8_clean_merge"))
 
 
 def gate(root: Path) -> tuple[list[str], list[str]]:
