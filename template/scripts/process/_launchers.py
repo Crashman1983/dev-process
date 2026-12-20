@@ -47,7 +47,7 @@ class Launcher:
     """One registry entry. `check` verifies the strict argv shape and returns the binary,
     `probe` asks the provider before a spawn, `shape` adds the entry's own argv flags.
     `resume` is stream W's hook point: None means this entry cannot continue a session; W
-    sets a callable `(record, argv) -> argv | None` for `claude` and `codex` (`_RESUME`)."""
+    sets a callable `(record, argv) -> argv | None` for `claude` (`_RESUME`); codex stays unfilled."""
 
     def __init__(self, name: str, kind: str, *, supervised: bool = False, path: str | None = None,
                  env_keys: tuple[str, ...] = ()):
@@ -97,9 +97,9 @@ class Launcher:
 
 
 # --- the `resume` slot (stream W, #558, armed `autopilot.continue` only) ----------------------
-# Called twice by `_start`: at the argv build with `{"capture": True, ...}` (a plan session: claude
-# chooses its id, codex streams `--json` so its thread id can be read), and after L's `sync` hook
-# with the admitted session (the execute resumes it). None: this argv cannot do that.
+# Called twice by `_start`: at the argv build with `{"capture": True, ...}` (a plan session chooses
+# its id), and after L's `sync` hook with the admitted session (the execute resumes it). None: this
+# argv cannot do that. The codex arm is cut (an armed codex execute starts fresh, as the base).
 
 def _claude_resume(record: dict, argv: list[str]) -> list[str] | None:
     import dispatch  # noqa: PLC0415
@@ -108,20 +108,7 @@ def _claude_resume(record: dict, argv: list[str]) -> list[str] | None:
     return dispatch.continue_session_argv(argv, flag, record["session"])
 
 
-def _codex_resume(record: dict, argv: list[str]) -> list[str] | None:
-    import _dispatch_codex as codex_run  # noqa: PLC0415
-
-    if record.get("capture"):
-        return codex_run.capture_argv(argv)
-    try:
-        return codex_run.resume_argv(argv, session=record["session"], model=record["model"],
-                                     author_model=record.get("author_model"), effort=record.get("effort"),
-                                     isolated=codex_isolated(Path(record["root"])))
-    except ValueError:
-        return None
-
-
-_RESUME = {"claude": _claude_resume, "codex": _codex_resume}
+_RESUME = {"claude": _claude_resume}
 
 
 def command_refusal(entry: Launcher, main: Path, target: Path | None = None) -> str | None:

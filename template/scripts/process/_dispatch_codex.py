@@ -433,108 +433,6 @@ def gate_code(cwd: Path, base: str, head: str) -> bool:
     return changed is None or any(is_gate_path(p) for p in changed)
 
 
-# --- continue (#558, `autopilot.continue`): the plan's thread, then its resume --------------
-# Only the codex launcher's `resume` slot (`_launchers`) writes these shapes; off, no argv has them.
-JSON_FLAG = "--json"  # added by the slot after `executable` checked the template, which never carries it
-EVENTS = "events.jsonl"  # in the evidence: the raw `--json` stream; `stdout.log` keeps plain text
-THREAD = "thread.json"  # beside `started.json`: the first `thread.started` id
-RESUME_FAILED = "resume-failed"
-
-
-def capture_argv(argv: list[str]) -> list[str]:
-    """W1: the plan's checked `codex exec …` streaming `--json`, so the thread id can be read."""
-    return [*argv[:-1], JSON_FLAG, argv[-1]]
-
-
-def resume_argv(argv: list[str], *, session: str, model: str, author_model: str | None, effort: str | None,
-                isolated: bool) -> list[str]:
-    """W5: the checked fresh `codex exec … --sandbox S … <prompt>` as
-    `codex exec resume --json [--ignore-user-config] -c sandbox_mode=S [-c model_reasoning_effort=E]
-    [-m M] <id> <prompt>`: the cell's sandbox always as `-c` (`--sandbox` is refused on a resume,
-    and a plain resume would keep the thread's), `-m` only when the model differs from the author's."""
-    if argv[1:2] != ["exec"] or "--sandbox" not in argv[1:-1]:
-        raise ValueError("a Codex resume is built from a checked `codex exec … --sandbox …` argv")
-    sandbox = argv[argv.index("--sandbox") + 1]
-    return [argv[0], "exec", "resume", JSON_FLAG, *([ISOLATION_FLAG] if isolated else []),
-            "-c", f"sandbox_mode={sandbox}", *(["-c", f"model_reasoning_effort={effort}"] if effort else []),
-            *(["-m", model] if model != author_model else []), session, argv[-1]]
-
-
-def json_events(argv: list[str]) -> bool:
-    return argv[1:2] == ["exec"] and JSON_FLAG in argv[2:-1]
-
-
-def resumed_thread(argv: list[str]) -> str | None:
-    """The thread a `codex exec resume … <id> <prompt>` continues; None for any other argv."""
-    return argv[-2] if argv[1:3] == ["exec", "resume"] and len(argv) > 4 else None
-
-
-def thread_id(evidence: Path) -> str | None:
-    try:
-        row = json.loads((Path(evidence) / THREAD).read_text())
-    except (OSError, ValueError):
-        return None
-    value = row.get("thread_id") if isinstance(row, dict) else None
-    return value if isinstance(value, str) and value else None
-
-
-def resume_failed(evidence: Path) -> bool:
-    """The supervisor's receipt says the run's one resume attempt failed."""
-    try:
-        row = json.loads((Path(evidence) / "terminal.json").read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(row, dict) and row.get("resume") == RESUME_FAILED
-
-
-def resume_ok(evidence: Path) -> bool:
-    """The receipt verifies the resume: exit zero and the admitted thread (`resume: ok`)."""
-    try:
-        row = json.loads((Path(evidence) / "terminal.json").read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(row, dict) and row.get("resume") == "ok"
-
-
-def _render(line: bytes) -> bytes:
-    """One `--json` event as plain text for `stdout.log`: the agent's messages and errors; any
-    other event nothing; a line that is no JSON object verbatim."""
-    try:
-        event = json.loads(line)
-    except ValueError:
-        return line
-    if not isinstance(event, dict):
-        return line
-    item = event.get("item") if isinstance(event.get("item"), dict) else {}
-    if event.get("type") == "item.completed" and item.get("type") == "agent_message":
-        return (str(item.get("text") or "") + "\n").encode()
-    if event.get("type") in ("error", "turn.failed"):
-        error = event.get("error")
-        why = event.get("message") or (error.get("message") if isinstance(error, dict) else error)
-        return f"codex: {event['type']}: {why}\n".encode()
-    return b""
-
-
-def _split_events(source, evidence: Path, found: dict) -> None:
-    """The reader of a `--json` worker: raw lines to `events.jsonl`, plain text to `stdout.log`,
-    the first `thread.started` id beside `started.json`."""
-    with (evidence / EVENTS).open("ab") as raw, (evidence / "stdout.log").open("ab") as text:
-        for line in iter(source.readline, b""):
-            raw.write(line)
-            raw.flush()
-            if "thread" not in found:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    event = None
-                if isinstance(event, dict) and event.get("type") == "thread.started" \
-                        and isinstance(event.get("thread_id"), str):
-                    found["thread"] = event["thread_id"]
-                    atomic_json(evidence / THREAD, {"thread_id": event["thread_id"]})
-            text.write(_render(line))
-            text.flush()
-
-
 # --- the supervised run ----------------------------------------------------------------
 
 def launch(parent: Path, argv: list[str], cwd: Path, env: dict[str, str], metadata: dict, *,
@@ -652,10 +550,6 @@ def supervise(evidence: Path) -> int:
     used = 0
     status = "failed"
     observation: threading.Thread | None = None
-    reader: threading.Thread | None = None
-    expected: str | None = None
-    resume: str | None = None
-    found: dict = {}
     start_head = rec.get("start_head")  # the exit hold names where the run began (U2.4)
     # what any readable attempt stated before a retry reuses the result: no later attempt
     # drops it (code review round 1, ruling 4; owner 2026-12-15 for a BLOCKER)
@@ -694,9 +588,7 @@ def supervise(evidence: Path) -> int:
                 return 1
             time.sleep(0.02)
         deadline = time.monotonic() + int(config.get("deadline_s") or 7200)
-        events = json_events(config["argv"])
-        expected = resumed_thread(config["argv"])
-        attempts = 1 if expected is not None else 2 if rec.get("phase") == "review" else 1
+        attempts = 2 if rec.get("phase") == "review" else 1
         agy = rec.get("harness") == "antigravity"
         for attempt in range(attempts):
             used = attempt + 1
@@ -706,13 +598,8 @@ def supervise(evidence: Path) -> int:
             offset = (evidence / "stdout.log").stat().st_size if (evidence / "stdout.log").exists() else 0
             with (evidence / "stdout.log").open("ab") as stdout, (evidence / "stderr.log").open("ab") as stderr:
                 worker = subprocess.Popen(config["argv"], cwd=config["cwd"], env=os.environ.copy(),
-                                          stdin=subprocess.DEVNULL,
-                                          stdout=subprocess.PIPE if events else stdout, stderr=stderr,
+                                          stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                                           start_new_session=True)
-                if events:  # W1/W5: the `--json` stream split by its own reader
-                    reader = threading.Thread(target=_split_events, args=(worker.stdout, evidence, found),
-                                              daemon=True)
-                    reader.start()
                 atomic_json(evidence / "started.json",
                             {**identity, "attempt": attempt + 1, "worker_pid": worker.pid,
                              "worker_start": _proc_start(worker.pid)})
@@ -738,8 +625,6 @@ def supervise(evidence: Path) -> int:
                 if interrupted:
                     terminate_group()
                 code = worker.wait()
-                if reader is not None:  # a grandchild holding the pipe never delays the receipt
-                    reader.join(timeout=5)
             if agy and rec.get("result") and not interrupted:
                 with (evidence / "stdout.log").open("rb") as fh:
                     fh.seek(offset)
@@ -757,11 +642,6 @@ def supervise(evidence: Path) -> int:
                 break
         status = "interrupted" if interrupted or (code is not None and code < 0) else (
             "completed" if code == 0 and (rec.get("phase") != "review" or _result_ok(rec)) else "failed")
-        if expected is not None and not interrupted:
-            # W5: one attempt; a non-zero exit or another (or no) thread is a failed resume — a hold,
-            # never a fresh retry in a checkout the attempt may have changed
-            resume = "ok" if code == 0 and found.get("thread") == expected else RESUME_FAILED
-            status = "completed" if resume == "ok" and status == "completed" else "failed"
         return 0
     finally:
         terminate_group()
@@ -780,8 +660,7 @@ def supervise(evidence: Path) -> int:
             **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
             "result_sha256": digest(result_path) if result_path and result_path.exists() else None,
-            **({"signals": signals} if signals["vetoes"] or signals["blockers"] else {}),
-            **({"resume": resume} if resume else {})})
+            **({"signals": signals} if signals["vetoes"] or signals["blockers"] else {})})
         # The worker's deadline and terminal receipt cannot wait on observation I/O.
         if observation is not None:
             observation.join(timeout=REVIEW_OBSERVATION_FINISH_S)

@@ -4965,11 +4965,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # cleared plan review resumes it, or starts fresh with the visible reason
     session_id: str | None = None
     continuing: dict | None = None
-    codex_capture = False  # W1: a codex plan streams `--json` (added once its template is checked)
     if continue_armed(root):
-        if phase == "plan" and not remote and launcher == "codex" and supervised and entry.resume is not None:
-            codex_capture = True
-        elif phase == "plan" and not remote and launcher == "claude" and runner == "detached" \
+        if phase == "plan" and not remote and launcher == "claude" and runner == "detached" \
                 and entry.resume is not None:
             # W1, through the entry's `resume` slot: the plan session chooses its id
             chosen = str(uuid.uuid4())
@@ -5084,8 +5081,6 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         except ValueError as exc:
             return codex_refused(exc)
         argv[0] = codex_binary
-        if codex_capture:  # the entry's `resume` slot on the checked argv: `executable` never sees `--json`
-            argv = entry.resume({"capture": True}, argv) or argv
     # Check the original Claude argv before adding the dispatcher's own nice/env wrapper.
     observe_review = phase == "review" and Path(__file__).with_name("observe_events.py").is_file()
     claude_pinned = not remote and not supervised and _claude_pins_model(argv, model)
@@ -9521,7 +9516,7 @@ def autopilot_flag(root: Path, name: str) -> bool:
 # --- continue (`autopilot.continue`, #558): the execute after a cleared plan review resumes the
 # plan author's own session. Off (absent): no argv flag, field, ledger row, check or refusal.
 CONTINUE_FILE = "continue.jsonl"  # in the records folder: `session` and `launch` rows, append-only
-CONTINUE_HARNESSES = ("claude", "codex")
+CONTINUE_HARNESSES = ("claude",)  # the codex arm is cut: an armed codex execute starts fresh
 CONTINUE_COHORTS = ("continued", "fresh-ineligible", "refused", "resume-failed")
 _OWN_SESSION_FLAGS = ("--session-id", "--resume", "-r", "-c", "--continue")
 _SESSION_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{7,79}")
@@ -9567,11 +9562,8 @@ def _binary_word(argv: list[str], word: str) -> int | None:
     return next((i for i, a in enumerate(argv) if Path(a).name == word), None)
 
 
-def own_session_flags(argv: list[str], harness: str = "claude") -> bool:
-    """The command template already chooses or resumes a session: the dispatcher adds none.
-    codex: a template that is itself `exec resume` (its `-c` sets config, not a session)."""
-    if harness == "codex":
-        return "resume" in argv[1:3]
+def own_session_flags(argv: list[str]) -> bool:
+    """The command template already chooses or resumes a session: the dispatcher adds none."""
     return any(a in _OWN_SESSION_FLAGS or a.split("=", 1)[0] in ("--session-id", "--resume") for a in argv)
 
 
@@ -9608,9 +9600,6 @@ def _continue_session_row(root: Path, rec: dict) -> dict | None:
     `author_session` (the id and the plan blobs at the session's end head), None when either
     cannot be read. The same row is not written twice (a redone handoff)."""
     session, wt = rec.get("session_id"), rec.get("worktree")
-    if rec.get("harness") == "codex" and rec.get("evidence"):  # W1: the thread its `--json` stream named
-        import _dispatch_codex as codex_run  # noqa: PLC0415
-        session = codex_run.thread_id(Path(rec["evidence"]))
     if not (isinstance(session, str) and _SESSION_ID.fullmatch(session) and isinstance(wt, str) and wt):
         return None
     branch = str(rec.get("branch") or "")
@@ -9629,7 +9618,7 @@ def _continue_session_row(root: Path, rec: dict) -> dict | None:
     if not blobs or not all(blobs.values()):
         return None
     row = {"kind": "session", "session": session, "issue": rec.get("issue"), "branch": branch, "worktree": wt,
-           "harness": "codex" if rec.get("harness") == "codex" else "claude", "launcher": rec.get("launcher"),
+           "harness": "claude", "launcher": rec.get("launcher"),
            "model": rec.get("model"), "start_head": rec.get("start_head"), "end_head": end_head,
            "plan_blobs": blobs, "launch_id": rec.get("launch_id")}
     same = ("session", "end_head", "plan_blobs", "branch")
@@ -9704,14 +9693,12 @@ def _continue_cleared(root: Path, head: str, branch: str) -> str | None:
 
 
 def _continue_transcript(row: dict) -> bool:
-    """The author's transcript is on this host: claude's under its project directory (the
-    worktree's slug), codex's rollout named by its thread id."""
+    """The author's claude transcript is on this host, under its project directory (the
+    worktree's slug)."""
     session = str(row.get("session") or "")
-    if row.get("harness") == "claude":
-        return any(glob.glob(os.path.expanduser(f"~/.claude/projects/{slug}/{glob.escape(session)}.jsonl"))
-                   for slug in _slug_globs(str(row.get("worktree") or "")))
-    return bool(glob.glob(os.path.expanduser(f"~/.codex/sessions/**/rollout-*-{glob.escape(session)}.jsonl"),
-                          recursive=True))
+    return row.get("harness") == "claude" and any(
+        glob.glob(os.path.expanduser(f"~/.claude/projects/{slug}/{glob.escape(session)}.jsonl"))
+        for slug in _slug_globs(str(row.get("worktree") or "")))
 
 
 def continue_admission(root: Path, cont: object, *, issue: int, branch: str, argv: list[str], launcher: str,
@@ -9766,7 +9753,7 @@ def continue_admission(root: Path, cont: object, *, issue: int, branch: str, arg
         return miss("harness-unsupported")
     if any(r.get("alive") and r.get("session_id") == cont["session"] for r in records_now):
         return miss("session-live")
-    if own_session_flags(argv, launcher):
+    if own_session_flags(argv):
         return miss("own-session-flags")
     if not _continue_transcript(row):
         return miss("transcript-missing")
@@ -9782,26 +9769,12 @@ def continue_resume_argv(root: Path, entry, state: dict, argv: list[str], *, mod
                          "effort": effort, "root": str(root)}, argv)
 
 
-def continue_pending(root: Path, rec: dict) -> str | None:
-    """Armed: why a resumed supervised run's outcome is not known yet — its supervisor wrote no
-    terminal receipt (the exit code and the thread are unverified). None otherwise."""
-    if not (isinstance(rec.get("continue_of"), dict) and rec.get("evidence") and continue_armed(root)):
-        return None
-    if (Path(rec["evidence"]) / "terminal.json").exists():
-        return None
-    return "its resumed session has no terminal receipt yet (exit code and thread unverified)"
-
-
 def continue_failed(root: Path, rec: dict) -> str | None:
     """Armed: why the run of `rec` cannot advance — its continue ledger says `resume-failed`
     (the resumed worker's effects in the checkout are unknown). None otherwise."""
     lid = rec.get("launch_id")
     if not lid or not continue_armed(root):
         return None
-    if isinstance(rec.get("continue_of"), dict) and rec.get("evidence"):  # W5: the receipt, before any row
-        import _dispatch_codex as codex_run  # noqa: PLC0415
-        if not codex_run.resume_ok(Path(rec["evidence"])):  # a receipt that verifies no resume holds
-            return f"its resumed session failed (resume-failed, launch {lid[:12]})"
     if any(r.get("kind") == "launch" and r.get("launch_id") == lid and "resume-failed" in (r.get("cohort"), r.get("reason"))
            for r in continue_rows(root)):
         return f"its resumed session failed (resume-failed, launch {lid[:12]})"
@@ -9822,13 +9795,16 @@ def continue_dead_resume(root: Path, rec: dict) -> None:
 
 def _continue_failed_row(root: Path, rec: dict) -> bool:
     """One `resume-failed` launch row for the run's launch id, and the field on its record —
-    both under the start lock, so a replacement start's record is never overwritten. Busy: not
+    both under the start lock and the branch's review slot lock (the one `stop` holds), so a
+    replacement start's record is never overwritten and a stopped one never restored. Busy: not
     now (the next tick writes it; the hold stands either way). True when written now."""
     lid, cont = rec.get("launch_id"), rec.get("continue_of")
     if not (lid and isinstance(cont, dict)):
         return False
+    slot = _record_path(root, str(rec.get("branch") or "")).with_suffix(".review.lock")
     try:
-        with _FileLock(_records_dir(root) / START_LOCK, nonblocking=True):
+        # the order `start` takes them in (start lock, then the slot in `_fallback_launch`)
+        with _FileLock(_records_dir(root) / START_LOCK, nonblocking=True), _FileLock(slot, nonblocking=True):
             if any(r.get("kind") == "launch" and r.get("launch_id") == lid and r.get("cohort") == "resume-failed"
                    for r in continue_rows(root)):
                 return False
@@ -11652,10 +11628,7 @@ def judge_pushed(ctx: ChainContext) -> Hold | Advance:
     root, branch = ctx.root, ctx.record["branch"]
     if dry_run(ctx):
         return Hold(f"dispatch: would check {branch} on origin (tasks done, code beyond the attestation)")
-    if (why := continue_pending(root, ctx.record)) is not None:  # wait: nothing advances or stops it
-        return Hold(f"dispatch: {branch} reported pushed, but {why}; waiting for it")
     if (why := continue_failed(root, ctx.record)) is not None:
-        _continue_failed_row(root, ctx.record)  # the cohort's row, as the dead-run hold writes it
         return Hold(f"dispatch: {branch} reported pushed, but {why}; not queuing a review — the steward decides",
                     "stderr", reason="resume-failed")
     done, code = work_complete_on_origin(root, branch), new_code_on_origin(root, branch)
