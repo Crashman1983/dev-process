@@ -10089,6 +10089,9 @@ def continue_admission(root: Path, cont: object, *, issue: int, branch: str, arg
             return miss("model-changed")
         if codex_own_session_flags(argv):
             return miss("own-session-flags")
+        home = (worker_env or {}).get("CODEX_HOME") or os.environ.get("CODEX_HOME")
+        if home and not os.path.isabs(os.path.expanduser(home)):  # dispatcher and worker resolve it apart (lead fix at the code cap)
+            return miss("codex-home-relative")
         if not _codex_rollout(cont["session"], worker_env):
             return miss("transcript-missing")
         return {**out, "cohort": "continued", "reason": None, "cont": cont, "row": row}

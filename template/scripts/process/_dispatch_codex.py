@@ -920,11 +920,16 @@ def supervise(evidence: Path) -> int:
         # an outside stop wins, also during this finalization: checked after the last read before the write
         if watch is not None and interrupted:
             status = "interrupted"
-        atomic_json(evidence / "terminal.json", {
-            **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
-            **hashes,
-            **({"signals": signals} if signals["vetoes"] or signals["blockers"] else {}),
-            **(watch.receipt() if watch is not None else {})})
+        while True:
+            atomic_json(evidence / "terminal.json", {
+                **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
+                **hashes,
+                **({"signals": signals} if signals["vetoes"] or signals["blockers"] else {}),
+                **(watch.receipt() if watch is not None else {})})
+            # a stop that landed during the write still wins: the receipt is written again (lead fix at the code cap)
+            if watch is None or not interrupted or status == "interrupted":
+                break
+            status = "interrupted"
         # The worker's deadline and terminal receipt cannot wait on observation I/O.
         if observation is not None:
             observation.join(timeout=REVIEW_OBSERVATION_FINISH_S)

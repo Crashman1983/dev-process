@@ -970,18 +970,20 @@ def test_done_from_an_unproven_resume_holds(lab, capsys, home, monkeypatch):
     assert _holds(c, "resume-unproven"), capsys.readouterr()
 
 
-@pytest.mark.parametrize("at", ["unclean", "digest"])
+@pytest.mark.parametrize("at", ["unclean", "digest", "terminal"])
 def test_stop_during_mismatch_finalization_wins(sv, tmp_path, monkeypatch, at):
     """Code r1 finding 3, r2 finding 1: a SIGTERM that lands after the supervisor chose `failed` for
     a mismatch, before it wrote the receipt — while it reads the worktree or hashes the logs — ends
     `interrupted`: the stop wins and can retire the record."""
     d, codex, _out, wt, binary = sv
     guard = sys.modules["publish_guard"] if "publish_guard" in sys.modules else __import__("publish_guard")
-    owner, name = (guard, "unclean") if at == "unclean" else (codex, "digest")
+    owner, name = {"unclean": (guard, "unclean"), "digest": (codex, "digest"),
+                   "terminal": (codex, "atomic_json")}[at]
     real = getattr(owner, name)
 
     def late_stop(*a):
-        os.kill(os.getpid(), signal.SIGTERM)  # the supervisor's own handler: `interrupted`
+        if at != "terminal" or Path(a[0]).name == "terminal.json":  # lead fix at the code cap: during the write
+            os.kill(os.getpid(), signal.SIGTERM)  # the supervisor's own handler: `interrupted`
         return real(*a)
     monkeypatch.setattr(owner, name, late_stop)
     ev = tmp_path / "ev"
@@ -1035,3 +1037,16 @@ def test_codex_continues_with_policy_configured_codex_home(lab, capsys, home, mo
     p.write_text(json.dumps(v))
     got = c.execute()
     assert got["rc"] == 0 and any("resuming the plan author's session" in ln for ln in got["out"]), got
+
+
+def test_a_relative_policy_codex_home_starts_fresh(lab, capsys, home, monkeypatch):
+    """Lead fix at the code cap (r3 finding 2): a relative CODEX_HOME resolves differently for the
+    dispatcher and the worker, so the resume is never admitted on it: a visible fresh start."""
+    c = CodexWork(lab, capsys, home, monkeypatch)
+    c.ready()
+    p = c.out / "docs/process/model-policy.codex.json"
+    v = json.loads(p.read_text())
+    v["env"] = {**v.get("env", {}), "CODEX_HOME": "rel-codex"}
+    p.write_text(json.dumps(v))
+    got = c.execute()
+    assert got["rc"] == 0 and any("continue → fresh (codex-home-relative)" in ln for ln in got["out"]), got
