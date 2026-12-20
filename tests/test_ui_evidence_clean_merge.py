@@ -217,3 +217,22 @@ def test_train_leg_equals_base(project, monkeypatch):
     armed = ue.d8_findings(project, base)
     monkeypatch.setattr(ue, "_clean_merge_armed", lambda *_a: False, raising=False)
     assert ue.d8_findings(project, base) == armed
+
+
+def test_a_remote_named_like_the_default_vouches_for_nothing(project, tmp_path):
+    """r1 #3: origin's default is `release/train`; a remote named `release` has a branch
+    `train` with a UI change. Merging it cleanly after the `n/a` still asks for the pair."""
+    _git(project, "push", "-q", "origin", "origin/main:refs/heads/release/train")
+    _git(project, "fetch", "-q", "origin")
+    _git(project, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/train")
+    other = tmp_path / "release.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(other)], check=True)
+    _ui_then_na(project)
+    _git(project, "checkout", "-q", "-b", "rogue", "origin/main")
+    _commit(project, "feat: rogue", **{UI: "a\nb\nc\nD-rogue\ne\n"})
+    _git(project, "push", "-q", str(other), "rogue:refs/heads/train")
+    _git(project, "checkout", "-q", "feature")
+    _git(project, "remote", "add", "release", str(other))
+    _git(project, "fetch", "-q", "release")
+    assert _git(project, "merge", "-q", "--no-edit", "release/train", check=False).returncode == 0
+    assert _asks_for_pair(_check(project))

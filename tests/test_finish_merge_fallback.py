@@ -463,3 +463,48 @@ def test_flag_off_and_umbrella_equal_base(render, tmp_path, case, request):
     assert r.returncode == 1 and "rebase stopped" in r.stdout, r.stdout + r.stderr
     assert "finish: $ git rebase -q origin/main" in r.stdout
     assert "--abort" not in r.stdout and "merge-tree" not in r.stdout
+
+
+# --- code review round 1 --------------------------------------------------------------
+
+def _done_reports(out: Path) -> list[dict]:
+    common = Path(_git(out, "rev-parse", "--git-common-dir").stdout.strip())
+    ledger = (common if common.is_absolute() else out / common) / "process-tower/reports.jsonl"
+    rows = [json.loads(ln) for ln in ledger.read_text().splitlines()] if ledger.is_file() else []
+    return [r for r in rows if r.get("state") == "done"]
+
+
+def test_up_to_date_push_by_another_clone_is_refused(render, tmp_path):
+    """r1 #1: another clone publishes the exact landing target after T was read; git calls the
+    push `up to date` and exits zero. finish refuses: no landing record, the feature branch
+    stays on origin."""
+    out, bare = _project(render, tmp_path)
+    racer = _racer(bare, tmp_path)
+    script = _script(tmp_path, f"git push -q --no-verify origin HEAD:refs/heads/feature\n"
+                               f"git -C '{racer}' fetch -q '{out}' feature\n"
+                               f"git -C '{racer}' push -q origin FETCH_HEAD:refs/heads/main\n")
+    r = _land(out, "2", script)
+    assert r.returncode == 1 and "origin's main is not" in r.stderr, r.stdout + r.stderr
+    assert _remote(bare, "feature") and not _done_reports(out)
+
+
+def test_the_validated_oid_is_pushed_not_a_moving_ref(render, tmp_path):
+    """r1 #2: the local default moves (a rewind) between validation and the leased push; the
+    push sends the validated OID, so origin never loses T."""
+    out, bare = _project(render, tmp_path)
+    t = _merge_main_by_hand(out, bare, tmp_path, "2")
+    fork = _rev(out, f"{t}~1")
+    env = _fake_git(tmp_path, 'case "$*" in *force-with-lease*) '
+                              f'"$REAL" update-ref refs/heads/main {fork};; esac')
+    _land(out, "2", env=env)
+    assert t in _first_parents(out, _remote(bare))
+
+
+def test_local_landing_refuses_a_tree_the_suite_dirtied(render, tmp_path):
+    """r1 #4: site 4, the suite rewrites a tracked file and passes: main does not move."""
+    out, _bare = _site(render, tmp_path, "4")
+    t = _rev(out, "refs/heads/main")
+    script = _script(tmp_path, "echo 'w = 2' > app/widget.py\n")
+    r = _land(out, "4", script)
+    assert r.returncode == 1 and "not clean" in r.stdout + r.stderr, r.stdout + r.stderr
+    assert _rev(out, "refs/heads/main") == t

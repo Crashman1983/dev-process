@@ -1164,17 +1164,13 @@ def _land_from_tip(root: Path, branch: str, default: str, tip: str | None, other
     head = _git("rev-parse", "--verify", "HEAD")
     if target is None or head is None:
         return False
-    dest = f"refs/heads/{default}"
-    lease = f"--force-with-lease={dest}:{tip}"
     if other is not None:  # site 1: the hook checks that the pushed commit is HEAD
         if target != head and not _sh(root, ["git", "merge", "-q", "--ff-only", target]):
             return False
-        if not _sh(root, ["git", "push", "-q", lease, "origin", f"HEAD:{dest}"], route):
+        if not _push_landing(root, default, tip, target, route):
             if target != head:
                 _sh(root, ["git", "reset", "-q", "--keep", head])
-            print(f"finish: the landing is refused — the push of {default} only from {tip[:12]} failed "
-                  f"(origin moved, or its push hook refused it); {branch} is back at its tip, nothing "
-                  "merged", file=sys.stderr)
+            print(f"finish: {branch} is back at its tip", file=sys.stderr)
             return False
         _observe_landing(root, tip, target, branch)
         _refresh_integration(other, default, target)
@@ -1183,12 +1179,47 @@ def _land_from_tip(root: Path, branch: str, default: str, tip: str | None, other
                       (["git", "merge", "--ff-only", target], None)):
         if not _sh(root, argv, env):
             return False
-    if not _sh(root, ["git", "push", "-q", lease, "origin", f"{default}:{dest}"], route):
-        print(f"finish: the landing is refused — the push of {default} only from {tip[:12]} failed "
-              f"(origin moved, or its push hook refused it); your local {default} is at "
-              f"{target[:12]}", file=sys.stderr)
+    if not _push_landing(root, default, tip, target, route):
+        print(f"finish: your local {default} is at {target[:12]}", file=sys.stderr)
         return False
     _observe_landing(root, tip, target, branch)
+    return True
+
+
+def _origin_tip(default: str) -> str | None:
+    """origin's `default` as `ls-remote` reads it now; None when it cannot be read or is absent."""
+    out = _git("ls-remote", "origin", f"refs/heads/{default}")
+    return out.split()[0] if out else None
+
+
+def _push_landing(root: Path, default: str, tip: str, target: str, route: dict[str, str]) -> bool:
+    """Push exactly the validated `target` OID to origin's `default`, leased on `tip`. True only
+    when origin was at `tip`, the push updated the ref (never `up to date`), and a fresh
+    `ls-remote` reads `target` afterwards; anything else refuses with nothing recorded."""
+    dest = f"refs/heads/{default}"
+    refused = "the landing is refused: no landing recorded, nothing deleted"
+    if (now := _origin_tip(default)) != tip:
+        print(f"finish: origin's {default} is not at {tip[:12]} (it reads {(now or 'nothing')[:12]}) — "
+              f"{refused}", file=sys.stderr)
+        return False
+    if _git("rev-parse", "--verify", "HEAD") != target:
+        print(f"finish: HEAD is not the validated {target[:12]} — {refused}", file=sys.stderr)
+        return False
+    argv = ["git", "push", "--porcelain", f"--force-with-lease={dest}:{tip}", "origin", f"{target}:{dest}"]
+    print(f"finish: $ {' '.join(argv)}", flush=True)
+    inherited = {k: v for k, v in os.environ.items() if k != MERGE_ROUTE_ENV}
+    proc = subprocess.run(argv, cwd=str(root), stdout=subprocess.PIPE, text=True,
+                          env=git_environment({**inherited, **route}))
+    print(proc.stdout, end="", flush=True)
+    flags = [ln.split("\t", 1)[0] for ln in proc.stdout.splitlines() if f":{dest}\t" in ln]
+    if proc.returncode != 0 or flags not in ([" "], ["+"]):
+        print(f"finish: the push of {default} from {tip[:12]} did not update it (origin moved, it was "
+              f"already published, or its push hook refused) — {refused}", file=sys.stderr)
+        return False
+    if (now := _origin_tip(default)) != target:
+        print(f"finish: origin's {default} is not the validated {target[:12]} after the push (it reads "
+              f"{(now or 'nothing')[:12]}) — {refused}", file=sys.stderr)
+        return False
     return True
 
 
@@ -1354,6 +1385,10 @@ def _merge_locally(root: Path, branch: str, default: str, other: Path | None, *,
         return 1
     previous = _git("rev-parse", "--verify", target)
     if armed:  # M1 site 4: a compare-and-swap on the ref from `tip`, while the branch is checked out
+        if _git("status", "--porcelain", "--untracked-files=no") != "":
+            print(f"finish: the worktree is not clean after the suite — {default} does not move "
+                  "(nothing merged)", file=sys.stderr)
+            return 1
         if tip is None or previous != tip:
             print("finish: main moved during the run — run finish again (nothing merged)", file=sys.stderr)
             return 1

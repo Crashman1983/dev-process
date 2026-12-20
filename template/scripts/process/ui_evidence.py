@@ -1439,8 +1439,12 @@ class _Commits:
         if not chain or any(len(m) != 3 for m in chain) \
                 or any(chain[i][1] != chain[i + 1][0] for i in range(len(chain) - 1)) or chain[-1][1] != c:
             return False
-        # remote-tracking integration refs only: a local default could carry unpushed commits
-        refs = [f"refs/remotes/{r}" for r in check_review.integration_refs(self.root) if "/" in r]
+        # remote-tracking integration refs only, each a `<remote>/<branch>` whose remote is
+        # configured: never derived from a local spelling (a local default could carry
+        # unpushed commits; `release/train` could name a remote called `release`)
+        remotes = set((_git(self.root, "remote") or b"").decode().split())
+        named = dict.fromkeys([*check_review._remote_defaults(self.root), *check_review.INTEGRATION_REFS])
+        refs = [f"refs/remotes/{r}" for r in named if "/" in r and r.split("/", 1)[0] in remotes]
         refs = [r for r in refs
                 if _git(self.root, "rev-parse", "--verify", "-q", "--end-of-options", f"{r}^{{commit}}") is not None]
         if not refs:
