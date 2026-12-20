@@ -9,6 +9,81 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.140.0 — Kette schließen: Kaltstart startet selbst, Plan-Block plant die eigene Reparatur, Codex setzt seine Sitzung fort · 2026-12-20
+
+**Warum.** Das zehnte Roadmap-Release. Die automatische Pipeline hielt noch an drei Stellen für einen Menschen an, die frühere Releases verschoben hatten:
+- bei einem fälligen Kaltstart, auf den niemand antwortet;
+- bei einem Plan-Review, der in Runde 1 blockiert;
+- bei einem Codex-Execute, der frisch startet, statt die Sitzung des Plan-Autors fortzusetzen.
+
+Nach dem Stand der automatischen Pipeline sagte der Owner: „Dann mach autonom weiter“. Der Lead hat das so gelesen: Diese Lücken werden in diesem Release autonom geschlossen. Flags in einem Projekt scharf zu schalten, bleibt Sache des Owners.
+
+**Was sich ändert.** Alles, was eine Entscheidung ändert, ist opt-in, mit einem Flag pro Mechanismus (siehe Update). Sind alle Flags aus, sind die Entscheidungen gleich wie im Vorrelease.
+- [optional] **Automatischer Kaltstart** (`autopilot.cold_start_launch`, braucht `autopilot.cold_start` und `autopilot.lease`; Veto-Frist `autopilot.cold_start_window_minutes`, 5 bis 1440 Minuten, Standard 60; #567).
+  - Ist das Flag scharf, startet ein angezeigter `cold-start-due`-Hold, auf den niemand antwortet, nach Ablauf seiner Veto-Frist den eigenen Befehl.
+  - Das Board zeigt den Startzeitpunkt, den genauen Befehl und `dispatch.py cold-start veto <key>`. Ein Veto bleibt ein Stopp.
+  - Vor dem Start übernimmt der Durchlauf die Controller-Sperre (Lease). Unmittelbar vor dem Start prüft er noch einmal die ganze Policy, den Record, den Report, die Frage, ein Veto des Owners und den Auftrag.
+  - Jede Frage wird höchstens einmal gestartet. Ein unklarer Ausgang bleibt als `cold-start-unproven` sichtbar und wird nie wiederholt.
+  - Fragen an den Owner werden nie gestartet.
+- [optional] **Reparatur nach Plan-Block** (`autopilot.repair_plan`, braucht `autopilot.repair`).
+  - Ist das Flag scharf und belegt der eigene Beleg eines überwachten Plan-Reviews einen Block in Runde 1, wird genau eine `plan`-Nachbesserung eingeplant. Sie ist an den Attest-Commit des Reviews gebunden und zählt gegen `autopilot.repair_max_attempts`.
+  - Die Nachbesserung muss zu einem bestandenen Review desselben Plans zurückkehren, sonst hält sie mit `plan-fix-unreviewed` an.
+  - Stellt die Nachbesserung eine Owner-Frage, hält sie mit `plan-fix-owner` an.
+  - Hat der Teilplan seine Rundengrenze erreicht, hält sie mit `round-cap` an.
+- [optional] **Codex setzt fort** (`autopilot.continue_codex`, braucht `autopilot.continue`; #558).
+  - Ist das Flag scharf, erfasst der Aufseher eines lokalen, nicht genehmigten Codex-Plans dessen Sitzung. Der Execute läuft dann als `codex exec resume <thread>` mit demselben Modell.
+  - Nennt das erste Ereignis eines fortgesetzten Workers eine andere Sitzung, wird der Worker beendet.
+  - Jede Meldung eines fortgesetzten Laufs ohne Nachweis der Sitzung hält mit `resume-unproven` an.
+  - In diesen Fällen startet Codex frisch und zeigt den Grund an: ein anderes Modell, eine Genehmigung für den Execute, ein fehlender Rollout oder ein relatives `CODEX_HOME`.
+- [optional] **Messzeile für die eingegrenzte Suche** (`process_kpis.py train-phases`, #378).
+  - Eine Zeile, die nichts verändert, listet die Runden auf, in denen eine eingegrenzte Fehlersuche im Train möglich wäre.
+  - Die Obergrenze für die Ersparnis ist die Laufzeit der Suchläufe. Die Laufzeit der Basisprüfung steht getrennt als Kosten, die immer anfallen.
+  - Der Train speichert noch nicht, ob die Wiederholung einzelner Tests den Fehler bestätigt hat. Deshalb erscheint jede Runde als ungeprüfter Kandidat.
+
+**Wirkung.** Mit scharfen Flags warten ein fälliger Kaltstart, ein Plan-Block in Runde 1 und ein Codex-Execute nicht mehr auf einen Menschen. Ein Veto und ein Stopp gewinnen weiter überall.
+
+**Owner-Entscheidungen.**
+- „Dann mach autonom weiter“: Der Lead hat dieses Release von Anfang bis Ende geführt.
+- Die Reihenfolge der Releases bleibt „A → B → C (Empfohlen)“.
+- Die Entscheidungen auf Daten rücken ein Release nach hinten, weil sie ohnehin die 14-Tage-Fenster brauchen. Das ist eine Roadmap-Abweichung.
+
+**Bekannte Grenzen und Roadmap-Abweichungen.**
+
+An der Plan-Grenze gestrichen und auf ein späteres Release verschoben:
+- **Die eingegrenzte Fehlersuche im Train** (#378): Bei rotem main darf nie eine Änderung als schuldig gelten, deshalb bleibt die volle Basisprüfung Pflicht. Die eingegrenzten Suchläufe sind wegen des Risikos mit den Projektnotizen gestrichen. Von der Ersparnis blieb nichts übrig.
+- **Beide Konflikt-Reparaturen:** Der Weg über den scharf geschalteten Train liegt im Code des Trains, und die Reparatur nach dem Push konnte einen Stopp des Stewards übergehen. `autopilot.repair_conflict` bleibt ein bekannter Schlüssel, der nichts ändert.
+
+Im Code-Review gestrichen:
+- **Die Verknüpfung der Codex-Auswertung mit den Belegen:** Codex-Läufe erscheinen als „fehlt“ (`missing`) und zählen nie als fortgesetzt.
+
+Eingeengt:
+- Mit dem ausgelieferten Codex-Modell-Setup setzt Codex nur bei Tier 2 fort, zusammen mit `autopilot.carry` und `autopilot.tier2_review`. Bei Tier 3 startet er frisch, außer man gibt beim Planen `--model` an oder das Projekt nutzt für Planung und Umsetzung dasselbe Modell.
+- Der automatische Kaltstart startet nie einen Remote-Record und nie in einem gelöschten Worktree.
+
+**Restpunkte.**
+- Eine Antwort von Hand kann noch in den Millisekunden zwischen der letzten Prüfung und dem Start eintreffen. Ein Veto nach dem Start hält den gestarteten Lauf nicht mehr auf.
+- Besteht der Grund für einen abgelehnten Kaltstart fort, wiederholt sich der Ablauf in jeder Frist: fällig, abgelehnt, neu fällig.
+- Ein Codex-Worker mit falscher Sitzung kann noch schreiben oder pushen, bevor sein erstes Ereignis geprüft ist. Daraus geht nichts weiter, und seine Spuren bleiben für den Steward.
+- Wird ein Plan zwischen bestandenem Review und dem Start des Executes geändert, verhält sich das System so wie bisher bei jedem Plan.
+- Einige Kaltstart-Tests halten Threads etwa eine halbe Sekunde an.
+
+**Unterschiede bei Flags aus.**
+- `autopilot.cold_start_launch`, `autopilot.cold_start_window_minutes`, `autopilot.repair_plan` und `autopilot.continue_codex` sind neue bekannte Schlüssel. Solange sie nicht gesetzt sind, ändern sie nichts.
+- `dispatch.py cold-start veto` gibt es jetzt. Ist das Flag aus, endet der Befehl mit Exit-Code 2.
+- `train-phases` gibt eine neue Zeile aus, wenn es eine Kandidatenrunde gibt.
+
+**Update.** `template_update.py` wie gewohnt. Pro Projekt wird jeweils ein Flag scharf geschaltet, jedes für ein 14-Tage-Fenster:
+- `autopilot.cold_start_launch` (zusammen mit `autopilot.cold_start` und `autopilot.lease`);
+- `autopilot.repair_plan` (zusammen mit `autopilot.repair`);
+- `autopilot.continue_codex` (zusammen mit `autopilot.continue`; für den ausgelieferten Weg auch `autopilot.carry`).
+
+Rückbau heißt, das Flag wieder zu entfernen. Es ist ein reines Update: Außer `template_update.py` braucht das Projekt keinen weiteren Schritt.
+
+**Geänderte Abschnitte.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
+
+**Details.** Umbrella-Plan [docs/analysis/2026-12-20-close-the-chain.md](docs/analysis/2026-12-20-close-the-chain.md) mit den Stream-Plänen `2026-12-20-v140-{cold-start,repair,train,continue}.md`; #378, #558, #567.
+
 ## v2.139.0 — Gates und Belege: ein Tier-Boden aus den berührten Pfaden, sauberere Merges von main · 2026-12-20
 
 **Warum.** Das neunte Roadmap-Release. Seit dem Release „Belegen oder abbauen“ wurden mehrere Punkte zu Gates und Belegen immer wieder verschoben. Ein Plan konnte einen niedrigeren Tier angeben, als die berührten Pfade verlangen. Der Rebase in `finish` hielt bei Konflikten an, die ein Merge sauber auflöst. Ein sauberer Merge von main kostete ein neues UI-Belegpaar. Und die Quarantäne lehnte die übliche Form `uv run` ab. Der Owner hat die Reihenfolge festgelegt: erst Codex, dann Gates und Belege, dann Entscheidungen auf Daten.

@@ -10,6 +10,33 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.140.0 — Close the chain: a cold start that starts itself, a plan block that queues its own fix, Codex continues its session · 2026-12-20
+
+**Why.** The tenth roadmap release. The automated pipeline still stopped for a person at three places the earlier releases had rolled: a due cold start nobody answered, a plan review that blocked in round 1, and a Codex execute that started cold instead of continuing the plan author's session. After the status of the automated pipeline the owner said "Dann mach autonom weiter"; the lead read it as: close these gaps autonomously in this release, arming flags in a project stays the owner's.
+
+**What changes.** Everything that changes a decision is opt-in, one flag per mechanism (Update). With every flag off, the decisions equal the previous release.
+- [optional] **Automatic cold-start launch** (`autopilot.cold_start_launch`, needs `autopilot.cold_start` and `autopilot.lease`; window `autopilot.cold_start_window_minutes`, 5–1440, default 60, #567). Armed, a shown `cold-start-due` hold that nobody answers starts its own command once its window has passed. The board shows the start time, the exact command and `dispatch.py cold-start veto <key>`; a veto stays a stop. The tick claims the controller lease before the start, rechecks the whole policy, the record, the report, the question, the owner veto and the brief right before the spawn, and starts each question at most once. An unknown outcome stays shown as `cold-start-unproven` and is never retried. Owner questions are never launched.
+- [optional] **Plan-block repair** (`autopilot.repair_plan`, needs `autopilot.repair`). Armed, a supervised plan review whose own receipt proves a round-1 block queues one `plan` fix pinned to the review's attest commit, counted against `autopilot.repair_max_attempts`. The fix must return to a passing review of the same plan (`plan-fix-unreviewed` otherwise); a fix that asks the owner holds `plan-fix-owner`; at the umbrella part's own round cap it holds `round-cap`.
+- [optional] **Codex continue** (`autopilot.continue_codex`, needs `autopilot.continue`, #558). Armed, the supervisor of a local, unapproved Codex plan captures its thread, and the execute runs `codex exec resume <thread>` with the same model. A resumed worker whose first event names another thread is ended; any report of a resumed run without the thread proof holds `resume-unproven`. Another model, approval for execute, a missing rollout or a relative `CODEX_HOME` starts fresh with the reason shown.
+- [optional] **Narrowed-search measure** (`process_kpis.py train-phases`, #378). One read-only line lists the offender rounds a narrowed train search could take, with the probe seconds as the ceiling and the base seconds as a mandatory cost. The train records no confirming unit re-run yet, so every round shows as an unverified candidate.
+
+**Effect.** With the flags armed, a due cold start, a round-1 plan block and a Codex execute no longer wait for a person; a veto and a stop still win everywhere.
+
+**Owner decisions.** "Dann mach autonom weiter": the lead ran this release end to end. The order of releases stays "A → B → C (Empfohlen)"; the data decisions move one release later (they need the 14-day windows anyway) — a roadmap deviation.
+
+**Known limitations — roadmap deviations.** Cut at the plan cap and rolled: the narrowed train search itself (#378; a red main must never blame a passenger, so a full base verdict stays mandatory, and the memo risk cut the narrowed probes — nothing of the saving was left), both conflict repair rows (the armed train path lies in the train's region, and the pushed-conflict row could pass a steward hold; `autopilot.repair_conflict` stays a known key that changes nothing). Cut at code review: the Codex continue comparison's receipt join (Codex rows show as the named `missing` cohort and never count as continued). Narrowed: with the shipped Codex model policy, continue resumes at Tier 2 (with `autopilot.carry` and `autopilot.tier2_review`) and starts fresh at Tier 3, unless `--model` is passed at the plan or the project sets equal plan and execute models; the cold-start launch never starts a remote record or a gone worktree.
+
+**Residuals.** A hand answer can still land in the milliseconds between the last check and the exec; a veto after the spawn cannot stop the started turn. A cause that persists after a refused cold start cycles each window (due, refused, fresh due). A wrong-thread Codex worker can still write or push before its first event is checked; nothing advances from it, and its effects stay for the steward. A plan edit between a passing review and the execute drain is the base's behaviour for every plan. Some cold-start tests pause threads for about half a second.
+
+**Flags-off differences.** `autopilot.cold_start_launch`, `autopilot.cold_start_window_minutes`, `autopilot.repair_plan` and `autopilot.continue_codex` are new known keys; unset, they change nothing. `dispatch.py cold-start veto` exists and exits 2 while unarmed. `train-phases` prints one new line when a candidate round exists.
+
+**Update.** `template_update.py` as usual. Arm one flag at a time per project, each for a 14-day window: `autopilot.cold_start_launch` (with `autopilot.cold_start` and `autopilot.lease`); `autopilot.repair_plan` (with `autopilot.repair`); `autopilot.continue_codex` (with `autopilot.continue`, and `autopilot.carry` for the shipped route). Rollback is unsetting the flag. A pure update: no project step beyond `template_update.py`.
+
+**Changed sections.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
+
+**Details.** Umbrella plan [docs/analysis/2026-12-20-close-the-chain.md](docs/analysis/2026-12-20-close-the-chain.md) with the stream plans `2026-12-20-v140-{cold-start,repair,train,continue}.md`; #378, #558, #567.
+
 ## v2.139.0 — Gates and evidence: a tier floor from the touched paths, cleaner merges of main · 2026-12-20
 
 **Why.** The ninth roadmap release. Several gate and evidence items had been rolled since the prove-or-remove release: a plan could declare a lower tier than the paths it touches demand, a rebase in `finish` stopped on conflicts a merge resolves cleanly, a clean merge of main cost a new UI before/after pair, and the quarantine refused the common `uv run` form. The owner set the order: Codex, then gates and evidence, then decisions on data.

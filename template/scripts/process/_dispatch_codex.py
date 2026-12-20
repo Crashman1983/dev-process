@@ -73,17 +73,21 @@ ISOLATION_FLAG = "--ignore-user-config"  # K3: armed `autopilot.codex_isolation`
 # isolation flag); it selects `workspace-write` itself and the CLI refuses it beside `--sandbox`
 APPROVAL_FLAG = "--approve-for-me"
 BYPASS_FLAG = "--dangerously-bypass-approvals-and-sandbox"  # never accepted
+JSON_FLAG = "--json"  # #558: a captured plan and a resume print JSONL events into `stdout.log`
+RESUME_SANDBOX = ["-c", "sandbox_mode=workspace-write"]  # `exec resume` has no --sandbox
 
 
 def executable(argv: list[str], model: str, phase: str, effort: str | None, preview: bool = False,
-               *, isolated: bool = False, approval: bool = False) -> str:
+               *, isolated: bool = False, approval: bool = False, capture: bool = False) -> str:
     """The resolved `codex` binary — only for the verified CLI shape
     `codex exec --model M --sandbox read-only|workspace-write [-c model_reasoning_effort=E] <prompt>`:
     no provider override, profile or wrapper, read-only for a review. `isolated` (K3) requires
     `--ignore-user-config` at its one place, right after `exec`; otherwise it is refused.
     `approval` (A1) requires `--approve-for-me` at its one place (right after `exec`, after the
     isolation flag) and no `--sandbox`; a review never gets it, unarmed it is refused anywhere,
-    and the sandbox bypass is always refused."""
+    and the sandbox bypass is always refused. `capture` (#558, a Codex plan whose thread the
+    supervisor captures) requires `--json` once, right after `exec` and the isolation flag; else
+    `--json` is refused as any other flag."""
     # the whole argv, the prompt slot included: a template that ends in a switch has no prompt after it
     if any(a == BYPASS_FLAG or a.startswith(BYPASS_FLAG + "=") for a in argv):
         raise ValueError(f"a Codex command never carries {BYPASS_FLAG}")
@@ -97,6 +101,11 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
     if isolated:
         if tail[1:2] != [ISOLATION_FLAG]:
             raise ValueError(f"an isolated Codex command carries {ISOLATION_FLAG} right after `exec`")
+        tail = tail[:1] + tail[2:]
+    if capture:
+        if approval or tail[1:2] != [JSON_FLAG] or argv[1:-1].count(JSON_FLAG) != 1:
+            raise ValueError(f"a captured Codex plan carries {JSON_FLAG} once, right after `exec`"
+                             + (f" and {ISOLATION_FLAG}" if isolated else "") + " — never with approval")
         tail = tail[:1] + tail[2:]
     if approval:
         if tail[1:2] != [APPROVAL_FLAG] or tail.count(APPROVAL_FLAG) != 1:
@@ -129,6 +138,26 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
     if not binary:
         raise _missing_binary(argv[0], "no codex binary on this host — install and log in to the Codex CLI")
     return str(Path(binary).resolve())
+
+
+def resume_executable(argv: list[str], *, model: str, effort: str | None, session: str,
+                      isolated: bool, accepted: str | None = None) -> str:
+    """The resolved `codex` binary of a resume (#558, armed `autopilot.continue_codex`) — only for
+    `<codex> exec resume [--ignore-user-config] --json -c sandbox_mode=workspace-write
+    [-c model_reasoning_effort=E] -m <model> <thread> <prompt>`: no --sandbox, no approval, no
+    bypass, no --last and no other option; `argv[0]` is the resolved codex binary — the file the fresh
+    launch accepted (`accepted`, compared resolved), else one named `codex`."""
+    expected = ["exec", "resume", *([ISOLATION_FLAG] if isolated else []), JSON_FLAG, *RESUME_SANDBOX,
+                *(["-c", f"model_reasoning_effort={effort}"] if effort else []), "-m", model, session]
+    if argv[1:-1] != expected or len(argv) != len(expected) + 2 or argv[-1].startswith("-"):
+        raise ValueError("the Codex resume must be `codex exec resume [--ignore-user-config] --json "
+                         "-c sandbox_mode=workspace-write [-c model_reasoning_effort=<e>] -m <model> <thread> "
+                         "<prompt>` — no other flags")
+    binary = shutil.which(argv[0])
+    same = (Path(accepted).resolve() == Path(argv[0]).resolve()) if accepted else Path(argv[0]).name == "codex"
+    if not same or not binary or str(Path(binary).resolve()) != argv[0]:
+        raise ValueError("a Codex resume runs the resolved codex binary the fresh launch accepted")
+    return argv[0]
 
 
 def agy_executable(argv: list[str], model: str, effort: str | None, preview: bool = False) -> str:
@@ -464,8 +493,10 @@ def gate_code(cwd: Path, base: str, head: str) -> bool:
 # --- the supervised run ----------------------------------------------------------------
 
 def launch(parent: Path, argv: list[str], cwd: Path, env: dict[str, str], metadata: dict, *,
-           deadline_s: int, review_start_path: str | None = None) -> dict:
-    """A supervisor waiting at its barrier; the caller records it, then `activate`s it."""
+           deadline_s: int, review_start_path: str | None = None, bind: dict | None = None) -> dict:
+    """A supervisor waiting at its barrier; the caller records it, then `activate`s it. `bind`
+    (#558, armed only) is the run's continue binding: `{"capture": True}` (a plan whose thread the
+    supervisor captures) or `{"resume": <thread>}` (a resume it proves); absent otherwise."""
     from dispatch import _proc_start  # noqa: PLC0415
 
     invocation = uuid.uuid4().hex
@@ -474,7 +505,8 @@ def launch(parent: Path, argv: list[str], cwd: Path, env: dict[str, str], metada
     rec = {**metadata, "invocation": invocation, "evidence": str(evidence.resolve())}
     atomic_json(evidence / "launch.json",
                 {"argv": argv, "cwd": str(cwd.resolve()), "deadline_s": int(deadline_s), "record": rec,
-                 **({"review_start_path": review_start_path} if review_start_path else {})})
+                 **({"review_start_path": review_start_path} if review_start_path else {}),
+                 **({"continue": bind} if bind else {})})
     with (evidence / "supervisor.log").open("ab") as log:
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--supervise", str(evidence)],
                                 cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -535,6 +567,187 @@ def stop_owned(rec: dict, same_process) -> bool:
     return not same_process(rec) and outcome(rec, False) == "interrupted"
 
 
+# --- continue (#558, the Codex arm): the supervisor's own evidence of a captured or resumed thread ----
+# One writer (the supervisor), pure readers. A capture run (`continue.capture`) writes `capture.json`:
+# the thread its first `thread.started` event names and the last HEAD read while the worker was
+# confirmed alive. A resume (`continue.resume`) writes `proof.json` once its first JSON event is
+# `thread.started` naming the bound thread, and ends the worker otherwise.
+CAPTURE, PROOF = "capture.json", "proof.json"
+SCAN_BYTES = 64 * 1024  # the events a capture or a resume proof is looked for in
+HEAD_EVERY_S = 0.25
+_THREAD = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _evidence_json(rec: dict, name: str) -> dict | None:
+    try:
+        row = json.loads((Path(rec["evidence"]) / name).read_text())
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def _same_run(row: dict | None, rec: dict) -> bool:
+    return isinstance(row, dict) and all(rec.get(k) is not None and row.get(k) == rec.get(k)
+                                         for k in ("invocation", "pid", "pid_start"))
+
+
+def _binding(rec: dict) -> dict | None:
+    launch_row = _evidence_json(rec, "launch.json")
+    bind = (launch_row or {}).get("continue")
+    return bind if isinstance(bind, dict) else None
+
+
+def capture(rec: dict) -> dict | None:
+    """The captured thread and confirmed head of the plan run `rec`, None unless the supervisor of
+    exactly this run wrote them."""
+    row = _evidence_json(rec, CAPTURE)
+    if not (_same_run(row, rec) and isinstance(row.get("thread_id"), str) and _THREAD.fullmatch(row["thread_id"])
+            and isinstance(row.get("head_alive"), str) and _SHA.fullmatch(row["head_alive"])):
+        return None
+    return row
+
+
+def resumed(rec: dict) -> bool:
+    """The run's own binding says it resumes a thread (read from `launch.json`, never a flag)."""
+    bind = _binding(rec)
+    return bool(bind) and isinstance(bind.get("resume"), str)
+
+
+def proven(rec: dict) -> bool:
+    """The supervisor proved that the resumed run is the bound thread. A missing or unreadable binding
+    or proof is no proof."""
+    bind = _binding(rec)
+    row = _evidence_json(rec, PROOF)
+    return (bool(bind) and isinstance(bind.get("resume"), str) and _same_run(row, rec)
+            and row.get("thread_id") == bind["resume"])
+
+
+def first_event_ok(event: object, thread: str) -> bool:
+    """A resumed run's first JSON event names its bound thread [A1, task 0]."""
+    return isinstance(event, dict) and event.get("type") == "thread.started" and event.get("thread_id") == thread
+
+
+def _head_now(cwd: Path) -> str | None:
+    """HEAD of the checkout within about a second, None otherwise: its own process group is killed on
+    a timeout, so a hung git never holds the supervisor (an interrupt stays prompt)."""
+    try:
+        proc = subprocess.Popen(["git", "-C", str(cwd), "rev-parse", "HEAD"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=git_environment(),
+                                start_new_session=True)
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(timeout=1)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=1)
+        return None
+    head = out.decode(errors="replace").strip()
+    return head if proc.returncode == 0 and _SHA.fullmatch(head) else None
+
+
+class _Continue:
+    """The supervisor's continue duty for one worker (armed binding only)."""
+
+    def __init__(self, evidence: Path, identity: dict, bind: dict, cwd: Path):
+        self.evidence, self.identity, self.cwd = evidence, identity, cwd
+        self.capture = bind.get("capture") is True
+        self.resume = bind["resume"] if isinstance(bind.get("resume"), str) else None
+        self.offset = 0
+        self.thread: str | None = None
+        self.head_alive: str | None = None
+        self.next_head = 0.0
+        self.verified = False
+        self.bad = False
+
+    def argv_ok(self, argv: list[str]) -> bool:
+        return argv[1:3] == ["exec", "resume"] and len(argv) >= 5 and argv[-2] == self.resume
+
+    def start(self) -> None:
+        log = self.evidence / "stdout.log"
+        self.offset = log.stat().st_size if log.exists() else 0
+
+    def _lines(self, final: bool) -> tuple[list[bytes], bool]:
+        """The complete lines within the scan window (the last partial one too once the worker
+        ended) and whether the window is used up."""
+        try:
+            with (self.evidence / "stdout.log").open("rb") as fh:
+                fh.seek(self.offset)
+                data = fh.read(SCAN_BYTES)
+        except OSError:
+            return [], False
+        lines = data.split(b"\n")
+        if not final:
+            lines = lines[:-1]
+        return lines, len(data) >= SCAN_BYTES
+
+    @staticmethod
+    def _json(line: bytes) -> tuple[bool, object]:
+        try:
+            return True, json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return False, None
+
+    def _write(self, name: str, row: dict) -> None:
+        atomic_json(self.evidence / name, {**self.identity, **row})
+
+    def _judge(self, final: bool) -> None:
+        lines, full = self._lines(final)
+        for line in lines:
+            ok, event = self._json(line)
+            if not ok:
+                continue  # not JSON: skipped
+            if first_event_ok(event, self.resume):
+                self.verified = True
+                self._write(PROOF, {"thread_id": self.resume})
+            else:
+                self.bad = True
+            return
+        if full or final:
+            self.bad = True  # the window holds no event, or the worker ended without one
+
+    def step(self, worker: subprocess.Popen) -> bool:
+        """One poll while the worker runs; True: end the worker (not the bound thread)."""
+        if self.resume is not None:
+            if not (self.verified or self.bad):
+                self._judge(final=False)
+            return self.bad
+        if not self.capture:
+            return False
+        if self.thread is None:
+            lines, _full = self._lines(final=False)
+            for line in lines:
+                ok, event = self._json(line)
+                if (ok and isinstance(event, dict) and event.get("type") == "thread.started"
+                        and isinstance(event.get("thread_id"), str) and _THREAD.fullmatch(event["thread_id"])):
+                    self.thread = event["thread_id"]
+                    break
+            if self.thread is not None and self.head_alive is not None:
+                self._write(CAPTURE, {"thread_id": self.thread, "head_alive": self.head_alive})
+        if time.monotonic() >= self.next_head:
+            self.next_head = time.monotonic() + HEAD_EVERY_S
+            head = _head_now(self.cwd)
+            # only a HEAD read followed by a poll that still shows the worker alive binds
+            if head is not None and worker.poll() is None and head != self.head_alive:
+                self.head_alive = head
+                if self.thread is not None:
+                    self._write(CAPTURE, {"thread_id": self.thread, "head_alive": head})
+        return False
+
+    def finish(self) -> None:
+        """After the worker ended (not interrupted): a resume with no verdict yet is judged on its
+        whole output."""
+        if self.resume is not None and not (self.verified or self.bad):
+            self._judge(final=True)
+
+    def receipt(self) -> dict:
+        return {"resume": {"session": self.resume, "thread_id": self.resume if self.verified else None,
+                           "verified": self.verified}} if self.resume is not None else {}
+
+
 def _result_ok(rec: dict) -> bool:
     try:
         if Path(rec["result"]).stat().st_size > MAX_RESULT_BYTES:
@@ -582,6 +795,8 @@ def supervise(evidence: Path) -> int:
     # what any readable attempt stated before a retry reuses the result: no later attempt
     # drops it (code review round 1, ruling 4; owner 2026-12-15 for a BLOCKER)
     signals: dict = {"vetoes": [], "blockers": []}
+    bind = config.get("continue")  # #558: absent unless armed
+    watch = _Continue(evidence, identity, bind, Path(config["cwd"])) if isinstance(bind, dict) else None
 
     def interrupt(_sig, _frame):
         nonlocal interrupted
@@ -615,6 +830,9 @@ def supervise(evidence: Path) -> int:
                 status = "interrupted"
                 return 1
             time.sleep(0.02)
+        if watch is not None and watch.resume is not None and not watch.argv_ok(config["argv"]):
+            watch.bad = True  # not a resume of the bound thread: no worker starts
+            return 1
         deadline = time.monotonic() + int(config.get("deadline_s") or 7200)
         attempts = 2 if rec.get("phase") == "review" else 1
         agy = rec.get("harness") == "antigravity"
@@ -625,6 +843,8 @@ def supervise(evidence: Path) -> int:
             # `stdout.log` stays the one pinned log; an agy attempt's envelope is the bytes it appended
             offset = (evidence / "stdout.log").stat().st_size if (evidence / "stdout.log").exists() else 0
             with (evidence / "stdout.log").open("ab") as stdout, (evidence / "stderr.log").open("ab") as stderr:
+                if watch is not None:
+                    watch.start()
                 worker = subprocess.Popen(config["argv"], cwd=config["cwd"], env=os.environ.copy(),
                                           stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                                           start_new_session=True)
@@ -649,10 +869,17 @@ def supervise(evidence: Path) -> int:
                 while worker.poll() is None and not interrupted:
                     if time.monotonic() >= deadline:
                         interrupted = True
+                    if watch is not None and not interrupted and watch.step(worker):
+                        print(f"dispatch: resume {watch.resume} — the first event is not this thread; "
+                              "ending the worker", flush=True)
+                        terminate_group()
+                        break
                     time.sleep(0.05)
                 if interrupted:
                     terminate_group()
                 code = worker.wait()
+                if watch is not None and not interrupted:
+                    watch.finish()
             if agy and rec.get("result") and not interrupted:
                 with (evidence / "stdout.log").open("rb") as fh:
                     fh.seek(offset)
@@ -668,7 +895,11 @@ def supervise(evidence: Path) -> int:
                     _capture_signals(rec, signals, used)
             if interrupted or code != 0 or rec.get("phase") != "review" or _result_ok(rec):
                 break
-        status = "interrupted" if interrupted or (code is not None and code < 0) else (
+        # an outside stop wins; a resume that is not the bound thread fails, also with exit zero
+        # (or when the supervisor's own ending killed it by a signal)
+        bad = watch is not None and watch.bad
+        status = "interrupted" if interrupted or (code is not None and code < 0 and not bad) else (
+            "failed" if bad else
             "completed" if code == 0 and (rec.get("phase") != "review" or _result_ok(rec)) else "failed")
         return 0
     finally:
@@ -684,11 +915,21 @@ def supervise(evidence: Path) -> int:
         seen = publish_guard.unclean(cwd)
         at_exit = {"head_at_start": start_head, "head_at_exit": _head(cwd),
                    "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
-        atomic_json(evidence / "terminal.json", {
-            **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
-            "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
-            "result_sha256": digest(result_path) if result_path and result_path.exists() else None,
-            **({"signals": signals} if signals["vetoes"] or signals["blockers"] else {})})
+        hashes = {"stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
+                  "result_sha256": digest(result_path) if result_path and result_path.exists() else None}
+        # an outside stop wins, also during this finalization: checked after the last read before the write
+        if watch is not None and interrupted:
+            status = "interrupted"
+        while True:
+            atomic_json(evidence / "terminal.json", {
+                **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
+                **hashes,
+                **({"signals": signals} if signals["vetoes"] or signals["blockers"] else {}),
+                **(watch.receipt() if watch is not None else {})})
+            # a stop that landed during the write still wins: the receipt is written again (lead fix at the code cap)
+            if watch is None or not interrupted or status == "interrupted":
+                break
+            status = "interrupted"
         # The worker's deadline and terminal receipt cannot wait on observation I/O.
         if observation is not None:
             observation.join(timeout=REVIEW_OBSERVATION_FINISH_S)

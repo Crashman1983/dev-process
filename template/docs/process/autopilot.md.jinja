@@ -107,7 +107,8 @@ hold per source invocation (scope `cold-start:<branch>`). Its detail names the
 question, the branch, the report note (quoted as data) and the command: the
 argv `autopilot.cold_start_command` plus a brief file the tick writes under
 the queue folder (`cold-start/`). The owner runs the command; the started
-Tower claims the lease. The tick never starts a process for cold start.
+Tower claims the lease. Unless `autopilot.cold_start_launch` is armed (below),
+the tick never starts a process for cold start.
 Only a positively classified non-owner question qualifies: the branch's own
 plans carry exactly one open `DECISION NEEDED` line, it names no owner (no
 `owner:` form, no `q=` id), and none of the owner route's words claims it; no
@@ -126,6 +127,33 @@ refused when it carries one. The hold closes when its input changes: the
 report is superseded, the record is stopped, or a lease goes live. An
 acknowledged but unanswered owner question past its dwell limit is not
 eligible; the dwell clock shows it.
+
+**Automatic launch (`autopilot.cold_start_launch`, off by default; needs
+`autopilot.cold_start` and `autopilot.lease`).** Armed, a `cold-start-due`
+hold that nobody answers starts its own command once its launch window has
+passed (`autopilot.cold_start_window_minutes`, 5 to 1440, default 60). The
+tick first writes a `window` row to the launch record (`launches.jsonl` under `cold-start/`, with its
+`launch_id`, its own brief `cold-start/<launch_id>.md` and its deadline),
+then shows the hold with `launches_at`, the `launch_id` and the veto command
+`dispatch.py cold-start veto <key>`; a window whose hold never reached the
+board never starts. The key names the question (branch, invocation and the
+question text), so a new commit or a second note keeps its veto and its one
+turn; another argv, window, report or question opens a fresh window. Past
+the deadline the tick starts the command once, through `launch()`: under the
+branch lock and then the lease lock it rechecks the record, the reports, the
+question (with the protected-path rule), the owner veto, the brief, the
+policy, the lease and the shown hold, writes an `intent` row, claims the
+lease for the turn (`PROCESS_LEASE_CREDENTIAL`, `PROCESS_COLD_START_LAUNCH`),
+rechecks once more and spawns. `dispatch stop`, an owner veto, `lease claim`
+and the cold-start veto each land before that recheck, where they win, or
+after the spawn, where they say so. One turn per question: an `intent` ends
+automatic starts for good. An `intent` with neither `spawned` nor `failed`
+holds `cold-start-unproven` (outcome unknown, never retried; it stays shown
+under a live lease); a failed start (`failed`) releases the lease and gives
+the owner the command back, as does a turn that ended without resolving the
+question. A remote record, a gone worktree, an unreadable launch record,
+lease or policy keep the manual hold. A dry run writes nothing and prints
+`would start`.
 
 ## Repair rows
 
@@ -154,6 +182,28 @@ rides the queued fix: disarmed before it starts — at the drain's gate or right
 before the spawn — it holds `repair-disarmed` and stays queued; a later
 `blocked` report on the branch holds it `launch-held`; `dispatch stop` cancels
 it as any queued successor.
+**Plan-block repair (`autopilot.repair_plan`, off by default; needs
+`autopilot.repair`).** Armed, a supervised plan review that ended `block` in
+round 1 gets one `plan` fix round: the chain's `review.plan.blocked` row reads
+the same receipt, attest commit and standing `-plan` block as the review-block
+repair, and the fix is a `plan` start pinned to the attest commit with a fixed
+brief and the blocking report as its reference. It is counted in
+`repairs.jsonl` once per block, and a branch's plan repairs count against
+`autopilot.repair_max_attempts` (`repair-limit`). It holds `block-unproven` (a
+second lens, no or a foreign receipt, a plan that cannot be told),
+`lineage-unreadable`, `block-ambiguous`, `repair-moved`, `owner-question`,
+`repairs-unreadable`, `repair-repeat`, `repair-remote` while the `plan` route
+(the `plan` cell and `phases.plan`) is remote or unknown, `repair-no-route`
+when the plan would not return to plan review (Tier 0 or 1, or Tier 2 without
+`autopilot.tier2_review`), and `round-cap` for a block at the plan review cap or
+at an umbrella part's own `rounds=` cap (unreadable counts as reached); the
+existing cap path then decides. At the gate it holds as the review-block repair
+does (`repair-disarmed`, `launch-held`, `owner-veto-held`, `repair-remote`). The
+fix's record is marked: its `planned` goes back to plan review, and its plan
+review must clear the blocked plan itself — a lowered tier, a skip, a sibling's
+pass, or `autopilot.repair` off holds `plan-fix-unreviewed`, whatever the flags
+say later. A plan fix that reports `blocked`, an owner question included, holds
+`plan-fix-owner` for the steward.
 `autopilot.repair_conflict` is a known key, but its conflict rows are held in
 this release: armed or not, a dropped conflict holds `drop-conflict` and a
 pushed conflict keeps the `judge_pushed` hold, as before.
@@ -181,8 +231,27 @@ Every armed execute writes one `launch` row (`continued`, `fresh-ineligible`,
 `refused`); a `pushed` report from a run the ledger marks `resume-failed` holds
 the chain (`resume-failed`). `mechanisms.py` compares the cohorts
 (`continue.compare`): numbers only, missing usage or findings named, never 0.
-The fix arm, agy, codex and remote runs never continue: an armed codex execute
-starts fresh, as without the flag.
+The fix arm, agy and remote runs never continue.
+
+**The Codex arm (`autopilot.continue_codex`, off by default; needs
+`autopilot.continue`).** Unarmed, a Codex execute starts fresh. Armed, the
+supervisor of a local, unapproved Codex plan reads its thread from the first
+`thread.started` event (`--json`) and the last HEAD it read while the worker
+ran; the `session` row is written only while HEAD is still that head. The
+execute then runs `codex exec resume <thread>` with the same model; another
+model (`model-changed`), approval for execute (`approval-on-resume`) or no
+rollout under the worker's `$CODEX_HOME/sessions` (the policy's `env` first)
+(`transcript-missing`) starts fresh. The
+supervisor ends a resumed worker whose first event names another thread
+(`failed`) and writes `proof.json` when it names the bound one; any report of
+a resumed run without that proof holds (`resume-unproven`). On the shipped
+route it needs `autopilot.carry` (so `--harness codex` crosses the plan
+review, which a Tier 2 plan gets with `autopilot.tier2_review`) and equal plan
+and execute models: the shipped Codex policy resumes at Tier 2 and starts
+fresh at Tier 3 unless the plan passes `--model` or the project sets equal
+models. `continue.compare` names a continued Codex work in its `missing`
+cohort and never counts it as `continued`: the proof is in the run receipt,
+which the comparison does not read.
 
 ## Carry
 
