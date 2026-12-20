@@ -69,3 +69,4 @@ Plan: [2026-12-20-v141-rule.md](2026-12-20-v141-rule.md).
 ## Decisions
 
 DECISION 2026-12-20 lead: two streams; D is built by the lead, G by one implementer.
+DECISION 2026-12-20 lead (plan review round 2, at the cap): stream G is cut and #369 rolls (see its plan). The release ships stream D only. A roadmap deviation for the release notes.
