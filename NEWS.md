@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.140.0 — Close the chain: a cold start that starts itself, a plan block that queues its own fix, Codex continues its session
+
+Three places where the automated pipeline still waited for a person can now run on their own, each switched on one at a time per project. A due cold start that nobody answers starts itself after its veto window, and the board shows when and how to veto it. A plan review that blocks in round 1 queues one plan fix, which must pass a new review of the same plan. A Codex execute continues the plan author's session instead of starting cold, and only when the session is proven. A veto and a stop still win everywhere.
+
+Known limits: the narrowed train search and the conflict repairs were moved to a later release, and with the shipped models Codex continues only at Tier 2. The CHANGELOG lists them.
+
 ## v2.139.0 — Gates and evidence: a tier floor from the touched paths, cleaner merges of main
 
 A project can now have the review gate demand a minimum tier from the paths a change touches: gate code and paths the project lists need the tier they warrant, and a plan below it is refused unless it says why. `finish` can merge instead of stopping when a rebase conflicts but a merge is clean, and a clean merge of main no longer costs a new UI before/after pair. The quarantine also accepts `uv run python -m pytest`. Each is switched on one at a time per project.

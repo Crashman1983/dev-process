@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.140.0 — Kette schließen: Kaltstart startet selbst, Plan-Block plant die eigene Reparatur, Codex setzt seine Sitzung fort
+
+Drei Stellen, an denen die automatische Pipeline noch auf einen Menschen gewartet hat, können jetzt selbst laufen. Jede wird pro Projekt einzeln eingeschaltet. Ein fälliger Kaltstart, auf den niemand antwortet, startet nach seiner Veto-Frist selbst, und das Board zeigt, wann er startet und wie man ihn per Veto stoppt. Blockiert der Plan-Review in Runde 1, plant das System genau eine Nachbesserung des Plans, und diese muss einen neuen Review desselben Plans bestehen. Ein Codex-Execute setzt die Sitzung des Plan-Autors fort, statt frisch zu starten, und das nur, wenn die Sitzung nachgewiesen ist. Ein Veto und ein Stopp gewinnen weiter überall.
+
+Bekannte Grenzen: Die eingegrenzte Fehlersuche im Train und die Konflikt-Reparaturen sind ins spätere Release verschoben. Mit den ausgelieferten Modellen setzt Codex nur bei Tier 2 fort. Das CHANGELOG nennt sie.
+
 ## v2.139.0 — Gates und Belege: ein Tier-Boden aus den berührten Pfaden, sauberere Merges von main
 
 Ein Projekt kann das Review-Gate jetzt einen Mindest-Tier aus den Pfaden verlangen lassen, die eine Änderung berührt. Gate-Code und vom Projekt gelistete Pfade brauchen den Tier, den sie verdienen. Ein Plan darunter wird abgelehnt, außer er nennt einen Grund. `finish` kann mergen statt anzuhalten, wenn ein Rebase Konflikte hat, ein Merge aber sauber durchgeht. Ein sauberer Merge von main kostet kein neues UI-Belegpaar mehr. Die Quarantäne nimmt außerdem `uv run python -m pytest` an. Jedes davon wird pro Projekt einzeln eingeschaltet.
