@@ -639,12 +639,16 @@ def parse(data) -> dict:
         # a flag set false is the default: parsed like an absent one, so writing the
         # defaults out keeps the push stamp's hash (review B4-r1 #8)
         armed = {flag: True for flag, value in raw.items() if value is True}
+        # v2.139 E (U1): the uv form widens the quarantine, so it needs the quarantine armed
+        if armed.get("quarantine_uv") and not armed.get("quarantine"):
+            raise ConfigError("checks.quarantine_uv needs checks.quarantine: true")
         if armed:
             parsed["checks"] = armed
     return parsed
 
 
-CHECK_FLAGS = ("receipt_binding", "reuse_gates", "quarantine")  # v2.135 U6.1/U6.2; v2.136 Q (#490)
+CHECK_FLAGS = ("receipt_binding", "reuse_gates", "quarantine",  # v2.135 U6.1/U6.2; v2.136 Q (#490)
+               "quarantine_uv")  # v2.139 E (U1): `uv run python -m pytest` for the quarantine
 TRAIN_FLAGS = ("touched_never_heal",)  # v2.135 U7.2
 TRAIN_MAX_ABOARD = 4
 

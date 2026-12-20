@@ -41,12 +41,14 @@ GATE_STAMP_VERSION = 3  # the affirmative gate stamp (`checks.reuse_gates`, U6.2
 
 
 def flags(cfg: dict | None) -> dict[str, bool]:
-    """The three flags of a parsed testing config (None: none set)."""
+    """The receipt flags of a parsed testing config (None: none set), and the quarantine's
+    uv form (v2.139 E), so `mechanisms` shows its effective value."""
     cfg = cfg or {}
     checks, train = cfg.get("checks") or {}, cfg.get("train") or {}
     return {"receipt_binding": checks.get("receipt_binding") is True,
             "reuse_gates": checks.get("reuse_gates") is True,
-            "touched_never_heal": train.get("touched_never_heal") is True}
+            "touched_never_heal": train.get("touched_never_heal") is True,
+            "quarantine_uv": checks.get("quarantine_uv") is True}
 
 
 def binding_at(root: Path) -> bool:
