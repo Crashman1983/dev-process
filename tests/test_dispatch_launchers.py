@@ -738,3 +738,51 @@ def test_a_tree_in_head_is_no_committed_runner(lab, capsys, monkeypatch, tmp_pat
     _runner(out, tmp_path, commit=False)
     _command_launcher(out)
     assert "not committed in HEAD" in _refused_start(d, out, capsys, spy, runs, tmp_path)["err"]
+
+
+# --- code review round 2 ------------------------------------------------------------------------
+
+def test_a_displaced_agy_command_admits_nothing(lab, capsys, monkeypatch, tmp_path):
+    """r2-1: on an Antigravity-only policy a command launcher's start runs no check derived from
+    the displaced `agy` command — no reviewer classification of a model it never hands to agy."""
+    out, d, _codex, _spy, _norm = lab(AGY_ONLY)
+    _runner(out, tmp_path)
+    _command_launcher(out, cell={"model": "or-unclassed-9", "launcher": "or"})
+    runs = Runs(d, monkeypatch, "run-model.sh")
+    dry = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam", dry_run=True)
+    assert dry["rc"] == 0 and "run-model.sh" in dry["out"], dry
+    run = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam")
+    assert run["rc"] == 0 and len(runs.calls) == 1, run
+
+
+def test_a_dry_run_admits_the_launcher_as_a_start(lab, capsys, monkeypatch, tmp_path):
+    """r2-2: the dry run refuses a missing or uncommitted launcher file exactly as a start does:
+    rc 1, the same message, no `would start`."""
+    out, d, _codex, spy, _norm = lab()
+    runs = Runs(d, monkeypatch, "run-model")
+    _command_launcher(out)  # missing
+    for cause in ("missing", "not committed in HEAD"):
+        dry = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam", dry_run=True)
+        real = _refused_start(d, out, capsys, spy, runs, tmp_path)
+        assert dry["rc"] == 1 and cause in dry["err"] and "would start" not in dry["out"], dry
+        assert dry["err"].strip().splitlines()[-1] == real["err"].strip().splitlines()[-1], (dry, real)
+        _runner(out, tmp_path, commit=False)  # then untracked
+
+
+def test_admission_checks_the_argv_it_spawns(lab, capsys, monkeypatch, tmp_path):
+    """r2-3: admission checks exactly the `argv[0]` selected for spawn — a path that changes
+    after the one resolve cannot leave the spawned file unchecked."""
+    out, d, _codex, spy, _norm = lab()
+    _runner(out, tmp_path)
+    swapped = _runner(out, tmp_path, "tools/run-model-b.sh", commit=False)  # executable, never committed
+    _command_launcher(out)
+    runs = Runs(d, monkeypatch, "run-model")
+    real = d._launchers.Launcher.resolved
+    seen: list[int] = []
+
+    def resolved(self, main):
+        seen.append(1)
+        return Path(os.path.realpath(swapped)) if len(seen) == 1 else real(self, main)
+    monkeypatch.setattr(d._launchers.Launcher, "resolved", resolved)
+    run = _refused_start(d, out, capsys, spy, runs, tmp_path)
+    assert "not committed in HEAD" in run["err"], run
