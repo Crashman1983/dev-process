@@ -15,8 +15,8 @@ This umbrella fixes the scope, the build streams with their file ownership, the 
 | Stream | Plan | Owns |
 |---|---|---|
 | F · Floor | [2026-12-20-v139-floor.md](2026-12-20-v139-floor.md) | the tier floor (#275): the risk-paths data file, the floor computation, its check in the review gate and the `tier-below-floor:` line; the `via=` finding token is cut (Decisions) |
-| G · Gates | [2026-12-20-v139-gates.md](2026-12-20-v139-gates.md) | content-scoped template gates (#369): the scope per gate in `gate_runner.py`, the skip line and its event, and the stack-map reader that F also calls |
-| E · Evidence | [2026-12-20-v139-evidence.md](2026-12-20-v139-evidence.md) | receipt binding to the environment (`receipts.py`, `certificate.py`) and the direct `uv run pytest` form for flake quarantine (`flakes.py`) |
+| (cut) G · Gates | [2026-12-20-v139-gates.md](2026-12-20-v139-gates.md) | not built; #369 rolls (Decisions) |
+| E · Evidence | [2026-12-20-v139-evidence.md](2026-12-20-v139-evidence.md) | the direct `uv run python -m pytest` form for flake quarantine (`flakes.py`); receipt binding to the environment is cut (Decisions) |
 | M · Merge | [2026-12-20-v139-merge.md](2026-12-20-v139-merge.md) | the `finish` merge fallback (#536) and the D8 clean-merge rule on ordinary pushes (#537, first part, `ui_evidence.py`); work-id grouping and the remote pin check are cut (Decisions) |
 
 The lead's integration commit adds the release notes.
@@ -72,7 +72,7 @@ Each of these has been rolled at least once. Each stream plan starts from the re
 ## Integration
 
 - **Branches.** `integ/v2.139` is cut from `6281b1bd`. Each stream works on `impl/v2.139-<stream>` from it, with its own draft PR to the integration branch.
-- **Merge order.** G first (F needs its reader), then F, E and M in the order they pass code review. Then the lead's integration commit (release notes).
+- **Merge order.** F, E and M in the order they pass code review. Then the lead's integration commit (release notes).
 - **Release preflight** as in MAINTAINING.md: PR CI, the renders and their gates, and a copier update from the previous tag; `tests/test_route_words.py` runs on the integration branch before the release PR.
 - **Release notes** are drafted while the streams build, and name every cut and narrowing.
 
@@ -89,3 +89,6 @@ DECISION 2026-12-20 lead: four streams plan and build at once, one implementer e
 DECISION 2026-12-20 lead: `via=` joins F as its first cut; it ships only if it leaves finding identity and every supervised row unchanged.
 DECISION 2026-12-20 lead: each stream registers its own flags in `mechanisms.json` in its PR, because the registry test fails a draft PR whose flag has no entry.
 DECISION 2026-12-20 lead (plan review round 1): all four stream plans were blocked; each is narrowed rather than extended. Cut and rolled to a later release, each named in the release notes: the `via=` token (it changes finding identity and the supervised bundles' grammar lines), the D8 work-id grouping (#537, second part) and the remote pin check for a review repair. Narrowed: F judges only the plans a push carries and adds no bundle line; G scopes only the Spec Kit gate; E binds only push and merge certificates and never a remote lane's, and accepts only `uv run python -m pytest` for quarantine; M's D8 rule applies only to ordinary push legs.
+DECISION 2026-12-20 lead (plan review round 2, at the cap): G is cut and #369 rolls: after round 1 only the Spec Kit gate was scoped, which misses #369's goal, and round 2 found four more lost-stop paths. Next attempt: each gate checks its own content inside the gate. F's cross-stack rule (#275 AC-2) goes with G's reader.
+DECISION 2026-12-20 lead (plan review round 2, at the cap): receipt binding to the environment is cut a fourth time and rolls; next attempt takes the digest inside the run and keeps no config key while disarmed. E ships the quarantine `uv run python -m pytest` form only.
+DECISION 2026-12-20 lead (plan review round 2, at the cap): F and M are ready to build with the cap rulings in their plans; M's D8 rule applies only to clean merge commits with no usability veto on the range, and `finish` moves main only conditionally on the tip it read. Three build streams: F, E, M.
