@@ -184,6 +184,25 @@ the chain (`resume-failed`). `mechanisms.py` compares the cohorts
 The fix arm, agy, codex and remote runs never continue: an armed codex execute
 starts fresh, as without the flag.
 
+## Codex approval
+
+**Codex approval (`autopilot.codex_auto_approval`, off by default).** Armed, a
+supervised Codex worker in a writable phase (brainstorm, plan, execute, and the
+build and fix cells) runs `codex exec --approve-for-me`: the CLI routes its
+approval requests through automatic review. The flag sits right after `exec`
+(after `--ignore-user-config` when `autopilot.codex_isolation` is armed) and
+replaces `--sandbox workspace-write`, which the CLI refuses beside it and which
+it selects itself. A review or plan review, the provider probe
+and an unsupervised `codex` command word never get it. The argv check refuses
+it anywhere else, in a policy command too (rc 3, nothing spawned), and always
+refuses `--dangerously-bypass-approvals-and-sandbox`. The record carries
+`approval: "automatic"`, `dispatch log` prints
+`approval: automatic (autopilot.codex_auto_approval)`, and `dispatch policy`
+prints `codex approval: automatic in writable phases`. A rejected escalation
+ends that action inside the CLI; dispatch does not retry and changes no
+configuration. `codex exec resume` has no such flag, so an approved run is
+never continued.
+
 ## Controller publication
 
 **Controller publication (`autopilot.execute_publish`, off by default).**
