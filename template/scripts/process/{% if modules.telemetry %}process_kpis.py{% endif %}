@@ -6079,13 +6079,6 @@ def shadow_table(root: Path, *, now: datetime | None = None) -> dict:
         except Exception as exc:  # noqa: BLE001 — a shadow measure never fails the command
             out[name] = {"unavailable": f"{type(exc).__name__}: {exc}"}
 
-    state: dict = {}
-
-    def items() -> list[dict]:
-        if "items" not in state:
-            state["items"] = _merged_in(flow_items(root, now=now), *_ALL_TIME)
-        return state["items"]
-
     measure("blocker_red_test", lambda: _shadow_blocker_red_test(reports), needs_reports=True)
     measure("cap2_would_stop", lambda: _shadow_cap2(_review_rounds(root)))
     measure("changed_only_would_drop", lambda: _shadow_changed_only(root))
