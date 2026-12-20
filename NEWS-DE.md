@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.138.0 — Codex fertig: die Wahl des Stewards reist mit, Codex gibt in schreibenden Phasen selbst frei
+
+Wählt der Steward für eine Arbeit Harness, Modell oder Effort, kann diese Wahl jetzt mit der Arbeit durch alle späteren Phasen reisen und geht bei der nächsten Übergabe nicht mehr verloren. Ein einzelner Start kann Modell oder Effort einer Phase überschreiben. Ein überwachter Codex-Worker kann in einer schreibenden Phase seine Aktionen über die automatische Prüfung des CLI selbst freigeben. Beides wird pro Projekt einzeln eingeschaltet.
+
+Bekannte Grenzen: Ins spätere Release verschoben sind das Fortsetzen einer Codex-Session, der Exit-Code-Bericht und die Paketbindung. Die Klasse wird nicht übertragen, und einige Übergaben starten wie bisher frisch. Das CHANGELOG nennt sie.
+
 ## v2.137.0 — Ein Startweg: jede Phase startet über eine Launch-Naht
 
 Jede Modell-Session startet jetzt an einer Stelle im Dispatcher, und der Record nennt den Launcher, der sie gestartet hat. Ein Projekt kann pro Phase wählen, wie eine Session startet. Es kann per Konfiguration eigene Launcher ergänzen und eine Codex-Zelle per Namen unter dem Supervisor laufen lassen. Codex-Läufe zeigen ihre Aktivität aus jedem Ausgabestrom. Eine zuschaltbare Isolation hält die eigene Codex-Konfiguration des Nutzers aus einer Phase heraus und übernimmt den Effort des Projekts. Ebenfalls zuschaltbar: Nach einem bestandenen Plan-Review kann das Execute die Claude-Session des Plan-Autors fortsetzen, statt neu zu starten. Das Ergebnis wird für einen Vergleich protokolliert.

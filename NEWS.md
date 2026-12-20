@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.138.0 — Codex complete: the steward's choice travels, Codex approves in writable phases
+
+When the steward picks a harness, model or effort for a piece of work, that pick can now travel with the work through every later phase instead of being lost at the next hand-over, and a single start can override the model or effort of a phase. A supervised Codex worker in a writable phase can approve its own actions through the CLI's automatic review. Both are switched on one at a time per project.
+
+Known limits: continuing a Codex session, the exit-code report and packet binding were moved to a later release; the class is not carried, and a few hand-overs start fresh as before. The CHANGELOG lists them.
+
 ## v2.137.0 — One runner: every phase starts through one launch seam
 
 Every model session now starts through one place in the dispatcher, and the record names which launcher started it. A project can pick per phase how a session starts, add its own launcher by configuration, and run a Codex cell under the supervisor by name. Codex runs show their activity from every output stream, and an opt-in isolation keeps the user's own Codex configuration out of a phase while carrying the project's effort. Also opt-in: after a passed plan review, the execute can continue the plan author's Claude session instead of starting fresh, and the outcome is logged for comparison.
