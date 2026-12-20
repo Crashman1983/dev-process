@@ -8,14 +8,14 @@ Release plan (umbrella), 2026-12-20. Status: **plan only**. This document author
 
 | Stream | Plan | Owns |
 |---|---|---|
-| K · Cold start | [2026-12-20-v140-cold-start.md](2026-12-20-v140-cold-start.md) | the automatic cold-start launch for an unanswered owner question past its window (#567): the launch decision, its command and its record |
-| R · Repair | [2026-12-20-v140-repair.md](2026-12-20-v140-repair.md) | the plan-block and conflict repair rows: what a plan-review block and a merge conflict queue instead of a hold |
-| T · Train | [2026-12-20-v140-train.md](2026-12-20-v140-train.md) | the train's red-only retry and bisect (#378) |
+| K · Cold start | [2026-12-20-v140-cold-start.md](2026-12-20-v140-cold-start.md) | the automatic cold-start launch for a shown `cold-start-due` hold past its veto window (#567): the launch decision, its command and its record |
+| R · Repair | [2026-12-20-v140-repair.md](2026-12-20-v140-repair.md) | the plan-block repair row: what a round-1 plan-review block queues instead of a hold; the conflict rows are cut at plan review r1 |
+| T · Train | [2026-12-20-v140-train.md](2026-12-20-v140-train.md) | a read-only measure of what a narrowed train search could save (#378); the narrowed search itself is cut at plan review r1 |
 | W · Codex continue | [2026-12-20-v140-continue.md](2026-12-20-v140-continue.md) | Codex session continue (`exec resume`, #558) owned end to end by the supervisor: capture, resume, outcome, stop and veto |
 
 ## Goal
 
-A piece of work runs from plan to merge without a person once its flags are armed: an unanswered question starts the recommended path after its window, a plan-review block or a merge conflict queues its own repair, a red train retries only what was red, and a Codex author continues its own session instead of starting cold.
+A piece of work runs from plan to merge without a person once its flags are armed: a shown cold-start hold starts its recommended turn after its veto window, a plan-review block queues its own repair and a Codex author continues its own session instead of starting cold.
 
 ## Owner's scope (as given)
 
@@ -64,4 +64,7 @@ DECISION 2026-12-20 owner: "Dann mach autonom weiter", given after the lead's st
 
 ## Decisions
 
+DECISION 2026-12-20 lead (plan review r1): the cold-start target is the shipped `cold-start-due` hold (stream K-1). Owner questions are untouched: a reversible one already proceeds on its recommendation, and an irreversible one is never approved by silence. The umbrella's earlier wording "unanswered owner question" is replaced by this target.
+DECISION 2026-12-20 lead (plan review r1): the narrowed train search is cut. A full base verdict is needed before any narrowed blame (a red main must never blame a passenger), and the memo risk cuts narrowed probes, so nothing of the saving is left. T keeps only the read-only measure line, because the owner's ruling on #378 was to keep measuring. #378 rolls; a roadmap deviation for the release notes.
+DECISION 2026-12-20 lead (plan review r1): both conflict repairs are cut (the armed train path lives in the train's region, and the pushed-conflict row could pass a steward hold). `autopilot.repair_conflict` stays a known key that changes nothing. A roadmap deviation for the release notes.
 DECISION 2026-12-20 lead: four streams plan and build at once, one implementer each; throttle to two if the host gets tight.
