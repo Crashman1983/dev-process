@@ -2381,6 +2381,56 @@ def _red_class(red_tests: object) -> str:
     return "undetermined"
 
 
+# #378 AC-4 (T5): the rounds a narrowed red search could take — read-only, from the records the
+# train already writes. A candidate's unit re-run ran and no wider retry followed it, and its
+# offender was searched for (rule 1 needs no search; a red main is never a candidate).
+_NARROW_RULES = ("bisect", "solo", "unattributed")
+_NARROW_WIDER = ("retry_full", "retry_failed", "retry_load")
+# The round field a confirming unit re-run would be recorded in. train.py writes none today, so
+# every candidate is `unverified`: an unconfirmed round never shows as eligible.
+_UNIT_CONFIRMED = ("unit_rerun", "red-again")
+
+
+def _suite_s(kinds: dict, kind: str) -> float:
+    """A run kind's suite seconds in one round (`suite_s` is the round's total); 0 when torn."""
+    entry = kinds.get(kind)
+    n = entry.get("n") if isinstance(entry, dict) else None
+    suite = entry.get("suite_s") if isinstance(entry, dict) else None
+    if (isinstance(n, int) and not isinstance(n, bool) and n > 0
+            and isinstance(suite, (int, float)) and not isinstance(suite, bool)):
+        return float(suite)
+    return 0.0
+
+
+def _narrow_line(rounds: list[dict]) -> str | None:
+    """The narrowed-search estimate, or None without a candidate. The probe seconds are the
+    only ceiling: the full base verdict stays mandatory, so base seconds print apart."""
+    eligible: list[tuple[float, float]] = []
+    unverified: list[tuple[float, float]] = []
+    for rnd in rounds:
+        kinds, offender = rnd.get("runs"), rnd.get("offender")
+        if (not isinstance(kinds, dict) or "retry_unit" not in kinds
+                or any(k in kinds for k in _NARROW_WIDER) or rnd.get("red_path") == "base-red"
+                or not isinstance(offender, dict) or offender.get("rule") not in _NARROW_RULES):
+            continue
+        cost = (_suite_s(kinds, "probe"), _suite_s(kinds, "base"))
+        key, value = _UNIT_CONFIRMED
+        confirmed = rnd.get(key) == value and "retry_abort" not in kinds
+        (eligible if confirmed else unverified).append(cost)
+    if not eligible and not unverified:
+        return None
+
+    def total(found: list[tuple[float, float]], i: int) -> str:
+        return f"{sum(c[i] for c in found):.0f}"
+
+    n, u = len(eligible), len(unverified)
+    return (f"  narrowed search: {n} eligible offender round{'' if n == 1 else 's'}, "
+            f"probe ceiling {total(eligible, 0)} s, base cost {total(eligible, 1)} s (mandatory, not saved); "
+            f"{u} unverified candidate{'' if u == 1 else 's'} "
+            f"(probe {total(unverified, 0)} s, base {total(unverified, 1)} s) "
+            f"(upper bound, proxy) — {confidence(n + u, proxy=True)}")
+
+
 def _red_path_lines(rows: list[dict]) -> list[str]:
     """The red path per round (`rounds` of a phases line, train.md): per run kind the runs
     and the median suite seconds per run, then the red tests' classes apart for flake rounds
@@ -2443,6 +2493,8 @@ def _red_path_lines(rows: list[dict]) -> list[str]:
         lines.append(f"  {confidence(n)} — the saved suite seconds are an upper bound: "
                      "a partial run's start and collection are not measured")
         lines.append(f"  -> {action(_level(n, False, False, _N_THRESHOLD), 'a partial run pays where offender rounds are capable and flake rounds readable', thin='raise --runs: the partial-run decision needs more red rounds than this window holds')}")
+    if (narrow := _narrow_line(rounds)) is not None:
+        lines.append(narrow)
     return lines
 
 
