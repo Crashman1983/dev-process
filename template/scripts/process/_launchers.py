@@ -60,7 +60,7 @@ class Launcher:
     """One registry entry. `check` verifies the strict argv shape and returns the binary,
     `probe` asks the provider before a spawn, `shape` adds the entry's own argv flags.
     `resume` is stream W's hook point: None means this entry cannot continue a session; W
-    sets a callable `(record, argv) -> argv | None` for `claude` (`_RESUME`); codex stays unfilled."""
+    sets a callable `(record, argv) -> argv | None` for `claude` and `codex` (`_RESUME`)."""
 
     def __init__(self, name: str, kind: str, *, supervised: bool = False, path: str | None = None,
                  env_keys: tuple[str, ...] = ()):
@@ -69,11 +69,12 @@ class Launcher:
         self.resume = _RESUME.get(name) if kind == "builtin" else None  # W (#558)
 
     # --- the builtin entries' checks: `_dispatch_codex`'s functions, unchanged -------------
-    def shape(self, root: Path, argv: list[str], phase: str | None = None) -> list[str]:
+    def shape(self, root: Path, argv: list[str], phase: str | None = None, *, capture: bool = False) -> list[str]:
         """K3: armed isolation puts `--ignore-user-config` right after `exec` — a place the
         review schema and publication rewrites (they touch the last argument) never move.
         A1: an approved writable phase adds `--approve-for-me` right after it (after the
-        isolation flag) and drops `--sandbox workspace-write` — the CLI refuses the pair."""
+        isolation flag) and drops `--sandbox workspace-write` — the CLI refuses the pair.
+        `capture` (#558, a Codex plan whose thread the supervisor captures) adds `--json` there."""
         if self.name != "codex" or len(argv) <= 2 or argv[1] != "exec":
             return argv
         import _dispatch_codex as codex_run  # noqa: PLC0415
@@ -81,6 +82,8 @@ class Launcher:
         head = [argv[0], argv[1]]
         if codex_isolated(root):
             head.append(codex_run.ISOLATION_FLAG)
+        if capture:
+            head.append(codex_run.JSON_FLAG)
         rest = argv[2:]
         if codex_auto_approved(root, phase):
             head.append(codex_run.APPROVAL_FLAG)
@@ -91,12 +94,13 @@ class Launcher:
         return [*head, *rest] if len(head) > 2 else argv
 
     def check(self, root: Path, argv: list[str], model: str, phase: str, effort: str | None,
-              *, preview: bool = False) -> str:
+              *, preview: bool = False, capture: bool = False) -> str:
         import _dispatch_codex as codex_run  # noqa: PLC0415
 
         if self.name == "codex":
             armed = {**({"isolated": True} if codex_isolated(root) else {}),
-                     **({"approval": True} if codex_auto_approved(root, phase) else {})}
+                     **({"approval": True} if codex_auto_approved(root, phase) else {}),
+                     **({"capture": True} if capture else {})}
             return codex_run.executable(argv, model, phase, effort, preview=preview, **armed)
         if self.name == "agy":
             return codex_run.agy_executable(argv, model, effort, preview=preview)
@@ -125,7 +129,8 @@ class Launcher:
 # --- the `resume` slot (stream W, #558, armed `autopilot.continue` only) ----------------------
 # Called twice by `_start`: at the argv build with `{"capture": True, ...}` (a plan session chooses
 # its id), and after L's `sync` hook with the admitted session (the execute resumes it). None: this
-# argv cannot do that. The codex arm is cut (an armed codex execute starts fresh, as the base).
+# argv cannot do that. The codex slot (armed `autopilot.continue_codex`) only resumes: a Codex plan's
+# thread is captured by the supervisor, never chosen.
 
 def _claude_resume(record: dict, argv: list[str]) -> list[str] | None:
     import dispatch  # noqa: PLC0415
@@ -134,7 +139,29 @@ def _claude_resume(record: dict, argv: list[str]) -> list[str] | None:
     return dispatch.continue_session_argv(argv, flag, record["session"])
 
 
-_RESUME = {"claude": _claude_resume}
+def _codex_resume(record: dict, argv: list[str]) -> list[str] | None:
+    """`codex exec resume … <thread> <prompt>` built from nothing (the prompt is the fresh shaped
+    argv's last argument, its effort the fresh argv's `-c model_reasoning_effort=`); None when the
+    fresh argv carries the approval flag (`exec resume` refuses it) or the checker refuses."""
+    import _dispatch_codex as codex_run  # noqa: PLC0415
+
+    if record.get("capture") or len(argv) < 3 or argv[1] != "exec" or codex_run.APPROVAL_FLAG in argv:
+        return None
+    isolated = codex_isolated(Path(record["root"]))
+    pairs = [argv[i + 1] for i in range(1, len(argv) - 2) if argv[i] == "-c"]
+    effort = next((v.split("=", 1)[1] for v in pairs if v.startswith("model_reasoning_effort=")), None)
+    out = [argv[0], "exec", "resume", *([codex_run.ISOLATION_FLAG] if isolated else []), codex_run.JSON_FLAG,
+           *codex_run.RESUME_SANDBOX, *(["-c", f"model_reasoning_effort={effort}"] if effort else []),
+           "-m", record["model"], record["session"], argv[-1]]
+    try:
+        codex_run.resume_executable(out, model=record["model"], effort=effort, session=record["session"],
+                                    isolated=isolated, accepted=argv[0])
+    except ValueError:
+        return None
+    return out
+
+
+_RESUME = {"claude": _claude_resume, "codex": _codex_resume}
 
 
 def command_refusal(entry: Launcher, main: Path, target: Path | None = None) -> str | None:
