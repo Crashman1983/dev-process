@@ -1098,8 +1098,8 @@ def test_the_manual_command_works_by_hand(cw):
         brief = due["detail"]["command"].split()[-1]
         text = Path(brief).read_text()
         # one brief for both: run by hand it claims the lease; the automatic turn knows itself by its env
-        assert "lease claim" in text and "Run by hand, claim the lease" in text
-        assert f"Only when `PROCESS_COLD_START_LAUNCH` is `{due['detail']['launch_id']}`" in text
+        assert "lease claim" in text and "Run by hand (that variable is unset or different), claim the" in text
+        assert f"If `PROCESS_COLD_START_LAUNCH` is `{due['detail']['launch_id']}`" in text
         assert "already claimed" not in text and Path(brief) == _armed_brief(due)
     finally:
         _kill_launches(w.launches_marker)
@@ -1125,7 +1125,7 @@ def test_the_text_board_shows_the_start_and_the_veto(cw):
         _kill_launches(w.launches_marker)
 
 
-@pytest.mark.parametrize("change", ["stopped", "newer_report"])
+@pytest.mark.parametrize("change", ["stopped", "newer_report", "owner_veto"])
 def test_a_refusal_after_the_input_changed_shows_no_command(cw, monkeypatch, change):
     """r2 B2: the eligibility changed between the tick's snapshot and part A: the refusal
     publishes no fresh command; the cold-start hold closes."""
@@ -1142,6 +1142,9 @@ def test_a_refusal_after_the_input_changed_shows_no_command(cw, monkeypatch, cha
             if calls[0] == 1:
                 if change == "stopped":
                     w.d._record_path(w.out, "b5").unlink()
+                elif change == "owner_veto":  # lead fix at the code cap (r3 B2)
+                    oq = w.d._owner_questions()
+                    monkeypatch.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("execute", (), False, False))
                 else:
                     _report_from(w, w.wt5, "started", 5, "--note", "back at work")
             return real(*a, **k)
@@ -1167,5 +1170,21 @@ def test_a_torn_journal_under_a_live_lease_warns(cw):
             fh.write('{"kind": "spawned", "ke')
         _tick(w)
         assert [h["reason"] for h in _cold(w)] == ["cold-start-unproven"], _cold(w)
+    finally:
+        _kill_launches(w.launches_marker)
+
+
+def test_the_brief_tells_each_run_one_lease_action_first(cw):
+    """Lead fix at the code cap (r3 B1): the lease rule for each kind of run comes before any
+    instruction to claim, so neither run meets an unconditional claim first."""
+    w = cw
+    _world(w)
+    try:
+        due = _open_window(w)
+        text = _armed_brief(due).read_text()
+        rule = text.index("PROCESS_COLD_START_LAUNCH")
+        assert rule < text.index("lease claim"), text
+        head = text[:text.index("# Cold start")]
+        assert "do not claim" in head and "Run by hand" in head and "claim the lease" in head, head
     finally:
         _kill_launches(w.launches_marker)

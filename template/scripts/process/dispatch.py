@@ -10908,13 +10908,15 @@ def _strict_open_hold(root: Path, hid: str, *, dry_run: bool = False) -> dict | 
 
 
 def _cold_start_armed_brief(rec: dict, rep: dict, question: str, launch_id: str) -> str:
-    return _cold_start_brief_text(rec, rep, question) + (
-        f"\nOnly when `PROCESS_COLD_START_LAUNCH` is `{launch_id}` in your environment was this turn started "
-        f"automatically after the hold's launch window: then the controller lease is claimed for it and "
-        f"its credential is in `PROCESS_LEASE_CREDENTIAL` (renew and release with it; do not claim it "
-        f"again). Run by hand, claim the lease as above. Either way, first re-read the branch's plan, its "
-        f"newest report and the lease (`dispatch.py lease show`), and end without acting if the decision "
-        f"was answered or the lease moved.\n")
+    # the lease rule for each kind of run comes first, before the base brief's claim line (code cap, lead)
+    return (
+        f"Read this first. If `PROCESS_COLD_START_LAUNCH` is `{launch_id}` in your environment, this turn "
+        f"was started automatically after the hold's launch window: the controller lease is held "
+        f"for it and its credential is in `PROCESS_LEASE_CREDENTIAL` (renew and release with it; do not claim "
+        f"the lease, skip the claim line below). Run by hand (that variable is unset or different), claim the "
+        f"lease as the brief below says. Either way, first re-read the branch's plan, its newest report and "
+        f"the lease (`dispatch.py lease show`), and end without acting if the decision was answered or the "
+        f"lease moved.\n\n") + _cold_start_brief_text(rec, rep, question)
 
 
 def _cold_start_unproven_hold(hist: dict) -> tuple[str, str, dict, list] | None:
@@ -11062,7 +11064,10 @@ def _cold_start_still_asked(root: Path, win: dict) -> bool:
         rep = session_report(rec, _report.read_reports(root, remote=True, strict=True))
         if not rep or report_identity(rep) != win.get("report"):
             return False
-        return _cold_start_question(root, rec, load_policy(root)) == (None, win.get("question"))
+        if _cold_start_question(root, rec, load_policy(root)) != (None, win.get("question")):
+            return False
+        # an owner veto that landed after the snapshot: no fresh command for a vetoed decision (code cap, lead)
+        return _owner_questions().veto_state(root, rec, rep, _this()) is False
     except (Exception, SystemExit):  # noqa: BLE001 — unknown is not asked
         return False
 
