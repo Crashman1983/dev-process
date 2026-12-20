@@ -569,7 +569,8 @@ def test_enqueue_refuses_overrides_and_reads_legacy_intents(lab, capsys):
     """AC-19"""
     d = lab.d
     _effort_command(lab)
-    for extra in (["--model", "claude-opus-5"], ["--effort", "high"]):
+    for extra in (["--model", "claude-opus-5"], ["--effort", "high"],
+                  ["--model", "claude-opus-5", "--dry-run"], ["--effort", "high", "--dry-run"]):
         try:
             rc = d.main(["--root", str(lab.out), "start", "--issue", "5", "--phase", "execute", "--tier", "2",
                          "--branch", "b5", "--enqueue", *extra])

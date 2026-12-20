@@ -13148,11 +13148,12 @@ def main(argv: list[str]) -> int:
     if a.command == "start":
         payload = {name: getattr(a, name) for name in _START_INPUTS}
         overrides = {k: getattr(a, k) for k in ("model", "effort") if getattr(a, k) is not None}
+        if a.enqueue and overrides:  # C2: `_START_INPUTS` stays the base's, so a queued intent stays
+            # readable; a dry run refuses the same way, so its preview never shows a start it cannot be
+            print("dispatch: not queued — --model/--effort are not deferred: `start --enqueue` takes "
+                  "neither (use `queue add --model/--effort` or a foreground start)", file=sys.stderr)
+            return 2
         if a.enqueue and not a.dry_run:
-            if overrides:  # C2: `_START_INPUTS` stays the base's, so a queued intent stays readable
-                print("dispatch: not queued — --model/--effort are not deferred: `start --enqueue` takes "
-                      "neither (use `queue add --model/--effort` or a foreground start)", file=sys.stderr)
-                return 2
             return _enqueue_start(root, payload)
         return start(root, dry_run=a.dry_run, **payload, **overrides)
     if a.command == "track":
