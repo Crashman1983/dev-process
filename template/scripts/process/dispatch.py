@@ -5072,7 +5072,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return 3
 
         try:
-            argv = entry.shape(root, argv)  # the entry's own flags (K3's isolation), then its strict shape
+            argv = entry.shape(root, argv, phase)  # the entry's own flags (K3, A1), then its strict shape
             codex_binary = entry.check(root, argv, model, phase, effort, preview=dry_run)
             if not codex and not shutil.which("bwrap"):
                 raise ValueError("no bwrap on this host — an agy review runs only inside the read-only sandbox")
@@ -5252,6 +5252,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                **({"grant_file": str(grant_path), "grants": grants_mode} if grant_path else {}),
                **({"grants": grants_mode} if grants_mode == "own-settings" else {}),
                **({"delta": delta} if delta else {})}
+        if codex and codex_run.APPROVAL_FLAG in spec.argv:  # A1: the shaped argv the owner checked
+            rec["approval"] = "automatic"
         rec["started"] = started_at
         if _launch_id is not None:  # U1.2: the launch id — the invocation-bound launch evidence
             rec["launch_id"] = _launch_id
@@ -6068,6 +6070,8 @@ def show_log(root: Path, branch: str, lines: int) -> int:
         now = time.time()
         streams = activity_streams(rec, lines, now)
         print(head + (f" — outcome {rec['outcome']}" if rec.get("outcome") else ""))
+        if rec.get("approval") == "automatic":
+            print("approval: automatic (autopilot.codex_auto_approval)")
         print("activity — not the outcome")
         for stream in ("stdout", "stderr"):
             tail, mtime, _size = streams.get(stream, ([], None, 0))
@@ -9430,7 +9434,9 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # (the codex launcher adds it; the provider probe never carries it)
                    "codex_isolation",
                    # the one-runner release, stream W: continue the plan author's session (#558)
-                   "continue")
+                   "continue",
+                   # Codex complete, stream A1: `--approve-for-me` in writable supervised Codex phases
+                   "codex_auto_approval")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
@@ -12973,6 +12979,8 @@ def main(argv: list[str]) -> int:
             print(f"WARNING: {why} — a start through it is refused")
     if (line := codex_isolation_line(root)):
         print(line)
+    if autopilot_flag(root, "codex_auto_approval"):
+        print("codex approval: automatic in writable phases")
     if policy.get("decision_channel"):
         print(f"decision_channel: {policy['decision_channel']}")
     print(f"command: {policy['command']}  (runner {policy.get('runner', 'detached')}, "
