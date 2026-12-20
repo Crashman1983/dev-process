@@ -10721,7 +10721,7 @@ def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
         lease, lease_error = None, str(exc)
     if lease_error is None and _lease_live(lease):
         if auto is not None:
-            _cold_start_unproven_holds(root, hold)  # K: an unknown outcome stays shown (plan cap 5)
+            _cold_start_unproven_holds(root, hold, dry_run)  # K: an unknown outcome stays shown (plan cap 5)
         close_rest()  # a controller listens: every cold-start hold closes
         return 0
     try:
@@ -10743,7 +10743,7 @@ def _autopilot_cold_start(root: Path, *, dry_run: bool = False) -> int:
         return 1
     chain_held = {h.get("scope") for h in open_holds(root) if h.get("source") == "chain"}
     oq = _owner_questions()
-    launches, launches_error = ([], None) if auto is None else _cold_start_tick_rows(root)
+    launches, launches_error = ([], None) if auto is None else _cold_start_tick_rows(root, dry_run=dry_run)
     for rec in snapshot:
         branch = rec.get("branch")
         rep = session_report(rec, reports)
@@ -10862,9 +10862,9 @@ def _append_launch(root: Path, row: dict) -> None:
         os.fsync(fh.fileno())
 
 
-def _cold_start_tick_rows(root: Path) -> tuple[list[dict], str | None]:
-    try:
-        with _lease_lock(root):
+def _cold_start_tick_rows(root: Path, *, dry_run: bool = False) -> tuple[list[dict], str | None]:
+    try:  # a dry run takes no lock (it creates no lock file)
+        with contextlib.nullcontext() if dry_run else _lease_lock(root):
             return _read_launches(root), None
     except (_LaunchesUnreadable, OSError) as exc:
         return [], str(exc)
@@ -10891,11 +10891,11 @@ def _cold_start_state(hist: dict, lease: dict | None) -> str:
     return "vetoed" if hist["veto"] is not None else "due"
 
 
-def _strict_open_hold(root: Path, hid: str) -> dict | None:
+def _strict_open_hold(root: Path, hid: str, *, dry_run: bool = False) -> dict | None:
     """The open hold `hid` from a strict read of `holds.jsonl`: a torn row or a read error is
     "not on file" (unlike `open_holds`)."""
     try:
-        with _holds_lock(root):
+        with contextlib.nullcontext() if dry_run else _holds_lock(root):
             data = _holds_path(root).read_bytes()
         if data and not data.endswith(b"\n"):
             return None
@@ -10924,17 +10924,21 @@ def _cold_start_unproven_hold(hist: dict) -> tuple[str, str, dict, list] | None:
     return (f"cold-start:{win.get('branch')}", "cold-start-unproven",
             {"branch": win.get("branch"), "question": win.get("question"), "key": hist["intent"]["key"],
              "launch_id": lid, "intended_at": hist["intent"].get("at"),
-             "command": shlex.join([*win.get("argv", []), str(win.get("brief") or "")]),
+             "command": shlex.join([*win.get("argv", []), str(win.get("shipped_brief") or "")]),
              "why": f"outcome unknown, never retried: the automatic start `{lid}` may have started; "
                     f"look at its log before you run the command yourself"},
             ["unproven", hist["intent"]["key"], lid])
 
 
-def _cold_start_unproven_holds(root: Path, hold: Callable[..., None]) -> None:
+def _cold_start_unproven_holds(root: Path, hold: Callable[..., None], dry_run: bool = False) -> None:
     """The live-lease path: every intent with neither `spawned` nor `failed` stays shown while its
-    record is on file (an unreadable record scan shows them all)."""
-    rows, error = _cold_start_tick_rows(root)
+    record is on file (an unreadable record scan shows them all; an unreadable launch record
+    keeps the shown ones)."""
+    rows, error = _cold_start_tick_rows(root, dry_run=dry_run)
     if error is not None:
+        for h in open_holds(root):
+            if h.get("source") == "cold_start" and h.get("reason") == "cold-start-unproven":
+                hold(h["scope"], h["reason"], h.get("detail"), h.get("stamp"))
         return
     try:
         on_file = {(r.get("branch"), r.get("started"), r.get("invocation")) for r in records(root)}
@@ -10987,7 +10991,7 @@ def _cold_start_auto(root: Path, rec: dict, rep: dict, question: str, command: l
     armed = [*stamp, "auto", window, "due"]
     hid = hold_id(scope, "cold-start-due", armed)
     win = hist["window"]
-    on_file = _strict_open_hold(root, hid)
+    on_file = _strict_open_hold(root, hid, dry_run=dry_run)
     current = win if (win is not None and on_file is not None and win.get("hold") == hid
                       and (on_file.get("detail") or {}).get("launch_id") == win.get("launch_id")) else None
     if dry_run:
@@ -11003,10 +11007,11 @@ def _cold_start_auto(root: Path, rec: dict, rep: dict, question: str, command: l
         brief.parent.mkdir(parents=True, exist_ok=True)
         text = _cold_start_armed_brief(rec, rep, question, launch_id)
         brief.write_text(text, encoding="utf-8")
+        shipped = _cold_start_brief(root, rec, rep, question)  # the owner's command, should this start fail
         now = _cold_start_now()
         row = {"kind": "window", "key": key, "hold": hid, "launch_id": launch_id, "branch": branch,
                "started": rec.get("started"), "invocation": rec.get("invocation"), "report": report_identity(rep),
-               "question": question, "argv": list(command), "window_minutes": window, "brief": str(brief),
+               "question": question, "argv": list(command), "window_minutes": window, "brief": str(brief), "shipped_brief": str(shipped),
                "brief_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "opened": now,
                "deadline": now + window * 60}
         with _lease_lock(root):  # the window first, the notice second (plan cap 1)

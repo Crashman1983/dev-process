@@ -469,10 +469,12 @@ def test_each_stop_at_each_pause_wins_before_the_spawn(cw, monkeypatch, name, pa
                 t = threading.Thread(target=act)
                 t.start()
                 threads.append(t)
-                time.sleep(0.6)
-                assert t.is_alive() == blocks, (name, pause)
-                if not blocks:
+                if blocks:
+                    time.sleep(0.6)
+                    assert t.is_alive(), (name, pause)
+                else:
                     t.join(10)
+                    assert not t.is_alive(), (name, pause)
             _seam(monkeypatch, w, pause, at_pause)
         _tick(w)
         for t in threads:
@@ -576,6 +578,7 @@ def test_a_crash_inside_the_launch_never_starts_twice(cw, monkeypatch, pause):
             _tick(w)
             [held] = _cold(w)
             assert held["reason"] == "cold-start-unproven" and "never retried" in held["detail"]["why"]
+            assert "/cold-start/b5-" in held["detail"]["command"]  # the shipped brief, not the armed one
         assert _launch_rows(w, "spawned") == [] and _launch_rows(w, "failed") == []
         time.sleep(0.3)
         assert len(_started(w)) == (1 if pause == "_cold_start_spawned" else 0)
@@ -724,7 +727,9 @@ def test_dry_run_starts_nothing(cw):
 
         def snapshot():
             q = w.d._queue_dir(w.out)
-            files = sorted(str(p) for p in (q / "cold-start").glob("*")) if (q / "cold-start").is_dir() else []
+            files = sorted(str(p) for p in q.rglob("*"))
+            tower = w.d.common_dir(w.out) / "process-tower"
+            files += sorted(str(p) for p in tower.rglob("*")) if tower.is_dir() else []
             return files, len(_rows(w, "hold")), _read_lease(w), _launch_rows(w)
         before = snapshot()
         with contextlib.redirect_stdout(io.StringIO()) as buf:
