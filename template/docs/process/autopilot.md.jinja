@@ -414,6 +414,40 @@ destination, or an edited local gate script runs them. A push whose exact commit
 asks the gate runner instead of stopping early. Two overlapping callers
 may both run the gates.
 
+## Merges of main
+
+Arm both flags together: with only the first, D8 can still stop a
+fallback merge.
+
+**`finish` merge fallback (opt-in).** With
+`"checks": {"finish_merge": true}` in `testing.local.json`, `finish --apply`
+reads main's tip once, right after its fetch. Without a remote, `finish`
+lands as before.
+- **A conflicting rebase.** If the rebase onto that tip stops on unmerged
+  paths, `finish` aborts it and checks that the branch is back where it
+  was. If git's own merge of main is clean, `finish` commits that merge
+  on the branch (`merge: <default> into <branch> (finish fallback)`). The
+  gates then judge the branch again, as after a rebase. If the merge
+  conflicts too, `finish` stops and the branch is unchanged.
+- **The first-parent rule.** Main moves only from the tip `finish` read,
+  through a lease push of the exact commit it checked.
+  A branch whose first-parent chain holds that tip fast-forwards main. A
+  branch that merged main lands as
+  `merge: <branch> into <default> (finish)`, with the old tip as first
+  parent and the branch's own tree.
+- **When it stops.** It stops when main moved during the run, when the
+  branch lacks the tip, and when the push does not update main.
+
+An umbrella landing keeps its own lease push.
+
+**D8 across a clean merge of main (opt-in).** With
+`"checks": {"d8_clean_merge": true}` committed at the push's fork point, an
+ordinary push keeps the branch's latest `ui-check: n/a` across later
+merges of main. Every commit after it must be a merge of integration
+commits whose tree is git's own clean merge of its two parents, and no
+commit of the push may carry `usability: not usable`. Any other shape, a
+train leg, and the merge push of the `finish` landing keep D8 as before.
+
 ## Adaptive train
 
 **Adaptive size (opt-in).** With `"train": {"adaptive": true}` in
@@ -430,6 +464,69 @@ first next time, in the order they were first offered. Each run's phases row
 keeps k, the next k, the passengers, the first run's verdict, the red cause
 and the overflow under `adaptive`. The armed single-passenger route is
 unchanged, and so is every run with the flag off.
+
+## Quarantine through uv
+
+**The uv form for the quarantine (opt-in).** With
+`"checks": {"quarantine": true, "quarantine_uv": true}` in
+`docs/process/testing.local.json` (the second flag alone does not parse),
+a branch-push stack step `uv run python -m pytest …`, optionally with one
+of `--frozen` or `--locked` after `run`, counts as a direct pytest
+invocation for the quarantine. Before the decision, and without running
+anything, the step must show that uv starts the project environment's own
+interpreter:
+- POSIX only;
+- no `UV_*` variable other than `UV`, `UV_RUN_RECURSION_DEPTH`,
+  `UV_CACHE_DIR`, `UV_NO_PROGRESS`, `UV_FROZEN` and `UV_LOCKED`;
+- `VIRTUAL_ENV` unset or naming `<cwd>/.venv`, and no `PYTHONPATH`;
+- `uv` is a binary found through absolute `PATH` entries;
+- `<cwd>/pyproject.toml` exists, and there is none between `cwd` and the
+  repository root (a workspace member is refused);
+- `<cwd>/.venv/bin/<python>` exists, is executable and is a binary, and no
+  `pytest` module shadows it in `cwd`.
+
+After the run, the session's recorded interpreter must lie in
+`<cwd>/.venv/bin` and be the same file. Every other check of the quarantine
+is unchanged. `uv run pytest …`, `--no-sync`, any other uv option, `uvx`
+and `uv tool run` keep the base ladder, and so does every uv step with the
+flag off.
+
+## Tier floor
+
+**Tier floor (opt-in, #275).** With `"review_evidence": {"tier_floor": true}`
+in `docs/process/model-policy.local.json` on the integration branch, the
+review gate refuses a merge push whose plan declares a tier below the floor
+its pushed paths reach. A branch cannot arm the floor, or change its rules,
+for itself: both are read at the reviewed base, the integration target and
+the destination's old commit, never in the branch's own diff. A branch push
+gets the same text as a note.
+
+The floor of a push is the highest tier among the rules its paths match:
+
+- gate code (every path the review gate counts as gate code) → 3; inside a
+  template update, a gate file whose mode and blob at the pushed tip equal
+  the new release's does not raise it;
+- `docs/process/risk-paths.local.json` itself → 3;
+- the project's own rules in that file (`fnmatch` globs on the repository
+  path), for example:
+
+  ```json
+  {"rules": [
+    {"paths": ["api/openapi.yaml", "api/**/*.proto"], "tier": 2, "why": "API spec"},
+    {"paths": ["db/migrations/**"], "tier": 3, "why": "migrations"},
+    {"paths": ["src/auth/**"], "tier": 3, "why": "auth"}
+  ]}
+  ```
+
+Every plan the push carries is judged at the pushed tip, whether active,
+archived or a Spec Kit plan; a deleted plan counts for nothing. The finding
+names each raising path with its rule. A push that reaches a floor of 2 or
+more and carries no plan is refused. A plan line
+`tier-below-floor: <reason>` lifts its finding to a note. A placeholder reason
+lifts nothing, and `process_kpis.py shadow` counts the lifting lines while
+the floor is armed. An armed run also notes, for each active plan, the floor
+of the paths its prose names. A range, policy or plan the armed floor cannot
+read is refused. With the flag off, nothing changes.
 {% if modules.telemetry %}
 
 ## Shadow measures

@@ -744,6 +744,10 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
               "suite: pass --tests <command> (nothing applied)")
         return 1
     upstream = landing.snapshot.target_ref if landing else _upstream(default, local_only)
+    # v2.139 M1 (#536, #394 for finish): armed, never on an umbrella landing (its lease push is the
+    # base) and never without a remote (sites 3–4 cut at code review round 2: the local landing is the base)
+    armed_merge = landing is None and not local_only and _finish_merge_armed(root)
+    tip_t: str | None = None  # main's tip T, taken once after the fetch (armed only)
     # 1. archive the branch-owned plans ON the branch
     to_archive = list(getattr(check, "last_archive", []))
     if to_archive:
@@ -774,33 +778,43 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             return 1
     # 2. rebase onto the moved integration branch (gates re-run below);
     # without a remote there is nothing to fetch — the local default is the one that moved
-    rebased = False
+    rebased = merged = False
     if local_only or _git("rev-parse", "--verify", "--quiet", upstream) is not None:
         if not local_only and not _sh(root, ["git", "fetch", "-q", "origin", default]):
             return 1
-        behind = _git("rev-list", "--count", f"{branch}..{upstream}")
+        if armed_merge:
+            tip_t = _git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{default}")
+        onto = tip_t or upstream
+        behind = _git("rev-list", "--count", f"{branch}..{onto}")
         if behind and behind != "0":
-            if not _sh(root, ["git", "rebase", "-q", upstream]):
-                print("finish: rebase stopped — resolve, `git rebase "
-                      "--continue`, then re-run /finish --apply")
-                return 1
-            print("finish: rebased — a clean rebase keeps the review; the gates "
-                  "below judge whether it still covers the tip")
-            rebased = True
+            saved = _git("rev-parse", "--verify", "HEAD") if armed_merge else None
+            if not _sh(root, ["git", "rebase", "-q", onto]):
+                if saved and tip_t and _rebase_conflicted(root):
+                    if not _merge_fallback(root, branch, default, saved, tip_t):
+                        return 1
+                    merged = True
+                else:
+                    print("finish: rebase stopped — resolve, `git rebase "
+                          "--continue`, then re-run /finish --apply")
+                    return 1
+            else:
+                print("finish: rebased — a clean rebase keeps the review; the gates "
+                      "below judge whether it still covers the tip")
+                rebased = True
     # An archive commit or a fetch can change the judged pair even without a rebase.
     try:
         final = umbrella.probe(root)
     except (GitReadError, umbrella.PolicyError) as exc:
         print(f"finish: umbrella: {exc}", file=sys.stderr)
         return 1
-    if rebased or ((landing or final.active) and
+    if rebased or merged or ((landing or final.active) and
                    (final.tip, final.target_ref, final.target) != (initial.tip, initial.target_ref, initial.target)):
         if landing or final.active:
             blockers, _tail = check(root, snapshot=final, keep_umbrella_route=landing is not None)
         else:
             blockers, _tail = check(root)
         if blockers:
-            print(f"finish: BLOCKED after {'rebase' if rebased else 'archive or fetch'}:")
+            print(f"finish: BLOCKED after {'rebase' if rebased else 'merge' if merged else 'archive or fetch'}:")
             for b in blockers:
                 print(f"  - {b}")
             return 1
@@ -978,10 +992,15 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         elif field == f"branch refs/heads/{default}" and path is not None:
             integration_checkout = path
     elsewhere = integration_checkout is not None and integration_checkout.resolve() != root.resolve()
+    armed_merge = armed_merge and landing is None  # an umbrella landing found late keeps the base
     if local_only:
         return _merge_locally(root, branch, default, integration_checkout if elsewhere else None)
     if not landing and not _landing_hold_clear(root, branch):
         return 1
+    if armed_merge:
+        if not _land_from_tip(root, branch, default, tip_t, integration_checkout if elsewhere else None, route):
+            return 1
+        return _landed(root, branch, default)
     previous = _git("rev-parse", "--verify", upstream) or _git("rev-parse", "--verify", default)
     if landing or elsewhere:
         if landing:
@@ -1040,6 +1059,11 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
             if not _sh(root, argv, env):
                 return 1
         _observe_landing(root, previous, _git("rev-parse", "--verify", default), branch)
+    return _landed(root, branch, default)
+
+
+def _landed(root: Path, branch: str, default: str) -> int:
+    """The tail after main moved on origin: done, the remote branch deleted, the by-hand rest."""
     _done(root, branch)  # the merge is pushed: whatever fails next, it is done
     remote_branch = _git("ls-remote", "--heads", "origin", f"refs/heads/{branch}")
     if remote_branch:
@@ -1049,6 +1073,152 @@ def apply(root: Path, *, tests: str | None, tests_passed: bool) -> int:
         print(f"finish: remote branch {branch} absent or unreadable — no remote delete")
     print(f"finish: merged {branch} into {default} and pushed. {_by_hand()}")
     return 0
+
+
+def _finish_merge_armed(root: Path) -> bool:
+    """`checks.finish_merge` in the worktree's testing config, read as `merge_suite` is;
+    unreadable is off (the base)."""
+    try:
+        cfg = testing_config.load(root)
+    except testing_config.ConfigError:
+        return False
+    return bool(((cfg or {}).get("checks") or {}).get("finish_merge"))
+
+
+def _rebase_conflicted(root: Path) -> bool:
+    """The failed rebase stopped on unmerged paths: a rebase is in progress and git names one."""
+    gitdir = _git("rev-parse", "--absolute-git-dir")
+    if not gitdir or not any((Path(gitdir) / d).is_dir() for d in ("rebase-merge", "rebase-apply")):
+        return False
+    return bool(_git("diff", "--name-only", "--diff-filter=U"))
+
+
+def _merge_fallback(root: Path, branch: str, default: str, saved: str, tip: str) -> bool:
+    """M1 (#536): the rebase onto `tip` conflicted. Abort it, prove the abort, and merge
+    `tip` on the branch with git's own tree when that merge is clean. False stops finish."""
+    if not _sh(root, ["git", "rebase", "--abort"]) or _git("rev-parse", "--verify", "HEAD") != saved \
+            or _git("status", "--porcelain") != "":
+        print(f"finish: the rebase abort did not restore {saved[:12]} — nothing merged")
+        return False
+    print(f"finish: $ git merge-tree --write-tree HEAD {tip}", flush=True)
+    proc = subprocess.run(["git", "merge-tree", "--write-tree", "HEAD", tip], capture_output=True,
+                          text=True, cwd=str(root), env=git_environment())
+    tree = proc.stdout.split("\n", 1)[0].strip() if proc.returncode == 0 else ""
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree):
+        print(f"finish: rebase stopped — a merge conflicts too; the rebase is aborted and {branch} is "
+              f"unchanged: rebase onto {default} and resolve, then re-run /finish --apply")
+        return False
+    subject = f"merge: {default} into {branch} (finish fallback)"
+    print(f"finish: $ git commit-tree {tree} -p {saved} -p {tip} -m '{subject}'", flush=True)
+    new = _git("commit-tree", tree, "-p", saved, "-p", tip, "-m", subject)
+    if not new or not _sh(root, ["git", "merge", "-q", "--ff-only", new]):
+        print("finish: the fallback merge could not be written — nothing merged")
+        return False
+    print(f"finish: the rebase conflicts and git's own merge of {default} is clean — merged on the branch; "
+          "the gates below judge whether the review still covers the tip")
+    return True
+
+
+def _landing_target(branch: str, default: str, tip: str) -> str | None:
+    """What main moves to from `tip` (M1, #394): HEAD when its first-parent chain holds `tip`;
+    else `L` (first parent `tip`, second HEAD, HEAD's tree) when HEAD contains `tip`. None stops."""
+    head = _git("rev-parse", "--verify", "HEAD")
+    chain = _git("rev-list", "--first-parent", head) if head else None
+    if not head or chain is None:
+        print("finish: cannot read the branch's history — nothing merged", file=sys.stderr)
+        return None
+    if tip in chain.split():
+        return head
+    if _git("merge-base", "--is-ancestor", tip, head) is None:
+        print(f"finish: the branch does not contain main's tip {tip[:12]} — merge or rebase first "
+              "(nothing merged)", file=sys.stderr)
+        return None
+    tree = _git("rev-parse", f"{head}^{{tree}}")
+    landing = _git("commit-tree", tree, "-p", tip, "-p", head, "-m",
+                   f"merge: {branch} into {default} (finish)") if tree else None
+    parents = (_git("rev-list", "--parents", "-n", "1", landing) or "").split()[1:] if landing else []
+    if not landing or parents != [tip, head] or _git("rev-parse", f"{landing}^{{tree}}") != tree:
+        print("finish: the landing commit does not have main's tip first and the judged tree — "
+              "nothing merged", file=sys.stderr)
+        return None
+    print(f"finish: the branch merged {default} — it lands as a merge from {default}'s side "
+          f"({landing[:12]}: first parent {tip[:12]}, the judged tree)")
+    return landing
+
+
+def _land_from_tip(root: Path, branch: str, default: str, tip: str | None, other: Path | None,
+                   route: dict[str, str]) -> bool:
+    """M1 sites 1–2: main moves on origin only from `tip` (a lease push), to HEAD or to `L`."""
+    if tip is None:
+        print(f"finish: origin/{default}'s tip was not read after the fetch — nothing merged", file=sys.stderr)
+        return False
+    if _git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{default}") != tip:
+        print("finish: main moved during the run — run finish again (nothing merged)", file=sys.stderr)
+        return False
+    target = _landing_target(branch, default, tip)
+    head = _git("rev-parse", "--verify", "HEAD")
+    if target is None or head is None:
+        return False
+    if other is not None:  # site 1: the hook checks that the pushed commit is HEAD
+        if target != head and not _sh(root, ["git", "merge", "-q", "--ff-only", target]):
+            return False
+        if not _push_landing(root, default, tip, target, route):
+            if target != head:
+                now = _git("rev-parse", "--verify", "HEAD")
+                if now != target or _git("status", "--porcelain") != "":
+                    print(f"finish: {branch} moved or the checkout changed during the push (HEAD is "
+                          f"{(now or 'unreadable')[:12]}, the landing was {target[:12]}) — not reset; "
+                          f"{branch} keeps what is there, its tip before the landing was {head[:12]}",
+                          file=sys.stderr)
+                    return False
+                _sh(root, ["git", "reset", "-q", "--keep", head])
+            print(f"finish: {branch} is back at its tip", file=sys.stderr)
+            return False
+        _observe_landing(root, tip, target, branch)
+        _refresh_integration(other, default, target)
+        return True
+    for argv, env in ((["git", "checkout", "-q", default], None),
+                      (["git", "merge", "--ff-only", target], None)):
+        if not _sh(root, argv, env):
+            return False
+    if not _push_landing(root, default, tip, target, route):
+        print(f"finish: your local {default} is at {target[:12]}", file=sys.stderr)
+        return False
+    _observe_landing(root, tip, target, branch)
+    return True
+
+
+def _origin_tip(default: str) -> str | None:
+    """origin's `default` as `ls-remote` reads it now; None when it cannot be read or is absent."""
+    out = _git("ls-remote", "origin", f"refs/heads/{default}")
+    return out.split()[0] if out else None
+
+
+def _push_landing(root: Path, default: str, tip: str, target: str, route: dict[str, str]) -> bool:
+    """Push exactly the validated `target` OID to origin's `default`, leased on `tip`. True only
+    when origin was at `tip` and git reports the ref updated (` ` or `+`): that is the landing.
+    `up to date` and a failed push refuse with nothing recorded."""
+    dest = f"refs/heads/{default}"
+    refused = "the landing is refused: no landing recorded, nothing deleted"
+    if (now := _origin_tip(default)) != tip:
+        print(f"finish: origin's {default} is not at {tip[:12]} (it reads {(now or 'nothing')[:12]}) — "
+              f"{refused}", file=sys.stderr)
+        return False
+    if _git("rev-parse", "--verify", "HEAD") != target:
+        print(f"finish: HEAD is not the validated {target[:12]} — {refused}", file=sys.stderr)
+        return False
+    argv = ["git", "push", "--porcelain", f"--force-with-lease={dest}:{tip}", "origin", f"{target}:{dest}"]
+    print(f"finish: $ {' '.join(argv)}", flush=True)
+    inherited = {k: v for k, v in os.environ.items() if k != MERGE_ROUTE_ENV}
+    proc = subprocess.run(argv, cwd=str(root), stdout=subprocess.PIPE, text=True,
+                          env=git_environment({**inherited, **route}))
+    print(proc.stdout, end="", flush=True)
+    flags = [ln.split("\t", 1)[0] for ln in proc.stdout.splitlines() if f":{dest}\t" in ln]
+    if proc.returncode != 0 or flags not in ([" "], ["+"]):
+        print(f"finish: the push of {default} from {tip[:12]} did not update it (origin moved, it was "
+              f"already published, or its push hook refused) — {refused}", file=sys.stderr)
+        return False
+    return True
 
 
 def _refresh_integration(checkout: Path, default: str, published: str) -> None:

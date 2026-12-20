@@ -326,8 +326,17 @@ def gate_code_mentions(text: str) -> list[tuple[int, str]]:
     may change — `plan_names_gate_code`'s reading, with the line a refusal can name
     (#485). Lines as rendered (`markdown_read.visible_lines`), so the numbers stay true
     past fenced blocks and HTML comments."""
+    # an absolute or nested spelling of a repository path: each suffix is tried
+    return [(lineno, token) for lineno, token, suffixes in path_mentions(text)
+            if any(is_gate_path(suffix) for suffix in suffixes)]
+
+
+def path_mentions(text: str) -> list[tuple[int, str, list[str]]]:
+    """(1-based line, token, its normalized suffixes, longest first) of every path the plan
+    prose names as one it may change — the extraction `gate_code_mentions` filters to gate
+    paths; the armed tier floor (#275) matches its rules against the same suffixes."""
     from markdown_read import visible_lines  # noqa: PLC0415
-    out: list[tuple[int, str]] = []
+    out: list[tuple[int, str, list[str]]] = []
     for lineno, line in visible_lines(text):
         for m in _PATH_TOKEN.finditer(line):
             prefix = line[:m.start()]
@@ -340,9 +349,7 @@ def gate_code_mentions(text: str) -> list[tuple[int, str]]:
                 continue
             norm = re.sub(r"^(?:\./|/)+", "", m.group("path").replace("\\", "/"))
             parts = norm.split("/")
-            # an absolute or nested spelling of a repository path: try each suffix
-            if any(is_gate_path("/".join(parts[i:])) for i in range(len(parts))):
-                out.append((lineno, m.group("path")))
+            out.append((lineno, m.group("path"), ["/".join(parts[i:]) for i in range(len(parts))]))
     return out
 
 

@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.139.0 — Gates and evidence: a tier floor from the touched paths, cleaner merges of main
+
+A project can now have the review gate demand a minimum tier from the paths a change touches: gate code and paths the project lists need the tier they warrant, and a plan below it is refused unless it says why. `finish` can merge instead of stopping when a rebase conflicts but a merge is clean, and a clean merge of main no longer costs a new UI before/after pair. The quarantine also accepts `uv run python -m pytest`. Each is switched on one at a time per project.
+
+Known limits: content-scoped gates, receipt binding to the environment, the `via=` token, the work-id grouping and the remote pin check were moved to a later release. The CHANGELOG lists them.
+
 ## v2.138.0 — Codex complete: the steward's choice travels, Codex approves in writable phases
 
 When the steward picks a harness, model or effort for a piece of work, that pick can now travel with the work through every later phase instead of being lost at the next hand-over, and a single start can override the model or effort of a phase. A supervised Codex worker in a writable phase can approve its own actions through the CLI's automatic review. Both are switched on one at a time per project.

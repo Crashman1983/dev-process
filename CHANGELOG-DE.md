@@ -9,6 +9,61 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.139.0 — Gates und Belege: ein Tier-Boden aus den berührten Pfaden, sauberere Merges von main · 2026-12-20
+
+**Warum.** Das neunte Roadmap-Release. Seit dem Release „Belegen oder abbauen“ wurden mehrere Punkte zu Gates und Belegen immer wieder verschoben. Ein Plan konnte einen niedrigeren Tier angeben, als die berührten Pfade verlangen. Der Rebase in `finish` hielt bei Konflikten an, die ein Merge sauber auflöst. Ein sauberer Merge von main kostete ein neues UI-Belegpaar. Und die Quarantäne lehnte die übliche Form `uv run` ab. Der Owner hat die Reihenfolge festgelegt: erst Codex, dann Gates und Belege, dann Entscheidungen auf Daten.
+
+**Was sich ändert.** Alles, was eine Entscheidung ändert, ist opt-in, mit einem Flag pro Mechanismus (siehe Update). Sind alle Flags aus, sind die Entscheidungen gleich wie im Vorrelease.
+- [optional] **Tier-Boden** (`review_evidence.tier_floor` in `docs/process/model-policy.local.json`, #275). Ist das Flag auf dem Integrationsbranch scharf, heben Gate-Code und die Pfade aus einer optionalen `docs/process/risk-paths.local.json` den Boden eines Pushs an. Das Review-Gate lehnt einen Merge-Push ab, dessen Plan einen Tier darunter angibt, und nennt jeden Pfad mit seiner Regel. Ein Branch kann den Boden nicht für sich selbst einschalten und seine Regeln nicht selbst ändern. Eine Planzeile `tier-below-floor: <Grund>` macht aus dem Befund einen Hinweis und wird in `process_kpis.py shadow` gezählt. Ein Push, der Boden 2 oder mehr erreicht und keinen Plan trägt, wird abgelehnt. Solange das Flag scharf ist, liest und schreibt ein Push mit bekanntem Ziel keine wiederverwendbaren Grün-Stempel.
+- [optional] **Merge-Fallback in `finish`** (`checks.finish_merge` in `docs/process/testing.local.json`, #536). Ist das Flag scharf und hält der Rebase bei Konflikten an, die ein Merge des Integrationsbranches sauber auflöst, bricht `finish` den Rebase ab und mergt stattdessen. main springt nie per Fast-Forward auf den Merge des Branches: `finish` landet einen Commit mit dem alten main-Stand als erstem Elternteil. Gepusht wird genau dieser Commit, und nur, solange origin noch auf dem gelesenen Stand steht; sonst lehnt `finish` ab.
+- [optional] **D8 über einen sauberen Merge** (`checks.d8_clean_merge`, #537). Ist das Flag scharf, bleibt ein `ui-check: n/a` bei einem normalen Push gültig, wenn jeder spätere Commit ein konfliktfreier Merge eines Integrations-Commits ist, dessen Baum gleich dem eigenen Merge von git ist, und im Bereich keine Zeile `usability: not usable` steht.
+- [optional] **Quarantäne über uv** (`checks.quarantine_uv`, braucht `checks.quarantine`). Ist das Flag scharf, zählt ein Branch-Push-Schritt `uv run [--frozen|--locked] python -m pytest …` für die Quarantäne als direkter pytest-Lauf. Voraussetzung ist, dass die Launcher-Prüfungen vor und nach dem Lauf zeigen: uv startet den eigenen Interpreter der Projektumgebung.
+
+**Wirkung.** Ein Plan kann Gate-Code oder andere riskante Pfade nicht mehr unter dem nötigen Tier ausliefern. Normale Merges von main kosten keinen Rebase-Stopp und kein neues UI-Belegpaar mehr.
+
+**Owner-Entscheidungen.**
+- „Autonom weiter (Empfohlen)“: Der Lead hat dieses Release von Anfang bis Ende geführt.
+- Die Reihenfolge der Releases bleibt „A → B → C (Empfohlen)“.
+
+**Bekannte Grenzen und Roadmap-Abweichungen.**
+
+Vom Lead an der Plan-Grenze gestrichen und auf ein späteres Release verschoben:
+- **Inhaltsbezogene Gates** (#369): Nach dem Einengen blieb nur ein Gate übrig, und es gab weiter Wege, auf denen ein Stopp verloren ging. Im nächsten Versuch prüft jedes Gate seinen Inhalt selbst.
+- **Bindung der Belege an die Umgebung:** Das ist zum vierten Mal nicht konvergiert. Im nächsten Versuch wird der Digest im Lauf selbst genommen.
+- **Das `via=`-Token:** Es ändert die Identität der Findings und den festgelegten Input der überwachten Reviews.
+- **Die D8-Gruppierung nach Work-ID** (#537, zweiter Teil).
+- **Die Remote-Pin-Prüfung für eine Review-Reparatur.**
+
+Eingeengt:
+- Der Tier-Boden hat keine Cross-Stack-Regel (#275 AC-2). Er fügt weder `/plan` noch einem Review-Bundle eine Zeile hinzu; der Boden erscheint in der eigenen Ausgabe des Gates (#275 AC-4/5).
+- Die D8-Regel gilt nur für normale Push-Abschnitte, nie für Train-Abschnitte.
+- Der Merge-Fallback deckt nur die Landung über ein Remote ab. Eine lokale Landung ohne Remote bleibt wie im Vorrelease.
+- Die uv-Form nimmt nur `python -m pytest` an, nicht den `pytest`-Einstiegspunkt und nicht `--no-sync`.
+
+**Restpunkte.**
+- Ein reines Update, das eine ausgelieferte Gate-Datei löscht, kann den Boden noch anheben. Dasselbe gilt für einen Train-Passagier, der eine Gate-Datei auf den Release-Stand zurücksetzt. Das ist eine zu strenge Ablehnung, nie ein falsches Grün.
+- Sind beide Merge-Flags scharf, kann der Merge-Push eines Landungs-Commits noch am D8-Stopp hängen.
+- Rückroll-Prüfung und Reset in `finish` sind zwei git-Aufrufe.
+- Verlegt ein uv-Release die Umgebung oder den Interpreter, fällt der Schritt auf die bisherige Wiederholungsleiter zurück.
+
+**Unterschiede bei Flags aus.**
+- Ein Launcher- oder Interpreter-Pfad, der keine reguläre Datei ist (zum Beispiel ein FIFO), wird sofort abgelehnt statt gelesen. Das ist eine Härtung nach dem Prinzip „im Zweifel ablehnen“.
+- Der Pre-Push-Hook gibt den alten SHA des Ziels in einer Umgebungsvariablen an die Gates weiter. Nur der scharfe Boden liest sie.
+- `review_evidence.tier_floor`, `checks.finish_merge`, `checks.d8_clean_merge` und `checks.quarantine_uv` sind neue bekannte Schlüssel. Solange sie nicht gesetzt sind, ändern sie nichts.
+
+**Update.** `template_update.py` wie gewohnt. Pro Projekt wird jeweils ein Flag scharf geschaltet, jedes für ein 14-Tage-Fenster:
+- `review_evidence.tier_floor` (wahlweise mit `docs/process/risk-paths.local.json`);
+- `checks.finish_merge`;
+- `checks.d8_clean_merge`;
+- `checks.quarantine_uv` (zusammen mit `checks.quarantine`).
+
+Rückbau heißt, das Flag wieder zu entfernen. Es ist ein reines Update: Außer `template_update.py` braucht das Projekt keinen weiteren Schritt.
+
+**Geänderte Abschnitte.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
+
+**Details.** Umbrella-Plan [docs/analysis/2026-12-20-gates-evidence.md](docs/analysis/2026-12-20-gates-evidence.md) mit den Stream-Plänen `2026-12-20-v139-{floor,gates,evidence,merge}.md`; #275, #369, #536, #537.
+
 ## v2.138.0 — Codex fertig: die Wahl des Stewards reist mit, Codex gibt in schreibenden Phasen selbst frei · 2026-12-20
 
 **Warum.** Das achte Roadmap-Release. Das Vorrelease hat jede Phase hinter eine Launch-Naht gelegt. Gestrichen wurde dabei, was Codex noch fehlte: Wählte der Steward Harness, Modell und Effort, ging diese Wahl bei der nächsten Übergabe verloren. Und ein überwachter Codex-Worker konnte in einer schreibenden Phase seine Aktionen nicht selbst freigeben. Der Owner hat die Reihenfolge der nächsten Releases festgelegt: zuerst Codex, dann Gates und Belege, dann Entscheidungen auf Daten.

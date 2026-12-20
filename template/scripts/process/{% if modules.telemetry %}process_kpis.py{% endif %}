@@ -6157,7 +6157,21 @@ def shadow_table(root: Path, *, now: datetime | None = None) -> dict:
     measure("two_axes", lambda: _shadow_two_axes(reports), needs_reports=True)
     measure("vertical_slices", lambda: _shadow_slices(_plans(root)))
     measure("i2_matched_repair", lambda: _shadow_i2(root, now))
+    try:  # #275: only while the tier floor is armed; decided outside `measure`, which never fails
+        import tier_floor
+        armed = tier_floor.armed_here(root)
+    except Exception:  # noqa: BLE001 — unarmed: the row is absent
+        armed = False
+    if armed:
+        measure("tier_below_floor", lambda: _shadow_below_floor(_plans(root)))
     return out
+
+
+def _shadow_below_floor(plans: list[tuple[str, str]]) -> dict:
+    """The plans, active and archived, that lift the armed tier floor with a reason."""
+    import tier_floor
+    rows = tier_floor.escape_lines(plans)
+    return {"count": len(rows), "plans": rows}
 
 
 def _capture_result(name: str, result: dict, as_json: bool) -> int:

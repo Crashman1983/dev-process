@@ -363,6 +363,11 @@ def quarantine_armed(cfg: dict | None) -> bool:
     return ((cfg or {}).get("checks") or {}).get("quarantine") is True
 
 
+def quarantine_uv_armed(cfg: dict | None) -> bool:
+    """v2.139 E (U1): `checks.quarantine_uv`, which the config allows only beside the quarantine."""
+    return quarantine_armed(cfg) and ((cfg or {}).get("checks") or {}).get("quarantine_uv") is True
+
+
 def quarantine_path(root: Path) -> Path | None:
     common = _common(root)
     return None if common is None else common / QUARANTINE
@@ -1403,8 +1408,12 @@ def _resolve(word: str, env: dict, cwd: Path) -> tuple[Path | None, str | None]:
 
 
 def _is_binary(path: Path) -> bool:
+    real = os.path.realpath(path)
     try:
-        with open(os.path.realpath(path), "rb") as fh:
+        if not stat.S_ISREG(os.stat(real).st_mode):  # a FIFO never blocks the hook (code review r3)
+            return False
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
             head = fh.read(4)
     except OSError:
         return False
@@ -1484,6 +1493,149 @@ def launcher_problem(argv, env: dict, cwd: Path) -> str | None:
     return None
 
 
+# v2.139 E (U1, `checks.quarantine_uv`): `uv run [--frozen|--locked] python -m pytest …`.
+# uv is trusted by name and binary magic, as the base trusts `python`; the project and its
+# environment are read from files; the interpreter uv will start passes the base's checks;
+# after the run the session's recorded interpreter must lie in that environment.
+_UV_SYNC = ("--frozen", "--locked")
+# what uv exports to its own child (U-S4) and what cannot move the environment or the sync
+_UV_ALLOWED = frozenset({"UV", "UV_RUN_RECURSION_DEPTH", "UV_CACHE_DIR", "UV_NO_PROGRESS", "UV_FROZEN",
+                         "UV_LOCKED"})
+UV_OUTSIDE = "the session ran outside the project environment"
+
+
+def uv_pytest(argv) -> list | None:
+    """The inner `<python> -m pytest …` of the one accepted uv form, or None: exactly
+    `uv run`, at most one of `--frozen` or `--locked`, then a bare python name with
+    `-m pytest`. Any other option, `--`, or an option after `run` is no form."""
+    words = [str(w) for w in argv or ()]
+    if len(words) < 5 or os.path.basename(words[0]) != "uv" or words[1] != "run":
+        return None
+    at = 3 if words[2] in _UV_SYNC else 2
+    rest = words[at:]
+    if len(rest) < 3 or not _PYTHON.fullmatch(rest[0]) or rest[1:3] != ["-m", "pytest"]:
+        return None
+    return list(argv[at:])
+
+
+def _venv_bin(cwd: Path) -> Path:
+    return Path(cwd) / ".venv" / "bin"
+
+
+def uv_launcher_problem(argv, env: dict, cwd: Path, *, root: Path) -> str | None:
+    """Why uv may not start `<cwd>/.venv`'s own interpreter with `-m pytest`, or None.
+    No subprocess: the variables, uv's binary, the project from files, the interpreter."""
+    inner = uv_pytest(argv)
+    if inner is None:
+        return "the step is no uv run python -m pytest invocation"
+    if os.name != "posix":
+        return "the uv form is POSIX only"
+    for name in sorted(env):
+        if name.startswith("UV_") and name not in _UV_ALLOWED:
+            return f"{name} is set — uv may run another environment"
+    cwd = Path(cwd)
+    venv = cwd / ".venv"
+    if env.get("VIRTUAL_ENV") and not os.path.isabs(env["VIRTUAL_ENV"]):  # code review r1 #3
+        return "VIRTUAL_ENV is relative — its environment is not certain"
+    if env.get("VIRTUAL_ENV") and os.path.realpath(env["VIRTUAL_ENV"]) != os.path.realpath(venv):
+        return "VIRTUAL_ENV names another environment than the project's .venv"
+    if env.get("PYTHONPATH"):
+        return "PYTHONPATH is set — pytest's own modules are not certain"
+    word = str(argv[0])
+    path, ambiguous = _resolve(word, env, cwd)
+    if ambiguous:
+        return ambiguous
+    if path is None:
+        return f"the launcher {word} cannot be found"
+    if not _is_binary(path):
+        return f"the launcher {word} is no uv binary"
+    top, here = Path(os.path.realpath(root)), Path(os.path.realpath(cwd))
+    if here != top and top not in here.parents:
+        return f"{cwd} is outside the repository"
+    if not (cwd / "pyproject.toml").is_file():
+        return f"no pyproject.toml in {cwd} — uv's project is not certain"
+    for parent in here.parents:  # up to and including the repository root
+        if top != parent and top not in parent.parents:
+            break
+        if (parent / "pyproject.toml").exists():
+            return f"a pyproject.toml in {parent} may make {cwd} a workspace member"
+    py = _venv_bin(cwd) / inner[0]
+    if not py.is_file():
+        return f"the project interpreter {py} does not exist"
+    if not os.access(py, os.X_OK):
+        return f"the project interpreter {py} is not executable"
+    if not _is_binary(py):
+        return f"the project interpreter {py} is no interpreter binary"
+    if any((cwd / name).exists() for name in ("pytest.py", "pytest", "_pytest")):
+        return f"a pytest module in {cwd} would shadow pytest"
+    return None
+
+
+def uv_state(argv, cwd: Path, *, root: Path):
+    """The pre-run and post-run fingerprint (code review r1 #1, #4): the interpreter entry
+    uv will start and the file it resolves to (path, inode, mtime, size), and the bytes'
+    digest of every `uv.lock` from `cwd` up to the repository root, ignored ones included.
+    None when the interpreter is missing."""
+    import hashlib  # noqa: PLC0415
+    inner = uv_pytest(argv)
+    if inner is None:
+        return None
+    py = _venv_bin(cwd) / inner[0]
+    try:
+        entry, real = os.lstat(py), os.stat(py)
+    except OSError:
+        return None
+    top, here = Path(os.path.realpath(root)), Path(os.path.realpath(cwd))
+    locks = []
+    for d in (here, *here.parents):
+        if d != top and top not in d.parents:
+            break
+        lock = d / "uv.lock"
+        try:
+            if not stat.S_ISREG(os.lstat(lock).st_mode):  # a FIFO or link never blocks the hook (r2)
+                return None
+            fd = os.open(lock, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as fh:
+                locks.append((str(d), hashlib.sha256(fh.read()).hexdigest()))
+        except FileNotFoundError:
+            locks.append((str(d), None))
+        except OSError:
+            return None
+    return (os.path.realpath(py), (entry.st_ino, entry.st_mtime_ns, entry.st_mode),
+            (real.st_dev, real.st_ino, real.st_mtime_ns, real.st_size), tuple(locks))
+
+
+def uv_before(argv, env: dict, cwd: Path, *, root: Path, quarantine: dict | None):
+    """`(why not, fingerprint)` taken before uv starts, or None when the uv form is not in
+    play (no `uv` context, or a base form)."""
+    if (quarantine or {}).get("uv") is not True or direct_pytest(argv) or uv_pytest(argv) is None:
+        return None
+    return uv_launcher_problem(argv, env, cwd, root=root), uv_state(argv, cwd, root=root)
+
+
+def uv_session_problem(rec: dict | None, argv, cwd: Path, *, root: Path) -> str | None:
+    """Why the session's recorded interpreter is not the project environment's, or None.
+    The plain key (a local run: an absolute `sys.executable`) or the clone key
+    `["clone", "", <repository path>]`. Its folder must resolve to `<cwd>/.venv/bin`, its
+    name be a python name, and the file be the one the argv's name resolves to: uv starts
+    the environment's interpreter under another of its names (`python3` for `python`)."""
+    inner = uv_pytest(argv)
+    key = (rec or {}).get("key")
+    exe = key[3] if isinstance(key, list) and len(key) == 4 else None
+    if isinstance(exe, list):
+        if len(exe) != 3 or exe[:2] != ["clone", ""] or not isinstance(exe[2], str) or os.path.isabs(exe[2]):
+            return UV_OUTSIDE
+        exe = os.path.join(os.path.realpath(root), *exe[2].split("/"))
+    if inner is None or not isinstance(exe, str) or not os.path.isabs(exe):
+        return UV_OUTSIDE
+    bin_ = _venv_bin(cwd)
+    if os.path.realpath(os.path.dirname(exe)) != os.path.realpath(bin_) \
+            or not _PYTHON.fullmatch(os.path.basename(exe)) \
+            or os.path.realpath(exe) != os.path.realpath(bin_ / inner[0]):
+        return UV_OUTSIDE
+    return None
+
+
 def replay_problem(first: dict, replay: list, skip: list[str]) -> str | None:
     """Why the quarantine replay is no clean run of the first run's other items, or None."""
     if len(replay) != 1 or replay[0] is None:
@@ -1517,7 +1669,7 @@ def replay_problem(first: dict, replay: list, skip: list[str]) -> str | None:
 def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path, attempt: str, unit,
                         red_ids: list[dict], host_lanes, quarantine: dict, before_tree: str | None,
                         complete: bool, repeated: bool, env: dict, workers, memory_repeat: bool,
-                        timeout, cwd, out) -> tuple[tuple, tuple, str | None]:
+                        timeout, cwd, out, uv_pre=None) -> tuple[tuple, tuple, str | None]:
     """`(suppressed repository ids, their ledger lines, why not)`."""
     import certificate  # noqa: PLC0415
     import receipts  # noqa: PLC0415
@@ -1539,9 +1691,26 @@ def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path
     lane = opted[unit].get("lane")
     if (lane and lane in host_lanes) or first.lanes:
         return (), (), "a remote lane stays red"
-    if not direct_pytest(argv):
+    # v2.139 E (U1): the uv form only when the context says so and the step is no base form
+    uv = quarantine.get("uv") is True and not direct_pytest(argv) and uv_pytest(argv) is not None
+    if not direct_pytest(argv) and not uv:
         return (), (), "the step is no direct pytest invocation (pytest, python -m pytest)"
-    if (why := launcher_problem(argv, env, Path(cwd) if cwd else root)):
+    here = Path(cwd) if cwd else root
+
+    def launcher() -> str | None:
+        if not uv:
+            return launcher_problem(argv, env, here)
+        # code review r1 #1/#4: the launcher as it stood before uv started, and unchanged since
+        if uv_pre is None:
+            return "the project environment was not read before the run"
+        if uv_pre[0] or uv_pre[1] is None:
+            return uv_pre[0] or "the project environment was not read before the run"
+        if (why := uv_launcher_problem(argv, env, here, root=root)):
+            return why
+        if uv_state(argv, here, root=root) != uv_pre[1]:
+            return "uv.lock or the project environment changed during the run"
+        return None
+    if (why := launcher()):
         return (), (), why
     if (why := tree_problem()):
         return (), (), why
@@ -1553,6 +1722,8 @@ def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path
     rec = sessions[0]
     if rec.get("exit") != first.rc:
         return (), (), f"the session exited {rec.get('exit')}, the command {first.rc}"
+    if uv and (why := uv_session_problem(rec, argv, here, root=root)):
+        return (), (), why
     problem = session_problem(rec, set())
     if problem:
         return (), (), f"the pytest session: {problem}"
@@ -1605,7 +1776,7 @@ def _quarantine_attempt(root: Path, argv: list[str], *, first: Ran, folder: Path
     problem = replay_problem(rec, replay, failed)
     if problem:
         return refused(problem)
-    if (why := tree_problem() or launcher_problem(argv, env, Path(cwd) if cwd else root)):
+    if (why := tree_problem() or launcher()):
         return refused(why)  # re-checked at the decision: the tree and the launcher as they are now
     tree = certificate.evidence_tree(root)
     record(root, [{**cost, "tree": tree, "outcome": "clean"}])  # r2 #5: its cost, whatever follows
@@ -1696,6 +1867,8 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
         complete = certificate.clear_run(root, keep=folder.name if folder else None)
         suffix0 = certificate.lane_suffix(root)
         extra = heal_env(env, folder, "first", attempt) if folder else {}
+        # v2.139 E (code review r1 #1): the uv launcher as it stands before uv starts
+        uv_pre = uv_before(argv, env, Path(cwd) if cwd else root, root=root, quarantine=quarantine)
         first = run_once(root, argv, env={**env, **_workers_env(workers, memory_repeat), **extra}, out=out,
                          timeout=timeout, cwd=cwd)
         if plugin_unloaded(first.plugin_failed, folder):
@@ -1818,7 +1991,7 @@ def certifying_run(root: Path, argv: list[str], *, env: dict, red_ids: list[dict
                 root, argv, first=first, folder=folder, attempt=attempt, unit=unit, red_ids=red_ids,
                 host_lanes=host_lanes, quarantine=quarantine, before_tree=before_tree, complete=complete,
                 repeated=repeated, env=env, workers=workers, memory_repeat=memory_repeat, timeout=timeout,
-                cwd=cwd, out=out)
+                cwd=cwd, out=out, uv_pre=uv_pre)
             held = hold_evidence(root, folder) if ids else None
             if ids and held is None:
                 why = "the first attempt's evidence cannot be held for the base ladder"
