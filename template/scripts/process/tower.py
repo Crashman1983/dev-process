@@ -775,6 +775,7 @@ def sessions(root: Path, *, hold_alarm_minutes: int | None = None, now: float | 
                     # a run that vanished without one — ended, not idle (R2 #7)
                     "outcome": rec.get("outcome"),
                     "last_output": last[-200:], "minutes_since_output": since,
+                    **_activity_row(_dispatch, rec, now),
                     "prompt": asked["text"] if asked else None,
                     "prompt_target": asked["target"] if asked else None,
                     "prompt_since": asked["since"] if asked else None,
@@ -788,6 +789,17 @@ def sessions(root: Path, *, hold_alarm_minutes: int | None = None, now: float | 
                     "status_minutes_ago": status_age(rec.get("status_file"), time.time()),
                     "phase_over": phase_over if legacy_check else None, **held})
     return out
+
+
+def _activity_row(_dispatch, rec: dict, now: float) -> dict:
+    """K1: a supervised run's newer stream (redacted) for the row — shown only; the waiting
+    checks keep reading `minutes_since_output`, stdout's age as on the base."""
+    act = _dispatch.last_activity(rec, now=now) if hasattr(_dispatch, "last_activity") else None
+    if act is None:
+        return {}
+    ago = None if act[2] is None else max(0, int((now - act[2]) // 60))
+    return {"activity": (act[1][-1] if act[1] else "")[-200:], "activity_stream": act[0],
+            "minutes_since_activity": ago}
 
 
 PROMPT_CLOCK_SLACK = 120  # seconds a prompt's `since` may lie ahead of this host's clock
@@ -1642,17 +1654,21 @@ def remote_branches(root: Path, ref: str | None, local_branches: set[str],
 
 def quiet_too_long(minutes_since_commit: int | None, report_minutes_ago: int | None,
                    report_state: str | None, stale_minutes: int,
-                   status_minutes_ago: int | None = None) -> bool:
+                   status_minutes_ago: int | None = None, *,
+                   activity_minutes_ago: int | None = None) -> bool:
     """The one owner of "stale": no commit, no report and no status-file update
     (a cell's `status_file`, #270) for `stale_minutes`, and not parked on a
     waiting state (`PARKED`). No report or status file at all is quiet; an
     unknown commit age is not. The `stale-worker` finding asks it of a
-    worktree, `--wait` of a live session (`stale_sessions`)."""
+    worktree, `--wait` of a live session (`stale_sessions`), which also passes
+    a supervised run's newest stream-log write (`activity_minutes_ago`; None:
+    no signal)."""
     if report_state in PARKED:
         return False
     return ((minutes_since_commit or 0) >= stale_minutes
             and (report_minutes_ago is None or report_minutes_ago >= stale_minutes)
-            and (status_minutes_ago is None or status_minutes_ago >= stale_minutes))
+            and (status_minutes_ago is None or status_minutes_ago >= stale_minutes)
+            and (activity_minutes_ago is None or activity_minutes_ago >= stale_minutes))
 
 
 def status_age(path: str | None, now: float) -> int | None:
@@ -1725,8 +1741,9 @@ def stale_sessions(root: Path, stale_minutes: int) -> list[dict]:
     — each as a synthetic `stale` record naming the last report, the last
     commit and the last printed line. A session's quiet starts no earlier
     than the session: the previous phase's commit is not its silence.
-    `episode` changes with every commit or report, so a session that stirs
-    and falls silent again is a new stale episode."""
+    `episode` changes with every commit or report (and a supervised run's
+    stream-log write), so a session that stirs and falls silent again is a
+    new stale episode."""
     try:
         import dispatch as _dispatch
     except ImportError:
@@ -1745,8 +1762,12 @@ def stale_sessions(root: Path, stale_minutes: int) -> list[dict]:
         own_epoch = int(own.get("epoch") or 0) if own else None
         quiet_commit = int((now - max(commit or 0, started)) // 60)
         quiet_report = None if own_epoch is None else int((now - own_epoch) // 60)
+        # K1: a supervised run's stream logs are a sign of life too (stderr-only workers);
+        # the activity time also keys the episode, so a new silence after it is announced again
+        active = _dispatch.activity_epoch(rec, now) if hasattr(_dispatch, "activity_epoch") else None
         if not quiet_too_long(quiet_commit, quiet_report, (own or {}).get("state"), stale_minutes,
-                              status_age(rec.get("status_file"), now)):
+                              status_age(rec.get("status_file"), now),
+                              activity_minutes_ago=None if active is None else max(0, int((now - active) // 60))):
             continue
         if _dispatch.phase_over(root, rec, own, local=True) is True:
             continue  # done with its phase, waiting to be stopped — not silent work
@@ -1756,6 +1777,9 @@ def stale_sessions(root: Path, stale_minutes: int) -> list[dict]:
                     latest is None or int(r.get("epoch") or 0) >= int(latest.get("epoch") or 0)):
                 latest = r
         line, _since = _dispatch.last_output(rec)
+        act = _dispatch.last_activity(rec, now=now) if active is not None else None
+        if act is not None and act[1]:
+            line = act[1][-1]  # a supervised run's newer stream, redacted (K1)
         quiet = quiet_commit if quiet_report is None else min(quiet_commit, quiet_report)
         out.append({
             "state": "stale", "worker": rec["branch"], "issue": rec.get("issue"), "phase": rec.get("phase"),
@@ -1767,7 +1791,8 @@ def stale_sessions(root: Path, stale_minutes: int) -> list[dict]:
             "last_commit": _epoch_iso(commit),
             "minutes_since_commit": None if commit is None else int((now - commit) // 60),
             "last_output": line[-200:],
-            "episode": f"{started}:{max(commit or 0, own_epoch or 0, started)}",
+            "episode": f"{started}:{max(commit or 0, own_epoch or 0, started)}"
+                       + ("" if active is None else f":{int(active)}"),
             "note": f"no report and no commit for {quiet} min — read `dispatch.py log {rec['branch']}`, "
                     f"then nudge it (`dispatch.py say`) or stop it",
         })
@@ -2711,7 +2736,10 @@ def render(table: dict) -> str:
         for s in table["sessions"]:
             lines.append(f"  - {s['branch']}: {s['phase']} #{s['issue']} {s['model']} {s['where']} "
                          f"{s['state'].upper()}"
-                         + (f" · {s['minutes_since_output']} min ago: {s['last_output'][-100:]}" if s['last_output'] else ""))
+                         + (f" · {s['minutes_since_output']} min ago: {s['last_output'][-100:]}" if s['last_output'] else "")
+                         + (f" · activity {'' if s.get('minutes_since_activity') is None else str(s['minutes_since_activity']) + ' min ago '}"
+                            f"({s['activity_stream']})" + (f": {s['activity'][-100:]}" if s.get("activity") else "")
+                            if s.get("activity_stream") == "stderr" else ""))
     if lease := table.get("lease"):
         lines.append("controller lease: unreadable — " + lease["unreadable"] if "unreadable" in lease else
                      f"controller lease: {lease.get('harness')}/{lease.get('session')} gen {lease.get('generation')}"

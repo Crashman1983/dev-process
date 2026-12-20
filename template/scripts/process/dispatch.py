@@ -573,21 +573,79 @@ def base_phase(cell_key: str) -> str:
     return "review" if cell_key == PLAN_REVIEW_CELL else cell_key
 
 
-def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str) -> tuple[str | None, str | None]:
+def effective_effort(policy: dict, cell_key: str, cell: Cell, command: str,
+                     isolated: dict | None = None) -> tuple[str | None, str | None]:
     """(the effort the run passes, a note). A cell's own effort wins (and is refused by
     `effort_refusal` when the command cannot carry it); else `effort_defaults[<cell key>]`
     (a plan review also reads the `review` default) — dropped, with a note, when the
-    command has no {effort} placeholder: a default never makes a project's command fail."""
+    command has no {effort} placeholder: a default never makes a project's command fail.
+    `isolated` (armed `autopilot.codex_isolation` only): the Codex policy's
+    `isolated_effort_defaults` (built-in `medium` for every cell when unset), read when
+    neither names an effort."""
     if cell.effort:
         return cell.effort, None
     defaults = policy.get("effort_defaults") or {}
     effort = defaults.get(cell_key) or (defaults.get("review") if cell_key == PLAN_REVIEW_CELL else None)
+    if not effort and isolated is not None:
+        effort = isolated.get(cell_key) or (isolated.get("review") if cell_key == PLAN_REVIEW_CELL else None)
     if not effort:
         return None, None
     if "{effort}" not in command:
         return None, (f"effort_defaults.{cell_key} ({effort}) not passed — the command has no "
                       f"{{effort}} placeholder; the harness default applies")
     return effort, None
+
+
+ISOLATED_EFFORT_KEY = "isolated_effort_defaults"  # Codex policy, read only under `autopilot.codex_isolation`
+ISOLATED_EFFORT_DEFAULT = "medium"  # every cell, when the Codex policy names no `isolated_effort_defaults`
+_ISOLATED_EFFORT_PAIR = ["-c", "model_reasoning_effort={effort}"]
+
+
+def _check_isolated_effort(data: dict, name: str) -> None:
+    """`isolated_effort_defaults`, when present, maps cells to efforts like `effort_defaults`."""
+    value = data.get(ISOLATED_EFFORT_KEY)
+    if value is not None and not (isinstance(value, dict) and all(
+            k in POLICY_CELLS and v in EFFORTS for k, v in value.items())):
+        raise SystemExit(f"dispatch: {name} `{ISOLATED_EFFORT_KEY}` must map cells ({'|'.join(POLICY_CELLS)}) "
+                         f"to efforts ({'|'.join(EFFORTS)}), got {value!r}")
+
+
+def isolated_command(command: str) -> str:
+    """A Codex command that carries the effort: unchanged with an `{effort}` placeholder,
+    else `-c model_reasoning_effort={effort}` put before its last argument when that one
+    holds `{prompt}` (the supervisor's accepted shape). Any other command stays as it is."""
+    if "{effort}" in command:
+        return command
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    if not words or "{prompt}" not in words[-1]:
+        return command  # the supervisor's shape ends on the prompt argument
+    return shlex.join([*words[:-1], *_ISOLATED_EFFORT_PAIR, words[-1]])
+
+
+def codex_isolation(root: Path, codex_policy: dict, cell_key: str, cell: Cell,
+                    command: str) -> tuple[Cell, dict | None, str]:
+    """Armed `autopilot.codex_isolation`, for a supervised Codex cell: (the cell with the
+    effort-carrying form of its `command`, the isolated defaults, ""), or a refusal.
+    Off: (cell, None, "")."""
+    if not autopilot_flag(root, "codex_isolation"):
+        return cell, None, ""
+    try:
+        _check_isolated_effort(codex_policy, CODEX_POLICY)
+    except SystemExit as exc:
+        return cell, None, str(exc).removeprefix("dispatch: ")
+    isolated = codex_policy.get(ISOLATED_EFFORT_KEY)
+    if isolated is None:  # not set: the built-in default (kept out of the policy file, a byte budget)
+        isolated = dict.fromkeys(POLICY_CELLS, ISOLATED_EFFORT_DEFAULT)
+    return cell._replace(command=isolated_command(command)), isolated, ""
+
+
+def isolation_refusal(effort: str | None, cell_key: str) -> str:
+    return "" if effort else (f"`autopilot.codex_isolation` is armed but no effort is named for the "
+                              f"`{cell_key}` cell (its own, effort_defaults or {ISOLATED_EFFORT_KEY} in "
+                              f"{CODEX_POLICY}) — the user's Codex config never chooses it")
 
 
 _COMMAND_HARNESS = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
@@ -3457,9 +3515,117 @@ def handover_session(rec: dict) -> str:
     return (m.group(1) if m.groups() else m.group(0)).strip()
 
 
+# K1 (one-runner release): a supervised run's activity — both stream logs of its evidence
+# folder, bounded and redacted; visibility only, never the run's outcome
+ACTIVITY_TAIL_BYTES = 16384  # read from the end of each stream
+ACTIVITY_LINE_CHARS = 200
+ACTIVITY_CLOCK_SLACK_S = 300  # a log time this far ahead is a wrong clock, no signal (tower's CLOCK_SKEW_SECONDS)
+_SECRET_WORDS = r"(?:password|passwd|secret|token|api[_-]?key|credential)"
+_QUOTED = r""""(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?"""  # to the closing unescaped quote (or the line end)
+# a field whose name holds a secret word, any prefix or suffix: its value masked whole
+_SECRET_VALUE = re.compile(rf"""([\w.-]*{_SECRET_WORDS}[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|[^\s"',;&]+)""",
+                           re.IGNORECASE)
+# an authorization field (any prefix or suffix): a quoted value to its closing quote, an unquoted
+# one led by a scheme word (`Basic x`, `Digest a="…", b="…"`) to the end of its line, a bare
+# token alone (so `authorization=x next=kept` keeps the next field)
+_SECRET_AUTH = re.compile(rf"""([\w.-]*authorization[\w.-]*["']?\s*[:=]\s*)({_QUOTED}|[A-Za-z]+\s+[^\r\n]+|[^\s"',;&]+)""",
+                          re.IGNORECASE)
+_SECRET_SCHEME = re.compile(r"""(\b(?:Bearer|Basic)\s+)[^\s"',;]+""", re.IGNORECASE)
+_SECRET_KEY = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[a-z]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
+_MASK = "***"
+
+
+def _masked(m: re.Match) -> str:
+    v = m.group(2)
+    quote = v[0] if v[0] in "\"'" else ""
+    return m.group(1) + quote + _MASK + (quote if quote and len(v) > 1 and v.endswith(quote) else "")
+
+
+def redact_activity(text: str) -> str:
+    """Mask what looks like a secret in an activity line: the whole value of a field whose
+    name holds password, passwd, secret, token, api key, credential or authorization (any
+    prefix or suffix; a quoted value to its closing unescaped quote); a `Bearer`/`Basic`
+    credential; long `sk-` and GitHub keys. A floor, not a guarantee: activity is
+    visibility only."""
+    text = _SECRET_AUTH.sub(_masked, text)
+    text = _SECRET_SCHEME.sub(lambda m: m.group(1) + _MASK, text)
+    text = _SECRET_KEY.sub(_MASK, text)
+    return _SECRET_VALUE.sub(_masked, text)
+
+
+def _stream_tail(path: Path, lines: int, now: float) -> tuple[list[str], float | None, int] | None:
+    """(the last `lines` non-blank lines — ANSI stripped, each truncated, then redacted;
+    the write time, None when it lies in the future; the file size) of one stream log —
+    None when it is missing or unreadable. The write time stands even when no whole line
+    shows (one line longer than the tail)."""
+    try:
+        st = path.stat()
+        with path.open("rb") as fh:
+            fh.seek(max(0, st.st_size - ACTIVITY_TAIL_BYTES))
+            data = fh.read(ACTIVITY_TAIL_BYTES)
+    except OSError:
+        return None
+    text = data.decode("utf-8", "replace").splitlines()
+    if st.st_size > ACTIVITY_TAIL_BYTES and text:
+        text = text[1:]  # the cut first line: a fragment, maybe of a secret without its name
+    # truncate to a bounded window (the patterns backtrack), redact, then cut to the line bound
+    out = [redact_activity(_ANSI.sub("", ln)[:2 * ACTIVITY_LINE_CHARS])[:ACTIVITY_LINE_CHARS] for ln in text]
+    out = [ln for ln in out if ln.strip()][-max(lines, 1):]
+    return out, (None if st.st_mtime - now > ACTIVITY_CLOCK_SLACK_S else st.st_mtime), st.st_size
+
+
+def activity_streams(rec: dict, lines: int = 1,
+                     now: float | None = None) -> dict[str, tuple[list[str], float | None, int]]:
+    """A supervised run's readable stream logs (`stdout`, `stderr`) of its evidence folder,
+    each as `_stream_tail`. Any other run, or no evidence folder: empty."""
+    if not supervised_run(rec):
+        return {}
+    folder = rec.get("evidence") or (str(Path(rec["log"]).parent)
+                                     if rec.get("log") and Path(rec["log"]).name == "stdout.log" else "")
+    if not folder:
+        return {}
+    now = time.time() if now is None else now
+    out = {}
+    for stream in ("stdout", "stderr"):
+        tail = _stream_tail(Path(folder) / f"{stream}.log", lines, now)
+        if tail is not None:
+            out[stream] = tail
+    return out
+
+
+def last_activity(rec: dict, lines: int = 1, now: float | None = None) -> tuple[str, list[str], float | None] | None:
+    """(stream, its tail, its write time) of the newer written stream of a supervised run;
+    None when neither holds a byte. A stream with a future time is the older one."""
+    shown = [(stream, tail, mtime) for stream, (tail, mtime, size) in activity_streams(rec, lines, now).items()
+             if size]
+    if not shown:
+        return None
+    return max(shown, key=lambda s: -1.0 if s[2] is None else s[2])
+
+
+def activity_epoch(rec: dict, now: float | None = None) -> float | None:
+    """The newest write time of a supervised run's written stream logs — the tower's
+    staleness signal and episode key. None: no signal (another run, nothing written,
+    unreadable, a future time)."""
+    times = [mtime for _tail, mtime, size in activity_streams(rec, 1, now).values() if size and mtime is not None]
+    return max(times) if times else None
+
+
+def _minutes_since(mtime: float | None, now: float | None = None) -> int | None:
+    return None if mtime is None else max(0, int(((time.time() if now is None else now) - mtime) // 60))
+
+
 def last_output(rec: dict, lines: int = 1) -> tuple[str, int | None]:
     """What the worker shows: the live tmux screen for a tmux worker (escape
-    codes are not words), else the log tail; and minutes since it wrote."""
+    codes are not words), else the log tail; and minutes since it wrote. A
+    supervised run's tail is its `stdout.log` read bounded and redacted
+    (`activity_streams`) with the base's age — its stderr feeds only `list`,
+    `log` and the tower's staleness (`activity_epoch`)."""
+    if supervised_run(rec):
+        tail = activity_streams(rec, lines).get("stdout")
+        if tail is None:
+            return "", None
+        return "\n".join(tail[0]), _minutes_since(tail[1])
     log = Path(rec.get("log") or "")
     mins = int((time.time() - log.stat().st_mtime) // 60) if log.is_file() else None
     if rec.get("tmux_window") and rec.get("state") in (None, "live", "dead", "remote"):
@@ -4322,13 +4488,22 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if _fallback:
         if remote or plan_review != _fallback["plan_review"] or model != _fallback["model"]:
             raise ValueError("the published fallback no longer matches the normal review start")
+    isolated = None  # K3: armed `autopilot.codex_isolation`, a supervised Codex cell's effort is explicit
+    if codex:
+        cell, isolated, why = codex_isolation(root, policy, cell_key, cell, command_of(policy, cell_key, cell))
+        if why:
+            print(f"dispatch: not starting — {why}", file=sys.stderr)
+            return 3
     why = effort_refusal(policy, cell_key, cell)
     if why:
         print(f"dispatch: not starting — {why}", file=sys.stderr)
         return 3
-    effort, effort_note = effective_effort(policy, cell_key, cell, command_of(policy, cell_key, cell))
+    effort, effort_note = effective_effort(policy, cell_key, cell, command_of(policy, cell_key, cell), isolated)
     if effort_note:
         print(f"dispatch: {effort_note}")
+    if isolated is not None and (why := isolation_refusal(effort, cell_key)):
+        print(f"dispatch: not starting — {why}", file=sys.stderr)
+        return 3
     if codex or runtime_harness(policy, phase) == "antigravity":
         why = _model_unclassed(root, model)
         if why:
@@ -4465,6 +4640,21 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
         codex = promoted = True
+        # K3: armed isolation re-resolves the promoted review's effort from the Codex variant when
+        # admission found none the command carries (an effort the project chose stands)
+        codex_policy = load_policy(root, harness="codex") \
+            if effort is None and autopilot_flag(root, "codex_isolation") else None
+        if codex_policy is not None:
+            cell, isolated, why = codex_isolation(root, codex_policy, cell_key, cell,
+                                                  command_of(policy, cell_key, cell))
+            if not why:
+                effort, _note = effective_effort(codex_policy, cell_key, cell, command_of(policy, cell_key, cell),
+                                                 isolated)
+                why = isolation_refusal(effort, cell_key)
+            if why:
+                print(f"dispatch: not starting — {why}", file=sys.stderr)
+                return 3
+            label = labelled(model, effort)
     # U5.1: local only — a remote runner checks out the branch tip it finds, not a commit
     # pinned to the tip the delta was chosen on, so a remote hand-over gets no `since`
     delta_head = reviewed_tip(root, branch, remote=False, fetch=False) if armed and not lens and not remote \
@@ -5462,9 +5652,15 @@ def list_sessions(root: Path) -> int:
         where = ("another host" if r.get("remote") else
                  f"{r.get('tmux_session')}:{r.get('tmux_name')}" if r.get("tmux_window") else f"pid {r.get('pid')}")
         sid = handover_session(r)
+        tail = f" · {since} min ago: {last[-120:]}" if last else ""
+        act = last_activity(r, now=now)
+        if act is not None:  # K1: a supervised run's newer stream, named
+            ago = _minutes_since(act[2], now)
+            tail = (f" · activity {'' if ago is None else f'{ago} min ago '}({act[0]})"
+                    + (f": {act[1][-1]}" if act[1] else " (no whole line)"))
         print(f"- {r['branch']}: {r['phase']} #{r.get('issue')} {r.get('model')} {where} "
               f"{r.get('outcome', r['state']).upper()} ({mins} min)" + (f" · session: {sid}" if sid else "")
-              + (f" · {since} min ago: {last[-120:]}" if last else ""))
+              + tail)
     return 0
 
 
@@ -5507,10 +5703,24 @@ def show_log(root: Path, branch: str, lines: int) -> int:
         print(f"dispatch: no record for {branch}", file=sys.stderr)
         return 2
     _p, rec = found
-    text, mins = last_output(rec, lines)
     head = f"{branch} — {rec.get('phase')} #{rec.get('issue')} {rec.get('model')} — {rec['state']}"
     if sid := handover_session(rec):
         head += f" — session {sid}"
+    if supervised_run(rec):
+        # K1: both streams as activity; the outcome stays the receipt's, a review's result its file's
+        now = time.time()
+        streams = activity_streams(rec, lines, now)
+        print(head + (f" — outcome {rec['outcome']}" if rec.get("outcome") else ""))
+        print("activity — not the outcome")
+        for stream in ("stdout", "stderr"):
+            tail, mtime, _size = streams.get(stream, ([], None, 0))
+            ago = _minutes_since(mtime, now)
+            print(f"{stream}" + (f" ({ago} min ago)" if ago is not None and stream in streams else "")
+                  + (":" if stream in streams else ": (no log)"))
+            if stream in streams:
+                print("\n".join(f"  {ln}" for ln in tail) if tail else "  (nothing yet)")
+        return 0
+    text, mins = last_output(rec, lines)
     print(head + (f" — last write {mins} min ago" if mins is not None else ""))
     print(text or "(nothing yet)")
     return 0
@@ -8844,7 +9054,12 @@ AUTOPILOT_FLAGS = ("dwell", "tier2_review", "harness_parity",
                    # Group B (off until each task lands; the validator knows them first)
                    "repair", "budget", "execute_publish", "next_package",
                    # stream A of the prove-or-remove release (docs/process/autopilot.md)
-                   "lease", "cold_start", "repair_review", "repair_conflict")
+                   "lease", "cold_start", "repair_review", "repair_conflict",
+                   # one-runner release, stream K3: every supervised Codex phase runs with an explicit
+                   # effort (`isolated_effort_defaults` of the Codex policy); this release lands the
+                   # effort part only — the user's `~/.codex/config.toml` is still read until the
+                   # launcher stream adds `--ignore-user-config`
+                   "codex_isolation")
 AUTOPILOT_SETTINGS = ("dwell_hours", "budget_limits", "max_parallel", "ready_label", "repair_max_attempts",
                       "lease_minutes", "cold_start_command")
 DWELL_HOURS = {"started": 4, "no-report": 4, "planned": 2, "pushed": 2, "review-pass": 2, "blocked": 2,
