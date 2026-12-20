@@ -9,6 +9,52 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.141.0 — Entscheiden nach Regel: fünf stille Messungen fallen weg, das Rote-Test-Feld bleibt Pflichtfeld · 2026-12-20
+
+**Warum.** Das elfte Roadmap-Release war als „Entscheidungen auf Daten“ geplant, nach 14-Tage-Fenstern mit scharfen Flags. Der Owner sagte „Habe keine Daten“ (kein Projekt hat diese Fenster laufen lassen) und wählte „Ohne Daten entscheiden (Empfohlen)“: jetzt nach einer schriftlichen Regel entscheiden; was nicht bewiesen ist, bleibt aus und opt-in.
+
+**Was sich ändert.**
+- [recommended] **Fünf stille Messungen entfernt** (Owner: „Fünf entfernen (Empfohlen)“). `process_kpis.py shadow` berechnet nicht mehr:
+  - Code-Runden nach Größenstufe;
+  - die Zeit von der Plan-Freigabe bis main;
+  - angenommene Funde, die später erneut kommen;
+  - Blocker nach Art × Herkunft;
+  - Plan-Aufgaben, die ihren Test nennen.
+  Keine davon gehörte zu einer offenen Entscheidung. Die vier mit offener Frage bleiben: `blocker_red_test`, `cap2_would_stop`, `changed_only_would_drop` und `i2_matched_repair`. `tier_below_floor` erscheint weiter, wenn der Tier-Boden scharf ist. Die passenden Einträge in `mechanisms.json` sind mit entfernt.
+- [optional] **Die Entscheidung zum roten Test ist festgehalten** (Owner: „Pflichtfeld bleibt (Empfohlen)“). Ein BLOCKER-Fund nennt weiter einen roten Test oder begründet in einem Satz, warum es keinen gibt; er zählt in beiden Fällen. Eine harte Regel gibt es nicht. `mechanisms.py --decisions` zeigt „Decided: required field (test or reason), no hard rule“.
+- [optional] **Die Regel für alles andere** (Dachplan, Regeltabelle):
+  - Blockierende und verpflichtende Mechanismen bleiben, wie sie sind.
+  - Flags, die aus oder opt-in sind, bleiben aus.
+  - Einstellungen behalten ihre Standardwerte.
+  - Gates und Checks im Schattenbetrieb beobachten weiter.
+  - Nichts wird standardmäßig scharf geschaltet, kein Schutz wird abgeschwächt.
+
+**Wirkung.** Weniger Code und ein kürzerer `shadow`-Bericht. Kein Gate, kein Check, kein Hold und kein Exit-Code ändert sich.
+
+**Owner-Entscheidungen.** „Habe keine Daten“; „Ohne Daten entscheiden (Empfohlen)“; „Fünf entfernen (Empfohlen)“; „Pflichtfeld bleibt (Empfohlen)“; „Dann los“.
+
+**Bekannte Grenzen — Abweichungen von der Roadmap.**
+- Die Entscheidungen fielen ohne die 14-Tage-Fenster. Die Aktivierungsregel ist nur für dieses Release ausgesetzt.
+- Gates nach Inhalt (#369) wurden erneut geplant, diesmal als Beschriftung im Gate selbst, und an der Plan-Grenze gestrichen. Runde 2 fand vier neue Wege zu falschen Beschriftungen, in einem Entwurf, der keine Zeit gespart hätte. #369 bleibt offen und braucht einen Entwurf im Runner mit der gemeinsamen Stack-Karte.
+- Ohne neuen Plan erneut verschoben:
+  - der Exit-Code-Bericht für Codex (Läufe mit Supervisor halten ihren Ausgang schon fest; Läufe ohne bräuchten eine Hülle um den Worker);
+  - die Bindung der Belege an die Umgebung;
+  - das `via=`-Token;
+  - die D8-Gruppierung nach Work-ID;
+  - die Remote-Pin-Prüfung;
+  - das Packet Binding.
+
+**Reste.** Ein Skript, das einen der fünf entfernten Schlüssel aus `shadow --json` gelesen hat, bekommt dafür keinen Wert mehr.
+
+**Unterschiede bei ausgeschalteten Flags.** `shadow --json` gibt vier Schlüssel statt neun aus (plus `tier_below_floor`, wenn der Tier-Boden scharf ist). Die Klasse-3-Zeile von `--decisions` lautet „no hard rule“.
+
+**Update.** `template_update.py` wie üblich. Ein reines Update: kein Projektschritt über `template_update.py` hinaus.
+
+**Geänderte Abschnitte.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
+
+**Details.** Dachplan [docs/analysis/2026-12-20-v141-decide-by-rule.md](docs/analysis/2026-12-20-v141-decide-by-rule.md) mit den Stream-Plänen `2026-12-20-v141-rule.md` und `2026-12-20-v141-gates.md` (gestrichen).
+
 ## v2.140.0 — Kette schließen: Kaltstart startet selbst, Plan-Block plant die eigene Reparatur, Codex setzt seine Sitzung fort · 2026-12-20
 
 **Warum.** Das zehnte Roadmap-Release. Die automatische Pipeline hielt noch an drei Stellen für einen Menschen an, die frühere Releases verschoben hatten:

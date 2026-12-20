@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.141.0 — Entscheiden nach Regel: fünf stille Messungen fallen weg, das Rote-Test-Feld bleibt Pflichtfeld
+
+Es gab keine 14-Tage-Daten, also hat der Owner nach Regel entschieden. Was nicht bewiesen ist, bleibt aus und opt-in, und kein Schutz wird abgeschwächt. Fünf stille Messungen, die zu keiner offenen Entscheidung gehörten, sind entfernt; der Bericht wird kürzer und der Code kleiner. Ein Blocker nennt weiter einen roten Test oder eine Begründung, ohne harte Regel. Nichts, was blockiert, anhält oder stoppt, ändert sich.
+
+Bekannte Grenzen: Gates nach Inhalt (#369) wurden erneut geplant und an der Plan-Grenze gestrichen; das Issue bleibt offen. Das CHANGELOG nennt, was erneut verschoben wurde.
+
 ## v2.140.0 — Kette schließen: Kaltstart startet selbst, Plan-Block plant die eigene Reparatur, Codex setzt seine Sitzung fort
 
 Drei Stellen, an denen die automatische Pipeline noch auf einen Menschen gewartet hat, können jetzt selbst laufen. Jede wird pro Projekt einzeln eingeschaltet. Ein fälliger Kaltstart, auf den niemand antwortet, startet nach seiner Veto-Frist selbst, und das Board zeigt, wann er startet und wie man ihn per Veto stoppt. Blockiert der Plan-Review in Runde 1, plant das System genau eine Nachbesserung des Plans, und diese muss einen neuen Review desselben Plans bestehen. Ein Codex-Execute setzt die Sitzung des Plan-Autors fort, statt frisch zu starten, und das nur, wenn die Sitzung nachgewiesen ist. Ein Veto und ein Stopp gewinnen weiter überall.

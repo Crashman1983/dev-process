@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.141.0 — Decide by rule: five shadow measures go, the red-test field stays a field
+
+There were no 14-day data windows to decide on, so the owner decided by rule: what is unproven stays off and opt-in, and no protection is weakened. Five shadow measures that fed no open decision are removed, which makes the report shorter and the code smaller. A blocker still names a red test or gives a reason, with no hard rule. Nothing that gates, holds or stops changes.
+
+Known limits: content-driven gates (#369) were planned again and cut at the plan cap; they stay open. The CHANGELOG lists what rolled again.
+
 ## v2.140.0 — Close the chain: a cold start that starts itself, a plan block that queues its own fix, Codex continues its session
 
 Three places where the automated pipeline still waited for a person can now run on their own, each switched on one at a time per project. A due cold start that nobody answers starts itself after its veto window, and the board shows when and how to veto it. A plan review that blocks in round 1 queues one plan fix, which must pass a new review of the same plan. A Codex execute continues the plan author's session instead of starting cold, and only when the session is proven. A veto and a stop still win everywhere.

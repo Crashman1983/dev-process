@@ -326,13 +326,16 @@ def test_kpis_counts_the_escape_line(render, tmp_path):
     r = Repo(render, tmp_path / "on", data=data, seed=seed)
     r.add({".process-work/plans/2026-12-20-x.md": _plan(0, "tier-below-floor: one gate typo\n"),
            ".process-work/plans/2026-12-20-y.md": _plan(0, "tier-below-floor: TBD\n")})
-    row = _shadow(r.root)["tier_below_floor"]
+    armed = _shadow(r.root)
+    kept = ("blocker_red_test", "cap2_would_stop", "changed_only_would_drop", "i2_matched_repair")
+    assert tuple(armed) == (*kept, "tier_below_floor"), tuple(armed)  # decide by rule: four kept + floor
+    row = armed["tier_below_floor"]
     assert row["count"] == 2, row
     assert {(p["plan"], p["reason"]) for p in row["plans"]} == {
         (".process-work/plans/archive/2026-12-01-old.md", "hook rename only"),
         (".process-work/plans/2026-12-20-x.md", "one gate typo")}, row
     off = Repo(render, tmp_path / "off", data=data, policy=None, seed=seed)
-    assert "tier_below_floor" not in _shadow(off.root)
+    assert tuple(_shadow(off.root)) == kept
 
 
 # --- AC-5 -------------------------------------------------------------------------------

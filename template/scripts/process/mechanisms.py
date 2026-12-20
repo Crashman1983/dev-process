@@ -44,7 +44,7 @@ NOT_IN_REGISTRY = "unattributed — not in registry"
 NO_SCOPE = "scope globs in the registry"
 DAYS = 30  # the gate-event window, as `process_kpis.py nodes`
 CAP_DECIDED = "Decided: cap stays 3, measure keeps running"
-RED_TEST_DECIDED = "Decided: required field (test or reason), hard rule next release"
+RED_TEST_DECIDED = "Decided: required field (test or reason), no hard rule"
 RED_TEST_LABEL = ("blockers whose title or `at=` matches a test-name pattern "
                   "(proxy; not proof of a red test)")
 _RAN = ("pass", "fail", "timeout")

@@ -10,6 +10,32 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.141.0 — Decide by rule: five shadow measures go, the red-test field stays a field · 2026-12-20
+
+**Why.** The eleventh roadmap release was planned as "decisions on data" after 14-day windows of armed flags. The owner said "Habe keine Daten" (no project has run those windows) and chose "Ohne Daten entscheiden (Empfohlen)": decide now, by a written rule, and keep what is unproven off and opt-in.
+
+**What changes.**
+- [recommended] **Five shadow measures removed** (owner: "Fünf entfernen (Empfohlen)"). `process_kpis.py shadow` no longer computes code rounds by size step, lead time from plan approval to main, accepted findings raised again, blockers by kind × origin, or plan task lines that name their test. None of them fed an open decision. The four that do stay: blockers with a test (`blocker_red_test`), a code cap of two (`cap2_would_stop`), the changed-only judge (`changed_only_would_drop`) and matched repairs (`i2_matched_repair`); `tier_below_floor` still prints when the tier floor is armed. Their `mechanisms.json` entries are removed with them.
+- [optional] **The red-test ruling is recorded** (owner: "Pflichtfeld bleibt (Empfohlen)"). A BLOCKER finding still names a red test or gives a one-sentence reason why there is none, and it counts either way. There is no hard rule. `mechanisms.py --decisions` prints "Decided: required field (test or reason), no hard rule".
+- [optional] **The rule, for everything else** (umbrella plan, rule table): blocking and required mechanisms stay as they are; flags that are off or opt-in stay off; settings keep their defaults; shadow gates and checks keep observing. Nothing is armed by default and no protection is demoted.
+
+**Effect.** Less code and a shorter `shadow` report. No gate, check, hold or exit code changes.
+
+**Owner decisions.** "Habe keine Daten"; "Ohne Daten entscheiden (Empfohlen)"; "Fünf entfernen (Empfohlen)"; "Pflichtfeld bleibt (Empfohlen)"; "Dann los".
+
+**Known limitations — roadmap deviations.** The decisions were taken without the 14-day windows; the activation rule is waived for this release only. Content-driven gate activation (#369) was planned again as labels inside the gates and cut at the plan cap: round 2 found four new false-label paths in a design that would save no time; #369 stays open and needs a runner-side design with the shared stack map. Rolled again without a new plan: the Codex exit-code report (supervised runs already record their outcome; unsupervised runs would need a wrapper around the worker), receipt binding to the environment, the `via=` token, the D8 work-id grouping, the remote pin check and packet binding.
+
+**Residuals.** A script that read one of the five removed keys from `shadow --json` gets no value for it.
+
+**Flags-off differences.** `shadow --json` prints four keys instead of nine (plus `tier_below_floor` when the floor is armed). The `--decisions` class-3 line reads "no hard rule".
+
+**Update.** `template_update.py` as usual. A pure update: no project step beyond `template_update.py`.
+
+**Changed sections.**
+- `docs/process/autopilot.md` (# Autopilot — the controller's opt-in mechanisms)
+
+**Details.** Umbrella plan [docs/analysis/2026-12-20-v141-decide-by-rule.md](docs/analysis/2026-12-20-v141-decide-by-rule.md) with the stream plans `2026-12-20-v141-rule.md` and `2026-12-20-v141-gates.md` (cut).
+
 ## v2.140.0 — Close the chain: a cold start that starts itself, a plan block that queues its own fix, Codex continues its session · 2026-12-20
 
 **Why.** The tenth roadmap release. The automated pipeline still stopped for a person at three places the earlier releases had rolled: a due cold start nobody answered, a plan review that blocked in round 1, and a Codex execute that started cold instead of continuing the plan author's session. After the status of the automated pipeline the owner said "Dann mach autonom weiter"; the lead read it as: close these gaps autonomously in this release, arming flags in a project stays the owner's.
