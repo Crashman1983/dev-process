@@ -35,7 +35,7 @@ Nach dem Stand der automatischen Pipeline sagte der Owner: „Dann mach autonom 
   - Nennt das erste Ereignis eines fortgesetzten Workers eine andere Sitzung, wird der Worker beendet.
   - Jede Meldung eines fortgesetzten Laufs ohne Nachweis der Sitzung hält mit `resume-unproven` an.
   - In diesen Fällen startet Codex frisch und zeigt den Grund an: ein anderes Modell, eine Genehmigung für den Execute, ein fehlender Rollout oder ein relatives `CODEX_HOME`.
-- **Messzeile für die eingegrenzte Suche** (`process_kpis.py train-phases`, #378).
+- [optional] **Messzeile für die eingegrenzte Suche** (`process_kpis.py train-phases`, #378).
   - Eine Zeile, die nichts verändert, listet die Runden auf, in denen eine eingegrenzte Fehlersuche im Train möglich wäre.
   - Die Obergrenze für die Ersparnis ist die Laufzeit der Suchläufe. Die Laufzeit der Basisprüfung steht getrennt als Kosten, die immer anfallen.
   - Der Train speichert noch nicht, ob die Wiederholung einzelner Tests den Fehler bestätigt hat. Deshalb erscheint jede Runde als ungeprüfter Kandidat.
