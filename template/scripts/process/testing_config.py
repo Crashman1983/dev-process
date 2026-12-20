@@ -644,7 +644,9 @@ def parse(data) -> dict:
     return parsed
 
 
-CHECK_FLAGS = ("receipt_binding", "reuse_gates", "quarantine")  # v2.135 U6.1/U6.2; v2.136 Q (#490)
+CHECK_FLAGS = ("receipt_binding", "reuse_gates", "quarantine",  # v2.135 U6.1/U6.2; v2.136 Q (#490)
+               "finish_merge",  # v2.139 M1: finish merge fallback + first-parent rule (#536)
+               "d8_clean_merge")  # v2.139 M2: D8 keeps an n/a across a clean merge of main (#537)
 TRAIN_FLAGS = ("touched_never_heal",)  # v2.135 U7.2
 TRAIN_MAX_ABOARD = 4
 
