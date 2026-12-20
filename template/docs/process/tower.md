@@ -195,6 +195,20 @@ prints. A supervisor
 15, `timeout_minutes` 120), schema validation (one retry), and receipts;
 reviews run read-only on a fresh bundle.
 
+**Launchers.** Every start names its launcher in the record (`launcher`,
+`handle`): `claude`, `codex` (the supervisor), `agy`, or `other` for an
+unrecognised or unsupervised `codex` command word. A cell may set
+`"launcher": "codex"` to run its `codex exec` word under the supervisor
+(detached phases only); `dispatch policy` shows launcher, harness, model and
+effort per cell. A project runner is a `launchers` entry,
+`{"kind": "command", "path": "<committed file>", "env_keys": ["NAME"]}`, named
+by a cell or `phases.<phase>` (never a review, a remote phase or a harness
+variant). It must be executable and in the main checkout's `HEAD`; it runs as
+`<file> <input>`, where the 0600 JSON input (also `PROCESS_LAUNCH_INPUT`) holds
+issue, branch, worktree, plans, phase, cell, tier, cls, model, effort, prompt
+and started. Credentials stay in dispatch's environment; a tmux window gets
+the `env_keys` forwarded, a missing one unset.
+
 `dispatch.py handoff <branch>` verifies receipts/digests, derives independence
 (`cross-model` vs. `single-family`; `--implementer <model>` when no report
 exists), writes the review report, runs `attest.py --dry-run` + `--commit`,

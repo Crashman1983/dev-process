@@ -585,3 +585,35 @@ def test_explicit_builtin_is_a_no_op(lab, capsys):
     _local_policy(out, {"tiers": {"2": {**pol["tiers"]["2"], "plan": {**cell, "launcher": "claude"}}}})
     named = _go(d, capsys, root=out, issue=7, phase="plan", tier=2, branch="7-seam", dry_run=True)
     assert named["rc"] == 0 and named["out"] == base["out"], (named, base)
+
+
+# --- K's need: the isolation flag's one place ------------------------------------------------------
+
+def test_isolation_seam_puts_the_flag_at_its_one_place(sup, capsys, monkeypatch):
+    """K3 seam (stream K wires `codex_isolated`): armed, the supervised Codex argv carries
+    `--ignore-user-config` right after `exec` and `executable` accepts it there; the probe's
+    `app-server` argv never carries it; off, the argv has no such flag."""
+    out, d, codex, spy, _norm = sup()
+    seen: list[list[str]] = []
+    real_popen = d.subprocess.Popen
+
+    def popen(argv, *a, **k):
+        if "app-server" in list(argv):
+            seen.append(list(argv))
+        return real_popen(argv, *a, **k)
+    monkeypatch.setattr(d.subprocess, "Popen", popen)
+    run = _go(d, capsys, root=out, issue=7, phase="execute", tier=2, branch="7-widget", harness="codex")
+    assert run["rc"] == 0, run
+    rec = _record(d, out, "7-widget")
+    assert codex.ISOLATION_FLAG not in _launch_json(rec)["argv"]
+    spy.reap()
+    d._record_path(out, "7-widget").unlink()
+    monkeypatch.setattr(d._launchers, "codex_isolated", lambda root: True)
+    run = _go(d, capsys, root=out, issue=7, phase="execute", tier=2, branch="7-widget", harness="codex")
+    assert run["rc"] == 0, run
+    argv = _launch_json(_record(d, out, "7-widget"))["argv"]
+    assert argv[1:3] == ["exec", codex.ISOLATION_FLAG], argv
+    assert seen and not any(codex.ISOLATION_FLAG in a for a in seen)
+    with pytest.raises(ValueError):
+        codex.executable(argv, "gpt-6-sol", "execute", None, preview=True)  # not armed: refused
+    spy.reap()
