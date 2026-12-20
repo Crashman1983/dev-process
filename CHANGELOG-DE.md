@@ -9,6 +9,66 @@ ein Eintrag ohne Plan oder Issue hat keine Details-Zeile. In wenigen Sätzen je 
 English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 [docs/changelog-archive-DE.md](docs/changelog-archive-DE.md).
 
+## v2.137.0 — Ein Startweg: jede Phase startet über eine Launch-Naht · 2026-12-20
+
+**Warum.** Das siebte Roadmap-Release. Bisher startete jede Phase über einen eigenen Zweig des Dispatchers. Ein Projekt konnte daher nicht wählen, wie eine Phase gestartet wird. Es konnte sich auch nicht darauf verlassen, dass Codex-Läufe Effort, Aktivität und Konfiguration so tragen wie Claude-Läufe. Der Owner hat drei Punkte aus dem Vorrelease hierher verschoben: einen lokalen Runner pro Phase (#382), den Codex-Paketlebenszyklus (#284) und den durchgehenden Worker (#558).
+
+**Was sich ändert.** Alles, was eine Entscheidung ändert, ist opt-in, mit einem Flag pro Mechanismus (siehe Update). Sind alle Flags aus, sind argv und Entscheidungen gleich wie im Vorrelease.
+- [Kern, kein Flag] **Eine Launch-Naht.** Jeder lokale Start läuft über `launch()` mit einer `LaunchSpec`. Die Veto-Nachprüfung vor dem Spawn sitzt jetzt darin. Das ist ein reines Refactoring: argv, Locks, Exit-Codes und Meldungen bleiben unverändert.
+- [Kern, Sichtbarkeit immer an] **Launcher-Register** (#382). `claude`, `codex` und `agy` sind Einträge hinter der Naht. Der Record nennt bei jedem Start den Launcher. `dispatch policy` zeigt den aufgelösten Launcher pro Zelle und nutzt dafür dieselben Funktionen wie `_start`.
+- [optional] **Eigene Launcher** (`launchers` in der Dispatch-Policy, `launcher` an einer Zelle oder an `phases.<p>`). Ein `command`-Launcher führt eine Datei aus, die in `HEAD` committet ist. Er bekommt eine JSON-Eingabedatei als Argument und in `PROCESS_LAUNCH_INPUT`, den Prompt nie in argv. Deklarierte `env_keys` kommen aus der Umgebung von dispatch, bei detached- und bei tmux-Läufen. Auf Review-Zellen und Remote-Phasen wird er abgelehnt.
+- [optional] **Überwachte Codex-Zelle per Name** (`launcher: "codex"` an einer Zelle). Eine Codex-Zelle außerhalb eines Reviews läuft unter dem Codex-Supervisor und wird als `harness_source: launcher` erfasst. Ein unüberwachtes `codex`-Befehlswort bekommt eine sichtbare Warnung.
+- [Kern, immer an] **Codex-Aktivität aus jedem Stream** (#284 AC-5). `dispatch list`, `dispatch log`, die Tower-Zeile und der Stale-Session-Bericht lesen stdout und stderr eines überwachten Laufs. Zugangsdaten im angezeigten Text werden geschwärzt.
+- [optional] **Codex-Effort-Isolation** (`autopilot.codex_isolation`). Ist das Flag scharf, läuft jede überwachte Codex-Phase mit `--ignore-user-config` nach `exec`. Der vom Projekt gewählte Effort landet im argv, eingebaut ist `medium` pro Zelle. Der Provider-Probe bleibt unverändert.
+- [optional] **Session des Autors fortsetzen** (`autopilot.continue`, braucht `autopilot.repair`, #558). Nach einem bestandenen, dispatchten Plan-Review setzt das Execute die Claude-Session des Plan-Autors mit `--resume` fort, statt neu zu starten. Ein mit Codex gestartetes Execute startet wie bisher frisch. Nach dem Worktree-Sync wird der freigegebene Plan erneut geprüft, einschließlich `tasks.md` von Spec Kit. Scheitert das Fortsetzen, wird es nie frisch im selben Checkout wiederholt. Die Starts landen in `process-dispatch/continue.jsonl`, als reine Zahlen für einen späteren Vergleich.
+
+**Wirkung.** Ein Projekt kann pro Phase wählen, wie eine Modell-Session startet. Es kann per Konfiguration eigene Launcher ergänzen und sieht, was ein Codex-Lauf gerade tut. Das Fortsetzen ist bereit zum Messen.
+
+**Owner-Entscheidungen.** Umfang wie vorgegeben: #382, #284 und #558 kamen hierher, mit bis zu vier Implementierern. Das Blocker-Feld aus Klasse 3 bleibt Pflichtfeld (siehe Abweichungen). #378 bleibt ungebaut; rote Trains und Suchzeit werden weiter gemessen.
+
+**Bekannte Grenzen und Roadmap-Abweichungen.**
+
+Vom Lead nach der Schnittregel gestrichen und ins nächste Release verschoben:
+- der Harness- und Klassen-Übertrag über Übergaben (#284 AC-3), samt seinen Override-Flags für Modell und Effort;
+- die Paketbindung (#284 AC-1/2);
+- die Codex-Freigabeauswahl (#284 AC-4);
+- der Exit-Code-Bericht mit Wrapper-Stopp für detached- und tmux-Läufe;
+- das Fortsetzen für Codex (`exec resume`), nach einem Code-Review-Block und für Antigravity.
+
+Eingeengt:
+- Das Fortsetzen gilt nur nach einem dispatchten Plan-Review. Ein Tier-2-Plan, den ein attestiertes In-Session-Review freigegeben hat, startet wie bisher ein frisches Execute.
+- Der Provider-Probe bekommt kein `--ignore-user-config`.
+- Über die harte Regel für das Blocker-Feld aus Klasse 3 ist nicht entschieden. Es gibt noch kein 14-Tage-Datenfenster; die Entscheidung fällt im Release nach dem ersten Fenster.
+
+Erneut verschoben aus dem Vorrelease:
+- der Tier-Boden (#275);
+- inhaltsbezogene Gates (#369);
+- der `finish`-Merge-Fallback (#536);
+- #537;
+- die Bindung der Belege an die Umgebung;
+- das Finding-Token `via=`;
+- der automatische Kaltstart;
+- die Reparaturzeilen für Plan-Blocks und Konflikte;
+- die Remote-Pin-Prüfung für eine Review-Reparatur;
+- die direkte `uv run pytest`-Form für die Quarantäne.
+
+**Restpunkte.**
+- Das Schwärzen der angezeigten Aktivität ist eine Untergrenze, keine Garantie.
+- Die Eingabedatei eines `command`-Launchers bleibt nach einem Veto oder einem gescheiterten Spawn liegen.
+- Ein abgelehntes Fortsetzen kann eine Zeile `continued` im Continue-Log hinterlassen.
+- Die tmux-Launcher-Tests werden übersprungen, wo tmux fehlt.
+
+**Unterschiede bei Flags aus.** Der Record nennt bei jedem Start den Launcher, und `dispatch policy` druckt den Launcher pro Zelle. Ein überwachter Codex-Lauf zeigt auch die Aktivität auf stderr. Neue bekannte Policy-Schlüssel sind `autopilot.codex_isolation`, `autopilot.continue`, `launcher` und `launchers`; solange sie nicht gesetzt sind, ändern sie nichts.
+
+**Update.** `template_update.py` wie gewohnt. Pro Projekt wird jeweils ein Flag scharf geschaltet, jedes für ein 14-Tage-Fenster:
+- `autopilot.codex_isolation`;
+- `autopilot.continue` (zusammen mit `autopilot.repair`);
+- ein eigener Launcher.
+
+Rückbau heißt, das Flag oder den Schlüssel wieder zu entfernen. Es ist ein reines Update: Außer `template_update.py` braucht das Projekt keinen weiteren Schritt.
+
+**Details.** Umbrella-Plan [docs/analysis/2026-12-19-one-runner.md](docs/analysis/2026-12-19-one-runner.md) mit den Stream-Plänen `2026-12-19-v137-{seam,launchers,codex,continue}.md`; #382, #284, #558.
+
 ## v2.136.0 — Beweisen oder abbauen: jeder Mechanismus zeigt, was er fängt und was er kostet · 2026-12-19
 
 **Warum.** Das sechste Release der Roadmap. Über viele Releases sind Gates, Prüfungen, Flags, Pflichtnachweise und Review-Regeln dazugekommen, und niemand konnte je Mechanismus sagen, was er fängt und was er kostet. Einen ohne Daten zu entfernen, wiederholt die alten Kürzungen, die wieder nachgewachsen sind. Aus dem vorigen Release übernommen waren vier Punkte: die Flake-Quarantäne, die Controller-Lease, der Kaltstart für unbeantwortete Fragen und die Reparaturzeilen. Die zwei Fragen der Klasse 3 an den Owner (ein Blocker nennt einen roten Test; Code-Cap 3 → 2) waren im Schatten gemessen und standen zur Entscheidung an.

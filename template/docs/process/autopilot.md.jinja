@@ -164,7 +164,7 @@ pushed conflict keeps the `judge_pushed` hold, as before.
 refused at policy load without it).** Armed, a claude plan session on the
 detached runner chooses its session id (`--session-id`), and the record carries
 it. When the chain hands the plan to its dispatched plan review, the ledger
-`process-dispatch/continue.jsonl` gets a `session` row (the issue, branch,
+`continue.jsonl` (in the git common directory's dispatch folder) gets a `session` row (the issue, branch,
 worktree, harness, model, end head and the plan blobs there). The plan review
 and its second lens carry the author along and never resume it; a rerouted or
 replaced review drops it. The execute after the final lens is queued with

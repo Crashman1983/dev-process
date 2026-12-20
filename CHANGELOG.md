@@ -10,6 +10,33 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.137.0 — One runner: every phase starts through one launch seam · 2026-12-20
+
+**Why.** The seventh roadmap release. Every phase started through its own branch of the dispatcher, so a project could neither pick how a phase is launched nor rely on Codex runs carrying effort, activity and configuration the same way as Claude runs. The owner moved three items here from the previous release: a local runner per phase (#382), the Codex package lifecycle (#284) and the continuous worker (#558).
+
+**What changes.** Everything that changes a decision is opt-in, one flag per mechanism (Update). With every flag off, the argv and the decisions equal the previous release.
+- [core, no flag] **One launch seam.** Every local start goes through `launch()` with a `LaunchSpec`; the pre-spawn veto recheck now sits inside it. A pure refactor: the argv, the locks, the exit codes and the messages are unchanged.
+- [core, visibility always on] **Launcher registry** (#382). `claude`, `codex` and `agy` are entries behind the seam. The record names the launcher of every start, and `dispatch policy` shows the resolved launcher per cell, from the same functions `_start` uses.
+- [optional] **Own launchers** (`launchers` in the dispatch policy, `launcher` on a cell or on `phases.<p>`). A `command` launcher runs a file committed in `HEAD` with one JSON input file (argument and `PROCESS_LAUNCH_INPUT`), never the prompt in argv. Declared `env_keys` are forwarded from dispatch's environment on detached and tmux runs. Refused on review cells and remote phases.
+- [optional] **A supervised Codex cell by name** (`launcher: "codex"` on a cell). A non-review Codex cell runs under the Codex supervisor, recorded as `harness_source: launcher`. An unsupervised `codex` command word gets a visible warning.
+- [core, always on] **Codex activity from every stream** (#284 AC-5). `dispatch list`, `dispatch log`, the Tower row and the stale-session report read stdout and stderr of a supervised run; credentials in the shown text are redacted.
+- [optional] **Codex effort isolation** (`autopilot.codex_isolation`). Armed, every supervised Codex phase runs with `--ignore-user-config` after `exec` and the effort selected by the project reaches the argv, with a built-in default of `medium` per cell; the provider probe stays unchanged.
+- [optional] **Continue the author's session** (`autopilot.continue`, needs `autopilot.repair`, #558). After a dispatched plan-review pass, the execute resumes the plan author's Claude session (`--resume`) instead of starting fresh; a Codex-launched execute starts fresh as before. The cleared plan, Spec Kit's `tasks.md` included, is checked again after the worktree sync; a failed resume never retries fresh in the same checkout. Launches are logged in `process-dispatch/continue.jsonl` for a numbers-only comparison.
+
+**Effect.** A project can choose per phase how a model session starts, add its own launcher by configuration, and see what a Codex run is doing. Continue is ready to measure.
+
+**Owner decisions.** Scope as given: #382, #284 and #558 moved here; up to four implementers. The class-3 blocker field stays a required field (see deviations). #378 stays unbuilt; red trains and search time keep being measured.
+
+**Known limitations — roadmap deviations.** Cut by the lead under the cut rule and rolled to the next release: the harness and class carry across hand-overs (#284 AC-3) and its model and effort override flags; packet binding (#284 AC-1/2); Codex approval selection (#284 AC-4); the exit-code report and wrapper stop for detached and tmux runs; continue for Codex (`exec resume`), for the fix after a code-review block and for Antigravity. Narrowed: continue applies only after a dispatched plan review; a Tier 2 plan cleared by an attested in-session review starts a fresh execute as before. The provider probe does not get `--ignore-user-config`. The class-3 hard rule for the blocker field is not decided: no 14-day data window exists yet, the decision moves to the release after the first window. Rolled again from the previous release: the tier floor (#275), content-scoped gates (#369), the `finish` merge fallback (#536), #537, receipt binding to the environment, the `via=` finding token, the automatic cold-start launch, the plan-block and conflict repair rows, the remote pin check for a review repair, and the direct `uv run pytest` form for quarantine.
+
+**Residuals.** Redaction of shown activity is a floor, not a guarantee. A command launcher's input file stays behind after a veto or a failed spawn. A vetoed continue can leave a `continued` row in the continue log. The tmux launcher tests skip where tmux is not installed.
+
+**Flags-off differences.** The record names the launcher of each start, and `dispatch policy` prints the launcher per cell. A supervised Codex run shows stderr activity. `autopilot.codex_isolation`, `autopilot.continue`, `launcher` and `launchers` are new known policy keys; unset, they change nothing.
+
+**Update.** `template_update.py` as usual. Arm one flag at a time per project, each for a 14-day window: `autopilot.codex_isolation`; `autopilot.continue` (with `autopilot.repair`); an own launcher. Rollback is unsetting the flag or the key. A pure update: no project step beyond `template_update.py`.
+
+**Details.** Umbrella plan [docs/analysis/2026-12-19-one-runner.md](docs/analysis/2026-12-19-one-runner.md) with the stream plans `2026-12-19-v137-{seam,launchers,codex,continue}.md`; #382, #284, #558.
+
 ## v2.136.0 — Prove or remove: every mechanism shows its catch and its cost · 2026-12-19
 
 **Why.** The sixth roadmap release. The process has gathered gates, checks, flags, required records and review rules over many releases, and nobody could say per mechanism what it catches and what it costs. Removing one without data repeats the old cuts that grew back. Four items were rolled from the previous release: flake quarantine, the controller lease, the cold start for unanswered questions and the repair rows. The owner's two class-3 questions (a blocker must name a red test; code cap 3 → 2) had been measured in shadow and were due.
