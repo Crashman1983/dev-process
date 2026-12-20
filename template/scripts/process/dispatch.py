@@ -10176,7 +10176,8 @@ def _continue_failed_row(root: Path, rec: dict) -> bool:
 def _continue_launch_row(root: Path, state: dict, *, issue: int, branch: str, launch_id: str | None) -> None:
     _continue_append(root, {"kind": "launch", "cohort": state["cohort"], "reason": state.get("reason"),
                             "session": state.get("session"), "issue": issue, "branch": branch,
-                            "launch_id": launch_id})
+                            "launch_id": launch_id,
+                            **({"harness": "codex"} if (state.get("row") or {}).get("harness") == "codex" else {})})
 
 
 def continue_recheck(root: Path, state: dict, worktree: Path, branch: str) -> str | None:
@@ -12903,11 +12904,12 @@ def _chain_disposition(root: Path, row: Row, ctx: ChainContext, result: Hold) ->
     rec, rep = ctx.record, ctx.report
     state = (rep or {}).get("state") or "no-report"
     scope = _record_scope(rec)
-    if row.name in _IDLE_ROWS or (row.name == "default" and state in _DEFAULT_IDLE):
+    unproven = result.reason == "resume-unproven"  # #558: always a visible hold
+    if not unproven and (row.name in _IDLE_ROWS or (row.name == "default" and state in _DEFAULT_IDLE)):
         return settle(root, "chain", scope, "idle", dry_run=ctx.dry_run)
-    if row.name == "default" and state in _DEFAULT_COMPLETED:
+    if not unproven and row.name == "default" and state in _DEFAULT_COMPLETED:
         return settle(root, "chain", scope, "completed", dry_run=ctx.dry_run)
-    reason = "unmatched" if row.name == "default" else (result.reason or row.reason)
+    reason = "unmatched" if row.name == "default" and not unproven else (result.reason or row.reason)
     detail = {"row": row.name, "phase": rec.get("phase"), "state": state, "actor": result.actor,
               "why": result.msg.removeprefix("dispatch: ").strip() or ctx.why or None,
               **({"class": _report.blocked_class(rep)} if state == "blocked" else {})}

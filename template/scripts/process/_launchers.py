@@ -155,7 +155,7 @@ def _codex_resume(record: dict, argv: list[str]) -> list[str] | None:
            "-m", record["model"], record["session"], argv[-1]]
     try:
         codex_run.resume_executable(out, model=record["model"], effort=effort, session=record["session"],
-                                    isolated=isolated)
+                                    isolated=isolated, accepted=argv[0])
     except ValueError:
         return None
     return out

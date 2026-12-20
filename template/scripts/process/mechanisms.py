@@ -587,7 +587,7 @@ def _continue_data(ctx: Ctx) -> dict:
     every = _continue_works(rows, dispatch._records_dir(ctx.root))
     unread = sorted(f"#{i} {b}" for (i, b), c in every.items() if c == "missing")
     works = {w: c for w, c in every.items() if c != "missing"}
-    if not works:
+    if not every:
         raise LookupError(CONTINUE_WRITER)
     reports = pk._shadow_reports(ctx.root) if (pk := ctx.kpis) is not None else (ctx.kpis_error or TELEMETRY_OFF)
     cohorts = {c: {"n": 0, "rounds": 0, "blockers": 0, "findings": 0, "tokens": 0, "output_tokens": 0,

@@ -141,11 +141,12 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
 
 
 def resume_executable(argv: list[str], *, model: str, effort: str | None, session: str,
-                      isolated: bool) -> str:
+                      isolated: bool, accepted: str | None = None) -> str:
     """The resolved `codex` binary of a resume (#558, armed `autopilot.continue_codex`) — only for
     `<codex> exec resume [--ignore-user-config] --json -c sandbox_mode=workspace-write
     [-c model_reasoning_effort=E] -m <model> <thread> <prompt>`: no --sandbox, no approval, no
-    bypass, no --last and no other option; `argv[0]` is the resolved codex binary."""
+    bypass, no --last and no other option; `argv[0]` is the resolved codex binary — the file the fresh
+    launch accepted (`accepted`, compared resolved), else one named `codex`."""
     expected = ["exec", "resume", *([ISOLATION_FLAG] if isolated else []), JSON_FLAG, *RESUME_SANDBOX,
                 *(["-c", f"model_reasoning_effort={effort}"] if effort else []), "-m", model, session]
     if argv[1:-1] != expected or len(argv) != len(expected) + 2 or argv[-1].startswith("-"):
@@ -153,8 +154,9 @@ def resume_executable(argv: list[str], *, model: str, effort: str | None, sessio
                          "-c sandbox_mode=workspace-write [-c model_reasoning_effort=<e>] -m <model> <thread> "
                          "<prompt>` — no other flags")
     binary = shutil.which(argv[0])
-    if Path(argv[0]).name != "codex" or not binary or str(Path(binary).resolve()) != argv[0]:
-        raise ValueError("a Codex resume runs the resolved codex binary")
+    same = (Path(accepted).resolve() == Path(argv[0]).resolve()) if accepted else Path(argv[0]).name == "codex"
+    if not same or not binary or str(Path(binary).resolve()) != argv[0]:
+        raise ValueError("a Codex resume runs the resolved codex binary the fresh launch accepted")
     return argv[0]
 
 
@@ -913,6 +915,8 @@ def supervise(evidence: Path) -> int:
         seen = publish_guard.unclean(cwd)
         at_exit = {"head_at_start": start_head, "head_at_exit": _head(cwd),
                    "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
+        if watch is not None and interrupted:  # #558: an outside stop wins, also during this finalization
+            status = "interrupted"
         atomic_json(evidence / "terminal.json", {
             **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
             "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,

@@ -914,3 +914,87 @@ def test_tier3_codex_plan_review_execute_resumes_with_documented_flags(lab, caps
     else:
         why = "model-changed" if case == "tier3" else "harness-changed"
         assert f"continue → fresh ({why})" in said, said
+
+
+# --- code review round 1 ---------------------------------------------------------------------------
+
+def test_comparison_reads_the_real_ledger_writer(lab, capsys, home, monkeypatch):
+    """Code r1 finding 1: the launch writer tags a Codex row `harness: codex`, so the comparison counts
+    it only by its receipt: no receipt is the named `missing` cohort (also when every work is missing,
+    never "no ledger rows"), unverified is `resume-failed`, verified is `continued`."""
+    import types  # noqa: PLC0415
+
+    c = CodexWork(lab, capsys, home, monkeypatch)
+    rec = c.resumed_record()
+    [row] = [r for r in c.d.continue_rows(c.out) if r["kind"] == "launch"]
+    assert row.get("harness") == "codex", row
+    import importlib  # noqa: PLC0415
+
+    sys.modules.pop("mechanisms", None)  # this render's module, not another test's
+    m = importlib.import_module("mechanisms")
+    records = c.d._records_dir(c.out)
+    ctx = types.SimpleNamespace(root=c.out, kpis=None, kpis_error="telemetry off")
+    data = m._continue_data(ctx)
+    assert data["cohorts"]["missing"]["n"] == 1 and data["cohorts"]["continued"]["n"] == 0, data
+    for verified, cohort in ((False, "resume-failed"), (True, "continued")):
+        c.receipt("completed", 0, verified=verified)
+        assert m._continue_works(c.d.continue_rows(c.out), records)[(7, BRANCH)] == cohort
+    assert rec["resumed"] is True
+
+
+def test_done_from_an_unproven_resume_holds(lab, capsys, home, monkeypatch):
+    """Code r1 finding 2: a `done` report of an unproven resume holds `resume-unproven`; it is never
+    settled `completed`."""
+    c = CodexWork(lab, capsys, home, monkeypatch, armed=CONTINUE_ONLY)
+    c.bound_record()
+    c.end("failed", 0, verified=False)
+    c.report("done")
+    c.tick()
+    assert _holds(c, "resume-unproven"), capsys.readouterr()
+
+
+def test_stop_during_mismatch_finalization_wins(sv, tmp_path, monkeypatch):
+    """Code r1 finding 3: a SIGTERM that lands after the supervisor chose `failed` for a mismatch,
+    before it wrote the receipt, ends `interrupted` — the stop wins and can retire the record."""
+    d, codex, _out, wt, binary = sv
+    guard = sys.modules["publish_guard"] if "publish_guard" in sys.modules else __import__("publish_guard")
+    real = guard.unclean
+
+    def late_stop(cwd):
+        os.kill(os.getpid(), signal.SIGTERM)  # the supervisor's own handler: `interrupted`
+        return real(cwd)
+    monkeypatch.setattr(guard, "unclean", late_stop)
+    ev = tmp_path / "ev"
+    ev.mkdir()
+    rec = {"invocation": "i" * 32, "phase": "execute", "model": "m", "evidence": str(ev),
+           "start_head": _git(wt, "rev-parse", "HEAD")}
+    argv = _resume_argv(binary, THREAD, {"first": started(OTHER), "sleep": 30})
+    (ev / "launch.json").write_text(json.dumps({"argv": argv, "cwd": str(wt), "deadline_s": 60, "record": rec,
+                                                "continue": {"resume": THREAD}}))
+    (ev / "go").touch()
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        codex.supervise(ev)
+    finally:
+        for s, h in saved.items():
+            signal.signal(s, h)
+    me = {**rec, "pid": os.getpid(), "pid_start": d._proc_start(os.getpid())}
+    assert codex.terminal(me)["outcome"] == "interrupted"
+    assert codex.outcome(me, False) == "interrupted"
+
+
+def test_resume_accepts_the_executable_the_fresh_launch_accepted(lab, capsys, home, monkeypatch, tmp_path):
+    """Code r1 finding 4: a `codex` on PATH that is a symlink to a differently named file starts
+    fresh; its resume runs the same resolved file."""
+    c = CodexWork(lab, capsys, home, monkeypatch)
+    target = tmp_path / "opt" / "codex-0.179"
+    target.parent.mkdir()
+    target.write_bytes(c.bin.read_bytes())
+    target.chmod(0o755)
+    c.bin.unlink()
+    c.bin.symlink_to(target)
+    c.ready()
+    got = c.execute()
+    assert got["rc"] == 0 and any("resuming" in ln for ln in got["out"]), got
+    argv = c.launch()["argv"]
+    assert argv[0] == str(target.resolve()) and argv[1:3] == ["exec", "resume"], argv
