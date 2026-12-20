@@ -571,6 +571,7 @@ def test_resumed_run_is_judged_as_a_fresh_execute(lab, capsys, home, monkeypatch
         c.mp.setattr(c.d, "_same_process", c.real_same)
         c.drop_record()
         c.d._queue_save(c.out, [e for e in c.d.queue_load(c.out) if e.get("branch") != BRANCH])
+        time.sleep(1.1)  # the next start's second never equals this run's last report
     assert seen["resumed"] == seen["fresh"]
     assert not [r for r in c.d.continue_rows(c.out) if r.get("cohort") == "resume-failed"]
 
