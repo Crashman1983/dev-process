@@ -305,8 +305,8 @@ def test_an_option_in_the_prompt_slot_is_refused(sup):
     _out, _d, codex, _spy, _norm = sup()
     m = "gpt-6-sol"
     for last in ("--sandbox", "--sandbox=workspace-write", "-s"):
-        for kw in ({}, {"approval": True}):
-            head = ["codex", "exec", APPROVE, "--model", m] if kw else ["codex", "exec", "--model", m,
-                                                                     "--sandbox", "workspace-write"]
-            argv = [*head, last]
-            assert _refused(lambda: codex.executable(argv, m, "execute", None, preview=True, **kw)) is not None, (last, kw)
+        armed = ["codex", "exec", APPROVE, "--model", m, last]
+        assert _refused(lambda: codex.executable(armed, m, "execute", None, preview=True, approval=True)) is not None, last
+    # code review round 3: unarmed, admission stays the base's (the base admits this shape)
+    base = ["codex", "exec", "--model", m, "--sandbox", "workspace-write", "--sandbox"]
+    assert _refused(lambda: codex.executable(base, m, "execute", None, preview=True)) is None
