@@ -151,7 +151,10 @@ def test_shadow_registry_matches_the_four_default_measures(render, tmp_path):
     """Decide by rule (owner): five shadow measures are removed; the registry's `shadow.*`
     entries and the unarmed `shadow --json` keys both equal the four kept names."""
     on = render(tmp_path / "on", {"project_name": "d", "modules": {"telemetry": True}})
-    registered = {e["source"]["shadow"] for e in _entries(on) if e["kind"] == "shadow-measure"}
+    rows = [e for e in _entries(on) if e["kind"] == "shadow-measure" or e["id"].startswith("shadow.")]
+    assert sorted(e["id"] for e in rows) == sorted(f"shadow.{k}" for k in _KEPT_SHADOW)
+    assert all(e["id"] == f"shadow.{e['source'].get('shadow')}" for e in rows), rows
+    registered = {e["source"]["shadow"] for e in rows}
     r = subprocess.run([sys.executable, str(on / "scripts/process/process_kpis.py"), "shadow", "--json"],
                        cwd=on, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
