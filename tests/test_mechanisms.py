@@ -385,7 +385,7 @@ def test_class3_beside_recorded_decisions(render_git, tmp_path):
     assert [nums[k]["value"] for k in ("works", "would_stop", "passed_later")] == [3, 1, 1]
     assert nums["works"]["confidence"] == "confidence: low (n=3<20)"
     assert nums["would_stop"]["confidence"] == "confidence: low (n=1<20)"
-    assert red["decided"] == "Decided: required field (test or reason), hard rule next release"
+    assert red["decided"] == "Decided: required field (test or reason), no hard rule"
     assert red["measure"] == shadow["blocker_red_test"] == {"blockers": 3, "with_test": 1, "share": 0.33}
     assert red["label"] == ("blockers whose title or `at=` matches a test-name pattern "
                             "(proxy; not proof of a red test)")
@@ -394,6 +394,15 @@ def test_class3_beside_recorded_decisions(render_git, tmp_path):
     assert [red["numbers"][k]["value"] for k in ("blockers", "with_test", "share")] == [3, 1, 0.33]
     text = json.dumps(c3) + _run(out, "--decisions").stdout
     assert "?" not in text and "recommend" not in text.lower() and "empfohlen" not in text.lower()
+
+
+def test_decisions_print_the_red_test_ruling(render_git, tmp_path):
+    """Decide by rule (owner): the red-test field stays required, with no hard rule."""
+    out = _repo(render_git, tmp_path, telemetry=True)
+    r = _run(out, "--decisions")
+    assert r.returncode == 0, r.stderr
+    assert "Decided: required field (test or reason), no hard rule" in r.stdout
+    assert "hard rule next release" not in r.stdout
 
 
 def test_decision_list_numbers_only(render_git, tmp_path):
@@ -420,7 +429,7 @@ def test_decision_list_numbers_only(render_git, tmp_path):
     clar = one.index(f"| gate.clarification | gate | 1 ({low}) | 1 ({low}) |")
     assert kernel < clar, one  # zero-catch rows first
     assert "Decided: cap stays 3, measure keeps running" in two
-    assert "Decided: required field (test or reason), hard rule next release" in two
+    assert "Decided: required field (test or reason), no hard rule" in two
     assert "### refute COST phase\n\n- rule.refute (cost)" in three
     assert "### per-report launch binding" in three and "- rule.cross_model (catch)" in three
     assert "- gate.kernel: 1 (run on a dirty or unknown tree 1)" in three

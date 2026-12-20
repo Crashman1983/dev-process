@@ -142,3 +142,18 @@ def test_every_entry_is_well_formed(render, tmp_path):
     # review rules and tier exceptions are hand-listed: checked for form only (above)
     assert any(e["kind"] == "review-rule" for e in entries)
     assert any(e["kind"] == "tier-exception" for e in entries)
+
+
+_KEPT_SHADOW = {"blocker_red_test", "cap2_would_stop", "changed_only_would_drop", "i2_matched_repair"}
+
+
+def test_shadow_registry_matches_the_four_default_measures(render, tmp_path):
+    """Decide by rule (owner): five shadow measures are removed; the registry's `shadow.*`
+    entries and the unarmed `shadow --json` keys both equal the four kept names."""
+    on = render(tmp_path / "on", {"project_name": "d", "modules": {"telemetry": True}})
+    registered = {e["source"]["shadow"] for e in _entries(on) if e["kind"] == "shadow-measure"}
+    r = subprocess.run([sys.executable, str(on / "scripts/process/process_kpis.py"), "shadow", "--json"],
+                       cwd=on, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert registered == _KEPT_SHADOW
+    assert set(json.loads(r.stdout)) == _KEPT_SHADOW

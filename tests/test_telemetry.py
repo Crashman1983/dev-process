@@ -5325,18 +5325,13 @@ def test_f_independence_counts_explicit_fallbacks_without_launch_join(render_git
     assert table["launches"] == 0
 
 
-# --- shadow (U9): nine measures, none in an exit code -------------------------
+# --- shadow (U9): four measures, none in an exit code -------------------------
 
-_SHADOW = ("blocker_red_test", "cap2_would_stop", "size_vs_rounds", "approval_lead",
-           "changed_only_would_drop", "rejected_repeat", "two_axes", "vertical_slices",
-           "i2_matched_repair")
+_SHADOW = ("blocker_red_test", "cap2_would_stop", "changed_only_would_drop", "i2_matched_repair")
 
 
 def test_shadow_measures_compute_on_fixtures(render, tmp_path):
-    """Each measure on a synthetic fixture: blockers naming a test, a cap of two, size steps,
-    rejected points raised again, kind × origin, plan tasks naming their test."""
-    from datetime import datetime, timedelta, timezone
-
+    """Each measure on a synthetic fixture: blockers naming a test, a cap of two."""
     out = _merges_repo(render, tmp_path, github_issues=True)
     k = _flow_module(out)
     rep = k.Report
@@ -5349,26 +5344,9 @@ def test_shadow_measures_compute_on_fixtures(render, tmp_path):
         rep(["7"], 3, [{"sev": "minor", "action": "accept", "title": "x", "at": "c.py:9"}], None),
     ]
     assert k._shadow_blocker_red_test(reports) == {"blockers": 2, "with_test": 1, "share": 0.5}
-    assert k._shadow_rejected_repeat(reports) == {"rejected": 2, "repeated": 1, "share": 0.5}
-    axes = k._shadow_two_axes(reports)
-    assert axes["cells"] == {"-×-": 1, "test-gap×draft": 1} and axes["both_share"] == 0.5
     rounds = {"9": {"blocked": {1, 2}, "pass_round": 3}, "8": {"blocked": {1, 2}, "pass_round": None},
               "7": {"blocked": {1}, "pass_round": 2}, "9-plan": {"blocked": {1, 2}, "pass_round": 3}}
     assert k._shadow_cap2(rounds) == {"works": 3, "would_stop": 2, "passed_later": 1}
-    size = k._shadow_size([{"product_lines": 120, "code_rounds": 1}, {"product_lines": 150, "code_rounds": 3},
-                           {"product_lines": 900, "code_rounds": 4}, {"product_lines": None, "code_rounds": 2}])
-    assert size["by_size"]["<200"] == {"works": 2, "code_rounds_median": 2}
-    assert size["by_size"]["500-1500"] == {"works": 1, "code_rounds_median": 4} and size["unsized"] == 1
-    plans = [("p.md", "## Tasks\n- [ ] T1 · parser, `tests/test_p.py::test_a`\n- [x] T2 · docs only\n"
-                      "- plain bullet\n")]
-    assert k._shadow_slices(plans) == {"plans": 1, "tasks": 2, "with_test": 1, "share": 0.5}
-    t0 = datetime(2026, 7, 1, tzinfo=timezone.utc)
-    k._plan_approvals = lambda _root: {"widget-plan": t0, "9-plan": t0 + timedelta(hours=1)}
-    item = {"issue": 9, "merged": {"value": t0 + timedelta(hours=10)},
-            "idle_spans": [(t0 - timedelta(hours=5), t0 + timedelta(hours=2)), (t0 + timedelta(hours=6),
-                                                                                t0 + timedelta(hours=8))]}
-    lead = k._shadow_approval_lead(out, [item], [("plans/2026-07-01-widget.md", _plan_text(9))])
-    assert lead == {"works": 1, "lead_h_median": 10.0, "wait_share_median": 0.4, "unmeasured": {}}
 
 
 def test_shadow_i2_credits_only_a_matched_repair(capture_kpis):
@@ -5423,9 +5401,6 @@ def test_shadow_command_exits_0_and_counts_without_the_issue_checker(render, tmp
     table = json.loads(got.stdout)
     assert tuple(table) == _SHADOW
     assert table["blocker_red_test"] == {"blockers": 2, "with_test": 1, "share": 0.5}
-    assert table["rejected_repeat"] == {"rejected": 1, "repeated": 1, "share": 1.0}
-    assert table["two_axes"]["cells"] == {"-×-": 1, "test-gap×draft": 1}
-    assert table["vertical_slices"]["tasks"] == 0
     # the changed-only measure reads the same core reader: computed, not "unavailable"
     assert table["changed_only_would_drop"] == {
         "code_unchanged": 0, "code_changed": 0, "code_unmeasured": 1, "plan_late": 0}, table["changed_only_would_drop"]
@@ -5448,3 +5423,13 @@ def test_blocker_field_feeds_the_unchanged_shadow_reader(render, tmp_path):
     got = _kpis(out, "shadow", "--json")
     assert got.returncode == 0, got.stderr
     assert json.loads(got.stdout)["blocker_red_test"] == {"blockers": 3, "with_test": 2, "share": 0.67}
+
+
+def test_shadow_prints_the_four_kept_measures(render, tmp_path):
+    """Decide by rule (owner): with the tier floor off, `shadow --json` prints exactly the four
+    kept measures and exits 0 (the armed floor's extra key is tests/test_tier_floor.py's)."""
+    out = _render(render, tmp_path)
+    got = _kpis(out, "shadow", "--json")
+    assert got.returncode == 0, got.stderr
+    assert tuple(json.loads(got.stdout)) == ("blocker_red_test", "cap2_would_stop",
+                                            "changed_only_would_drop", "i2_matched_repair")

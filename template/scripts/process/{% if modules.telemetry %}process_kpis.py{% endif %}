@@ -5928,7 +5928,6 @@ def attest_table(root: Path, since: datetime, until: datetime, *, baseline: dict
 # Each measure reads existing records only and never reaches an exit code: `shadow`
 # returns 0 whatever it finds, and a measure that cannot be read says why instead.
 _NAMES_TEST = re.compile(r"(?:\btests?/|::|\btest_\w)")
-_TASK_LINE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s+(?P<text>.+)$", re.MULTILINE)
 
 
 _FINDING_LINE = re.compile(r"^\s*(?:[-*+]\s+)?[*_]*FINDING\s+(\S+=.*)$", re.MULTILINE)
@@ -5987,14 +5986,6 @@ def _shadow_reports(root: Path, phase: str | None = None, *, with_source: bool =
     return out
 
 
-def _norm_title(title: str) -> str:
-    return " ".join(re.sub(r"[^\w\s]", " ", title.lower()).split())
-
-
-def _median(values: list) -> float | None:
-    return statistics.median(values) if values else None
-
-
 def _shadow_blocker_red_test(reports: list[Report]) -> dict:
     """1 · Blockers that name a test (title or `at=`) — the "blocker with a red test" rule's reach."""
     blockers = [f for r in reports for f in r.findings if f["sev"] == "blocker"]
@@ -6011,74 +6002,6 @@ def _shadow_cap2(rounds: dict[str, dict]) -> dict:
     return {"works": len(code), "would_stop": len(stopped), "passed_later": len(passed)}
 
 
-def _shadow_size(rows: list[dict]) -> dict:
-    """3 · Code rounds by product-line size step (#331)."""
-    steps: dict[str, list] = {s: [] for s in SIZE_STEPS}
-    unsized = 0
-    for row in rows:
-        if row.get("product_lines") is None or row.get("code_rounds") is None:
-            unsized += 1
-            continue
-        steps[_size_step(int(row["product_lines"]))].append(row["code_rounds"])
-    return {"by_size": {s: {"works": len(v), "code_rounds_median": _median(v)} for s, v in steps.items()},
-            "unsized": unsized}
-
-
-def _plan_approvals(root: Path) -> dict[str, datetime] | None:
-    """`<id>-plan` work → commit time of its first committed passing REVIEW line."""
-    import check_review as review
-
-    log = _git_out(root, "log", "--all", "--reverse", "--format=%x00%cI", "-p", "--no-renames",
-                   "--no-ext-diff", "--no-textconv", "-U0", "--", review.JOURNAL_DIR,
-                   timeout=_HISTORY_TIMEOUT)
-    if log is None:
-        return None
-    out: dict[str, datetime] = {}
-    for chunk in log.split("\0")[1:]:
-        stamp, _, patch = chunk.partition("\n")
-        when = _when(stamp)
-        if when is None:
-            continue
-        added = "\n".join(line[1:] for line in patch.splitlines() if line.startswith("+") and "REVIEW" in line)
-        for _ln, rec in review.parse_review_lines(added)[0]:
-            work = rec["work"].lstrip("#")
-            if work.endswith("-plan") and rec.get("verdict") == "pass" and (work not in out or when < out[work]):
-                out[work] = when
-    return out
-
-
-def _shadow_approval_lead(root: Path, items: list[dict], plans: list[tuple[str, str]]) -> dict:
-    """4 · Lead time from plan approval (first committed plan pass) to main, and its wait share."""
-    approvals = _plan_approvals(root)
-    if approvals is None:
-        return {"unavailable": "git history of the review journal could not be read"}
-    leads, shares, missing = [], [], Counter()
-    for it in items:
-        merged = _when(it["merged"]["value"])
-        if merged is None:
-            continue
-        seen = [approvals[f"{i.lstrip('#')}-plan"] for i in _issue_ids(it["issue"], plans)
-                if f"{i.lstrip('#')}-plan" in approvals]
-        if not seen:
-            missing["no plan pass"] += 1
-            continue
-        start = min(seen)
-        if start >= merged:
-            missing["approved after merge"] += 1
-            continue
-        lead = (merged - start).total_seconds()
-        leads.append(lead / 3600)
-        idle = it.get("idle_spans")
-        if idle is None:
-            missing["idle spans missing"] += 1
-            continue
-        waited = _seconds([(max(a, start), min(b, merged)) for a, b in idle if max(a, start) < min(b, merged)])
-        shares.append(waited / lead)
-    return {"works": len(leads), "lead_h_median": _median([round(v, 1) for v in leads]),
-            "wait_share_median": None if not shares else round(_median(shares), 2),
-            "unmeasured": dict(missing)}
-
-
 def _shadow_changed_only(root: Path) -> dict:
     """5 · Blockers a changed-only judge would drop: code blockers on lines unchanged since
     round 1, and plan blockers found late (#380)."""
@@ -6089,47 +6012,6 @@ def _shadow_changed_only(root: Path) -> dict:
     return {"code_unchanged": since["unchanged"], "code_changed": since["changed"],
             "code_unmeasured": sum(since["unmeasured"].values()),
             "plan_late": None if isinstance(late, str) else sum(c.get("late", 0) for c in late.values())}
-
-
-def _shadow_rejected_repeat(reports: list[Report]) -> dict:
-    """6 · Findings a later round raises again after an earlier round accepted (rejected) them."""
-    accepted: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
-    later: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
-    for r in reports:
-        if r.round is None:
-            continue
-        for f in r.findings:
-            key = (r.round, _norm_title(f.get("title", "")), f.get("at") or "-")
-            for w in r.works:
-                later[w].append(key)
-                if f["action"] == "accept":
-                    accepted[w].append(key)
-    repeats = 0
-    for w, rejected in accepted.items():
-        for rnd, title, at in rejected:
-            repeats += any(r2 > rnd and (t2 == title or (at != "-" and a2 == at)) for r2, t2, a2 in later[w])
-    n = sum(len(v) for v in accepted.values())
-    return {"rejected": n, "repeated": repeats, "share": round(repeats / n, 2) if n else None}
-
-
-def _shadow_two_axes(reports: list[Report]) -> dict:
-    """7 · Blockers on both axes: what kind of defect (`kind=`) × which round brought it (`origin=`)."""
-    cells: Counter = Counter()
-    for r in reports:
-        for f in r.findings:
-            if f["sev"] == "blocker":
-                cells[f"{f.get('kind') or '-'}×{f.get('origin') or '-'}"] += 1
-    n = sum(cells.values())
-    both = sum(v for k, v in cells.items() if "-" not in k.split("×"))
-    return {"blockers": n, "cells": dict(sorted(cells.items())), "both_share": round(both / n, 2) if n else None}
-
-
-def _shadow_slices(plans: list[tuple[str, str]]) -> dict:
-    """8 · Vertical slices: the share of plan task lines that name their test."""
-    tasks = [m.group("text") for _rel, text in plans for m in _TASK_LINE.finditer(text)]
-    named = sum(bool(_NAMES_TEST.search(t)) for t in tasks)
-    return {"plans": len(plans), "tasks": len(tasks), "with_test": named,
-            "share": round(named / len(tasks), 2) if tasks else None}
 
 
 def _shadow_i2(root: Path, now: datetime) -> dict:
@@ -6182,7 +6064,7 @@ def _shadow_i2(root: Path, now: datetime) -> dict:
 
 
 def shadow_table(root: Path, *, now: datetime | None = None) -> dict:
-    """The nine U9 shadow measures; each one that cannot be read says why. Decides nothing."""
+    """The four U9 shadow measures kept by the owner; each one that cannot be read says why. Decides nothing."""
     now = now or datetime.now(timezone.utc)
     out: dict[str, object] = {}
     reports = _shadow_reports(root)
@@ -6206,12 +6088,7 @@ def shadow_table(root: Path, *, now: datetime | None = None) -> dict:
 
     measure("blocker_red_test", lambda: _shadow_blocker_red_test(reports), needs_reports=True)
     measure("cap2_would_stop", lambda: _shadow_cap2(_review_rounds(root)))
-    measure("size_vs_rounds", lambda: _shadow_size(works_table(root, items=items())["rows"]))
-    measure("approval_lead", lambda: _shadow_approval_lead(root, items(), _plans(root)))
     measure("changed_only_would_drop", lambda: _shadow_changed_only(root))
-    measure("rejected_repeat", lambda: _shadow_rejected_repeat(reports), needs_reports=True)
-    measure("two_axes", lambda: _shadow_two_axes(reports), needs_reports=True)
-    measure("vertical_slices", lambda: _shadow_slices(_plans(root)))
     measure("i2_matched_repair", lambda: _shadow_i2(root, now))
     try:  # #275: only while the tier floor is armed; decided outside `measure`, which never fails
         import tier_floor
