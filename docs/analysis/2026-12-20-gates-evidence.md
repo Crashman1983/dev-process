@@ -14,10 +14,10 @@ This umbrella fixes the scope, the build streams with their file ownership, the 
 
 | Stream | Plan | Owns |
 |---|---|---|
-| F · Floor | [2026-12-20-v139-floor.md](2026-12-20-v139-floor.md) | the tier floor (#275): the risk-paths data file, the floor computation, its check in the review gate and the `tier-below-floor:` line; the `via=` finding token (first cut) |
+| F · Floor | [2026-12-20-v139-floor.md](2026-12-20-v139-floor.md) | the tier floor (#275): the risk-paths data file, the floor computation, its check in the review gate and the `tier-below-floor:` line; the `via=` finding token is cut (Decisions) |
 | G · Gates | [2026-12-20-v139-gates.md](2026-12-20-v139-gates.md) | content-scoped template gates (#369): the scope per gate in `gate_runner.py`, the skip line and its event, and the stack-map reader that F also calls |
 | E · Evidence | [2026-12-20-v139-evidence.md](2026-12-20-v139-evidence.md) | receipt binding to the environment (`receipts.py`, `certificate.py`) and the direct `uv run pytest` form for flake quarantine (`flakes.py`) |
-| M · Merge | [2026-12-20-v139-merge.md](2026-12-20-v139-merge.md) | the `finish` merge fallback (#536), the D8 clean-merge rule and work-id grouping (#537, `ui_evidence.py`), and the remote pin check for a review repair (`dispatch.py` repair rows) |
+| M · Merge | [2026-12-20-v139-merge.md](2026-12-20-v139-merge.md) | the `finish` merge fallback (#536) and the D8 clean-merge rule on ordinary pushes (#537, first part, `ui_evidence.py`); work-id grouping and the remote pin check are cut (Decisions) |
 
 The lead's integration commit adds the release notes.
 
@@ -65,7 +65,6 @@ Each of these has been rolled at least once. Each stream plan starts from the re
 | `receipts.py`, `certificate.py` | E | M and G add no receipt keys |
 | `flakes.py` | E | — |
 | `finish.py`, `ui_evidence.py` | M | — |
-| `dispatch.py` repair rows | M | — |
 | `docs/process/autopilot.md.jinja` | each stream | one section per flag |
 | `template/docs/process/mechanisms.json` | each stream | one entry per new flag, in the stream's own PR (the registry test needs it); the lead resolves the line conflicts at merge |
 | `CHECK_FLAGS`, `AUTOPILOT_FLAGS` | each stream | one line per flag; the later merge resolves the conflict |
@@ -89,3 +88,4 @@ The owner's decisions are in the scope section above. Lead decisions follow.
 DECISION 2026-12-20 lead: four streams plan and build at once, one implementer each; the lead throttles to two if the host or the disk quota gets tight.
 DECISION 2026-12-20 lead: `via=` joins F as its first cut; it ships only if it leaves finding identity and every supervised row unchanged.
 DECISION 2026-12-20 lead: each stream registers its own flags in `mechanisms.json` in its PR, because the registry test fails a draft PR whose flag has no entry.
+DECISION 2026-12-20 lead (plan review round 1): all four stream plans were blocked; each is narrowed rather than extended. Cut and rolled to a later release, each named in the release notes: the `via=` token (it changes finding identity and the supervised bundles' grammar lines), the D8 work-id grouping (#537, second part) and the remote pin check for a review repair. Narrowed: F judges only the plans a push carries and adds no bundle line; G scopes only the Spec Kit gate; E binds only push and merge certificates and never a remote lane's, and accepts only `uv run python -m pytest` for quarantine; M's D8 rule applies only to ordinary push legs.
