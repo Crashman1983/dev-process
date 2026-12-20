@@ -154,6 +154,28 @@ rides the queued fix: disarmed before it starts — at the drain's gate or right
 before the spawn — it holds `repair-disarmed` and stays queued; a later
 `blocked` report on the branch holds it `launch-held`; `dispatch stop` cancels
 it as any queued successor.
+**Plan-block repair (`autopilot.repair_plan`, off by default; needs
+`autopilot.repair`).** Armed, a supervised plan review that ended `block` in
+round 1 gets one `plan` fix round: the chain's `review.plan.blocked` row reads
+the same receipt, attest commit and standing `-plan` block as the review-block
+repair, and the fix is a `plan` start pinned to the attest commit with a fixed
+brief and the blocking report as its reference. It is counted in
+`repairs.jsonl` once per block, and a branch's plan repairs count against
+`autopilot.repair_max_attempts` (`repair-limit`). It holds `block-unproven` (a
+second lens, no or a foreign receipt, a plan that cannot be told),
+`lineage-unreadable`, `block-ambiguous`, `repair-moved`, `owner-question`,
+`repairs-unreadable`, `repair-repeat`, `repair-remote` while the `plan` route
+(the `plan` cell and `phases.plan`) is remote or unknown, `repair-no-route`
+when the plan would not return to plan review (Tier 0 or 1, or Tier 2 without
+`autopilot.tier2_review`), and `round-cap` for a block at the plan review cap or
+at an umbrella part's own `rounds=` cap (unreadable counts as reached); the
+existing cap path then decides. At the gate it holds as the review-block repair
+does (`repair-disarmed`, `launch-held`, `owner-veto-held`, `repair-remote`). The
+fix's record is marked: its `planned` goes back to plan review, and its plan
+review must clear the blocked plan itself — a lowered tier, a skip, a sibling's
+pass, or `autopilot.repair` off holds `plan-fix-unreviewed`, whatever the flags
+say later. A plan fix that reports `blocked`, an owner question included, holds
+`plan-fix-owner` for the steward.
 `autopilot.repair_conflict` is a known key, but its conflict rows are held in
 this release: armed or not, a dropped conflict holds `drop-conflict` and a
 pushed conflict keeps the `judge_pushed` hold, as before.
