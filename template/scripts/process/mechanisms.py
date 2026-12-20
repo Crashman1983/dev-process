@@ -498,22 +498,53 @@ def attribute_cross_launches(ctx: Ctx, entry: dict) -> dict:
 
 # --- continue (#558): the cohorts of the continue ledger, numbers only -------------------------
 CONTINUE_WRITER = "no ledger rows (writer: dispatch continue ledger, armed only)"
-CONTINUE_COHORTS = ("continued", "refused-then-fresh", "fresh")
+CONTINUE_COHORTS = ("continued", "refused-then-fresh", "fresh", "resume-failed")
+CODEX_NO_RECEIPT = "no codex receipt"  # a Codex `continued` launch whose run receipt cannot be read
 NO_FINDINGS = "no review report of this work is reachable from the integration checkout"
 
 
-def _continue_works(rows: list[dict]) -> dict[tuple, str]:
+def _codex_verified(records: Path | None, launch_id: object) -> bool | None:
+    """The Codex run of `launch_id`: its receipt's `resume.verified`, None when no receipt says it
+    (read-only: `<records>/codex/*/launch.json`, then that run's `terminal.json`)."""
+    if records is None or not isinstance(launch_id, str) or not launch_id:
+        return None
+    for launch in sorted((records / "codex").glob("*/launch.json")):
+        try:
+            row = json.loads(launch.read_text())
+        except (OSError, ValueError):
+            continue
+        if not (isinstance(row, dict) and isinstance(row.get("record"), dict)
+                and row["record"].get("launch_id") == launch_id):
+            continue
+        try:
+            receipt = json.loads((launch.parent / "terminal.json").read_text())
+        except (OSError, ValueError):
+            return None
+        verified = (receipt.get("resume") or {}).get("verified") if isinstance(receipt, dict) else None
+        return verified if isinstance(verified, bool) else None
+    return None
+
+
+def _continue_works(rows: list[dict], records: Path | None = None) -> dict[tuple, str]:
     """(issue, branch) → cohort, from the ledger's `launch` rows: a refused or failed resume
     makes the work `refused-then-fresh` (its later fresh launch counts there too); else a
-    `continued` launch, else `fresh` (armed, not eligible)."""
+    `continued` launch, else `fresh` (armed, not eligible). A Codex `continued` launch (#558,
+    `harness: codex`) counts by its run receipt: verified `continued`, unverified its own
+    `resume-failed` (no fresh run follows it), no receipt `missing` (never counted)."""
     seen: dict[tuple, set[str]] = {}
     for r in rows:
         if r.get("kind") == "launch" and r.get("issue") is not None and r.get("branch"):
-            seen.setdefault((r["issue"], r["branch"]), set()).add(str(r.get("cohort")))
+            cohort = str(r.get("cohort"))
+            if cohort == "continued" and r.get("harness") == "codex":
+                verified = _codex_verified(records, r.get("launch_id"))
+                cohort = "codex-continued" if verified else "codex-unverified" if verified is False else "missing"
+            seen.setdefault((r["issue"], r["branch"]), set()).add(cohort)
     out = {}
     for work, cohorts in seen.items():
         out[work] = ("refused-then-fresh" if cohorts & {"refused", "resume-failed"}
-                     else "continued" if "continued" in cohorts else "fresh")
+                     else "resume-failed" if "codex-unverified" in cohorts
+                     else "missing" if "missing" in cohorts
+                     else "continued" if cohorts & {"continued", "codex-continued"} else "fresh")
     return out
 
 
@@ -553,7 +584,9 @@ def _continue_data(ctx: Ctx) -> dict:
     import dispatch  # noqa: PLC0415
 
     rows = dispatch.continue_rows(ctx.root)
-    works = _continue_works(rows)
+    every = _continue_works(rows, dispatch._records_dir(ctx.root))
+    unread = sorted(f"#{i} {b}" for (i, b), c in every.items() if c == "missing")
+    works = {w: c for w, c in every.items() if c != "missing"}
     if not works:
         raise LookupError(CONTINUE_WRITER)
     reports = pk._shadow_reports(ctx.root) if (pk := ctx.kpis) is not None else (ctx.kpis_error or TELEMETRY_OFF)
@@ -606,6 +639,10 @@ def _continue_data(ctx: Ctx) -> dict:
             c[f"excluded_{field}"] = sum(1 for m in c["missing"] if m["field"] == field)
             if c["n"] == 0 or c[f"excluded_{field}"] >= c["n"]:
                 c.update(dict.fromkeys(keys))  # nothing counted: no number, never a 0
+    if not cohorts["resume-failed"]["n"]:  # the Codex arm's cohort, shown once it has a work
+        del cohorts["resume-failed"]
+    if unread:  # named, with n, never counted as `continued`
+        cohorts["missing"] = {"n": len(unread), "reason": CODEX_NO_RECEIPT, "works": unread}
     return {"cohorts": cohorts, "n": len(works)}
 
 
