@@ -171,7 +171,7 @@ below `PROCESS_DISK_FLOOR_GB` (2 GiB free) and warn at `PROCESS_DISK_LIMIT_PCT`
 `worker_nice` (default 10).
 
 **Effort per cell.** A policy cell is a model id or `{"model": …,
-"effort": "minimal|low|medium|high|xhigh|max", "command": …}` (`{effort}`
+"effort": "minimal|low|medium|high|xhigh|max", "command": …, "launcher": …}` (`{effort}`
 must appear in `command` when set; dropped otherwise). Workers receive
 `PROCESS_EFFORT`, and `process_kpis.py models` tracks `model (effort)`. The
 model has one owner: `start` refuses if the phase's command file declares
@@ -194,20 +194,6 @@ prints. A supervisor
 (`scripts/process/_dispatch_codex.py`) enforces timeouts (`review_timeout_minutes`
 15, `timeout_minutes` 120), schema validation (one retry), and receipts;
 reviews run read-only on a fresh bundle.
-
-**Launchers.** Every start names its launcher in the record (`launcher`,
-`handle`): `claude`, `codex` (the supervisor), `agy`, or `other` for an
-unrecognised or unsupervised `codex` command word. A cell may set
-`"launcher": "codex"` to run its `codex exec` word under the supervisor
-(detached phases only); `dispatch policy` shows launcher, harness, model and
-effort per cell. A project runner is a `launchers` entry,
-`{"kind": "command", "path": "<committed file>", "env_keys": ["NAME"]}`, named
-by a cell or `phases.<phase>` (never a review, a remote phase or a harness
-variant). It must be executable and in the main checkout's `HEAD`; it runs as
-`<file> <input>`, where the 0600 JSON input (also `PROCESS_LAUNCH_INPUT`) holds
-issue, branch, worktree, plans, phase, cell, tier, cls, model, effort, prompt
-and started. Credentials stay in dispatch's environment; a tmux window gets
-the `env_keys` forwarded, a missing one unset.
 
 `dispatch.py handoff <branch>` verifies receipts/digests, derives independence
 (`cross-model` vs. `single-family`; `--implementer <model>` when no report

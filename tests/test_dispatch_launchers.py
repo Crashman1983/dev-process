@@ -343,6 +343,14 @@ def test_command_launcher_start_refusals(lab, capsys, monkeypatch, tmp_path):
     _git(out, "commit", "-q", "-m", "escape")
     _command_launcher(out, rel="tools/escape.sh")
     assert "outside the main checkout" in _refused_start(d, out, capsys, spy, runs, tmp_path)["err"]
+    hidden = out / "tools/hidden.sh"  # a committed symlink to an untracked file inside the checkout
+    hidden.write_text("#!/bin/sh\nexit 0\n")
+    hidden.chmod(0o755)
+    (out / "tools/inside.sh").symlink_to(hidden)
+    _git(out, "add", "tools/inside.sh")
+    _git(out, "commit", "-q", "-m", "inside")
+    _command_launcher(out, rel="tools/inside.sh")
+    assert "its target tools/hidden.sh" in _refused_start(d, out, capsys, spy, runs, tmp_path)["err"]
     plain = out / "tools/plain.sh"
     plain.write_text("#!/bin/sh\nexit 0\n")
     plain.chmod(0o644)
@@ -485,7 +493,10 @@ def tmux_lab(lab, tmp_path, monkeypatch):
         _local_policy(out, {"tmux_session": "launchers-test"})
         return out, d, spy
     yield build
-    subprocess.run(["tmux", "kill-server"], capture_output=True)
+    # the private server only: its socket folder named explicitly, never the host's own tmux
+    subprocess.run(["tmux", "kill-server"], capture_output=True,
+                   env={**{k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")},
+                        "TMUX_TMPDIR": str(sock)})
     shutil.rmtree(sock, ignore_errors=True)
 
 

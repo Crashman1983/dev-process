@@ -309,6 +309,10 @@ def load_policy(root: Path, harness: str | None = None) -> dict:
             if ph in POLICY_CELLS:
                 _cell(cell, f"{where}.{ph}")
     _check_launchers(data, name, harness, rows)
+    # K's need: one line for `isolated_effort_defaults` (stream K's `_check_isolated_effort`, not on
+    # this base); late-bound so the lead's merge of K's function is never shadowed here
+    if (check_isolated := globals().get("_check_isolated_effort")) is not None:
+        check_isolated(data, name)
     track_refs = data.get("track_refs")
     if track_refs is not None:
         if not isinstance(track_refs, dict):

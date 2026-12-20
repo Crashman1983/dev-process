@@ -37,7 +37,10 @@ UNSET_ENV = "PROCESS_LAUNCH_UNSET"
 
 def codex_isolated(root: Path) -> bool:
     """K's `codex_isolated(root)` (armed `autopilot.codex_isolation`). Stream K wires it at
-    integration; until then it is off, so the Codex argv and `executable` equal the base."""
+    integration — this body becomes `import dispatch; return dispatch.autopilot_flag(root,
+    "codex_isolation")` (imported at call time, as `_dispatch_codex` imports it) or the lead
+    points it at K's function; until then it is off, so the Codex argv and `executable` equal
+    the base."""
     return False
 
 
@@ -111,11 +114,14 @@ def command_refusal(entry: Launcher, main: Path) -> str | None:
         return f"{where} is not a regular file"
     if not os.access(target, os.X_OK):
         return f"{where} is not executable"
-    rel = PurePosixPath(*Path(entry.path).parts).as_posix()
-    tracked = subprocess.run(["git", "-C", str(main), "cat-file", "-e", f"HEAD:{rel}"],
-                             capture_output=True, text=True)
-    if tracked.returncode != 0:
-        return f"{where} is not committed in HEAD of the main checkout (staged or untracked files do not count)"
+    # the named path and, through a symlink, the file it resolves to: both committed in HEAD
+    for rel in dict.fromkeys((PurePosixPath(*Path(entry.path).parts).as_posix(),
+                              target.relative_to(base).as_posix())):
+        tracked = subprocess.run(["git", "-C", str(main), "cat-file", "-e", f"HEAD:{rel}"],
+                                 capture_output=True, text=True)
+        if tracked.returncode != 0:
+            return (f"{where} is not committed in HEAD of the main checkout"
+                    f"{'' if rel == entry.path else f' (its target {rel})'} — staged or untracked files do not count")
     return None
 
 
