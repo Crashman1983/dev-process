@@ -419,6 +419,9 @@ def _check_launchers(data: dict, name: str, harness: str | None, rows: list) -> 
             continue
         word = _cell_word(data, cell_key, cell)
         if cell.launcher == "codex":
+            if cell_key in (PLAN_REVIEW_CELL, "review"):
+                raise SystemExit(f"dispatch: {name} `{where}` is `codex` on a review cell — a review keeps "
+                                 f"its route, lens and parity; the launcher applies to work phases only")
             if word != "codex":
                 raise SystemExit(f"dispatch: {name} `{where}` is `codex` but the cell's command word is "
                                  f"`{word}` — the supervisor runs a `codex exec` command only")
@@ -4793,15 +4796,17 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 print(f"dispatch: not starting — {why}", file=sys.stderr)
                 return 3
             label = labelled(model, effort)
-    if named == "codex" and not codex and not remote:
+    if named == "codex" and not codex and not remote and phase != "review" and harness_source != "flag":
         # F2 (#382): `launcher: "codex"` on the cell runs its `codex` word under the supervisor, as
-        # parity does for a review: the strict shape or no start, never unsupervised
+        # parity does for a review: the strict shape or no start, never unsupervised. Never a
+        # review (refused at load), and `--harness` wins: the steward chose that harness
         why = (f"the {cell_key} cell names launcher `codex` but its command word is `{cell_word}`"
                if cell_word != "codex" else _model_unclassed(root, model))
         if why:
             print(f"dispatch: not starting — {why}", file=sys.stderr)
             return 3
         codex = True
+        harness, harness_source = "codex", "launcher"  # the cell chose it: the chain never carries it
     # U5.1: local only — a remote runner checks out the branch tip it finds, not a commit
     # pinned to the tip the delta was chosen on, so a remote hand-over gets no `since`
     delta_head = reviewed_tip(root, branch, remote=False, fetch=False) if armed and not lens and not remote \
@@ -4899,14 +4904,16 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if launcher == _launchers.OTHER and cell_word == "codex" and not remote:
         print(f"dispatch: {_launchers.codex_warning(cell_key)}")
     grant_path = grant_file_path(root, branch, started_at) if agy_run and not supervised else None
-    argv = build_argv(policy, model, prompt, branch, issue, phase, effort, cell.command,
-                      settings=str(grant_path) if grant_path else None)
     main_checkout = common_dir(root).parent
     launch_input: Path | None = None
-    if entry.kind == "command":  # R3: `[<file>, <input file>]` — the prompt travels in the file
+    if entry.kind == "command":  # R3: `[<file>, <input file>]` — the prompt travels in the file;
+        # the displaced template is never parsed, so it cannot refuse the start
         launch_input = (_records_dir(root) / _launchers.INPUT_DIR
                         / f"{branch.replace('/', '__')}-{phase}-{started_at}.json")
         argv = [str(entry.resolved(main_checkout)), str(launch_input)]
+    else:
+        argv = build_argv(policy, model, prompt, branch, issue, phase, effort, cell.command,
+                          settings=str(grant_path) if grant_path else None)
     grants_mode = None
     if grant_path is not None:
         grants_mode = "session"
@@ -5203,11 +5210,14 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             os.fchmod(fh.fileno(), 0o600)
             json.dump(data, fh)
         spec.extra[_launchers.INPUT_ENV] = str(launch_input)
-        if runner == "tmux":
-            missing = [k for k in entry.env_keys if k not in os.environ]
-            spec.extra.update({k: os.environ[k] for k in entry.env_keys if k in os.environ})
-            if missing:
-                spec.extra[_launchers.UNSET_ENV] = " ".join(missing)
+        # declared keys: dispatch's current value in every runner, over a same-named policy
+        # `env` entry; absent from dispatch's environment, unset (tmux: `-u` via the marker)
+        missing = [k for k in entry.env_keys if k not in os.environ]
+        for k in missing:
+            spec.extra.pop(k, None)
+        spec.extra.update({k: os.environ[k] for k in entry.env_keys if k in os.environ})
+        if runner == "tmux" and missing:
+            spec.extra[_launchers.UNSET_ENV] = " ".join(missing)
         return spec
 
     def resume_recheck_step(spec: LaunchSpec) -> LaunchSpec:
@@ -5305,8 +5315,12 @@ def policy_details(root: Path, policy: dict, cell_key: str, cell: Cell, *, tier:
         source, harness = "cell", pinned_harness(policy, phase, cell)
     elif not harness and phase == "review" and not phase_policy(policy, phase)["remote"]:
         routed = True
-    policy, pp, cell = effective_cell(root, policy, phase=phase, tier=tier, cell_key=cell_key, cls=cls,
-                                      harness=harness, harness_source=source)
+    try:
+        policy, pp, cell = effective_cell(root, policy, phase=phase, tier=tier, cell_key=cell_key, cls=cls,
+                                          harness=harness, harness_source=source)
+    except SystemExit as exc:  # display only: the base line stands, a start refuses as before
+        why = str(exc.code or "").removeprefix("dispatch: ")
+        return [f"harness {harness} cannot resolve this cell: {why}"]
     remote = pp["remote"]
     effort, note = effective_effort(policy, cell_key, cell, launch_command(policy, cell_key, cell))
     named, _src = _launchers.explicit(policy, phase, cell)
@@ -5317,7 +5331,7 @@ def policy_details(root: Path, policy: dict, cell_key: str, cell: Cell, *, tier:
     except ValueError:
         word = ""
     codex = harness == "codex" or (not remote and word == "codex" and (
-        named == "codex" or (parity and phase == "review")))
+        (named == "codex" and phase != "review" and source != "flag") or (parity and phase == "review")))
     agy_review = word == "agy" and phase == "review" and not remote
     supervised = codex or agy_review
     launcher, _how = _launchers.resolve(policy, phase, cell, harness="codex" if codex else "antigravity",

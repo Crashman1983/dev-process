@@ -117,9 +117,9 @@ def command_refusal(entry: Launcher, main: Path) -> str | None:
     # the named path and, through a symlink, the file it resolves to: both committed in HEAD
     for rel in dict.fromkeys((PurePosixPath(*Path(entry.path).parts).as_posix(),
                               target.relative_to(base).as_posix())):
-        tracked = subprocess.run(["git", "-C", str(main), "cat-file", "-e", f"HEAD:{rel}"],
+        tracked = subprocess.run(["git", "-C", str(main), "cat-file", "-t", f"HEAD:{rel}"],
                                  capture_output=True, text=True)
-        if tracked.returncode != 0:
+        if tracked.returncode != 0 or tracked.stdout.strip() != "blob":  # a tree is no committed file
             return (f"{where} is not committed in HEAD of the main checkout"
                     f"{'' if rel == entry.path else f' (its target {rel})'} — staged or untracked files do not count")
     return None
@@ -158,7 +158,7 @@ def resolve(policy: dict, phase: str, cell, *, harness: str | None, supervised: 
     `supervised` (the supervisor owns the run) or `word` (the command word decides).
     `harness` is the supervised run's harness (`codex`|`antigravity`), `word` the command word."""
     named, source = explicit(policy, phase, cell)
-    if named and not remote:
+    if named and not remote and (named != "codex" or supervised):  # codex counts only when it supervises
         return named, source
     if supervised:
         return ("codex" if harness == "codex" else "agy"), "supervised"
@@ -167,5 +167,6 @@ def resolve(policy: dict, phase: str, cell, *, harness: str | None, supervised: 
 
 def codex_warning(cell_key: str) -> str:
     """R4: the one always-on line for a `codex` command word that runs unsupervised."""
-    return (f"WARNING: {cell_key} runs the codex command word without the supervisor — "
-            f'set "launcher": "codex" on the cell to supervise it')
+    fix = ("set `autopilot.harness_parity` to supervise it" if cell_key in ("review", "plan_review")
+           else 'set "launcher": "codex" on the cell to supervise it')
+    return f"WARNING: {cell_key} runs the codex command word without the supervisor — {fix}"
