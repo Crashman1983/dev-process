@@ -69,14 +69,28 @@ def _missing_binary(word: str, reason: str) -> ValueError:
 # --- the CLI and its provider ------------------------------------------------------
 
 ISOLATION_FLAG = "--ignore-user-config"  # K3: armed `autopilot.codex_isolation`, right after `exec`
+# A1: armed `autopilot.codex_auto_approval`, a writable phase only, right after `exec` (after the
+# isolation flag); it selects `workspace-write` itself and the CLI refuses it beside `--sandbox`
+APPROVAL_FLAG = "--approve-for-me"
+BYPASS_FLAG = "--dangerously-bypass-approvals-and-sandbox"  # never accepted
 
 
 def executable(argv: list[str], model: str, phase: str, effort: str | None, preview: bool = False,
-               *, isolated: bool = False) -> str:
+               *, isolated: bool = False, approval: bool = False) -> str:
     """The resolved `codex` binary — only for the verified CLI shape
     `codex exec --model M --sandbox read-only|workspace-write [-c model_reasoning_effort=E] <prompt>`:
     no provider override, profile or wrapper, read-only for a review. `isolated` (K3) requires
-    `--ignore-user-config` at its one place, right after `exec`; otherwise it is refused."""
+    `--ignore-user-config` at its one place, right after `exec`; otherwise it is refused.
+    `approval` (A1) requires `--approve-for-me` at its one place (right after `exec`, after the
+    isolation flag) and no `--sandbox`; a review never gets it, unarmed it is refused anywhere,
+    and the sandbox bypass is always refused."""
+    # the whole argv, the prompt slot included: a template that ends in a switch has no prompt after it
+    if any(a == BYPASS_FLAG or a.startswith(BYPASS_FLAG + "=") for a in argv):
+        raise ValueError(f"a Codex command never carries {BYPASS_FLAG}")
+    approval = approval and phase != "review"  # a review stays read-only, whatever the caller says
+    if argv[-1:] == [APPROVAL_FLAG] or (not approval and APPROVAL_FLAG in argv):
+        raise ValueError(f"{APPROVAL_FLAG} is refused here — only armed `autopilot.codex_auto_approval` "
+                         f"adds it, and never on a review")
     sandbox = "read-only" if phase == "review" else "workspace-write"
     expected = ["exec", "--model", model, "--sandbox", sandbox]
     tail = argv[1:-1]
@@ -84,6 +98,17 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
         if tail[1:2] != [ISOLATION_FLAG]:
             raise ValueError(f"an isolated Codex command carries {ISOLATION_FLAG} right after `exec`")
         tail = tail[:1] + tail[2:]
+    if approval:
+        if tail[1:2] != [APPROVAL_FLAG] or tail.count(APPROVAL_FLAG) != 1:
+            raise ValueError(f"an approved Codex command carries {APPROVAL_FLAG} once, right after `exec`"
+                             + (f" and {ISOLATION_FLAG}" if isolated else ""))
+        tail = tail[:1] + tail[2:]
+        if argv[-1].startswith("-"):  # armed only (flags off = base): the prompt slot holds an option
+            raise ValueError("an approved Codex command ends in its prompt, not in an option")
+        if any(a in ("--sandbox", "-s") or a.startswith("--sandbox=") for a in tail):
+            raise ValueError(f"an approved Codex command carries no --sandbox ({APPROVAL_FLAG} selects "
+                             f"workspace-write itself)")
+        expected = ["exec", "--model", model]
     if effort:
         setting = ["-c", f"model_reasoning_effort={effort}"]
         if tail[-2:] == setting:
@@ -92,7 +117,10 @@ def executable(argv: list[str], model: str, phase: str, effort: str | None, prev
             tail = tail[:3] + tail[5:]
         else:
             raise ValueError("a Codex effort must be passed as -c model_reasoning_effort=<effort>")
-    if len(argv) < 7 or tail != expected or Path(argv[0]).name != "codex":
+    if len(argv) < 2 + len(expected) or tail != expected or Path(argv[0]).name != "codex":
+        if approval:
+            raise ValueError(f"the approved Codex command must be `codex exec {APPROVAL_FLAG} --model <id> "
+                             f"<prompt>` (an effort as -c model_reasoning_effort=<e>) — no other flags")
         raise ValueError(f"the Codex command must be `codex exec --model <id> --sandbox {sandbox} <prompt>` "
                          f"(an effort as -c model_reasoning_effort=<e>) — no other flags")
     binary = shutil.which(argv[0])

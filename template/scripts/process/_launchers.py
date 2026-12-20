@@ -43,6 +43,19 @@ def codex_isolated(root: Path) -> bool:
     return dispatch.autopilot_flag(root, "codex_isolation")
 
 
+WRITABLE_PHASES = ("brainstorm", "plan", "execute")  # `workspace-write`: the build and fix cells run as execute
+
+
+def codex_auto_approved(root: Path, phase: str | None) -> bool:
+    """A1: armed `autopilot.codex_auto_approval` and a writable phase — the one approval source.
+    Never a review (a plan review is a review); the codex entry then adds `--approve-for-me`."""
+    if phase not in WRITABLE_PHASES:
+        return False
+    import dispatch  # noqa: PLC0415
+
+    return dispatch.autopilot_flag(root, "codex_auto_approval")
+
+
 class Launcher:
     """One registry entry. `check` verifies the strict argv shape and returns the binary,
     `probe` asks the provider before a spawn, `shape` adds the entry's own argv flags.
@@ -56,29 +69,42 @@ class Launcher:
         self.resume = _RESUME.get(name) if kind == "builtin" else None  # W (#558)
 
     # --- the builtin entries' checks: `_dispatch_codex`'s functions, unchanged -------------
-    def shape(self, root: Path, argv: list[str]) -> list[str]:
+    def shape(self, root: Path, argv: list[str], phase: str | None = None) -> list[str]:
         """K3: armed isolation puts `--ignore-user-config` right after `exec` — a place the
-        review schema and publication rewrites (they touch the last argument) never move."""
-        if self.name == "codex" and codex_isolated(root) and len(argv) > 2 and argv[1] == "exec":
-            import _dispatch_codex as codex_run  # noqa: PLC0415
+        review schema and publication rewrites (they touch the last argument) never move.
+        A1: an approved writable phase adds `--approve-for-me` right after it (after the
+        isolation flag) and drops `--sandbox workspace-write` — the CLI refuses the pair."""
+        if self.name != "codex" or len(argv) <= 2 or argv[1] != "exec":
+            return argv
+        import _dispatch_codex as codex_run  # noqa: PLC0415
 
-            return [argv[0], argv[1], codex_run.ISOLATION_FLAG, *argv[2:]]
-        return argv
+        head = [argv[0], argv[1]]
+        if codex_isolated(root):
+            head.append(codex_run.ISOLATION_FLAG)
+        rest = argv[2:]
+        if codex_auto_approved(root, phase):
+            head.append(codex_run.APPROVAL_FLAG)
+            for i in range(len(rest) - 2):  # the exact pair only, never the prompt; else `check` refuses
+                if rest[i:i + 2] == ["--sandbox", "workspace-write"]:
+                    rest = rest[:i] + rest[i + 2:]
+                    break
+        return [*head, *rest] if len(head) > 2 else argv
 
     def check(self, root: Path, argv: list[str], model: str, phase: str, effort: str | None,
               *, preview: bool = False) -> str:
         import _dispatch_codex as codex_run  # noqa: PLC0415
 
         if self.name == "codex":
-            if codex_isolated(root):
-                return codex_run.executable(argv, model, phase, effort, preview=preview, isolated=True)
-            return codex_run.executable(argv, model, phase, effort, preview=preview)
+            armed = {**({"isolated": True} if codex_isolated(root) else {}),
+                     **({"approval": True} if codex_auto_approved(root, phase) else {})}
+            return codex_run.executable(argv, model, phase, effort, preview=preview, **armed)
         if self.name == "agy":
             return codex_run.agy_executable(argv, model, effort, preview=preview)
         raise ValueError(f"launcher `{self.name}` has no supervised shape")
 
     def probe(self, binary: str, cwd: Path, env: dict[str, str], model: str, effort: str | None):
-        # `codex app-server` refuses `--ignore-user-config`: the probe never carries it (K3 narrowing)
+        # `codex app-server` refuses `--ignore-user-config`: the probe never carries it (K3 narrowing),
+        # nor `--approve-for-me` (A1)
         import _dispatch_codex as codex_run  # noqa: PLC0415
 
         return codex_run.probe(binary, cwd, env, model, effort)
