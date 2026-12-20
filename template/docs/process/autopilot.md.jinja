@@ -190,7 +190,8 @@ supervisor of a local, unapproved Codex plan reads its thread from the first
 ran; the `session` row is written only while HEAD is still that head. The
 execute then runs `codex exec resume <thread>` with the same model; another
 model (`model-changed`), approval for execute (`approval-on-resume`) or no
-rollout under `$CODEX_HOME/sessions` (`transcript-missing`) starts fresh. The
+rollout under the worker's `$CODEX_HOME/sessions` (the policy's `env` first)
+(`transcript-missing`) starts fresh. The
 supervisor ends a resumed worker whose first event names another thread
 (`failed`) and writes `proof.json` when it names the bound one; any report of
 a resumed run without that proof holds (`resume-unproven`). On the shipped
@@ -198,7 +199,9 @@ route it needs `autopilot.carry` (so `--harness codex` crosses the plan
 review, which a Tier 2 plan gets with `autopilot.tier2_review`) and equal plan
 and execute models: the shipped Codex policy resumes at Tier 2 and starts
 fresh at Tier 3 unless the plan passes `--model` or the project sets equal
-models.
+models. `continue.compare` names a continued Codex work in its `missing`
+cohort and never counts it as `continued`: the proof is in the run receipt,
+which the comparison does not read.
 
 ## Carry
 

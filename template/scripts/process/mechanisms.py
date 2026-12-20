@@ -498,53 +498,30 @@ def attribute_cross_launches(ctx: Ctx, entry: dict) -> dict:
 
 # --- continue (#558): the cohorts of the continue ledger, numbers only -------------------------
 CONTINUE_WRITER = "no ledger rows (writer: dispatch continue ledger, armed only)"
-CONTINUE_COHORTS = ("continued", "refused-then-fresh", "fresh", "resume-failed")
-CODEX_NO_RECEIPT = "no codex receipt"  # a Codex `continued` launch whose run receipt cannot be read
+CONTINUE_COHORTS = ("continued", "refused-then-fresh", "fresh")
+# a Codex `continued` launch: its resume is proven only in the run's receipt, which the comparison
+# does not join (cut, code review r2) — the work is named, never counted as `continued`
+CODEX_UNJOINED = "codex resume: proof in the run receipt, not read by the comparison"
 NO_FINDINGS = "no review report of this work is reachable from the integration checkout"
 
 
-def _codex_verified(records: Path | None, launch_id: object) -> bool | None:
-    """The Codex run of `launch_id`: its receipt's `resume.verified`, None when no receipt says it
-    (read-only: `<records>/codex/*/launch.json`, then that run's `terminal.json`)."""
-    if records is None or not isinstance(launch_id, str) or not launch_id:
-        return None
-    for launch in sorted((records / "codex").glob("*/launch.json")):
-        try:
-            row = json.loads(launch.read_text())
-        except (OSError, ValueError):
-            continue
-        if not (isinstance(row, dict) and isinstance(row.get("record"), dict)
-                and row["record"].get("launch_id") == launch_id):
-            continue
-        try:
-            receipt = json.loads((launch.parent / "terminal.json").read_text())
-        except (OSError, ValueError):
-            return None
-        verified = (receipt.get("resume") or {}).get("verified") if isinstance(receipt, dict) else None
-        return verified if isinstance(verified, bool) else None
-    return None
-
-
-def _continue_works(rows: list[dict], records: Path | None = None) -> dict[tuple, str]:
-    """(issue, branch) → cohort, from the ledger's `launch` rows: a refused or failed resume
-    makes the work `refused-then-fresh` (its later fresh launch counts there too); else a
-    `continued` launch, else `fresh` (armed, not eligible). A Codex `continued` launch (#558,
-    `harness: codex`) counts by its run receipt: verified `continued`, unverified its own
-    `resume-failed` (no fresh run follows it), no receipt `missing` (never counted)."""
+def _continue_works(rows: list[dict]) -> dict[tuple, str]:
+    """(issue, branch) → cohort, from the ledger's `launch` rows: a Codex `continued` launch
+    (`harness: codex`) makes the work `missing`, whatever else it has; else a refused or failed
+    resume makes it `refused-then-fresh` (its later fresh launch counts there too); else a
+    `continued` launch, else `fresh` (armed, not eligible)."""
     seen: dict[tuple, set[str]] = {}
     for r in rows:
         if r.get("kind") == "launch" and r.get("issue") is not None and r.get("branch"):
             cohort = str(r.get("cohort"))
             if cohort == "continued" and r.get("harness") == "codex":
-                verified = _codex_verified(records, r.get("launch_id"))
-                cohort = "codex-continued" if verified else "codex-unverified" if verified is False else "missing"
+                cohort = "missing"
             seen.setdefault((r["issue"], r["branch"]), set()).add(cohort)
     out = {}
     for work, cohorts in seen.items():
-        out[work] = ("refused-then-fresh" if cohorts & {"refused", "resume-failed"}
-                     else "resume-failed" if "codex-unverified" in cohorts
-                     else "missing" if "missing" in cohorts
-                     else "continued" if cohorts & {"continued", "codex-continued"} else "fresh")
+        out[work] = ("missing" if "missing" in cohorts
+                     else "refused-then-fresh" if cohorts & {"refused", "resume-failed"}
+                     else "continued" if "continued" in cohorts else "fresh")
     return out
 
 
@@ -584,7 +561,7 @@ def _continue_data(ctx: Ctx) -> dict:
     import dispatch  # noqa: PLC0415
 
     rows = dispatch.continue_rows(ctx.root)
-    every = _continue_works(rows, dispatch._records_dir(ctx.root))
+    every = _continue_works(rows)
     unread = sorted(f"#{i} {b}" for (i, b), c in every.items() if c == "missing")
     works = {w: c for w, c in every.items() if c != "missing"}
     if not every:
@@ -593,7 +570,8 @@ def _continue_data(ctx: Ctx) -> dict:
     cohorts = {c: {"n": 0, "rounds": 0, "blockers": 0, "findings": 0, "tokens": 0, "output_tokens": 0,
                    "wall_seconds": 0,
                    "missing": []} for c in CONTINUE_COHORTS}
-    shared = {i for i in {w[0] for w in works} if sum(1 for w in works if w[0] == i) > 1}
+    # every branch of the issue, the named `missing` ones too: their reports stay on their branch
+    shared = {i for i in {w[0] for w in every} if sum(1 for w in every if w[0] == i) > 1}
     for (issue, branch), cohort in sorted(works.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
         c = cohorts[cohort]
         c["n"] += 1
@@ -639,10 +617,8 @@ def _continue_data(ctx: Ctx) -> dict:
             c[f"excluded_{field}"] = sum(1 for m in c["missing"] if m["field"] == field)
             if c["n"] == 0 or c[f"excluded_{field}"] >= c["n"]:
                 c.update(dict.fromkeys(keys))  # nothing counted: no number, never a 0
-    if not cohorts["resume-failed"]["n"]:  # the Codex arm's cohort, shown once it has a work
-        del cohorts["resume-failed"]
     if unread:  # named, with n, never counted as `continued`
-        cohorts["missing"] = {"n": len(unread), "reason": CODEX_NO_RECEIPT, "works": unread}
+        cohorts["missing"] = {"n": len(unread), "reason": CODEX_UNJOINED, "works": unread}
     return {"cohorts": cohorts, "n": len(works)}
 
 

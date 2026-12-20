@@ -915,12 +915,14 @@ def supervise(evidence: Path) -> int:
         seen = publish_guard.unclean(cwd)
         at_exit = {"head_at_start": start_head, "head_at_exit": _head(cwd),
                    "dirty_at_exit": ["<unreadable>"] if seen is None else seen}
-        if watch is not None and interrupted:  # #558: an outside stop wins, also during this finalization
+        hashes = {"stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
+                  "result_sha256": digest(result_path) if result_path and result_path.exists() else None}
+        # an outside stop wins, also during this finalization: checked after the last read before the write
+        if watch is not None and interrupted:
             status = "interrupted"
         atomic_json(evidence / "terminal.json", {
             **identity, "exit_code": code, "outcome": status, "attempt": used, "readable_envelope": readable_envelope, **at_exit,
-            "stdout_sha256": digest(stdout_path) if stdout_path.exists() else None,
-            "result_sha256": digest(result_path) if result_path and result_path.exists() else None,
+            **hashes,
             **({"signals": signals} if signals["vetoes"] or signals["blockers"] else {}),
             **(watch.receipt() if watch is not None else {})})
         # The worker's deadline and terminal receipt cannot wait on observation I/O.

@@ -5191,7 +5191,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 root, continue_of, issue=issue, branch=branch, argv=argv, launcher=launcher,
                 resumable=entry.resume is not None, remote=remote, runner=runner,
                 plain=not (quick or warm or fix_round or _resume is not None),
-                records_now=all_records, model=model)
+                records_now=all_records, model=model, worker_env=pp["env"])
             if continuing["cohort"] == "refused":
                 if not dry_run:
                     _continue_launch_row(root, continuing, issue=issue, branch=branch, launch_id=_launch_id)
@@ -10031,7 +10031,7 @@ def _continue_transcript(row: dict) -> bool:
 
 def continue_admission(root: Path, cont: object, *, issue: int, branch: str, argv: list[str], launcher: str,
                        resumable: bool, remote: bool, runner: str, plain: bool, records_now: list[dict],
-                       model: str | None = None) -> dict:
+                       model: str | None = None, worker_env: dict | None = None) -> dict:
     """W3 (armed, execute): the cohort of this start. `refused` (rc 3, nothing spawned): a
     `continue_of` whose committed plan is not cleared at its tip. A re-validation miss is
     `fresh-ineligible` with its reason, the base's fresh start; every check reads state the
@@ -10089,7 +10089,7 @@ def continue_admission(root: Path, cont: object, *, issue: int, branch: str, arg
             return miss("model-changed")
         if codex_own_session_flags(argv):
             return miss("own-session-flags")
-        if not _codex_rollout(cont["session"]):
+        if not _codex_rollout(cont["session"], worker_env):
             return miss("transcript-missing")
         return {**out, "cohort": "continued", "reason": None, "cont": cont, "row": row}
     if own_session_flags(argv):
@@ -10106,9 +10106,11 @@ def codex_own_session_flags(argv: list[str]) -> bool:
     return any(a == "--last" for a in argv) or (at is not None and argv[at + 1:at + 3] == ["exec", "resume"])
 
 
-def _codex_rollout(thread: str) -> bool:
-    """The thread's rollout is on this host (`$CODEX_HOME/sessions`, default `~/.codex`)."""
-    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+def _codex_rollout(thread: str, worker_env: dict | None = None) -> bool:
+    """The thread's rollout is on this host (`$CODEX_HOME/sessions`, default `~/.codex`), under
+    the CODEX_HOME the worker gets: the policy's `env` first, then the dispatcher's own."""
+    home = ((worker_env or {}).get("CODEX_HOME") or os.environ.get("CODEX_HOME")
+            or os.path.expanduser("~/.codex"))
     return bool(_SESSION_ID.fullmatch(thread)) and any(
         glob.iglob(os.path.join(glob.escape(home), "sessions", "**", f"rollout-*-{glob.escape(thread)}.jsonl"),
                    recursive=True))

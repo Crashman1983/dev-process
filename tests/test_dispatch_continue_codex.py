@@ -650,38 +650,56 @@ def test_flag_needs_continue_and_off_is_the_previous_release(lab, capsys, home, 
     assert (row["cohort"], row["reason"]) == ("fresh-ineligible", "no-session-id") and "harness" not in row
 
 
-# --- AC-12: the comparison reads the Codex receipt -------------------------------------------------
+# --- AC-12: the comparison names a continued Codex work, never counts it ------------------------
+# DECISION 2026-12-20 lead (code review r2): receipt join cut
 
-def test_continue_comparison_reads_the_codex_receipt(mods, tmp_path):
-    """AC-12: a Codex `continued` launch counts as `continued` only with `verified: true`; unverified
-    is its own `resume-failed` cohort (never `refused-then-fresh`); no receipt is a named `missing`.
-    Claude rows count as before."""
-    mod, out = mods
+def test_continue_comparison_names_codex_continued_missing(mods):
+    """AC-12 (after the cut): a Codex `continued` launch makes its work the named `missing` cohort,
+    whatever its receipt says; claude rows count as before."""
+    mod, _out = mods
     m = mod("mechanisms")
-    records = tmp_path / "records"
-
-    def codex_run(lid: str, verified: bool | None) -> None:
-        ev = records / "codex" / lid
-        ev.mkdir(parents=True)
-        (ev / "launch.json").write_text(json.dumps({"record": {"launch_id": lid}, "continue": {"resume": THREAD}}))
-        if verified is not None:
-            (ev / "terminal.json").write_text(json.dumps({"outcome": "completed", "resume": {
-                "session": THREAD, "thread_id": THREAD, "verified": verified}}))
     rows = [{"kind": "launch", "cohort": "continued", "issue": 1, "branch": "1-a", "launch_id": "a" * 32,
-             "harness": "codex"},
-            {"kind": "launch", "cohort": "continued", "issue": 2, "branch": "2-b", "launch_id": "b" * 32,
-             "harness": "codex"},
-            {"kind": "launch", "cohort": "continued", "issue": 3, "branch": "3-c", "launch_id": "c" * 32,
              "harness": "codex"},
             {"kind": "launch", "cohort": "continued", "issue": 4, "branch": "4-d", "launch_id": "d" * 32},
             {"kind": "launch", "cohort": "resume-failed", "issue": 5, "branch": "5-e", "launch_id": "e" * 32}]
-    codex_run("a" * 32, True)
-    codex_run("b" * 32, False)
-    works = m._continue_works(rows, records)
-    assert works[(1, "1-a")] == "continued" and works[(2, "2-b")] == "resume-failed"
-    assert works[(3, "3-c")] == "missing" and works[(4, "4-d")] == "continued"
-    assert works[(5, "5-e")] == "refused-then-fresh"
-    assert "resume-failed" in m.CONTINUE_COHORTS
+    works = m._continue_works(rows)
+    assert works == {(1, "1-a"): "missing", (4, "4-d"): "continued", (5, "5-e"): "refused-then-fresh"}
+    assert "resume-failed" not in m.CONTINUE_COHORTS
+
+
+def test_codex_receipt_cohort_survives_an_earlier_refusal(mods):
+    """Code r2 finding 3: an earlier refusal of the same work does not mask a later Codex resume —
+    the work stays the named `missing`, never `refused-then-fresh`."""
+    mod, _out = mods
+    m = mod("mechanisms")
+    rows = [{"kind": "launch", "cohort": "refused", "issue": 6, "branch": "6-f", "launch_id": "f" * 32},
+            {"kind": "launch", "cohort": "continued", "issue": 6, "branch": "6-f", "launch_id": "9" * 32,
+             "harness": "codex"}]
+    assert m._continue_works(rows) == {(6, "6-f"): "missing"}
+
+
+def test_missing_receipt_preserves_branch_attribution(mods, monkeypatch):
+    """Code r2 finding 4: one issue on two branches, one of them a named `missing` Codex work — a
+    report reviewed on the missing branch never counts for the other branch's cohort."""
+    import types  # noqa: PLC0415
+
+    mod, out = mods
+    m, d = mod("mechanisms"), mod("dispatch")
+    rows = [{"kind": "launch", "cohort": "continued", "issue": 9, "branch": "9-a", "launch_id": "a" * 32,
+             "harness": "codex"},
+            {"kind": "launch", "cohort": "fresh-ineligible", "issue": 9, "branch": "9-b", "launch_id": "b" * 32}]
+    monkeypatch.setattr(d, "continue_rows", lambda _root: rows)
+    monkeypatch.setattr(d, "phase_usage_details", lambda *_a: [])
+    monkeypatch.setattr(m, "_report_issue", lambda _ctx, _w, issue: issue == 9)
+    monkeypatch.setattr(m, "_on_branch", lambda _ctx, head, branch: head == "h-a" and branch == "9-a")
+    monkeypatch.setattr(m, "_code_rounds", lambda *_a: 1)
+    report = types.SimpleNamespace(unreadable=False, works=["9"], head="h-a",
+                                   findings=[{"sev": "blocker"}, {"sev": "major"}])
+    kpis = types.SimpleNamespace(_shadow_reports=lambda _root: [report])
+    data = m._continue_data(types.SimpleNamespace(root=out, kpis=kpis, kpis_error=None))
+    fresh = data["cohorts"]["fresh"]
+    assert fresh["n"] == 1 and fresh["findings"] is None and fresh["excluded_findings"] == 1, fresh
+    assert data["cohorts"]["missing"]["works"] == ["#9 9-a"], data
 
 
 # --- the dispatch-level fixture ------------------------------------------------------------------
@@ -919,9 +937,9 @@ def test_tier3_codex_plan_review_execute_resumes_with_documented_flags(lab, caps
 # --- code review round 1 ---------------------------------------------------------------------------
 
 def test_comparison_reads_the_real_ledger_writer(lab, capsys, home, monkeypatch):
-    """Code r1 finding 1: the launch writer tags a Codex row `harness: codex`, so the comparison counts
-    it only by its receipt: no receipt is the named `missing` cohort (also when every work is missing,
-    never "no ledger rows"), unverified is `resume-failed`, verified is `continued`."""
+    """Code r1 finding 1, after the r2 cut: the launch writer tags a Codex row `harness: codex`, so the
+    comparison names it in the `missing` cohort (also when every work is missing, never "no ledger
+    rows") and never counts it as `continued`, whatever its receipt says."""
     import types  # noqa: PLC0415
 
     c = CodexWork(lab, capsys, home, monkeypatch)
@@ -932,13 +950,12 @@ def test_comparison_reads_the_real_ledger_writer(lab, capsys, home, monkeypatch)
 
     sys.modules.pop("mechanisms", None)  # this render's module, not another test's
     m = importlib.import_module("mechanisms")
-    records = c.d._records_dir(c.out)
     ctx = types.SimpleNamespace(root=c.out, kpis=None, kpis_error="telemetry off")
-    data = m._continue_data(ctx)
-    assert data["cohorts"]["missing"]["n"] == 1 and data["cohorts"]["continued"]["n"] == 0, data
-    for verified, cohort in ((False, "resume-failed"), (True, "continued")):
-        c.receipt("completed", 0, verified=verified)
-        assert m._continue_works(c.d.continue_rows(c.out), records)[(7, BRANCH)] == cohort
+    for verified in (None, False, True):
+        if verified is not None:
+            c.receipt("completed", 0, verified=verified)
+        data = m._continue_data(ctx)
+        assert data["cohorts"]["missing"]["n"] == 1 and data["cohorts"]["continued"]["n"] == 0, data
     assert rec["resumed"] is True
 
 
@@ -953,17 +970,20 @@ def test_done_from_an_unproven_resume_holds(lab, capsys, home, monkeypatch):
     assert _holds(c, "resume-unproven"), capsys.readouterr()
 
 
-def test_stop_during_mismatch_finalization_wins(sv, tmp_path, monkeypatch):
-    """Code r1 finding 3: a SIGTERM that lands after the supervisor chose `failed` for a mismatch,
-    before it wrote the receipt, ends `interrupted` — the stop wins and can retire the record."""
+@pytest.mark.parametrize("at", ["unclean", "digest"])
+def test_stop_during_mismatch_finalization_wins(sv, tmp_path, monkeypatch, at):
+    """Code r1 finding 3, r2 finding 1: a SIGTERM that lands after the supervisor chose `failed` for
+    a mismatch, before it wrote the receipt — while it reads the worktree or hashes the logs — ends
+    `interrupted`: the stop wins and can retire the record."""
     d, codex, _out, wt, binary = sv
     guard = sys.modules["publish_guard"] if "publish_guard" in sys.modules else __import__("publish_guard")
-    real = guard.unclean
+    owner, name = (guard, "unclean") if at == "unclean" else (codex, "digest")
+    real = getattr(owner, name)
 
-    def late_stop(cwd):
+    def late_stop(*a):
         os.kill(os.getpid(), signal.SIGTERM)  # the supervisor's own handler: `interrupted`
-        return real(cwd)
-    monkeypatch.setattr(guard, "unclean", late_stop)
+        return real(*a)
+    monkeypatch.setattr(owner, name, late_stop)
     ev = tmp_path / "ev"
     ev.mkdir()
     rec = {"invocation": "i" * 32, "phase": "execute", "model": "m", "evidence": str(ev),
@@ -998,3 +1018,20 @@ def test_resume_accepts_the_executable_the_fresh_launch_accepted(lab, capsys, ho
     assert got["rc"] == 0 and any("resuming" in ln for ln in got["out"]), got
     argv = c.launch()["argv"]
     assert argv[0] == str(target.resolve()) and argv[1:3] == ["exec", "resume"], argv
+
+
+def test_codex_continues_with_policy_configured_codex_home(lab, capsys, home, monkeypatch, tmp_path):
+    """Code r2 finding 2: admission looks for the rollout under the CODEX_HOME the worker gets —
+    the policy's `env` first, then the dispatcher's own."""
+    c = CodexWork(lab, capsys, home, monkeypatch)
+    c.ready()
+    worker_home = tmp_path / "worker-codex"
+    moved = worker_home / c.rollout.relative_to(home / ".codex")
+    moved.parent.mkdir(parents=True)
+    c.rollout.rename(moved)
+    p = c.out / "docs/process/model-policy.codex.json"
+    v = json.loads(p.read_text())
+    v["env"] = {**v.get("env", {}), "CODEX_HOME": str(worker_home)}
+    p.write_text(json.dumps(v))
+    got = c.execute()
+    assert got["rc"] == 0 and any("resuming the plan author's session" in ln for ln in got["out"]), got
