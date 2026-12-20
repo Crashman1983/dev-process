@@ -1154,7 +1154,10 @@ def _landing_target(branch: str, default: str, tip: str) -> str | None:
 def _land_from_tip(root: Path, branch: str, default: str, tip: str | None, other: Path | None,
                    route: dict[str, str]) -> bool:
     """M1 sites 1–2: main moves on origin only from `tip` (a lease push), to HEAD or to `L`."""
-    if tip is None or _git("rev-parse", "--verify", "--quiet", _main_ref(default, False)) != tip:
+    if tip is None:
+        print(f"finish: origin/{default}'s tip was not read after the fetch — nothing merged", file=sys.stderr)
+        return False
+    if _git("rev-parse", "--verify", "--quiet", _main_ref(default, False)) != tip:
         print("finish: main moved during the run — run finish again (nothing merged)", file=sys.stderr)
         return False
     target = _landing_target(branch, default, tip)
@@ -1169,8 +1172,9 @@ def _land_from_tip(root: Path, branch: str, default: str, tip: str | None, other
         if not _sh(root, ["git", "push", "-q", lease, "origin", f"HEAD:{dest}"], route):
             if target != head:
                 _sh(root, ["git", "reset", "-q", "--keep", head])
-            print(f"finish: origin's {default} is no longer at {tip[:12]} — the landing is refused, nothing "
-                  "merged; run finish again", file=sys.stderr)
+            print(f"finish: the landing is refused — the push of {default} only from {tip[:12]} failed "
+                  f"(origin moved, or its push hook refused it); {branch} is back at its tip, nothing "
+                  "merged", file=sys.stderr)
             return False
         _observe_landing(root, tip, target, branch)
         _refresh_integration(other, default, target)
@@ -1180,8 +1184,9 @@ def _land_from_tip(root: Path, branch: str, default: str, tip: str | None, other
         if not _sh(root, argv, env):
             return False
     if not _sh(root, ["git", "push", "-q", lease, "origin", f"{default}:{dest}"], route):
-        print(f"finish: origin's {default} is no longer at {tip[:12]} — the landing is refused; origin is "
-              f"unchanged, your local {default} is at {target[:12]}", file=sys.stderr)
+        print(f"finish: the landing is refused — the push of {default} only from {tip[:12]} failed "
+              f"(origin moved, or its push hook refused it); your local {default} is at "
+              f"{target[:12]}", file=sys.stderr)
         return False
     _observe_landing(root, tip, target, branch)
     return True

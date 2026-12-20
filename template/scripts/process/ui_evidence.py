@@ -1420,7 +1420,7 @@ class _Commits:
         the branch adds nothing but git's own merges of integration commits — every commit
         on the first-parent chain C..to is a two-parent merge whose first parent is C or the
         merge before it, whose second parent and every other commit of C..to are ancestors of
-        an integration ref, and whose tree equals `git merge-tree --write-tree` of its own two
+        a remote-tracking integration ref, and whose tree equals `git merge-tree --write-tree` of its own two
         parents with no conflict — and no commit of the leg carries `usability: not usable`.
         Any other shape, or a question git cannot answer, is False (the base)."""
         import check_review  # noqa: PLC0415
@@ -1439,7 +1439,9 @@ class _Commits:
         if not chain or any(len(m) != 3 for m in chain) \
                 or any(chain[i][1] != chain[i + 1][0] for i in range(len(chain) - 1)) or chain[-1][1] != c:
             return False
-        refs = [r for r in check_review.integration_refs(self.root)
+        # remote-tracking integration refs only: a local default could carry unpushed commits
+        refs = [f"refs/remotes/{r}" for r in check_review.integration_refs(self.root) if "/" in r]
+        refs = [r for r in refs
                 if _git(self.root, "rev-parse", "--verify", "-q", "--end-of-options", f"{r}^{{commit}}") is not None]
         if not refs:
             return False

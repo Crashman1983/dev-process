@@ -239,10 +239,11 @@ def test_task0_a_hand_built_landing_passes_the_real_merge_push(render, tmp_path)
 def test_conflicting_rebase_lands_by_merge(render, tmp_path):
     """AC-1: the rebase conflicts, git's merge is clean: finish merges on the branch, judges
     again, and lands `L` with main's old tip as first parent."""
-    out, bare = _project(render, tmp_path, edits=CONFLICT_THEN_CLEAN)
+    out, bare = _project(render, tmp_path, edits=CONFLICT_THEN_CLEAN, hooks=True)
     t = _advance_main(bare, tmp_path, text=MAIN_LINE_TWO)
     r = _land(out, "2")
     assert r.returncode == 0, r.stdout + r.stderr
+    assert "review: OK" in r.stdout + r.stderr  # the installed hook judged the landing
     landed = _remote(bare)
     first, merged = _parents(out, landed)
     assert first == t
@@ -343,12 +344,11 @@ def test_linear_path_refuses_remote_moved_without_fetch(render, tmp_path, reach)
     script = _script(tmp_path, f"git -C '{racer}' fetch -q '{out}' {ref}\n"
                                f"git -C '{racer}' push -q origin {pick}:refs/heads/main\n")
     r = _land(out, "2", script)
-    b = _remote(bare)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert b != _rev(out, "feature") and _git(out, "merge-base", "--is-ancestor", b, "feature",
-                                               check=False).returncode == 0
+    assert r.returncode == 1 and "the landing is refused" in r.stderr, r.stdout + r.stderr
+    b = _rev(out, "side" if reach == "second-parent" else "feature~1")
+    assert _remote(bare) == b
     if reach == "second-parent":
-        assert b == _rev(out, "side") and b not in _first_parents(out, "feature")
+        assert b not in _first_parents(out, "feature")
 
 
 def test_refuses_to_wrap_branch_missing_refreshed_main(render, tmp_path):
@@ -375,25 +375,27 @@ def test_moved_main_refuses_the_landing(render, tmp_path):
     script = _script(tmp_path, f"git -C '{racer}' fetch -q '{out}' feature\n"
                                f"git -C '{racer}' push -q origin FETCH_HEAD:refs/heads/main\n")
     r = _land(out, "1", script)
-    assert r.returncode == 1, r.stdout + r.stderr
+    assert r.returncode == 1 and "the landing is refused" in r.stderr, r.stdout + r.stderr
     tip = _rev(out, "feature")
     assert _remote(bare) == tip and len(_parents(out, tip)) == 1  # the racer's push, no L
     assert _git(out, "status", "--porcelain").stdout == ""
 
 
 def test_local_landing_is_compare_and_swap(render, tmp_path):
-    """AC-9: site 4, the local default moves after T is taken: nothing moves."""
+    """AC-9: site 4, the local default moves right before the update of main: the
+    compare-and-swap refuses and nothing moves."""
     out, _bare = _site(render, tmp_path, "4")
-    script = _script(tmp_path, "git update-ref refs/heads/main HEAD~1\n")
-    r = _land(out, "4", script)
-    assert r.returncode == 1, r.stdout + r.stderr
+    env = _fake_git(tmp_path, 'if [ "$1" = update-ref ] && [ "$2" = refs/heads/main ]; then '
+                              '"$REAL" update-ref refs/heads/main HEAD~1; fi')
+    r = _land(out, "4", env=env)
+    assert r.returncode == 1 and "is no longer at" in r.stderr, r.stdout + r.stderr
     assert _rev(out, "refs/heads/main") == _rev(out, "feature~1")
 
 
 # --- M1: the landing through the real merge push ---------------------------------------
 
-@pytest.mark.parametrize("lane", ["no-lane", "frontend-lane"])
-def test_landing_passes_the_merge_push(render, tmp_path, lane):
+@pytest.mark.parametrize("site,lane", [("2", "no-lane"), ("2", "frontend-lane"), ("1", "no-lane")])
+def test_landing_passes_the_merge_push(render, tmp_path, site, lane):
     """AC-10: `L` passes the installed pre-push and review gate, with the merge certificate of
     the branch's tree reused (the suite runs once, in finish)."""
     probe = tmp_path / "probe"
@@ -404,7 +406,9 @@ def test_landing_passes_the_merge_push(render, tmp_path, lane):
                         "frontend_lane": {"paths": ["frontend/**"], "contract": ["frontend/api/**"], "excluded": ["frontend/auth/**"],
                                          "suite": "true", "screens": ["home"]}})
     out, bare = _project(render, tmp_path, hooks=True, testing=testing)
-    t = _merge_main_by_hand(out, bare, tmp_path, "2")
+    if site == "1":
+        _git(out, "worktree", "add", "-q", str(tmp_path / "main-wt"), "main")
+    t = _merge_main_by_hand(out, bare, tmp_path, site)
     r = _finish(out, "--apply", "--tests")
     assert r.returncode == 0, r.stdout + r.stderr
     landed = _remote(bare)
