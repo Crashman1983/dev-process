@@ -1,10 +1,9 @@
 # Module: git-hooks — local enforcement via pre-commit
 
-The local enforcement pillar. Without CI (or before it runs), git hooks are
-what stands between a rule and a silent violation. This module delegates to
-the standard [pre-commit](https://pre-commit.com) framework instead of a
-custom installer — one less thing to maintain, and a tool contributors
-already know.
+The local enforcement pillar. Without CI (or before it runs), git hooks
+stand between a rule and a silent violation. This module delegates to the
+standard [pre-commit](https://pre-commit.com) framework instead of a custom
+installer.
 
 ## What it ships
 
@@ -46,12 +45,15 @@ python3 scripts/process/install_hooks.py
 
 `pre-commit` manages `.git/hooks` itself and reads ONE config file. A project
 that already had a `.pre-commit-config.yaml` keeps it and adds the process
-hooks to it (BOOTSTRAP, brownfield notes). Carry over the `form-check` entry,
+hooks (BOOTSTRAP, brownfield notes). Carry over the `form-check` entry,
 install the pre-commit stage and verify with `pre-commit run form-check` on
 the intended staged files. Re-run both commands after a
 `copier update`; they are idempotent. A pre-commit pre-push hook without the
 guard is a hard finding of the hook doctor, and the `merge-route` hook
 refuses a push to main the guard did not see.
+
+Optional (Claude): `install_hooks.py --write-lint` adds a non-blocking hook
+showing ruff's findings per edited `*.py` file; `--no-write-lint` removes it.
 
 ## Bypass — sanctioned and otherwise
 
@@ -59,7 +61,7 @@ refuses a push to main the guard did not see.
   `SKIP=no-commit-to-branch git commit …`.
 - Anything else (`--no-verify`, `SKIP=process-gates`) is a skipped gate:
   allowed in an emergency, documented in the commit body (mandatory rule 8),
-  and caught by CI on push anyway.
+  and caught by CI on push.
 - `SKIP=process-gates` does not skip `merge-route`: on a push to main the
   guard still bars plan and review sessions, refuses the skip from any
   dispatched session, needs the owner's reason (`PROCESS_SKIP_REASON="<why>"`,
@@ -112,5 +114,5 @@ the lane is free or the certificate exists; it does not loop on the push.
 
 Hooks are client-side: a clone that never installs them enforces nothing
 locally. CI (the `ci.github: true` adapter plus branch protection) remains the
-enforcement authority; this module is the fast local mirror of it, and — in
+enforcement authority; this module is its fast local mirror, and — in
 a no-CI or `ci.github: manual` setup — the only pillar (`start-here.md`, enforcement wiring).

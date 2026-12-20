@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.136.0 — Beweisen oder abbauen: jeder Mechanismus zeigt, was er fängt und was er kostet
+
+Ein neuer, nur lesender Bericht listet jedes Gate, jede Prüfung, jedes Flag, jeden Pflichtnachweis und jede Review-Regel des Prozesses mit dem, was sie gefangen und gekostet haben, und nennt, wo Daten fehlen, den noch fehlenden Schreiber, sodass Mechanismen anhand von Zahlen statt aus der Erinnerung behalten oder abgebaut werden können. Vier Punkte aus dem vorigen Release sind jetzt verfügbar und werden je Projekt einzeln eingeschaltet: eine Quarantäne für bekannte wackelige Tests beim Branch-Push, eine Controller-Lease, ein sichtbarer Kaltstart mit einem Befehl für eine unbeantwortete Frage und eine automatische Reparatur nach einem blockierten überwachten Review. Reviews können für Gate-Code eine zweite Modellfamilie und einen Mindest-Reviewer verlangen, und ein Blocker nennt jetzt einen roten Test oder sagt, warum es keinen gibt.
+
+Bekannte Grenzen: Der durchgehende Worker, ein lokaler Runner je Phase, der Codex-Paket-Lebenszyklus und die Wiederholung nur der roten Tests im Zug sind vom Owner ins nächste Release verschoben; mehrere kleinere Punkte sind nach der Schnittregel verschoben und im CHANGELOG aufgeführt. Das Blocker-Feld wird dort durchgesetzt, wo der Bericht entsteht, nicht erst beim Attest.
+
 ## v2.135.0 — Autopilot: jeder Zustand hat einen nächsten Schritt, Prüfungen laufen einmal
 
 Der Dispatcher kann freigegebene Arbeit jetzt weiter selbst tragen: Jeder Zustand, den er erreicht, geht weiter, wartet mit Absicht oder zeigt einen Halt mit Grund auf dem Tower-Board, sodass nichts mehr still endet. Jeder neue Schritt ist Opt-in und wird je Projekt einzeln eingeschaltet: eine Verweildauer je Zustand, eine automatische Reparatur nach einem roten Zug-Abwurf, die Veröffentlichung eines Execute aus der Sandbox durch den Controller, eine anpassbare Zuggröße, Belege, die spätere Stationen lesen, statt dieselben Tests erneut laufen zu lassen, und ein Schirm, der erst nach einem frischen Integrationslauf schließt. Pläne und Fixes werden an der Quelle geprüft: Ein Fix, der ein Akzeptanzkriterium fallen lässt, oder ein Akzeptanztest, der schon auf der Basis grün ist, wird vor dem Review gemeldet. Kein Weg liest mehr als vorher; Review-Wege tragen bis zu 32 Wörter mehr für die Planqualitäts-Hinweise.

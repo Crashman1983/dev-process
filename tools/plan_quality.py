@@ -19,6 +19,9 @@ plans under `docs/analysis/` and their fix rounds (MAINTAINING.md, "Weg einer Ä
   at the blocked commit is gone at HEAD without a strike or a `REPLAN … rebuild` naming
   it; each test the plan's new `ROOT-CAUSE` lines name stands and runs green (`uv run
   pytest`); a blocking review report (`--report`) that names a test needs one named.
+  Each blocker of that report (a `sev=blocker` FINDING line or a `**BLOCKER` item) ends
+  its title with `— red: <path>::<test>` or `— no red test: <one sentence>` (C6); the
+  mode prints `blockers <n>, naming a test <m>` (m counts `red:` clauses only).
 - `ac-base`: each criterion's test fails at the merge base with an assertion and passes
   at HEAD, run with `uv run pytest`; the plan is read at HEAD. The plan's AC table under
   `## Acceptance and independent enforcement` is read as the criteria section. No
@@ -50,8 +53,14 @@ def facts(root: Path, rel: str, text: str, base: str) -> list[str]:
 
 def fix(root: Path, rel: str, blocked: str, report: str | None) -> list[str]:
     import fix_check
-    return fix_check.check(root, blocked=blocked, block_report=report, run=True, paths=(rel,),
-                           stacks=[STACK], rewrite=normalized).findings
+    found = fix_check.check(root, blocked=blocked, block_report=report, run=True, paths=(rel,),
+                            stacks=[STACK], rewrite=normalized).findings
+    if report is not None:
+        import attest_evidence
+        n, red = attest_evidence.blocker_counts(report)
+        print(f"blockers {n}, naming a test {red}", file=sys.stderr)
+        found += [f"blocker field: {p}" for p in attest_evidence.blocker_field_problems(report)]
+    return found
 
 
 # this repository's plans title their criteria section so; the shared parser reads it as one

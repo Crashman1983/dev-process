@@ -2608,6 +2608,9 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
         table["vetoable"] = vetoable(root)
     if "board" in need:
         table["board"] = board(root)
+        from dispatch import lease_view  # noqa: PLC0415
+        if (lease := lease_view(root)) is not None:  # A1: no lease file, the board is the base's
+            table["lease"] = lease
     if show_examples:
         table["owner_examples"] = owner_examples(root, ref, inventory, remote=remote)
     if "sessions" in need:
@@ -2676,7 +2679,7 @@ def build(root: Path, stale_minutes: int = 60, *, remote: bool = False,
     if controller is not None:
         table["controller"] = controller
     if sections:
-        return {k: table[k] for k in sections if k in table}
+        return {k: table[k] for k in (*sections, *(("lease",) if "board" in sections else ())) if k in table}
     return table
 
 
@@ -2709,13 +2712,21 @@ def render(table: dict) -> str:
             lines.append(f"  - {s['branch']}: {s['phase']} #{s['issue']} {s['model']} {s['where']} "
                          f"{s['state'].upper()}"
                          + (f" · {s['minutes_since_output']} min ago: {s['last_output'][-100:]}" if s['last_output'] else ""))
+    if lease := table.get("lease"):
+        lines.append("controller lease: unreadable — " + lease["unreadable"] if "unreadable" in lease else
+                     f"controller lease: {lease.get('harness')}/{lease.get('session')} gen {lease.get('generation')}"
+                     + (f" via {lease['channel']}" if lease.get("channel") else " (no channel)")
+                     + (" live" if lease.get("live") else " (not live: nobody holds it)"))
     if held := table.get("board"):
         lines.append(f"board — open holds ({len(held)}):")
         for h in held:
             detail = h.get("detail")
             why = (detail.get("why") or detail.get("state") or "") if isinstance(detail, dict) else (detail or "")
+            gens = ",".join(str(x.get("generation")) for x in h.get("deliveries") or [])
+            acks = ",".join(str(x.get("generation")) for x in h.get("acks") or [])
             lines.append(f"  - {h['id']} [{h.get('reason')}] {h.get('scope')}" + (f": {str(why)[:160]}" if why else "")
-                         + ("" if (h.get("delivery") or {}).get("ok") else " (board only)"))
+                         + ("" if (h.get("delivery") or {}).get("ok") else " (board only)")
+                         + (f" · delivered gen {gens}" if gens else "") + (f" · ack gen {acks}" if acks else ""))
             if isinstance(detail, dict) and detail.get("command"):  # the action, as the JSON names it
                 lines.append(f"      run: {detail['command']}")
     live = [v for v in table.get("vetoable") or [] if v.get("state") in ("open", "unknown")]
