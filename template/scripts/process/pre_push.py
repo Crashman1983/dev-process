@@ -834,7 +834,8 @@ def _quarantine(root: Path, cfg: dict, klass: str, updates: list, changed) -> di
     for entry, problem in invalid:
         _say(f"quarantine: {flakes._entry_name(entry)} skips nothing — {problem}")
     return {"entries": valid, "touched": None if changed is None else frozenset(changed),
-            "pushing": frozenset(pushing)}  # the accept re-checks the entries against it
+            "pushing": frozenset(pushing),  # the accept re-checks the entries against it
+            **({"uv": True} if flakes.quarantine_uv_armed(cfg) else {})}  # v2.139 E: the uv form
 
 
 ARMED_CONTEXT_ENV = merge_route.ARMED_CONTEXT_ENV
