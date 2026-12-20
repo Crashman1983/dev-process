@@ -408,3 +408,18 @@ def test_a_relock_of_an_ignored_lock_takes_the_ladder(render, tmp_path, monkeypa
            "during the run" in said, said
     assert not [e for e in q_ledger(out) if e.get("event") == "suppressed"]
     assert q_stores(out) == before
+
+
+def test_a_nonregular_lock_keeps_the_ladder_bounded(tmp_path):
+    """Code review r2: a FIFO (or a link) at `uv.lock` is never read; the fingerprint is
+    None, so the step takes the ladder instead of blocking the hook."""
+    _arm()
+    flakes = _mod("flakes")
+    root, _env = _tree(tmp_path)
+    assert flakes.uv_state(ARGV, root, root=root) is not None
+    os.mkfifo(root / "uv.lock")
+    assert flakes.uv_state(ARGV, root, root=root) is None
+    (root / "uv.lock").unlink()
+    (tmp_path / "real.lock").write_text("x")
+    os.symlink(tmp_path / "real.lock", root / "uv.lock")
+    assert flakes.uv_state(ARGV, root, root=root) is None

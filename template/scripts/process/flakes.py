@@ -1586,8 +1586,13 @@ def uv_state(argv, cwd: Path, *, root: Path):
     for d in (here, *here.parents):
         if d != top and top not in d.parents:
             break
+        lock = d / "uv.lock"
         try:
-            locks.append((str(d), hashlib.sha256((d / "uv.lock").read_bytes()).hexdigest()))
+            if not stat.S_ISREG(os.lstat(lock).st_mode):  # a FIFO or link never blocks the hook (r2)
+                return None
+            fd = os.open(lock, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as fh:
+                locks.append((str(d), hashlib.sha256(fh.read()).hexdigest()))
         except FileNotFoundError:
             locks.append((str(d), None))
         except OSError:
