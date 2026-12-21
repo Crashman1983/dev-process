@@ -5679,7 +5679,10 @@ def test_quick_execute_still_offers_an_explicit_self_check_without_phase_proof(
                  f"verdict=pass round=1 base={base} head={head}\n", "self-check")
     tip = _git(wt, "rev-parse", "HEAD").stdout.strip()
     _git(wt, "push", "-q", "origin", "7-work")
-    d._report.write_report(root, "review-pass", issue=7, note="", worker="7-work", model="fixture")
+    # the run's own line (v2.142: a current worker stamps its run id; an id-less line of the
+    # start second is never lent)
+    d._report.write_report(root, "review-pass", issue=7, note="", worker="7-work", model="fixture",
+                           run_id=rec.get("run_id"))
     offered = []
 
     def offer(root, *, branch, tip):

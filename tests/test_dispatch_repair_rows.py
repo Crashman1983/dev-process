@@ -452,7 +452,10 @@ def test_a_re_offer_at_a_closed_tip_holds_visibly(world):
     w.owner_stop()
     assert w.d.start(w.out, issue=5, phase="review", tier=2, branch="b5", title=None, dry_run=False) == 0
     w.kill_workers()
-    w.d._report.write_report(w.out, "review-pass", issue=5, note="", worker="b5")
+    # the re-review's own line (v2.142: stamped by a current worker; id-less in the start second
+    # it would never be lent)
+    w.d._report.write_report(w.out, "review-pass", issue=5, note="", worker="b5",
+                             run_id=w.d._load_record(w.out, "b5")[1].get("run_id"))
     w.tick()
     w.tick()
     if w.armed:
