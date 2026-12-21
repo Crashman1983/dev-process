@@ -323,3 +323,5 @@ def _outside_ci(monkeypatch):
     # …and its run id (v2.142): a test that sets PROCESS_WORKER would stamp the outer run's id
     # on its own lines, and a test record's `session_report` would skip them as another run's
     monkeypatch.delenv("PROCESS_RUN_ID", raising=False)
+    # …and the slot lock its parent holds for a hand-over (v2.142): a test's report takes its own
+    monkeypatch.delenv("PROCESS_SLOT_LOCK_HELD", raising=False)

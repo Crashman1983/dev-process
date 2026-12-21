@@ -259,7 +259,8 @@ def append_report(root: Path, record: dict, *, slot_lock: bool = True) -> None:
     if p is None:
         raise SystemExit("report: not a git clone — nowhere shared to write")
     worker = record.get("worker")
-    if not (slot_lock and record.get("state") in STEWARD_STATES and isinstance(worker, str) and worker):
+    if not (slot_lock and record.get("state") in STEWARD_STATES and isinstance(worker, str) and worker) \
+            or os.environ.get("PROCESS_SLOT_LOCK_HELD") == worker:  # the parent holds it for this line (CR r3 B2)
         _append_report(p, record)
         return
     here = str(Path(__file__).resolve().parent)

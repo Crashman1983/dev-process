@@ -169,6 +169,8 @@ OPTIONAL_CELLS = ("build", "fix")
 PLAN_REVIEW_CELL = "plan_review"
 POLICY_CELLS = (*PHASES, *OPTIONAL_CELLS, PLAN_REVIEW_CELL)
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")  # the reasoning-effort levels a cell may name
+REMOTE_HANDOVER_TIMEOUT_S = 300  # a synchronous remote hand-over command (`remote: true`, no runner)
+SLOT_LOCK_HELD_ENV = "PROCESS_SLOT_LOCK_HELD"  # report.py's: the parent holds this branch's slot lock
 STRIP_ENV_PREFIXES = ("CLAUDECODE", "CLAUDE_CODE_", "ANTIGRAVITY_")  # a nested session must not inherit the steward's identity
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]|\r")
 
@@ -1842,7 +1844,11 @@ def _forget_record(root: Path, listed: dict) -> str | None:
         if current.get("tmux_window") and seen.get("state") != "gone":
             _tmux("kill-window", "-t", current["tmux_window"])
         drop_grant_file(current)
-        return None if _slot_cas(root, branch, current, None) else "another run holds its slot since it was listed"
+        try:
+            gone = _slot_cas(root, branch, current, None)
+        except OSError as exc:  # as the base: one record that cannot be removed never aborts the rest
+            return f"its record could not be removed ({exc})"
+        return None if gone else "another run holds its slot since it was listed"
 
 def worktree_entries(root: Path) -> list[dict]:
     """Every worktree git knows, in its order: path, branch (None when detached),
@@ -4362,18 +4368,25 @@ def launch(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
     want, got = _launch_order(spec), tuple(name for name, _hook in spec.hooks)
     if got != want:
         raise ValueError(f"launch: the hooks {list(got)} are not this arm's {list(want)}")
-    if spec.runner != "cold-start" and isinstance(spec.rec, dict):  # v2.142: fail closed (CR r1 B2)
-        if not spec.rec.get("run_id"):  # every published run names its own id
-            spec.rec["run_id"] = uuid.uuid4().hex
-            if isinstance(spec.extra, dict):
-                spec.extra.setdefault("PROCESS_RUN_ID", spec.rec["run_id"])
-        if spec.admitted is None:  # no start admitted a slot: it must be empty
-            spec.admitted = SlotAdmission(None, None)
+    _fail_closed(spec)
     try:
         return _launch_arm(root, spec)
     except _SlotChanged as exc:  # v2.142 (C3): the slot moved since admission — nothing spawned or written
         print(str(exc), file=sys.stderr)
         return 3
+
+
+def _fail_closed(spec: LaunchSpec) -> None:
+    """v2.142 (CR r1 B2, r3 B3): nothing admitted means the slot must be empty, and every
+    published run names its own id — whether the record came with the spec or a hook built it."""
+    if spec.runner == "cold-start":
+        return
+    if spec.admitted is None:
+        spec.admitted = SlotAdmission(None, None)
+    if isinstance(spec.rec, dict) and not spec.rec.get("run_id"):
+        spec.rec["run_id"] = uuid.uuid4().hex
+        if isinstance(spec.extra, dict):
+            spec.extra.setdefault("PROCESS_RUN_ID", spec.rec["run_id"])
 
 
 def _launch_arm(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
@@ -4385,6 +4398,7 @@ def _launch_arm(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
     step = _run_hooks(spec, spec.hooks[:len(_PRE_LAUNCH_ORDER)])
     if isinstance(step, LaunchRefusal):
         return step
+    _fail_closed(step)  # the record the hooks built, before the spawn's admission check
     _launch_fields(step)
     return _launch_supervised(root, step) if step.supervised else _launch_local(root, step)
 
@@ -4438,8 +4452,10 @@ def _launch_remote_run(root: Path, spec: LaunchSpec) -> int:
     with _fallback_launch(root, rec, None, spec.admitted):  # C3: spawn and record in one lock section
         try:
             _spawn_mark()  # a hand-over that timed out or failed may still have started the session
-            r = subprocess.run(spec.argv, cwd=root, capture_output=True, text=True, timeout=300,
-                               env=git_environment(_worker_env(spec.extra)))
+            # v2.142 (CR r3 B2): the hand-over runs while this start holds the branch lock; a
+            # report it writes for the branch is appended on that lock's behalf, never waiting on it
+            r = subprocess.run(spec.argv, cwd=root, capture_output=True, text=True, timeout=REMOTE_HANDOVER_TIMEOUT_S,
+                               env=git_environment({**_worker_env(spec.extra), SLOT_LOCK_HELD_ENV: branch}))
         except (OSError, subprocess.TimeoutExpired) as exc:
             print(f"dispatch: remote start failed: {exc}", file=sys.stderr)
             return 1
@@ -9259,6 +9275,8 @@ def session_report(rec: dict, reports: list[dict]) -> dict | None:
             if r["run_id"] != run_id:
                 continue
             floor = started
+        elif r.get("state") in _report.STEWARD_STATES:  # CR r3 B1: a steward's id-less block or
+            floor = started  # failure of the start second holds as on the base — at worst the predecessor's
         else:
             floor = started + 1 if run_id else started
         if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= floor \

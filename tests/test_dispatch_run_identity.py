@@ -1437,3 +1437,125 @@ def test_retirement_rereads_liveness_under_the_lock(reap_world, monkeypatch, cap
         assert f"{branch} record kept" in said, said
 
 
+
+
+# --- code review r3 (the cap) -----------------------------------------------------------------------
+
+def _steward_in_start_second(p, b: dict, state: str = "blocked") -> dict:
+    """A steward's id-less line (`report.py blocked --by steward`, no PROCESS_RUN_ID) stamped
+    in B's start second."""
+    row = {"worker": BRANCH, "branch": BRANCH, "phase": "execute", "state": state, "by": "steward",
+           "epoch": int(b["started"]), "note": "steward: hold this branch", "model": "m", "issue": 7,
+           **({"blocked_class": "other"} if state == "blocked" else {})}
+    p.d._report.append_report(p.out, row)
+    return row
+
+
+def test_a_steward_block_in_the_start_second_holds_after_a_push(probe):
+    """CR r3 B1: B's worker reports `pushed` (with B's run id) and the steward then blocks
+    id-less, both in B's start second. As on the base the block is B's latest report: the
+    chain does not advance B (no review)."""
+    p = probe
+    b = _ended_silent(p)
+    pushed = {"worker": BRANCH, "branch": BRANCH, "phase": "execute", "state": "pushed",
+              "epoch": int(b["started"]), "note": "", "model": "m", "issue": 7, "run_id": b["run_id"]}
+    p.d._report.append_report(p.out, pushed)
+    _steward_in_start_second(p, b)
+    got = p.d.session_report(b, p.d._report.read_reports(p.out))
+    print("OBSERVED", got)
+    assert (got or {}).get("state") == "blocked", f"RED: the steward's start-second block is dropped — {got}"
+    p.tick()
+    rec = p.record()
+    assert rec and rec["invocation"] == b["invocation"] and p.reviews() == 0, (rec, p.reviews())
+
+
+def test_a_steward_block_as_the_only_report_refuses_a_drained_start(probe):
+    """CR r3 B1: the steward's id-less `blocked` in B's start second is B's only report. C7
+    sees it: a drained plain execute row is refused and B's record stays."""
+    p = probe
+    b = _ended_silent(p)
+    _steward_in_start_second(p, b)
+    _queue_execute(p)
+    p.tick()
+    got = _drained_over(p, b)
+    print("OBSERVED", got)
+    assert not got["replaced"], f"RED: the drain replaced B, which the steward blocked in its start second — {got}"
+
+
+def test_a_synchronous_handover_reports_without_waiting_on_its_own_lock(lab, capsys, tmp_path, monkeypatch):
+    """CR r3 B2: the remote hand-over command (`remote: true`, no runner) runs while the start
+    holds the branch lock, and synchronously writes `report.py failed` for its branch. The
+    report is appended on the parent's behalf: the start finishes well under the timeout."""
+    out, d, _codex, spy, _norm = lab()
+    script = tmp_path / "start-cloud.py"
+    script.write_text(f"#!{sys.executable}\nimport subprocess, sys\n"
+                      f"r = subprocess.run([sys.executable, {str(out / 'scripts/process/report.py')!r}, 'failed', "
+                      f"'--worker', sys.argv[1], '--issue', '7', '--model', 'm', '--note', 'hand-over: no host'], "
+                      f"cwd={str(out)!r})\nprint('session-abc')\nraise SystemExit(r.returncode)\n")
+    script.chmod(0o755)
+    seam._remote(out, script, None)
+    monkeypatch.setattr(d, "REMOTE_HANDOVER_TIMEOUT_S", 8)
+    t0 = time.monotonic()
+    run = seam._start(d, spy, capsys, root=out, issue=7, phase="review", tier=2, branch="7-seam")
+    took = time.monotonic() - t0
+    print("OBSERVED", took, run)
+    assert took < 6 and run["rc"] == 0, f"RED: the hand-over waited on its own branch lock — {took:.1f}s {run}"
+    assert [r["state"] for r in d._report.read_reports(out) if r.get("worker") == "7-seam"][-1:] == ["failed"]
+
+
+def test_a_hook_built_record_is_admitted_before_the_spawn(lab, capsys, tmp_path):
+    """CR r3 B3: a local spec whose `record` hook builds `rec`. Over an occupied slot: rc 3,
+    nothing spawned, the record stays. Over an empty one: published with a 32-hex run id."""
+    out, d, _codex, spy, _norm = lab()
+
+    def spec():
+        s = seam._seam_spec(d, out, tmp_path)
+        built, s.rec = s.rec, None
+
+        def record(sp):
+            sp.rec = dict(built)
+            return sp
+        s.hooks = tuple((n, record if n == "record" else h) for n, h in s.hooks)
+        return s
+    other = {"branch": "7-seam", "issue": 7, "phase": "execute", "started": 1, "run_id": "e" * 32}
+    with d._review_slot_lock(out, "7-seam"):
+        d._write_record(out, "7-seam", other)
+    seam.SPAWN_RUN_IDS.clear()
+    rc = d.launch(out, spec())
+    on_file = json.loads(d._record_path(out, "7-seam").read_text())
+    print("OBSERVED", rc, on_file, spy.calls)
+    assert on_file == other and rc == 3 and spy.calls == [], f"RED: a hook-built launch spawned over B — {rc}"
+    with d._review_slot_lock(out, "7-seam"):
+        d._record_path(out, "7-seam").unlink()
+    assert d.launch(out, spec()) == 0
+    rec = json.loads(d._record_path(out, "7-seam").read_text())
+    assert re.fullmatch(r"[0-9a-f]{32}", rec.get("run_id") or ""), f"RED: published without a run id — {rec}"
+
+
+def test_an_unlink_that_fails_never_aborts_the_reap(reap_world, monkeypatch, capsys):
+    """CR r3 B5: retiring a merged branch's record raises PermissionError on its unlink. As on
+    the base the record is kept and named, and the reap runs to its end."""
+    out, d = reap_world
+    wt = out.parent / "wt-7-perm"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "7-perm", str(wt), "main"], cwd=out, check=True)
+    (wt / "perm.txt").write_text("x\n")
+    subprocess.run(["git", "add", "-A"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "perm"], cwd=wt, check=True)
+    subprocess.run(["git", "merge", "-q", "--ff-only", "7-perm"], cwd=out, check=True)
+    rec = _ended_on(d, out, "7-perm", wt)
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **k):
+        if self == d._record_path(out, "7-perm"):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_unlink(self, *a, **k)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    try:
+        removed = d.auto_reap_worktrees(out)
+    except OSError as exc:
+        removed = f"RED: the reap aborted — {exc!r}"
+    monkeypatch.undo()
+    said = capsys.readouterr().err
+    print("OBSERVED", removed, said)
+    assert removed == ["7-perm"], removed
+    assert _on_file(d, out, "7-perm") == rec and "7-perm record kept" in said, said

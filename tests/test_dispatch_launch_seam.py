@@ -92,6 +92,8 @@ def _process_env(env: dict | None) -> dict:
     got = {k: v for k, v in sorted((env or {}).items()) if k.startswith("PROCESS_")}
     if "PROCESS_RUN_ID" in got:
         SPAWN_RUN_IDS.append(got.pop("PROCESS_RUN_ID"))
+    if "PROCESS_SLOT_LOCK_HELD" in got:  # v2.142: the remote hand-over's only, naming its branch
+        assert got.pop("PROCESS_SLOT_LOCK_HELD") == got.get("PROCESS_WORKER"), got
     return got
 
 
@@ -99,6 +101,7 @@ def _handover_env(mark: Path, rec: dict) -> dict:
     """The remote hand-over's own captured environment, its PROCESS_RUN_ID asserted and dropped."""
     got = json.loads(mark.read_text())
     assert got["env"].pop("PROCESS_RUN_ID", None) == rec.get("run_id")
+    assert got["env"].pop("PROCESS_SLOT_LOCK_HELD", None) == rec.get("branch")  # v2.142 (CR r3 B2)
     return got
 
 
