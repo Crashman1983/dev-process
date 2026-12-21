@@ -166,10 +166,9 @@ def test_i1_owner_stop_and_restart_between_judgement_and_stop(world):
     w.mp.setattr(w.d, "_chain_offer", offer)
     w.tick()
     alive = {r["phase"] for r in w.d.records(w.out) if r["branch"] == "b5" and r["alive"]}
-    if w.armed:
-        assert w.reviews() == 0 and alive == {"execute"}  # the replacement lives, no stale successor
-    else:  # base: the chain stops the owner's replacement and launches the stale successor
-        assert w.reviews() == 1 and alive == {"review"}
+    # the replacement lives, no stale successor — armed (the handoff's re-read) and, since v2.142
+    # (C4: the chain's stop takes the run it judged), unarmed too: the base stopped the replacement
+    assert w.reviews() == 0 and alive == {"execute"}
 
 
 def test_i1_veto_after_handoff_before_drain(world):
@@ -682,8 +681,8 @@ def test_owner_effect_through_the_chain_with_a_stop_at_the_retirement(world, eff
         w.mp.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("execute", (), False, True))
         w.mp.setattr(oq, "return_brief", lambda _v: brief)
     else:
-        w.d._report.write_report(w.out, "blocked", issue=5, note="which name?", worker="b5",
-                                 blocked_class="decision")
+        w.d._report.write_report(w.out, "blocked", issue=5, note="which name?", worker="b5",  # the worker's own
+                                 blocked_class="decision", run_id=w.d._load_record(w.out, "b5")[1].get("run_id"))
         w.mp.setattr(w.d, "reversible_owner_questions_only", lambda *_a, **_k: True)
         w.mp.setattr(oq, "proceed_state", lambda *_a, **_k: oq.ProceedState("resume", "0123456789"))
         w.mp.setattr(oq, "_proceeded_option", lambda *_a, **_k: "A")
