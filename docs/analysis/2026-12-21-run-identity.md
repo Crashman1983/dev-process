@@ -6,7 +6,7 @@ Release plan (single stream), 2026-12-21. Status: **plan only**. This document a
 - **Tier:** 3. It changes who may write or remove a branch's dispatch record, which report counts as a run's own, the lock every record writer takes, and one drain admission rule. It is **on by default, with no flag** (owner).
 - **Route:** per [MAINTAINING.md, "Weg einer Änderung"](../../MAINTAINING.md#weg-einer-änderung): a Codex plan review in a fresh session (at most 2 rounds), a Codex code review in a fresh session (at most 3 rounds); Claude builds and fixes.
 - **Plan review** round 1 blocked with 6 findings. Each is answered below; see "Plan review round 1" and Decisions. Round 2 is the cap.
-- **First cut:** C5b, the report stamping (see Cut rule). The four races stay closed without it: race 4 is closed by C5a's start-second rule. The lock-free mutators (C6) are core and are not cut (plan review round 1, finding 6).
+- **First cut:** C5b, the report stamping (see Cut rule). The four races stay closed without it: race 4 is closed by C5a's read-time rule (an id-less line in the start second is never lent). The lock-free mutators (C6) are core and are not cut (plan review round 1, finding 6).
 
 ## Owner's scope
 
@@ -216,14 +216,19 @@ These comparators stay as they are, deliberately:
 
 ### C5 · A run's own report
 
-#### C5a · The start second belongs to one run (always on)
+#### C5a · An id-less line in the run's start second is never lent (always on)
 
-- In `_start`, under START, right before `started_at` is taken (`dispatch.py:5144`), admission reads the branch's report lines (`_report.read_reports(root)`, the local stream and the fetched refs, no network). If a line of the branch carries the current second as its epoch, admission sleeps to the next whole second and takes `started_at` then. If the stream cannot be read, it sleeps one second.
-- The remote record takes `started_at` too, in place of its own `int(time.time())` (`dispatch.py:5381`), so the rule covers it.
-- Every line visible at admission then has an epoch strictly below the run's `started`, and the base's epoch rule in `session_report` already excludes it. This holds for every reporter version that writes to this clone: a worker in a worktree reused from before a copier update (plan review round 1, finding 4), a local steward line, a dispatch line. A line written on this host after admission in that second can only be the new run's own, the steward's, or a dispatch line for this run.
-- **Its bound.** A line from another host that is fetched only after admission, or one stamped by a skewed clock, is not seen by the wait. If it is id-less and lands in the run's start second, it is lent as on the base. C5b closes that for stamped reporters; for an id-less remote reporter it stays open (Risks).
-- LEAD READING of the lead's direction for finding 4 ("lent only when unambiguous"). Ambiguity arises only from a line that already stands in the start second, and the wait removes that case. The run then reports `no-report` until its own line arrives, which is an idle row; it never advances. Rejected: handing workers the dispatcher's own reporter path. That changes every worker prompt, and with it the launch-seam goldens' prompt digests, and it does not reach remote workers.
-- The cost is at most one second of waiting under START, and only for a start in the same second as a visible line of its branch. An unconditional wait would also close the fetched-later case, but it would add up to one second to every start, including every test start; it is rejected for that cost.
+Superseded at plan review round 2 (the cap): the start-second wait is removed (findings 1 and 2 of round 2). In its place, a read-time rule:
+
+- **`session_report`** (`dispatch.py:8982`): for a record that carries `run_id`, a line **without** `run_id` is selected only if its epoch is strictly greater than the record's `started` second. A same-second id-less line is ambiguous (it may be the predecessor's, from a reporter in a worktree reused from before an update) and is never lent. For a record without `run_id` (legacy), the base's `epoch >= started` rule stands.
+- `started` is never shifted, so `execute_publish.steward_held`'s epoch filter sees exactly the base's lines (round 2, finding 1 cannot arise).
+- Cost: a run whose own id-less line lands in its start second is read as `no-report` until a later line. That is an idle row; it never advances or stops anything. A current reporter stamps `run_id` (C5b) and is selected by id regardless of second.
+
+#### C3a · The slot and its report as admitted (always on)
+
+- Admission records, beside `slot_expect`, the occupant's newest own report identity (`session_report` over the reports without train-written lines, or none).
+- Under the branch lock right before the spawn or the record write (C3), the start re-reads it. If the occupant's newest own report differs from the admitted one, the start refuses: `_SlotChanged`, rc 3, nothing is written or spawned. A drained row waits under `launch-refused`; a foreground start prints the reason (round 2, finding 2: a late `review-pass` of A appended by `handoff` after B's admission).
+- The same lock section and both checks (C3a and C7's second check) also guard **`codex_refused`'s write** (`dispatch.py:5254-5259`): a provider refusal record is written only if the slot and its report are as admitted (round 2, finding 3).
 
 #### C5b · Reports carry the run id; `session_report` respects it (first cut)
 
@@ -385,7 +390,7 @@ These comparators stay as they are, deliberately:
 ## Tasks, in order
 
 1. **Red first.** Move the probe tests (adapted as above) and write AC-5 to AC-17. See each fail on the base for the property its row names (`tools/plan_quality.py ac-base`).
-2. **C1, C2, C5.** The run id, the comparator, the start-second rule, report stamping, `session_report` and `steward_held` (AC-4, AC-5, AC-6, AC-15, AC-16).
+2. **C1, C2, C5.** The run id, the comparator, the read-time start-second rule, report stamping, `session_report` and `steward_held` (AC-4, AC-5, AC-6, AC-15, AC-16).
 3. **C3, C4.** The reentrant slot lock, `_slot_cas`, the always-locked publication and the expected-run stops (AC-1, AC-2, AC-7, AC-8, AC-9). Then the golden harness edits, with the goldens green.
 4. **C7.** The drain rule at admission and under the lock, and the bound resume (AC-3, AC-11, AC-13, AC-14).
 5. **C6.** The mutators, the bounded reap and the orphan pass (AC-7, AC-8, AC-10, AC-17).
@@ -403,10 +408,10 @@ These comparators stay as they are, deliberately:
 - **Regression from default ON (the main risk).** Every changed site is listed in C1–C7, and every other site is byte-identical. Each kind of change has its own guard: the goldens pin argv, environment, record and output; the compatibility guard pins old records; the narrow selection covers chain, queue, repair, continue, carry, owner questions, tower and publication. The full suite runs in CI before merge.
 - **A stop now waits for a start's spawn on the same branch.** For a remote run this is up to the hand-over's 300 s timeout (`dispatch.py:4384`). The chain's handoff of that branch waits as well. A stop that used to find no record ("not started by this tool") now finds the record and removes it. Other branches are unaffected.
 - **The steering claim publish now runs under the branch lock** for a non-fallback supervised start (seconds of network time). It already ran under START.
-- **The start-second wait** (C5a) delays a start by up to one second when a line of its branch stands in that second. Existing tests that write a line and start in the same second, expecting the new run to read it as its own, would turn red. They are read case by case: such a test asserts the race-4 lending itself.
+- **The start-second rule** (C5a, read time) no longer lends an id-less line in a run's start second to a record with `run_id`. Existing tests that write an id-less line and start in the same second, expecting the new run to read it as its own, would turn red. They are read case by case: such a test asserts the race-4 lending itself.
 - **What C5a leaves open:**
-  - A steward line written after admission, in the run's start second, is read as the run's own, as on the base. That is the steward's word on the branch and holds.
-  - An id-less line from another host (an older template there) that is fetched after admission, or stamped by a skewed clock, can still land in the start second and be lent, as on the base. With C5b, a current template's worker stamps its line and the filter closes it.
+  - An id-less steward line in the run's start second is not lent to the run (C5a). It still holds publication through `steward_held`'s branch-wide part, which reads it unchanged; a steward line in any later second is lent as on the base.
+  - An id-less line from another host (an older template there) in a later second than the run's start is lent as on the base; a skewed clock can still place a predecessor's line there. With C5b, a current template's worker stamps its line and the filter closes it.
 - **A steward who queued a row by hand over a `blocked` or `failed` run** now sees it wait (`launch-refused`) until `dispatch stop <branch>`. That is visible and is the point of race 3. Existing tests that relied on the overwrite would turn red in the narrow selection and are read case by case, never rewritten to pass.
 - **`forget_branch` waits up to 60 s** for a busy slot before it holds `reap-busy`, but only from `finish.py` and `train.py`. The reap inside `_start` and the chain makes a single try, so START never waits on a branch lock; a busy record is named on stderr and retried by the orphan pass.
 - **The orphan pass and `tidy.py` now retire dead records** whose worktree is gone and whose branch is merged with commits of its own. A test that keeps such a record on purpose would see it go; it is read case by case.
@@ -421,13 +426,13 @@ These comparators stay as they are, deliberately:
   - the stamped dispatch lines;
   - the `run_id` filter in `session_report` and in `steward_held`'s worker part.
 
-  With it go AC-6 and AC-5's `PROCESS_RUN_ID` assertion. AC-4 stays green through C5a, because B's `started` moves past the second of A's line.
+  With it go AC-6 and AC-5's `PROCESS_RUN_ID` assertion. AC-4 stays green through C5a: A's same-second line is never lent to B.
 - What the cut keeps:
   - Race 4 stays closed by C5a for every line visible at admission. The cross-host bound in Risks then also covers current reporters.
   - `steward_held`'s same-epoch tie rule stays, so AC-15 stays green.
   - The golden harness then strips only `run_id`, and the environments are compared unchanged.
 - C6 is core and is never cut (finding 6). AC-8 has no allowlist, and AC-7 drives every path it names.
-- C1–C4, C5a, C6 and C7 ship whole. Each closes a race or a round-1 finding, or holds the invariant. If they do not converge at plan review round 2, the release is cut whole and rolls, and the reason is recorded here and in the release notes.
+- C1–C4, C3a, C5a, C6 and C7 ship whole. Each closes a race or a round-1 finding, or holds the invariant. If they do not converge at plan review round 2, the release is cut whole and rolls, and the reason is recorded here and in the release notes.
 
 ## Plan review round 1
 
@@ -456,6 +461,26 @@ Verdict: block, 6 findings (static review of the base plus this plan's first com
   - `tidy.py:1032`, which strands the record on the base: it now calls `forget_branch`, and the orphan pass retries a busy one.
   - `ac_base.py:418`, `fix_check.py:310` and `red_evidence.py:502` remove their own temporary test trees, which have no dispatch record.
 
+## Plan review round 2 (the cap)
+
+Blocked with 5 findings. Four came from surface added in round 1 (the start-second wait and the orphan pass). At the cap the lead fixes by removal and binding, with no new surface; each fix gets a red-before, green-after test in the build, and the code review judges it.
+
+| Round-2 finding | Lead ruling at the cap | AC |
+|---|---|---|
+| 1 · C5a's shifted `started` hides a same-second steward hold from `steward_held` | C5a's wait is removed; `started` is never shifted (C5a now a read-time rule) | guard |
+| 2 · a late legacy `review-pass` of A, appended after B's admission, is lent to B | C5a: an id-less line in B's start second is never lent; C3a: the occupant's report must be as admitted under the branch lock | AC-19 |
+| 3 · `codex_refused` writes past C7's final check | C3a: the refusal write runs in the same lock section with C3a's and C7's checks | AC-20 |
+| 4 · the orphan pass retires a replacement it never judged | the orphan pass passes the judged record to `forget_branch` as `expect`; `forget_branch` unlinks only `_same_run(expect, current)` | AC-21 |
+| 5 · train cleanup deletes the branch ref after a busy `forget_branch` | `train.py` (and `finish.py`) keep the branch ref and the worktree of a branch `forget_branch` returned as kept, as reap and tidy do; the `reap-busy` hold stands | AC-22 |
+
+New criteria (each red on the base, the test named by the reviewer):
+
+- **Guard (not an AC, green on the base):** `tests/test_execute_publish.py::test_same_second_steward_hold_survives_start` — a `blocked --by steward` line in the start second of a foreground execute keeps publication held; it proves the removed wait stays removed.
+- **AC-19** `tests/test_dispatch_run_identity.py::test_late_legacy_handoff_pass_cannot_advance_replacement` — red on the base: B selects A's pass.
+- **AC-20** `tests/test_dispatch_run_identity.py::test_provider_refusal_keeps_block_written_after_drain_admission` — red on the base: the refusal record displaces A's block.
+- **AC-21** `tests/test_dispatch_run_identity.py::test_orphan_reap_keeps_replacement_published_after_candidate_scan` — red on the base: the base's lock-free `forget_branch` retires any non-alive record of the branch.
+- **AC-22** `tests/test_train.py::test_busy_post_merge_retirement_is_retried_after_train_cleanup` — red on the base through the record left after cleanup (the base strands nothing only because it never waits; the test forces a busy slot via the new lock and asserts the record is retired on a later reap).
+
 ## Decisions
 
 DECISION 2026-12-21 lead: the run id is a uuid4 minted in `_start` at admission, beside `started`, for every route that writes a branch record (local, tmux, supervised, remote, refusal). Cold start writes no branch record and is out.
@@ -475,3 +500,7 @@ DECISION 2026-12-21 lead (plan review round 1): `steward_held`'s worker part ski
 DECISION 2026-12-21 lead (plan review round 1): admission waits to the next second when a visible line of its branch already stands in the current second (C5a). That makes the start second unambiguous on this host for every reporter version; a line fetched later from another host is a named bound. Handing workers the dispatcher's reporter path is rejected, because it changes every prompt and does not reach remote workers (finding 4).
 DECISION 2026-12-21 lead (plan review round 1): `forget_branch` never skips silently. From the reap and from tidy it makes a single try, names the kept record, and leaves it to the orphan pass with the branch ref kept. From finish and train it waits up to 60 s, then delivers one `reap-busy` hold, which the retirement closes. The orphan pass retires a dead record whose worktree is gone and whose branch is merged with commits of its own. `tidy.py` forgets what it removes (finding 5).
 DECISION 2026-12-21 lead (plan review round 1): C6 is core and is not cut, and AC-8 has no allowlist. The first cut is C5b, the report stamping (finding 6).
+DECISION 2026-12-21 lead (plan review round 2, at the cap): the start-second wait (round-1 C5a) is removed; an id-less line in a run's start second is never lent to a record that carries `run_id` (findings 1, 2).
+DECISION 2026-12-21 lead (plan review round 2, at the cap): a start writes or spawns only if the slot's occupant and its newest own report are as admitted, under the branch lock; the provider-refusal write is in the same section (findings 2, 3).
+DECISION 2026-12-21 lead (plan review round 2, at the cap): `forget_branch` takes the judged record as `expect` from every caller that judged one; finish and train keep the ref and worktree of a kept branch (findings 4, 5).
+DECISION 2026-12-21 lead (plan review round 2, at the cap): no third plan round; the code review (at most 3 rounds) judges the fixes, each with a red-before, green-after test.
