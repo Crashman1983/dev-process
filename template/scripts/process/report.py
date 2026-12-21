@@ -56,6 +56,10 @@ from pathlib import Path
 # `started`: dispatch's claim on an issue's first start under a `steering` block, published so the
 # other host's WIP count sees it before the worker's first report (never a phase's end)
 STATES = ("planned", "pushed", "review-pass", "blocked", "failed", "done", "idle", "started")
+# v2.142 (C7): an ended run whose own report is one of these is the steward's — a drained start
+# never overwrites it (`dispatch._steward_owned`), so such a line is appended under the branch's
+# slot lock (`append_report`)
+STEWARD_STATES = ("blocked", "failed")
 CLASSES = ("decision", "form", "red", "wait", "infra", "other")
 REPORTS_DIR = "process-tower"
 REPORTS_FILE = "reports.jsonl"
@@ -238,20 +242,36 @@ def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -
             + (f" (armed: {problem})" if problem else ""))
 
 
-def write_report(root: Path, state: str, **kw) -> dict:
+def write_report(root: Path, state: str, *, slot_lock: bool = True, **kw) -> dict:
     """One report line into this host's file (`make_report`, then appended)."""
     record = make_report(root, state, **kw)
-    append_report(root, record)
+    append_report(root, record, slot_lock=slot_lock)
     return record
 
 
-def append_report(root: Path, record: dict) -> None:
+def append_report(root: Path, record: dict, *, slot_lock: bool = True) -> None:
     """Append one finished report line (v2.135 U2: the controller re-appends the line its
-    journal holds, by invocation, when the stream no longer shows it)."""
+    journal holds, by invocation, when the stream no longer shows it). v2.142 (C3, C7): a
+    line in `STEWARD_STATES` is appended under its branch's slot lock, so a start's final slot
+    check sees it or the line lands after the start published (`slot_lock=False`: the train's
+    drop lines, which no slot check reads)."""
     p = reports_path(root)
     if p is None:
         raise SystemExit("report: not a git clone — nowhere shared to write")
-    _append_report(p, record)
+    worker = record.get("worker")
+    if not (slot_lock and record.get("state") in STEWARD_STATES and isinstance(worker, str) and worker) \
+            or os.environ.get("PROCESS_SLOT_LOCK_HELD") == worker:  # the parent holds it for this line (CR r3 B2)
+        _append_report(p, record)
+        return
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import process_git  # noqa: PLC0415 — the slot lock and its per-process registry
+    with process_git.SlotLock(process_git.slot_lock_path(p.parent.parent, worker)):
+        _append_report(p, record)
+
+
+_FROM_ENV = object()  # `make_report(run_id=…)` not given: this worker's own PROCESS_RUN_ID, on its own lines
 
 
 def make_report(root: Path, state: str, *, issue: int | None, note: str, worker: str | None,
@@ -259,14 +279,21 @@ def make_report(root: Path, state: str, *, issue: int | None, note: str, worker:
                 usage: dict | None = None, track: str | None = None, by: str | None = None,
                 blocked_class: str | None = None, class_given: str | None = None,
                 class_check: str | None = None, question: str | None = None,
-                _checkout: tuple[str, str] | None = None, extra: dict | None = None) -> dict:
+                _checkout: tuple[str, str] | None = None, extra: dict | None = None,
+                run_id: str | None | object = _FROM_ENV) -> dict:
     """One report line, not yet written. `track` (or PROCESS_TRACK, which dispatch sets from the
     issue's phase history) names the issue's track of the mandate's `steering` block; absent when
     neither says one (v2.97). `extra` (v2.135 U2): the controller's `pushed` carries its
-    invocation, nonce, phase and publisher; these keys win over the defaults."""
+    invocation, nonce, phase and publisher; these keys win over the defaults. `run_id`
+    (v2.142): the run this line belongs to — an explicit value wins (None: no field); by
+    default PROCESS_RUN_ID, but only on a line of PROCESS_WORKER's own branch, so a
+    `--worker <other>` line never names this run."""
     checkout = _capture_checkout(root) if _checkout is None else _checkout
     branch, head = checkout
     worker = worker or os.environ.get("PROCESS_WORKER") or branch or default_worker(root)
+    if run_id is _FROM_ENV:
+        own = os.environ.get("PROCESS_WORKER")
+        run_id = (os.environ.get("PROCESS_RUN_ID") or None) if own and worker == own else None
     pins = {}
     try:
         from check_review import GIT_SHA
@@ -307,6 +334,7 @@ def make_report(root: Path, state: str, *, issue: int | None, note: str, worker:
         **({"blocked_class": blocked_class} if blocked_class is not None else {}),
         **({"class_given": class_given} if class_given is not None else {}),
         **({"class_check": class_check} if class_check is not None else {}),
+        **({"run_id": run_id} if isinstance(run_id, str) and run_id else {}),
         **(extra or {}),
     }
     if pins and record["branch"] == branch and _capture_checkout(root) == checkout:

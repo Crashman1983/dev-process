@@ -1664,7 +1664,7 @@ def _requeue(ctx, d, phase: str, brief: str, bind: dict | None = None) -> dict |
     if d.autopilot_flag(ctx.root, "repair"):
         return _requeue_handoff(ctx, d, phase, brief, bind)
     with d._strict_record_reads():
-        rc = d.stop(ctx.root, branch, force=False, keep_report=True)
+        rc = d.stop(ctx.root, branch, force=False, keep_report=True, expect=rec)
     if rc != 0:
         print(f"dispatch: {branch} — the session could not be stopped (exit {rc}); nothing queued, "
               "retried next tick", file=sys.stderr)

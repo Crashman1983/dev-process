@@ -50,7 +50,8 @@ def _to_review_pass(w, *, tick=True, tip=TIP):
     w.tick()
     assert w.reviews() == 1
     w.kill_workers()
-    w.d._report.write_report(w.out, "review-pass", issue=5, note="", worker="b5")
+    w.d._report.write_report(w.out, "review-pass", issue=5, note="", worker="b5",
+                             run_id=(w.d._load_record(w.out, "b5") or (None, {}))[1].get("run_id"))
     w.mp.setattr(w.d, "_attested_origin_tip", lambda *_a, **_k: tip, raising=False)
     w.mp.setattr(w.d, "_train_offer_hold", lambda *_a, **_k: None)
     w.mp.setattr(w.d, "_tip_passed", lambda *_a, **_k: True)  # the tip's own pass (offer-unproven aside)
@@ -452,7 +453,10 @@ def test_a_re_offer_at_a_closed_tip_holds_visibly(world):
     w.owner_stop()
     assert w.d.start(w.out, issue=5, phase="review", tier=2, branch="b5", title=None, dry_run=False) == 0
     w.kill_workers()
-    w.d._report.write_report(w.out, "review-pass", issue=5, note="", worker="b5")
+    # the re-review's own line (v2.142: stamped by a current worker; id-less in the start second
+    # it would never be lent)
+    w.d._report.write_report(w.out, "review-pass", issue=5, note="", worker="b5",
+                             run_id=w.d._load_record(w.out, "b5")[1].get("run_id"))
     w.tick()
     w.tick()
     if w.armed:
@@ -768,7 +772,8 @@ def armed_world(render, tmp_path, monkeypatch):
     pol.write_text(json.dumps(data))
     d = _load_dispatch(out)
     assert d.start(out, issue=5, phase="execute", tier=2, branch="b5", title=None, dry_run=False) == 0
-    d._report.write_report(out, "pushed", issue=5, note="", worker="b5")
+    d._report.write_report(out, "pushed", issue=5, note="", worker="b5",  # the worker's own line names its run
+                           run_id=d._load_record(out, "b5")[1].get("run_id"))
     for name, value in (("work_complete_on_origin", True), ("new_code_on_origin", True),
                         ("_tip_on_origin", "a" * 40), ("rebuild_needs_plan_review", []),
                         ("review_conflict", None)):
@@ -1301,7 +1306,8 @@ def replan(render, tmp_path):
         (wt / PLAN).write_text(text + "\nREPLAN work=55 round=2: rebuild — new design needed\n")
         (wt / "app.py").write_text("x = 1\n")
         _commit_push(wt, "feat: task 1, rebuild")
-        d._report.write_report(out, "pushed", issue=55, note="", worker=BR, model="claude-sonnet-5")
+        d._report.write_report(out, "pushed", issue=55, note="", worker=BR, model="claude-sonnet-5",
+                               run_id=d._load_record(out, BR)[1].get("run_id"))  # the worker's line names its run
         return d, out, wt, base, launches
     made = []
 

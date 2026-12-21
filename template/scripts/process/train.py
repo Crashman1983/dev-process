@@ -8353,7 +8353,9 @@ def _drop_receipt(root: Path, branch: str, oid: str | None, cause: str, stamp: s
 
 def _write(root: Path, state: str, note: str, worker: str) -> dict | None:
     try:
-        return _report.write_report(root, state, issue=None, note=note, worker=worker,
+        # no slot lock: the train holds its own lock (outside the slot order), and its drop
+        # lines are `tower._train_written`, read by no slot check (v2.142)
+        return _report.write_report(root, state, issue=None, note=note, worker=worker, slot_lock=False,
                                     blocked_class="red" if state == "blocked" else None)
     except SystemExit:
         return None

@@ -9,6 +9,14 @@ import pytest
 from test_dispatch import _git, _load_dispatch
 
 
+def _on_file(d, root, rec) -> None:
+    """v2.142 (C6): `judge_plan_gates` writes its memo through `_slot_cas`, which reads the slot
+    file itself — the judged record is on file, as the chain's records are."""
+    path = d._record_path(root, rec["branch"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec))
+
+
 @pytest.fixture
 def chain_case(render_ro, tmp_path, monkeypatch):
     return _chain_setup(render_ro, tmp_path, monkeypatch)
@@ -175,6 +183,7 @@ def test_tier3_redirect_requires_green_gates(chain_case, monkeypatch, result, qu
     monkeypatch.setattr(d, "fork_problem", lambda *_a: None)
     monkeypatch.setattr(d, "plan_review_state", lambda *_a, **kw: (3, False))
     monkeypatch.setattr(d, "plan_gates", lambda *_a: events.append(("gates",)) or result)
+    _on_file(d, root, rec)
     monkeypatch.setattr(d, "_write_record", lambda *_a: events.append(("memo",)))
     assert d._chain(root) == 0
     expected = [("gates",)]
@@ -200,6 +209,7 @@ def test_plan_gate_handler_contract(chain_case, monkeypatch, memo, result, verdi
     rec["plan_gates_red"] = memo
     ctx = d.ChainContext(root, rec, rep, 42, root, False, head="head")
     monkeypatch.setattr(d, "_out", lambda *_a: "head")
+    _on_file(d, root, rec)
     monkeypatch.setattr(d, "_write_record", lambda *_a: events.append(("memo",)))
     assert d.judge_plan_gates(ctx, lambda *_: events.append(("gate",)) or result).status == verdict
     assert events == ([] if memo else [("gate",)] + ([("memo",)] if verdict == "red" else []))

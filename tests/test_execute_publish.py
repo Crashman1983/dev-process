@@ -1396,3 +1396,57 @@ def test_a_quarantined_red_gives_no_publish_proof(project):
     ctx = {"ref": "refs/heads/x", "old": "a" * 40, "new": "b" * 40}
     assert ep.proof_verdict(p.home, ctx, [line], 0, set(), {"green": "suppressed", "suppressed": [Q_ID]})[0] \
         != "green"
+
+
+def _foreign_report_cannot_mask_the_current_workers_block(project, case):
+    """[R] v2.142 AC-15 (plan review round 1, finding 3): a controller-published execute B
+    reported its own `blocked`; another run A's non-blocking worker line stands in the same
+    second ahead of it in file order (or later, naming A's run). `steward_held` holds: a
+    line of another `run_id` is skipped, and a same-epoch tie that holds a `blocked` holds
+    (the case without ids isolates the tie rule; the later foreign line the id skip)."""
+    p = project()
+    ep, report = p.mod("execute_publish"), p.mod("report")
+    a_id, b_id = "a" * 32, "b" * 32
+    started = int(time.time()) - 10
+    rec = {"branch": BRANCH, "issue": 7, "phase": "execute", "started": started, "run_id": b_id,
+           "publisher": "controller", "invocation": "i" * 32, "worktree": str(p.wt)}
+
+    def line(state: str, epoch: int, run_id: str | None) -> dict:
+        return {"worker": BRANCH, "branch": BRANCH, "phase": "execute", "state": state, "epoch": epoch,
+                "note": "", "model": "m", "issue": 7, **({"run_id": run_id} if run_id else {})}
+    t = started + 2
+    rows = {"same-second-foreign-first": [line("idle", t, a_id), line("blocked", t, b_id)],
+            "later-foreign-run": [line("blocked", t, b_id), line("idle", t + 1, a_id)],
+            "same-second-idless": [line("idle", t, None), line("blocked", t, None)]}[case]
+    for row in rows:
+        report.append_report(p.home, row)
+    assert ep.steward_held(p.home, rec) == "the worker reported blocked", f"RED: {case} masks B's block"
+
+
+def test_foreign_same_second_report_cannot_mask_the_current_workers_block(project):
+    """AC-15: A's line first in file order, B's `blocked` in the same second."""
+    _foreign_report_cannot_mask_the_current_workers_block(project, "same-second-foreign-first")
+
+
+def test_later_foreign_run_cannot_mask_the_current_workers_block(project):
+    """AC-15's id skip: A's line a second later, naming A's run."""
+    _foreign_report_cannot_mask_the_current_workers_block(project, "later-foreign-run")
+
+
+def test_same_second_idless_tie_holds_the_block(project):
+    """AC-15's tie rule: two id-less lines in one second, the `blocked` second in file order."""
+    _foreign_report_cannot_mask_the_current_workers_block(project, "same-second-idless")
+
+
+def test_same_second_steward_hold_survives_start(project):
+    """[R] v2.142 guard (round 2, finding 1; green on the base): a `blocked --by steward` line in
+    the start second of a foreground execute keeps publication held — `started` is never
+    shifted (C5a is a read-time rule), so `steward_held` sees exactly the base's lines."""
+    p = project()
+    ep, report = p.mod("execute_publish"), p.mod("report")
+    rec = p.launch_worker()
+    started = int(rec["started"])
+    report.append_report(p.home, {"worker": BRANCH, "branch": BRANCH, "phase": "plan", "state": "blocked",
+                                  "by": "steward", "epoch": started, "note": "Firm hold", "model": "m", "issue": 7})
+    for run in (rec, {**rec, "run_id": "b" * 32}):  # a record from before the run id, and one with it
+        assert (ep.steward_held(p.home, run) or "").startswith("a steward hold is open"), run.get("run_id")

@@ -138,6 +138,12 @@ def _execute_and_push_by_hand(out: Path, *, verify: bool = True) -> str:
     assert row["outcome"] == "completed", row
     wt = Path(_record(out)["worktree"])
     _git(wt, "push", "-q", *(() if verify else ("--no-verify",)), "origin", "HEAD:refs/heads/7-widget")
+    # The steward's hand-run report carries no run id (no PROCESS_RUN_ID outside the worker), and
+    # an id-less line in the run's start second is never lent (v2.142 C5a): a person reports
+    # later than that, so the scripted steward does too.
+    started = int(_record(out)["started"])
+    while int(time.time()) <= started:
+        time.sleep(0.05)
     r = subprocess.run([sys.executable, str(out / "scripts/process/report.py"), "pushed", "--issue", "7",
                         "--model", "claude-opus-5", "--note", "pushed by hand"], cwd=wt, capture_output=True,
                        text=True, env={**_env(), "PROCESS_PHASE": "execute"})

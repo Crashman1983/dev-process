@@ -37,6 +37,10 @@ AGY_ONLY = {"project_name": "d", "harness": "antigravity", "harnesses": {"claude
             "modules": {}}
 GOLDEN = Path(__file__).parent / "fixtures" / "launch_seam"
 NEW_FIELDS = ("launcher", "handle", "session_id")  # L2: absent while the spec leaves them unset
+# v2.142 (run identity): the record's `run_id` and the spawn's `PROCESS_RUN_ID` are asserted, then
+# stripped — the fixtures stay byte-identical (the precedent of NEW_FIELDS)
+RUN_FIELDS = ("run_id",)
+SPAWN_RUN_IDS: list[str] = []  # each captured spawn's PROCESS_RUN_ID, checked against its record
 NORMALISED_KEYS = ("started", "ts", "pid", "pid_start")
 WORKER_WORDS = ("claude", "codex", "agy")
 
@@ -85,7 +89,20 @@ def golden(name: str, got) -> None:
 
 
 def _process_env(env: dict | None) -> dict:
-    return {k: v for k, v in sorted((env or {}).items()) if k.startswith("PROCESS_")}
+    got = {k: v for k, v in sorted((env or {}).items()) if k.startswith("PROCESS_")}
+    if "PROCESS_RUN_ID" in got:
+        SPAWN_RUN_IDS.append(got.pop("PROCESS_RUN_ID"))
+    if "PROCESS_SLOT_LOCK_HELD" in got:  # v2.142: the remote hand-over's only, naming its branch
+        assert got.pop("PROCESS_SLOT_LOCK_HELD") == got.get("PROCESS_WORKER"), got
+    return got
+
+
+def _handover_env(mark: Path, rec: dict) -> dict:
+    """The remote hand-over's own captured environment, its PROCESS_RUN_ID asserted and dropped."""
+    got = json.loads(mark.read_text())
+    assert got["env"].pop("PROCESS_RUN_ID", None) == rec.get("run_id")
+    assert got["env"].pop("PROCESS_SLOT_LOCK_HELD", None) == rec.get("branch")  # v2.142 (CR r3 B2)
+    return got
 
 
 # --- the primitives, observed -------------------------------------------------------------------
@@ -96,6 +113,7 @@ class Spy:
 
     def __init__(self, d, codex, mp, tmp: Path):
         self.d, self.codex, self.mp, self.tmp = d, codex, mp, tmp
+        SPAWN_RUN_IDS.clear()
         self.calls: list[dict] = []
         self.order: list[str] = []
         self.tmux_result: tuple = ("@7", "")
@@ -202,6 +220,14 @@ def _golden_fields(rec: dict | None, launch: dict | None = None) -> None:
     for got in (rec, None if launch is None else launch["record"]):
         if got is not None:
             assert isinstance(got.get("launcher"), str) and "session_id" not in got, got
+    # v2.142: the run id — 32-hex, one per record (the launch.json copy names the same), and
+    # every captured spawn env of this start carried it as PROCESS_RUN_ID (then stripped)
+    if rec is not None:
+        rid = rec.get("run_id")
+        assert isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{32}", rid), rec
+        assert launch is None or launch["record"].get("run_id") == rid
+        assert all(seen == rid for seen in SPAWN_RUN_IDS), (SPAWN_RUN_IDS, rid)
+    SPAWN_RUN_IDS.clear()
 
 
 # R4's one allowed output difference: an unsupervised `codex` word warns (by its exact text)
@@ -210,7 +236,7 @@ R4_WARNING = ('dispatch: WARNING: plan runs the codex command word without the s
 
 
 def _strip_new(rec: dict | None) -> dict | None:
-    return None if rec is None else {k: v for k, v in rec.items() if k not in NEW_FIELDS}
+    return None if rec is None else {k: v for k, v in rec.items() if k not in NEW_FIELDS + RUN_FIELDS}
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -451,7 +477,7 @@ def test_golden_remote_arms(lab, capsys, tmp_path):
     rec = _record(d, out, "7-seam")
     _golden_fields(rec)
     assert run["rc"] == 0 and rec["handover"] == "session-abc"
-    got["run"] = {**run, "record": _strip_new(rec), "handover": json.loads(mark.read_text())}
+    got["run"] = {**run, "record": _strip_new(rec), "handover": _handover_env(mark, rec)}
     golden("remote", norm(got))
 
 

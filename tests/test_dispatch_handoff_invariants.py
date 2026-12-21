@@ -36,7 +36,10 @@ def world(request, render, tmp_path, monkeypatch):
         pol.write_text(json.dumps(data))
     d = _load_dispatch(out)
     assert d.start(out, issue=5, phase="execute", tier=2, branch="b5", title=None, dry_run=False) == 0
-    d._report.write_report(out, "pushed", issue=5, note="", worker="b5")
+    # the run's own worker reports (a current reporter stamps its PROCESS_RUN_ID, v2.142): written
+    # in the start second, an id-less line would read as the predecessor's and is never lent
+    d._report.write_report(out, "pushed", issue=5, note="", worker="b5",
+                           run_id=d._load_record(out, "b5")[1].get("run_id"))
     for name, value in (("work_complete_on_origin", True), ("new_code_on_origin", True),
                         ("_tip_on_origin", "a" * 40), ("rebuild_needs_plan_review", []),
                         ("review_conflict", None)):
@@ -163,10 +166,9 @@ def test_i1_owner_stop_and_restart_between_judgement_and_stop(world):
     w.mp.setattr(w.d, "_chain_offer", offer)
     w.tick()
     alive = {r["phase"] for r in w.d.records(w.out) if r["branch"] == "b5" and r["alive"]}
-    if w.armed:
-        assert w.reviews() == 0 and alive == {"execute"}  # the replacement lives, no stale successor
-    else:  # base: the chain stops the owner's replacement and launches the stale successor
-        assert w.reviews() == 1 and alive == {"review"}
+    # the replacement lives, no stale successor — armed (the handoff's re-read) and, since v2.142
+    # (C4: the chain's stop takes the run it judged), unarmed too: the base stopped the replacement
+    assert w.reviews() == 0 and alive == {"execute"}
 
 
 def test_i1_veto_after_handoff_before_drain(world):
@@ -679,8 +681,8 @@ def test_owner_effect_through_the_chain_with_a_stop_at_the_retirement(world, eff
         w.mp.setattr(oq, "veto_state", lambda *_a, **_k: oq.VetoState("execute", (), False, True))
         w.mp.setattr(oq, "return_brief", lambda _v: brief)
     else:
-        w.d._report.write_report(w.out, "blocked", issue=5, note="which name?", worker="b5",
-                                 blocked_class="decision")
+        w.d._report.write_report(w.out, "blocked", issue=5, note="which name?", worker="b5",  # the worker's own
+                                 blocked_class="decision", run_id=w.d._load_record(w.out, "b5")[1].get("run_id"))
         w.mp.setattr(w.d, "reversible_owner_questions_only", lambda *_a, **_k: True)
         w.mp.setattr(oq, "proceed_state", lambda *_a, **_k: oq.ProceedState("resume", "0123456789"))
         w.mp.setattr(oq, "_proceeded_option", lambda *_a, **_k: "A")
@@ -778,7 +780,9 @@ def test_stop_preserves_rows_it_cannot_resolve_and_refuses(world, monkeypatch):
 
 def _decision_block_in_b5(w):
     """b5's execute worker wrote a reversible owner question and reported `blocked --class
-    decision` from its own checkout; then the session ended."""
+    decision` from its own checkout, with the environment dispatch gave it (PROCESS_WORKER,
+    PROCESS_RUN_ID — an id-less line in the run's start second is never lent, C5a); then the
+    session ended."""
     import sys
     wt = Path(w.d._load_record(w.out, "b5")[1]["worktree"])
     (wt / B5_PLAN).parent.mkdir(parents=True, exist_ok=True)
@@ -787,7 +791,9 @@ def _decision_block_in_b5(w):
     _git(wt, "commit", "-qm", "worker: a question for the owner")
     r = subprocess.run([sys.executable, str(w.out / "scripts/process/report.py"), "blocked", "--class", "decision",
                         "--issue", "5", "--note", "Owner choice"], cwd=wt,
-                       env={**os.environ, "PROCESS_PHASE": "execute"}, capture_output=True, text=True)
+                       env={**os.environ, "PROCESS_PHASE": "execute", "PROCESS_WORKER": "b5",
+                            "PROCESS_RUN_ID": w.d._load_record(w.out, "b5")[1]["run_id"]},
+                       capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     w.kill_workers()
     return wt

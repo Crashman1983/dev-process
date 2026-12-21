@@ -678,6 +678,58 @@ class FileLock:
                 self._tlock = None
 
 
+# v2.142 (run identity): the branch slot lock, one registry per process — dispatch runs as
+# `__main__` beside an imported `dispatch` copy, and `report.py` takes the same lock for a
+# `blocked` line; every copy and module enters through here, so a nested entry only counts
+_SLOTS_HELD = threading.local()
+
+
+def slots_held() -> dict[str, int]:
+    held = getattr(_SLOTS_HELD, "paths", None)
+    if held is None:
+        held = _SLOTS_HELD.paths = {}
+    return held
+
+
+def slot_lock_path(common: Path, branch: str) -> Path:
+    """The branch slot's lock file: beside the branch record in the common Git directory."""
+    return Path(common) / "process-dispatch" / (branch.replace("/", "__") + ".review.lock")
+
+
+def slot_held(path: Path) -> bool:
+    return bool(slots_held().get(os.path.realpath(str(path))))
+
+
+class SlotLock:
+    """The branch slot lock (v2.142, C3), reentrant within one thread — `FileLock` is not, and
+    the slot's writers run inside sections that already hold it. A nested entry for a held path
+    counts and yields; other threads and processes still wait on the file lock. The path is
+    resolved, so every caller names one key and one file."""
+
+    def __init__(self, path: Path, *, nonblocking: bool = False):
+        self.path, self.nonblocking, self._inner = Path(os.path.realpath(str(path))), nonblocking, None
+
+    def __enter__(self):
+        held, key = slots_held(), str(self.path)
+        if held.get(key):
+            held[key] += 1
+            return self
+        inner = FileLock(self.path, nonblocking=self.nonblocking)
+        inner.__enter__()
+        self._inner = inner
+        held[key] = 1
+        return self
+
+    def __exit__(self, *exc):
+        held, key = slots_held(), str(self.path)
+        held[key] -= 1
+        if held[key]:
+            return False
+        del held[key]
+        inner, self._inner = self._inner, None
+        return inner.__exit__(*exc) if inner is not None else False
+
+
 @contextmanager
 def try_file_lock(path: Path, *, exclusive: bool = True):
     """Non-creating non-blocking probe/guard on `path`. Yields True when `path` does
