@@ -221,9 +221,14 @@ def steward_held(root: Path, rec: dict) -> str | None:
         last = max(int(r["epoch"]) for r in blocks)
         if not any(r.get("state") != "blocked" and int(r.get("epoch") or 0) > last for r in lines):
             return f"a steward hold is open ({src})"
-    own = [r for _, r in mine if oq.worker_wrote(rec, r)]
-    if own and max(own, key=lambda r: int(r.get("epoch") or 0)).get("state") == "blocked":
-        return "the worker reported blocked"
+    # the worker's own part (v2.142): another run's line (another `run_id`) is skipped, and of
+    # the newest second any `blocked` holds — a same-second line never masks the block
+    rid = rec.get("run_id")
+    own = [r for _, r in mine if oq.worker_wrote(rec, r) and not (rid and r.get("run_id") and r["run_id"] != rid)]
+    if own:
+        newest = max(int(r.get("epoch") or 0) for r in own)
+        if any(r.get("state") == "blocked" for r in own if int(r.get("epoch") or 0) == newest):
+            return "the worker reported blocked"
     return None
 
 
@@ -620,6 +625,7 @@ def _report(root: Path, rec: dict, oid: str, intent: dict, d, hold, url: str, *,
         line = report.make_report(Path(rec["worktree"]), "pushed", issue=rec.get("issue"), worker=branch,
                                   note=f"published by the controller ({intent['nonce'][:12]})",
                                   model=rec.get("model"), effort=rec.get("effort"), _checkout=(branch, oid),
+                                  run_id=rec.get("run_id"),
                                   extra={"invocation": inv, "nonce": intent["nonce"], "phase": "execute",
                                          "publisher": "controller", "branch": branch, "head": oid})
         # the once-only key and the durable source of the line: claimed in the journal with the

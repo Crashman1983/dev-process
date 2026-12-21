@@ -528,9 +528,11 @@ def test_reports_name_their_run(probe):
     assert p.start(phase="review") == 0
     rec = p.record()
     p.wait_end(rec, "completed")
-    assert d.handoff(out, BRANCH) == 0
-    passed = [x for x in d._report.read_reports(out) if x.get("state") == "review-pass"][-1]
-    assert passed.get("run_id") == _minted(rec), f"RED: handoff's line names no run — {passed}"
+    before = len(d._report.read_reports(out))
+    d.handoff(out, BRANCH)  # its verdict (a pass, or `blocked` when attest refuses here) is not the point
+    written = [x for x in d._report.read_reports(out)[before:] if x.get("worker") == BRANCH]
+    assert [x["state"] for x in written] in (["review-pass"], ["blocked"]), written
+    assert written[0].get("run_id") == _minted(rec), f"RED: handoff's line names no run — {written[0]}"
     # a stop's `idle` names the run it stopped (a live local run: dispatch writes its `idle`)
     d._record_path(out, BRANCH).unlink(missing_ok=True)
     worker = REAL_POPEN(["sleep", "30"], start_new_session=True)

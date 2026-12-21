@@ -4369,7 +4369,8 @@ def _launch_remote_tmux(root: Path, spec: LaunchSpec) -> int:
     _write_record(root, branch, rec)
     _remember_issue(root, spec.issue, branch)
     if spec.claim:
-        _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model)
+        _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model,
+                       run_id=rec.get("run_id"))
     print(f"dispatch: handing {phase} for #{spec.issue} on {branch} to another host with {spec.label} from "
           f"tmux {session}:{window} ({window_id}) — watch it with `dispatch.py log {branch}`; "
           f"reports via origin (`tower.py --remote`)")
@@ -4395,7 +4396,8 @@ def _launch_remote_run(root: Path, spec: LaunchSpec) -> int:
     _write_record(root, branch, rec)
     _remember_issue(root, spec.issue, branch)
     if spec.claim:
-        _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model)
+        _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model,
+                       run_id=rec.get("run_id"))
     print(f"dispatch: handed {phase} for #{spec.issue} on {branch} to another host with {spec.label} — "
           f"reports via origin (`tower.py --remote`)" + (f"\n  {rec['handover']}" if rec["handover"] else ""))
     return 0
@@ -4424,10 +4426,12 @@ def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
             _write_record(root, branch, rec)
             _remember_issue(root, issue, branch)
             if spec.claim and not spec.fallback:
-                _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+                _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model,
+                               run_id=rec.get("run_id"))
             codex_run.activate(rec)
         if spec.claim and spec.fallback:
-            _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+            _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model,
+                           run_id=rec.get("run_id"))
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind
             shutil.rmtree(Path(rec["schema"]).parent, ignore_errors=True)
@@ -4483,7 +4487,8 @@ def _launch_local(root: Path, spec: LaunchSpec) -> int:
         _write_record(root, branch, rec)
         _remember_issue(root, issue, branch)
     if spec.claim:
-        _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model)
+        _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model,
+                       run_id=rec.get("run_id"))
     print(f"dispatch: started {phase} for #{issue} on {branch} with {spec.label} ({where}, log {log.name})")
     return 0
 
@@ -5787,13 +5792,14 @@ def _review_start_authors(checkout: Path, rec: dict, work: str, head: str,
     return author_models(checkout, issues, rec["branch"], plan_review, _commit_time(checkout, base))
 
 
-def _publish_claim(root: Path, *, issue: int, branch: str, track: str | None, model: str | None) -> None:
+def _publish_claim(root: Path, *, issue: int, branch: str, track: str | None, model: str | None,
+                   run_id: str | None = None) -> None:
     """A first start under `steering`: a `started` report, published at once, so the other host's
     WIP count sees the claim before the worker's first report (a local record is never fetched)."""
     import tower  # noqa: PLC0415
     try:
         _report.write_report(root, "started", issue=issue, note="first start (dispatch)", worker=branch,
-                             model=model, track=track)
+                             model=model, track=track, run_id=run_id)
     except (OSError, SystemExit) as exc:
         print(f"dispatch: the claim on #{issue} is not reported ({exc}) — the other host may admit "
               f"one more", file=sys.stderr)
@@ -6183,7 +6189,7 @@ def handoff(root: Path, branch: str, implementer: str | None = None, *,
                     note += f"; revoked after push: {reason}"
                 # R1 (stream A): a `blocked` names this run, so a repair reads past exactly it
                 _report.write_report(root, state, issue=rec.get("issue"), note=note, worker=branch,
-                                     model=rec.get("model"), blocked_class=cls,
+                                     model=rec.get("model"), blocked_class=cls, run_id=rec.get("run_id"),
                                      **({"extra": {"invocation": rec["invocation"]}}
                                         if state == "blocked" and isinstance(rec.get("invocation"), str) else {}))
         finally:
@@ -6560,6 +6566,7 @@ def _stop_for_prompt(root: Path, branch: str, rec: dict, target: str,
         with contextlib.suppress(SystemExit, OSError):
             need = f"trust {rec.get('worktree')}" if target == "trust" else target
             _report.write_report(root, "failed", issue=rec.get("issue"), worker=branch, model=rec.get("model"),
+                                 run_id=rec.get("run_id"),
                                  note=f"needs grant {need} — add it to allow_extra.{grant_key(_rec_cell_key(rec))} "
                                       f"in the agy policy, then restart the phase")
     finally:
@@ -6780,7 +6787,8 @@ def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
     if not keep_report and not _phase_over_by_report(root, rec):
         try:
             _report.write_report(root, "idle", issue=rec.get("issue"),
-                                 note=f"stopped by dispatch ({rec.get('phase')})", worker=branch)
+                                 note=f"stopped by dispatch ({rec.get('phase')})", worker=branch,
+                                 run_id=rec.get("run_id"))
         except SystemExit:
             pass
         if _report.publish_if_steered(root) is False:  # the other host would count it until a sync
@@ -8991,10 +8999,19 @@ def session_report(rec: dict, reports: list[dict]) -> dict | None:
     best = None
     # U2: a controller-published run's `pushed` is the controller's line for this invocation
     own = rec.get("invocation") if rec.get("publisher") == "controller" else None
+    run_id = rec.get("run_id")
     for r in reports:  # file order: of two reports in one second, the later line wins
         if own and r.get("state") == "pushed" and r.get("invocation") != own:
             continue
-        if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= started \
+        # v2.142: a line naming a run belongs to that run only; for a record with a run id, an
+        # id-less line of its start second may be the predecessor's (an old reporter) — never lent
+        if run_id and r.get("run_id"):
+            if r["run_id"] != run_id:
+                continue
+            floor = started
+        else:
+            floor = started + 1 if run_id else started
+        if r.get("worker") == rec.get("branch") and int(r.get("epoch") or 0) >= floor \
                 and (best is None or int(r.get("epoch") or 0) >= int(best.get("epoch") or 0)):
             best = r
     return best
@@ -9573,7 +9590,8 @@ def _emit_once_blocked(root: Path, rec: dict, note: str) -> None:
                 return
             os.environ["PROCESS_PHASE"] = "review"
             _report.write_report(root, "blocked", issue=rec.get("issue"), note=note,
-                                 worker=rec["branch"], model=rec.get("model"), blocked_class="infra")
+                                 worker=rec["branch"], model=rec.get("model"), blocked_class="infra",
+                                 run_id=rec.get("run_id"))
     except (OSError, SystemExit):
         pass
     finally:
