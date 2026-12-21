@@ -8158,10 +8158,18 @@ def _run_batch_body(root: Path, local: str, p: dict, aboard: list[str], stamp: s
         except SystemExit:
             pass
         try:
-            _dispatch.forget_branch(root, b)  # merged: its issues are placed on it no more
+            kept = _dispatch.forget_branch(root, b) or set()  # merged: its issues are placed on it no more
         except Exception as exc:  # noqa: BLE001 — bookkeeping after the merge: say so, never abort a landed train
             print(f"train: dispatch still places {b}'s issues on it — could not forget it: {exc}",
                   file=sys.stderr)
+            kept = set()
+        if b in kept:
+            # v2.142 (C6): its record outlived the wait (`reap-busy` holds it): the worktree and
+            # the ref stay, so the next reap finds the branch again and retires the record
+            said = f"{b}'s dispatch record is kept — its slot is busy; its worktree and branch stay for the next reap"
+            print(f"train: {said}")
+            log(said)
+            continue
         if b in worktrees:
             wt, why = worktrees[b]
             if why:

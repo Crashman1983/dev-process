@@ -1781,7 +1781,11 @@ def issues_of(root: Path, branch: str, placed: dict[int, str] | None = None) -> 
     return {issue for issue, b in placed.items() if b == branch}
 
 
-def forget_branch(root: Path, branch: str) -> None:
+_UNJUDGED = object()  # `forget_branch` with no record judged by its caller: the one it lists
+
+
+def forget_branch(root: Path, branch: str, *, expect: object = _UNJUDGED,
+                  wait_s: float | None = None) -> set[str]:
     """The branch's work is merged: its issues are placed on it no more, and
     on no other branch either — a later branch of the same name starts clean
     (refutation: a reused name inherited old issues, and its merge closed
@@ -1793,7 +1797,15 @@ def forget_branch(root: Path, branch: str) -> None:
     dispatched again — the map outlives `stop` on purpose, so the next phase
     finds the branch; and a second attempt still running on another branch
     for the merged issue is placed nowhere once the issue is marked done —
-    reading the map asks no worker's liveness."""
+    reading the map asks no worker's liveness.
+
+    v2.142 (C6): each record is retired under its branch lock, through `_slot_cas`, and only
+    while the slot still holds the run listed here — and `expect`'s, the record the caller
+    judged for `branch` (None: it judged none). The lock is waited for up to `wait_s`
+    (default `STOP_QUEUE_WAIT_S`; the reap and tidy pass 0, one try). Returns the branches
+    whose record it kept; each is named, never skipped silently, and after a wait it holds
+    `reap-busy` until a later call retires the record."""
+    wait = STOP_QUEUE_WAIT_S if wait_s is None else wait_s
     done = issues_of(root, branch)
     m = _issue_map(root)
     # merged: an empty branch marks the issue done, so a record kept for a
@@ -1802,22 +1814,76 @@ def forget_branch(root: Path, branch: str) -> None:
     kept = {**{k: v for k, v in m.items() if v != branch}, **{str(i): "" for i in done}}
     if kept != m:
         _issues_path(root).write_text(json.dumps(kept, indent=2), encoding="utf-8")
+    held: set[str] = set()
+    busy: list[dict] = []
+    retired: list[str] = []
     for rec in records(root):
         if rec["alive"] or rec.get("state") == "unknown":
             continue
         own = rec["branch"] == branch
         if own or (rec.get("state") != "remote" and _record_issue(rec) in done):
-            if rec.get("tmux_window") and rec.get("state") != "gone":
-                _tmux("kill-window", "-t", rec["tmux_window"])
-            drop_grant_file(rec)
-            try:
-                _record_path(root, rec["branch"]).unlink()
-            except OSError:
-                pass
+            judged = expect if own and expect is not _UNJUDGED else rec
+            got = _forget_record(root, rec, judged, wait)
+            if got == "retired":
+                retired.append(rec["branch"])
+            elif got != "gone":
+                held.add(rec["branch"])
+                why = ("its slot is busy; the next reap retires it" if got == "busy"
+                       else "another run holds its slot since it was judged")
+                print(f"dispatch: {rec['branch']} record kept — {why}", file=sys.stderr)
+                if got == "busy" and wait > 0:
+                    busy.append(rec)
+    for rec in busy:  # after the branch lock is released; one row per record however often
+        deliver_hold(root, f"record:{rec['branch']}", "reap-busy",
+                     f"{rec['branch']}'s record could not be retired — its slot stayed busy {wait:g} s",
+                     stamp=rec.get("run_id") or rec.get("started"), source="reap")
+    for b in retired:
+        _close_holds(root, lambda row, _b=b: row.get("source") == "reap" and row.get("scope") == f"record:{_b}",
+                     "completed")
     try:
         close_windows(root, branch)  # the issues' token windows end with the merge
     except OSError:
         pass
+    return held
+
+
+def _slot_wait(root: Path, branch: str, wait_s: float) -> "_SlotLock | None":
+    """The branch lock, polled every 0.2 s for up to `wait_s` (0: one try) — entered, or None."""
+    until = time.monotonic() + wait_s
+    while True:
+        lock = _review_slot_try(root, branch)
+        try:
+            lock.__enter__()
+            return lock
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                return None
+            time.sleep(0.2)
+
+
+def _forget_record(root: Path, listed: dict, judged: dict | None, wait_s: float) -> str:
+    """Retire `listed` under its branch lock: "retired", "gone" (nothing on file), "busy" (the
+    lock stayed held) or "changed" (the slot holds another run than `listed` or `judged`)."""
+    branch = listed["branch"]
+    lock = _slot_wait(root, branch, wait_s)
+    if lock is None:
+        return "busy"
+    try:
+        try:
+            found = _load_record(root, branch)
+        except (OSError, ValueError):
+            return "changed"
+        if found is None:
+            return "gone"
+        current = found[1]
+        if judged is None or not (_same_run(listed, current, _legacy_same) and _same_run(judged, current, _legacy_same)):
+            return "changed"
+        if current.get("tmux_window") and listed.get("state") != "gone":
+            _tmux("kill-window", "-t", current["tmux_window"])
+        drop_grant_file(current)
+        return "retired" if _slot_cas(root, branch, current, None) else "changed"
+    finally:
+        lock.__exit__(None, None, None)
 
 def worktree_entries(root: Path) -> list[dict]:
     """Every worktree git knows, in its order: path, branch (None when detached),
@@ -2253,19 +2319,43 @@ def auto_reap_worktrees(root: Path, *, exclude_branch: str | None = None) -> lis
     if not base:
         return []
     removed: list[str] = []
+    judged = {r["branch"]: r for r in records(root)}  # read before the worktrees are judged (C6)
     for wt, why in merged_worktrees(root, base):
         b = wt.get("branch")
         if why is not None or not b or b == exclude_branch:
             continue
         if remove_worktree(root, wt["path"], base) is None:
             removed.append(b)
-            forget_branch(root, b)
-            if _git(root, "merge-base", "--is-ancestor", f"refs/heads/{b}", base).returncode == 0:
+            # one try: this runs under START; a busy record keeps its ref for the orphan pass
+            if b not in forget_branch(root, b, expect=judged.get(b), wait_s=0) and \
+                    _git(root, "merge-base", "--is-ancestor", f"refs/heads/{b}", base).returncode == 0:
                 _git(root, "branch", "-D", b)
     if removed:
         print(f"dispatch: auto-reaped {len(removed)} merged worktree(s): {', '.join(removed)}",
               file=sys.stderr)
+    _reap_orphans(root, base, exclude_branch, set(removed), list(judged.values()))
     return removed
+
+
+def _reap_orphans(root: Path, base: str, exclude_branch: str | None, skip: set[str], listed: list[dict]) -> None:
+    """v2.142 (C6): the records whose worktree is already gone — a busy reap, tidy before
+    v2.142, a removal by hand. One is retired, judged as listed here, when it is ended, local,
+    names a worktree path that no longer exists, and its branch ref is contained in `base` with
+    commits of its own (`worktree_keep_reason`'s branch conditions); then its ref goes too.
+    `listed`: the reap's own listing — `forget_branch` retires only that run."""
+    for rec in listed:
+        b = rec.get("branch")
+        if (not b or b == exclude_branch or b in skip or rec.get("alive") or rec.get("remote")
+                or rec.get("state") in ("remote", "unknown") or not rec.get("worktree")
+                or Path(rec["worktree"]).exists()):
+            continue
+        if _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{b}").returncode != 0 or \
+                _git(root, "merge-base", "--is-ancestor", f"refs/heads/{b}", base).returncode != 0 or \
+                not _has_own_commits(root, b):
+            continue
+        if b not in forget_branch(root, b, expect=rec, wait_s=0):
+            print(f"dispatch: retired the record of {b} — its worktree is gone and it is merged", file=sys.stderr)
+            _git(root, "branch", "-D", b)
 
 
 def disk_refusal(path: Path) -> str | None:
@@ -6730,19 +6820,23 @@ def watch_prompts(root: Path, *, dry_run: bool = False) -> list[dict]:
 
 
 def _pending_write(root: Path, branch: str, rec: dict, value: dict | None) -> None:
-    """Write or remove `pending_prompt` on the stored record of this very run (by `started`)."""
-    p = _record_path(root, branch)
-    try:
-        stored = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    if not _same_run(rec, stored, legacy=_same_started):
-        return
-    if value is None:
-        stored.pop("pending_prompt", None)
-    else:
-        stored["pending_prompt"] = value
-    _write_record(root, branch, stored)
+    """Write or remove `pending_prompt` on the stored record of this very run (by `run_id`, a
+    record without one by `started`) — read and written in one `_slot_cas` under the branch
+    lock (C6); a removed record is never written back."""
+    same = partial(_same_run, legacy=_same_started)
+    with _review_slot_lock(root, branch):
+        try:
+            found = _load_record(root, branch)
+        except (OSError, ValueError):
+            return
+        if found is None or not same(rec, found[1]):
+            return
+        stored = dict(found[1])
+        if value is None:
+            stored.pop("pending_prompt", None)
+        else:
+            stored["pending_prompt"] = value
+        _slot_cas(root, branch, found[1], stored, same=same)
 
 
 def _set_pending(root: Path, branch: str, rec: dict, pending: dict) -> None:
@@ -6757,10 +6851,24 @@ def _stop_for_prompt(root: Path, branch: str, rec: dict, target: str,
                      pattern: re.Pattern[str] = _PROMPT_LINE) -> bool:
     """Kill this run's window, only if the stored record is still this run and the same dialog
     still stands on its screen, and remove its record only once the window is confirmed
-    gone; a failed or uncertain kill keeps it. Then `failed`: `needs grant <target>`."""
-    found = _load_record(root, branch)
+    gone; a failed or uncertain kill keeps it. Then `failed`: `needs grant <target>`. The check,
+    kill, report and unlink run under the branch lock (C6): a run published meanwhile waits."""
+    with _review_slot_lock(root, branch):
+        if not _stop_for_prompt_locked(root, branch, rec, target, pattern):
+            return False
+    if _report.publish_if_steered(root) is False:  # the other host would count it until a sync
+        print(f"dispatch: {branch}'s failed report is written but not published", file=sys.stderr)
+    return True
+
+
+def _stop_for_prompt_locked(root: Path, branch: str, rec: dict, target: str, pattern: re.Pattern[str]) -> bool:
+    try:
+        found = _load_record(root, branch)
+    except (OSError, ValueError):
+        return False
     if found is None or not _same_run(rec, found[1], legacy=_same_window):
         return False
+    stored = found[1]
     window = rec["tmux_window"]
     lines = _screen(window)
     if dialog_line(lines, pattern) is None or (grant_target(lines) or dialog_line(lines, pattern))[:PENDING_MAX] \
@@ -6784,11 +6892,8 @@ def _stop_for_prompt(root: Path, branch: str, rec: dict, target: str,
             os.environ.pop("PROCESS_PHASE", None)
         else:
             os.environ["PROCESS_PHASE"] = prev_phase
-    if _report.publish_if_steered(root) is False:  # the other host would count it until a sync
-        print(f"dispatch: {branch}'s failed report is written but not published", file=sys.stderr)
     drop_grant_file(rec)
-    with contextlib.suppress(OSError):
-        _record_path(root, branch).unlink()
+    _slot_cas(root, branch, stored, None, same=partial(_same_run, legacy=_same_window))
     return True
 
 
