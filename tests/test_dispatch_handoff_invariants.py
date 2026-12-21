@@ -36,7 +36,10 @@ def world(request, render, tmp_path, monkeypatch):
         pol.write_text(json.dumps(data))
     d = _load_dispatch(out)
     assert d.start(out, issue=5, phase="execute", tier=2, branch="b5", title=None, dry_run=False) == 0
-    d._report.write_report(out, "pushed", issue=5, note="", worker="b5")
+    # the run's own worker reports (a current reporter stamps its PROCESS_RUN_ID, v2.142): written
+    # in the start second, an id-less line would read as the predecessor's and is never lent
+    d._report.write_report(out, "pushed", issue=5, note="", worker="b5",
+                           run_id=d._load_record(out, "b5")[1].get("run_id"))
     for name, value in (("work_complete_on_origin", True), ("new_code_on_origin", True),
                         ("_tip_on_origin", "a" * 40), ("rebuild_needs_plan_review", []),
                         ("review_conflict", None)):

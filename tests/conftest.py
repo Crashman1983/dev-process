@@ -320,3 +320,6 @@ def _outside_ci(monkeypatch):
     # report refs to a test origin
     monkeypatch.delenv("PROCESS_TRACK", raising=False)
     monkeypatch.delenv("PROCESS_REPORT_SYNC", raising=False)
+    # …and its run id (v2.142): a test that sets PROCESS_WORKER would stamp the outer run's id
+    # on its own lines, and a test record's `session_report` would skip them as another run's
+    monkeypatch.delenv("PROCESS_RUN_ID", raising=False)
