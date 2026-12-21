@@ -1266,7 +1266,7 @@ def _field_writers_and_reapers_keep_a_replacement(window, probe):
     elif window == "stop_for_prompt":
         d._stop_for_prompt(out, BRANCH, a, target, d.prompt_pattern(out))
     elif window == "forget_branch":
-        kept = d.forget_branch(out, BRANCH, wait_s=0)
+        kept = d.forget_branch(out, BRANCH)  # the base's signature: no `wait_s`
         assert kept is None or BRANCH in kept
     else:
         head = d._out(out, "rev-parse", "HEAD")
