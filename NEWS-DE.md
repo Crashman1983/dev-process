@@ -7,6 +7,12 @@ technischen Einzelheiten stehen im [CHANGELOG](CHANGELOG-DE.md).
 
 English version: [NEWS.md](NEWS.md).
 
+## v2.142.0 — Laufkennung: jeder Lauf hat seine eigene Kennung, jede Änderung am Slot eines Branches prüft sie
+
+Ein Umbau ohne neue Funktion. Jeder Lauf bekommt beim Start seine eigene Kennung, und jede Änderung am Laufeintrag eines Branches zählt nur, wenn diese Kennung noch passt, unter einer Sperre in fester Reihenfolge. Das schließt vier nachgewiesene Wettläufe: Ein Lauf konnte gestoppt, gelöscht, überschrieben oder durch die Meldung eines anderen Laufs weitergeschoben werden. Ein Start aus der Warteschlange überschreibt keinen beendeten Lauf mehr, dessen Meldung blockiert oder fehlgeschlagen ist; er wartet, bis der Steward den Branch freigibt. Es ist standardmäßig an, weil es Fehler behebt.
+
+Bekannte Grenzen: Paketbindung und Remote-Reparaturprüfung wurden an der Plan-Grenze gestrichen und erneut verschoben, und die geplanten Aufräum-Teile wurden im Code-Review gestrichen; Aufräumen verhält sich wie bisher. Das CHANGELOG nennt sie.
+
 ## v2.141.0 — Entscheiden nach Regel: fünf stille Messungen fallen weg, das Rote-Test-Feld bleibt Pflichtfeld
 
 Es gab keine 14-Tage-Daten, also hat der Owner nach Regel entschieden. Was nicht bewiesen ist, bleibt aus und opt-in, und kein Schutz wird abgeschwächt. Fünf stille Messungen, die zu keiner offenen Entscheidung gehörten, sind entfernt; der Bericht wird kürzer und der Code kleiner. Ein Blocker nennt weiter einen roten Test oder eine Begründung, ohne harte Regel. Nichts, was blockiert, anhält oder stoppt, ändert sich.

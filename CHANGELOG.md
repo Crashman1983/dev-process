@@ -10,6 +10,34 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 [CHANGELOG-DE.md](CHANGELOG-DE.md). Releases before v2.90.0:
 [docs/changelog-archive.md](docs/changelog-archive.md).
 
+## v2.142.0 — Run identity: every run has its own id, every change to a branch's slot checks it · 2026-12-21
+
+**Why.** Both rolled items planned for this release (packet binding, the remote repair check) were cut at the plan cap. Their plan reviews kept finding the same two defect classes, which also make up 36% of the dispatcher blockers since the prove-or-remove release: a run identified by its start second instead of an id, and a check on the branch's slot record that a second writer can undo before the act. Four races of these classes were reproduced red on the previous release with defaults only: the chain stopped a replacement run after judging its predecessor; an owner `stop` unlinked a record published inside its window; a drained start overwrote an ended `blocked` run, unjudged; and a run was advanced on another run's same-second `pushed`. The owner chose "Ein Umbau-Release" and then "Ja, autonom (Empfohlen)": one id per run, every slot change a compare-and-swap on it, one fixed lock order, the four races fixed, no new function, default on because it fixes bugs.
+
+**What changes.** Always on, no flag.
+- [required] **A run id at admission, on every route.** Each start mints a `run_id` (local, tmux, supervised, remote and the provider-refusal record), writes it on the branch record and `launch.json`, and hands it to the worker as `PROCESS_RUN_ID`. `report.py` stamps it on the worker's own branch lines; dispatch-written lines carry the record's id.
+- [required] **A run's own report.** A line naming another `run_id` never belongs to this run. An id-less line in a run's start second is not lent to a record that carries a `run_id`, except a `blocked` or `failed` line, which holds as before. Records and lines without an id (written before the update) are selected as before.
+- [required] **The branch lock is the slot's only door.** Every write and removal of a branch record is a compare-and-swap on the run under the branch lock, in one order: chain → Queue → START → branch → lease → holds. A plain foreground start now publishes under the branch lock as well. A start publishes only over the record and its own report as admitted, or into an empty slot; otherwise it refuses with rc 3 ("not starting — the branch slot of <b> changed since admission").
+- [required] **Stops take the run they judged.** The chain stop, the handoff and the veto requeue stop only the run they judged; a replacement is left running ("holds another run than the one judged — not stopped", rc 3). An owner `dispatch.py stop` behaves as before.
+- [recommended] **A drained start does not overwrite a run the steward owns.** A queued row whose branch holds an ended run with its own `blocked` or `failed` report waits under `launch-refused` until `dispatch.py stop <branch>`; nothing launches. An owner-answer resume is bound to the record it validated.
+- [optional] **Lines in the states the drain protects** (`blocked`, `failed`) are appended under the branch's slot lock, so a late steward block is seen or lands after the new run's publication.
+- [optional] **Cleanup retires only what it saw.** `forget_branch` retires each listed record under its branch lock, after re-reading its liveness there; a changed, live or unknown record is kept and named on stderr.
+- Registry: `check.dispatch.run_identity` (`blocking`).
+
+**Effect.** The four races are closed; a replaced run is no longer stopped, unlinked, overwritten or advanced on another run's report.
+
+**Owner decisions.** "v2.142 mit verschobenen Punkten"; "Ja, autonom (Empfohlen)" (packet binding and remote check, both cut at the plan cap); "Ein Umbau-Release"; "Ja, autonom (Empfohlen)" (this rebuild, default on).
+
+**Known limitations — roadmap deviations.** The release replaces the planned rolled items: packet binding (#284) and the remote repair check were cut at plan review round 2 and roll again; both are meant to build on the run id. Cut at code review round 2: the cleanup pieces (reap binding with a busy hold, an orphan pass, tidy retirement, train/finish keeping a busy record's ref and worktree). Rounds 1 and 2 found eleven blockers there and none of the four races depends on them; reap, tidy, train and finish behave as before, apart from `forget_branch`'s check above. Not covered: cross-host races (a line fetched from another host after the check), and a stop during the supervisor's interpreter start-up (fails safe: outcome unknown, record kept).
+
+**Residuals.** The cut cleanup races predate this release: a stale cleanup caller can still retire a replacement that ended between its listing steps, and a refused worktree removal can leave a record behind. A hand-run `report.py` without `PROCESS_RUN_ID` in a run's very first second is not lent to it. A stop on a branch waits for a start's spawn on the same branch (for a remote hand-over up to its 300 s timeout). `forget_branch` waits for the branch lock instead of skipping it. A branch named `issues` still shares its record file with the issue map, as before.
+
+**Flags-off differences.** These are the differences: records and report lines carry `run_id`; workers see `PROCESS_RUN_ID` (a synchronous remote hand-over also sees `PROCESS_SLOT_LOCK_HELD`); a hand-queued row over an ended `blocked`/`failed` run waits; the chain's stop of a replaced run refuses with rc 3.
+
+**Update.** `template_update.py` as usual. Runs in flight at the update keep their id-less records and are judged as before until they end; the first start after the update mints ids. A pure update: no project step beyond `template_update.py`.
+
+**Details.** Plan [docs/analysis/2026-12-21-run-identity.md](docs/analysis/2026-12-21-run-identity.md); the cut streams in `2026-12-21-v142-rolled.md`, `2026-12-21-v142-packet.md` and `2026-12-21-v142-remote.md`.
+
 ## v2.141.0 — Decide by rule: five shadow measures go, the red-test field stays a field · 2026-12-20
 
 **Why.** The eleventh roadmap release was planned as "decisions on data" after 14-day windows of armed flags. The owner said "Habe keine Daten" (no project has run those windows) and chose "Ohne Daten entscheiden (Empfohlen)": decide now, by a written rule, and keep what is unproven off and opt-in.

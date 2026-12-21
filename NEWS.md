@@ -7,6 +7,12 @@ details are in the [CHANGELOG](CHANGELOG.md).
 
 Deutsche Fassung: [NEWS-DE.md](NEWS-DE.md).
 
+## v2.142.0 — Run identity: every run has its own id, every change to a branch's slot checks it
+
+A rebuild with no new function. Every run now gets its own id when it starts, and every change to a branch's run record counts only if that id still matches, under one lock in one fixed order. This closes four proven races: a run could be stopped, unlinked, overwritten or moved on by another run's report. A queued start no longer overwrites an ended run whose report is blocked or failed; it waits until the steward releases the branch. It is on by default because it fixes bugs.
+
+Known limits: packet binding and the remote repair check were cut at the plan cap and roll again, and the planned cleanup pieces were cut at code review, so cleanup behaves as before. The CHANGELOG lists them.
+
 ## v2.141.0 — Decide by rule: five shadow measures go, the red-test field stays a field
 
 There were no 14-day data windows to decide on, so the owner decided by rule: what is unproven stays off and opt-in, and no protection is weakened. Five shadow measures that fed no open decision are removed, which makes the report shorter and the code smaller. A blocker still names a red test or gives a reason, with no hard rule. Nothing that gates, holds or stops changes.
