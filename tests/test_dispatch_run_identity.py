@@ -1306,9 +1306,9 @@ class _Holder:
 def test_busy_reap_eventually_retires_the_record_after_worktree_removal(reap_world, capsys, monkeypatch):
     """AC-17 (plan review round 1, finding 5). (a) tidy's `apply_host` removes a merged
     branch's worktree with an ended record: the record goes, a tagged intent for the branch is
-    no longer refused by it. (b) A reap while another thread holds the branch lock: record and
-    ref stay, the notice names the branch; once released, the next reap (no worktree left)
-    retires the record. (c) finish's `forget_branch` past its wait leaves one `reap-busy` hold,
+    no longer refused by it. (b) A reap while another thread holds the branch lock: record,
+    worktree and ref stay (CR r1 B5), the notice names the branch; once released, the next reap
+    retires the record through its ordinary path. (c) finish's `forget_branch` past its wait leaves one `reap-busy` hold,
     a second call adds none; the retirement in (b) closes it. (d) The orphan pass leaves alone
     a refusal record with no `worktree` and an unmerged ended `blocked` record."""
     out, d = reap_world
@@ -1334,7 +1334,7 @@ def test_busy_reap_eventually_retires_the_record_after_worktree_removal(reap_wor
         capsys.readouterr()
         d.auto_reap_worktrees(out)
         said = capsys.readouterr().err
-        assert not wt.exists()  # the worktree went, as on the base
+        assert wt.exists()  # CR r1 B5: a kept record keeps its worktree too
         print("OBSERVED (b)", _on_file(d, out, "7-busy"), _ref(out, "7-busy"), said)
         assert _on_file(d, out, "7-busy") == rec and _ref(out, "7-busy"), "RED: the busy reap took the record"
         assert "7-busy record kept — its slot is busy" in said
@@ -1346,8 +1346,8 @@ def test_busy_reap_eventually_retires_the_record_after_worktree_removal(reap_wor
         assert [h["scope"] for h in busy] == ["record:7-busy"], busy
     finally:
         holder.release()
-    d.auto_reap_worktrees(out)  # no worktree any more: the orphan pass retires it
-    assert _on_file(d, out, "7-busy") is None and not _ref(out, "7-busy")
+    d.auto_reap_worktrees(out)  # the slot is free: the ordinary reap retires it, worktree and ref with it
+    assert _on_file(d, out, "7-busy") is None and not _ref(out, "7-busy") and not wt.exists()
     assert not [h for h in d.open_holds(out) if h.get("reason") == "reap-busy"]  # closed by the retirement
     # (d) what the orphan pass never takes
     refusal = _ended_on(d, out, "7-refused", None, launch_refusal="provider")
@@ -1459,3 +1459,147 @@ def test_a_launch_nothing_admitted_fails_closed(lab, capsys, tmp_path):
     rec = json.loads(d._record_path(out, "7-seam").read_text())
     assert re.fullmatch(r"[0-9a-f]{32}", rec.get("run_id") or ""), f"RED: published without a run id — {rec}"
     assert seam.SPAWN_RUN_IDS == [rec["run_id"]]
+
+
+# --- code review r1, blockers 3-6: cleanup acts only on the run it judged -------------------------
+
+def _load_tidy(out: Path):
+    spec = importlib.util.spec_from_file_location("tidy_run_identity", out / "scripts/process/tidy.py")
+    tidy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tidy)
+    return tidy
+
+
+def test_cleanup_never_acts_on_a_replacement(reap_world, monkeypatch):
+    """CR r1 B3 (a): a stale reap bound to A finds B in the slot: B's record and B's issue
+    placement both stay."""
+    out, d = reap_world
+    wt = _merged_worktree(out, "7-stale")
+    a = _ended_on(d, out, "7-stale", wt)
+    b = {**a, "run_id": os.urandom(16).hex()}
+    with d._review_slot_lock(out, "7-stale"):
+        d._write_record(out, "7-stale", b)
+    d._remember_issue(out, 7, "7-stale")
+    d.forget_branch(out, "7-stale", expect=a, wait_s=0)
+    placed = d.issues_of(out, "7-stale")
+    print("OBSERVED (a)", _on_file(d, out, "7-stale"), placed)
+    assert _on_file(d, out, "7-stale") == b
+    assert placed == {7}, f"RED: a reap bound to A cleared B's issue placement — {placed}"
+
+
+def test_tidy_retires_only_the_run_it_judged(reap_world, monkeypatch):
+    """CR r1 B3 (b): tidy judges A before it removes the worktree; B publishes while the
+    worktree is removed: B stays."""
+    out, d = reap_world
+    wt = _merged_worktree(out, "7-tidy")
+    a = _ended_on(d, out, "7-tidy", wt)
+    b = {**a, "run_id": os.urandom(16).hex()}
+    tidy = _load_tidy(out)
+    items = tidy.collect_host_items(out)
+    real = d.remove_worktree
+
+    def removed_then_b(root, path, base):
+        got = real(root, path, base)
+        with d._review_slot_lock(out, "7-tidy"):
+            d._write_record(out, "7-tidy", b)
+        return got
+    monkeypatch.setattr(d, "remove_worktree", removed_then_b)
+    monkeypatch.setitem(sys.modules, "dispatch", d)
+    tidy.apply_host(out, {"worktrees": [x for x in items["worktrees"] if str(x) == str(wt)], "local_branches": []})
+    monkeypatch.undo()
+    got = _on_file(d, out, "7-tidy")
+    print("OBSERVED", got)
+    assert got == b, f"RED: tidy retired B, published after it judged A — {got}"
+
+
+def test_retirement_rereads_liveness_under_the_lock(reap_world, monkeypatch):
+    """CR r1 B4: listed ended, the record reads live (or unknown) on its re-read under the branch
+    lock: it is kept and named, and no tmux window is killed."""
+    out, d = reap_world
+    for state in ("live", "unknown"):
+        branch = f"7-{state}"
+        rec = _ended_on(d, out, branch, None, runner="tmux", tmux_window=f"s:{state}")
+        listed, kills = [{**r, "alive": False, "state": "dead"} for r in d.records(out)], []  # listed ended
+        monkeypatch.setattr(d, "records", lambda _root, _l=listed: [dict(r) for r in _l])
+        monkeypatch.setattr(d, "_probe_liveness",
+                            lambda r, _s=state: {**r, "alive": _s == "live", "state": _s})
+        monkeypatch.setattr(d, "_tmux", lambda *a: (kills.append(a) if a[0] == "kill-window" else None)
+                            or subprocess.CompletedProcess(a, 0, "", ""))
+        kept = d.forget_branch(out, branch, wait_s=0)
+        monkeypatch.undo()
+        print("OBSERVED", state, _on_file(d, out, branch), kills)
+        assert _on_file(d, out, branch) == rec and not kills, \
+            f"RED: retired a run that reads {state} under the lock — {kills}"
+        assert branch in kept
+
+
+def test_a_busy_reap_keeps_the_worktree_and_the_placement(reap_world, monkeypatch):
+    """CR r1 B5 (a): an expired empty worktree (no commits of its own) whose slot is busy: the
+    reap keeps the worktree, the record and the ref; once free, the next reap removes all
+    three."""
+    out, d = reap_world
+    wt = out.parent / "wt-7-empty"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "7-empty", str(wt), "main"], cwd=out, check=True)
+    rec = _ended_on(d, out, "7-empty", wt, started=1)
+    monkeypatch.setattr(d, "_empty_worktree_grace_s", lambda: 0)
+    monkeypatch.setattr(d, "_empty_worktree_age_s", lambda *_a: 10 ** 6)
+    holder = _Holder(d, out, "7-empty")
+    try:
+        d.auto_reap_worktrees(out)
+        print("OBSERVED (a)", wt.exists(), _on_file(d, out, "7-empty"), _ref(out, "7-empty"))
+        assert wt.exists() and _on_file(d, out, "7-empty") == rec and _ref(out, "7-empty"), \
+            "RED: the busy reap removed the worktree and stranded the record"
+    finally:
+        holder.release()
+    d.auto_reap_worktrees(out)
+    assert not wt.exists() and _on_file(d, out, "7-empty") is None and not _ref(out, "7-empty")
+
+
+def test_a_busy_record_of_another_branch_keeps_the_issue_placed(reap_world):
+    """CR r1 B5 (b): a busy abandoned record on another branch for the merged issue keeps the
+    issue placed, so the next call selects and retires it."""
+    out, d = reap_world
+    _merged_worktree(out, "8-done")
+    d._remember_issue(out, 8, "8-done")
+    old = _ended_on(d, out, "8-abandoned", None, issue=8)
+    holder = _Holder(d, out, "8-abandoned")
+    try:
+        d.forget_branch(out, "8-done", wait_s=0)
+    finally:
+        holder.release()
+    print("OBSERVED", d.issues_of(out, "8-done"), _on_file(d, out, "8-abandoned"))
+    assert d.issues_of(out, "8-done") == {8}, "RED: the placement was cleared with a kept record — it strands"
+    assert _on_file(d, out, "8-abandoned") == old
+    assert not d.forget_branch(out, "8-done", wait_s=0)
+    assert _on_file(d, out, "8-abandoned") is None and d.issues_of(out, "8-done") == set()
+
+
+def test_the_orphan_pass_never_deletes_a_moved_ref(reap_world, monkeypatch):
+    """CR r1 B6: the orphan pass judged a merged ref; the ref moves to unmerged work before the
+    deletion. The record is retired, the ref stays at its new tip."""
+    out, d = reap_world
+    wt = _merged_worktree(out, "7-moved")
+    subprocess.run(["git", "worktree", "remove", str(wt)], cwd=out, check=True)
+    _ended_on(d, out, "7-moved", wt)
+    tip = {}
+    real = d.forget_branch
+
+    def moved_then_forget(root, branch, **kw):  # new work lands on the ref after the judgment
+        if branch == "7-moved" and not tip:
+            subprocess.run(["git", "checkout", "-q", "7-moved"], cwd=out, check=True)
+            (out / "new.txt").write_text("new\n")
+            subprocess.run(["git", "add", "new.txt"], cwd=out, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "new work"], cwd=out, check=True)
+            tip["oid"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=out, capture_output=True,
+                                        text=True).stdout.strip()
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=out, check=True)
+        return real(root, branch, **kw)
+    monkeypatch.setattr(d, "forget_branch", moved_then_forget)
+    d.auto_reap_worktrees(out)
+    monkeypatch.undo()
+    assert tip, "window not reached: the orphan pass never retired the record"
+    now = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "refs/heads/7-moved"], cwd=out,
+                         capture_output=True, text=True).stdout.strip()
+    print("OBSERVED", tip, now)
+    assert now == tip["oid"], f"RED: the orphan pass force-deleted a ref that moved to new work — {now!r}"
+    assert _on_file(d, out, "7-moved") is None

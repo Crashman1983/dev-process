@@ -1807,20 +1807,17 @@ def forget_branch(root: Path, branch: str, *, expect: object = _UNJUDGED,
     `reap-busy` until a later call retires the record."""
     wait = STOP_QUEUE_WAIT_S if wait_s is None else wait_s
     done = issues_of(root, branch)
-    m = _issue_map(root)
-    # merged: an empty branch marks the issue done, so a record kept for a
-    # worker on another host cannot place it again (refutation); a later
-    # dispatch of the issue overwrites the mark
-    kept = {**{k: v for k, v in m.items() if v != branch}, **{str(i): "" for i in done}}
-    if kept != m:
-        _issues_path(root).write_text(json.dumps(kept, indent=2), encoding="utf-8")
     held: set[str] = set()
     busy: list[dict] = []
     retired: list[str] = []
     for rec in records(root):
-        if rec["alive"] or rec.get("state") == "unknown":
-            continue
         own = rec["branch"] == branch
+        if rec["alive"] or rec.get("state") == "unknown":
+            if own and expect is not _UNJUDGED:  # the caller judged it ended (or absent): a run since
+                held.add(branch)
+                print(f"dispatch: {branch} record kept — its run is live or not askable since it was judged",
+                      file=sys.stderr)
+            continue
         if own or (rec.get("state") != "remote" and _record_issue(rec) in done):
             judged = expect if own and expect is not _UNJUDGED else rec
             got = _forget_record(root, rec, judged, wait)
@@ -1828,11 +1825,24 @@ def forget_branch(root: Path, branch: str, *, expect: object = _UNJUDGED,
                 retired.append(rec["branch"])
             elif got != "gone":
                 held.add(rec["branch"])
-                why = ("its slot is busy; the next reap retires it" if got == "busy"
-                       else "another run holds its slot since it was judged")
+                why = {"busy": "its slot is busy; the next reap retires it",
+                       "live": "its run is live or not askable on a second look"}.get(
+                           got, "another run holds its slot since it was judged")
                 print(f"dispatch: {rec['branch']} record kept — {why}", file=sys.stderr)
                 if got == "busy" and wait > 0:
                     busy.append(rec)
+    if held:
+        # v2.142 (CR r1 B3, B5): a kept record keeps the merged issues placed where they are, and
+        # the caller keeps the branch, its worktree and ref — the next call selects it again
+        held.add(branch)
+    else:
+        m = _issue_map(root)
+        # merged: an empty branch marks the issue done, so a record kept for a
+        # worker on another host cannot place it again (refutation); a later
+        # dispatch of the issue overwrites the mark
+        marked = {**{k: v for k, v in m.items() if v != branch}, **{str(i): "" for i in done}}
+        if marked != m:
+            _issues_path(root).write_text(json.dumps(marked, indent=2), encoding="utf-8")
     for rec in busy:  # after the branch lock is released; one row per record however often
         deliver_hold(root, f"record:{rec['branch']}", "reap-busy",
                      f"{rec['branch']}'s record could not be retired — its slot stayed busy {wait:g} s",
@@ -1840,10 +1850,11 @@ def forget_branch(root: Path, branch: str, *, expect: object = _UNJUDGED,
     for b in retired:
         _close_holds(root, lambda row, _b=b: row.get("source") == "reap" and row.get("scope") == f"record:{_b}",
                      "completed")
-    try:
-        close_windows(root, branch)  # the issues' token windows end with the merge
-    except OSError:
-        pass
+    if not held:
+        try:
+            close_windows(root, branch)  # the issues' token windows end with the merge
+        except OSError:
+            pass
     return held
 
 
@@ -1863,7 +1874,8 @@ def _slot_wait(root: Path, branch: str, wait_s: float) -> "_SlotLock | None":
 
 def _forget_record(root: Path, listed: dict, judged: dict | None, wait_s: float) -> str:
     """Retire `listed` under its branch lock: "retired", "gone" (nothing on file), "busy" (the
-    lock stayed held) or "changed" (the slot holds another run than `listed` or `judged`)."""
+    lock stayed held), "changed" (the slot holds another run than `listed` or `judged`) or
+    "live" (re-read under the lock, the run is live or its liveness unknown)."""
     branch = listed["branch"]
     lock = _slot_wait(root, branch, wait_s)
     if lock is None:
@@ -1878,7 +1890,10 @@ def _forget_record(root: Path, listed: dict, judged: dict | None, wait_s: float)
         current = found[1]
         if judged is None or not (_same_run(listed, current, _legacy_same) and _same_run(judged, current, _legacy_same)):
             return "changed"
-        if current.get("tmux_window") and listed.get("state") != "gone":
+        seen = _probe_liveness(dict(current))  # CR r1 B4: retired only while still ended on a second look
+        if seen.get("alive") or seen.get("state") in ("live", "unknown"):
+            return "live"
+        if current.get("tmux_window") and seen.get("state") != "gone":
             _tmux("kill-window", "-t", current["tmux_window"])
         drop_grant_file(current)
         return "retired" if _slot_cas(root, branch, current, None) else "changed"
@@ -2324,12 +2339,14 @@ def auto_reap_worktrees(root: Path, *, exclude_branch: str | None = None) -> lis
         b = wt.get("branch")
         if why is not None or not b or b == exclude_branch:
             continue
+        oid = _out(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{b}")
+        # v2.142 (C6, CR r1 B5): the record first, one try under START; a kept one keeps the
+        # worktree, the ref and the issue placement, and the next reap retries this same path
+        if b in forget_branch(root, b, expect=judged.get(b), wait_s=0):
+            continue
         if remove_worktree(root, wt["path"], base) is None:
             removed.append(b)
-            # one try: this runs under START; a busy record keeps its ref for the orphan pass
-            if b not in forget_branch(root, b, expect=judged.get(b), wait_s=0) and \
-                    _git(root, "merge-base", "--is-ancestor", f"refs/heads/{b}", base).returncode == 0:
-                _git(root, "branch", "-D", b)
+            _delete_merged_ref(root, b, oid, base)
     if removed:
         print(f"dispatch: auto-reaped {len(removed)} merged worktree(s): {', '.join(removed)}",
               file=sys.stderr)
@@ -2349,13 +2366,24 @@ def _reap_orphans(root: Path, base: str, exclude_branch: str | None, skip: set[s
                 or rec.get("state") in ("remote", "unknown") or not rec.get("worktree")
                 or Path(rec["worktree"]).exists()):
             continue
-        if _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{b}").returncode != 0 or \
-                _git(root, "merge-base", "--is-ancestor", f"refs/heads/{b}", base).returncode != 0 or \
+        oid = _out(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{b}")
+        if not oid or _git(root, "merge-base", "--is-ancestor", oid, base).returncode != 0 or \
                 not _has_own_commits(root, b):
             continue
         if b not in forget_branch(root, b, expect=rec, wait_s=0):
             print(f"dispatch: retired the record of {b} — its worktree is gone and it is merged", file=sys.stderr)
-            _git(root, "branch", "-D", b)
+            _delete_merged_ref(root, b, oid, base)
+
+
+def _delete_merged_ref(root: Path, branch: str, oid: str, base: str) -> bool:
+    """Delete `refs/heads/<branch>` only while it still points at `oid`, the tip judged merged
+    into `base` (CR r1 B6): a ref that moved to new work since stays, with its reflog."""
+    if not oid or _git(root, "merge-base", "--is-ancestor", oid, base).returncode != 0:
+        return False
+    if _git(root, "update-ref", "-d", f"refs/heads/{branch}", oid).returncode != 0:
+        return False
+    _git(root, "config", "--remove-section", f"branch.{branch}")  # what `branch -D` drops too; absent: no-op
+    return True
 
 
 def disk_refusal(path: Path) -> str | None:

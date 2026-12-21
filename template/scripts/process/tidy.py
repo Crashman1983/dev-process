@@ -1031,20 +1031,25 @@ def apply_host(root: Path, items: dict, *, purge_caches: bool = False) -> int:
         owners = {Path(e["path"]).resolve(): e["branch"] for e in _dispatch.worktree_entries(root) if e["branch"]}
         for path in items["worktrees"]:
             branch = owners.get(Path(path).resolve())
+            # v2.142 (C6): the worktree's record goes first, else it refuses every tagged intent
+            # for its branch — only the run judged here, before the removal (CR r1 B3); a kept
+            # one keeps the worktree and the branch for the next reap (CR r1 B5)
+            if branch:
+                judged = next((r for r in _dispatch.records(root) if r.get("branch") == branch), None)
+                try:
+                    kept = branch in (_dispatch.forget_branch(root, branch, expect=judged, wait_s=0) or set())
+                except Exception as exc:  # noqa: BLE001 — host cleanup: say so, never abort
+                    print(f"tidy: {branch}'s dispatch record not cleared — {exc}")
+                    kept = True
+                if kept:
+                    print(f"tidy: kept {path} and {branch} — its dispatch record stays for the next reap")
+                    local_branches = [b for b in local_branches if b != branch]
+                    continue
             print(f"tidy: $ git worktree remove {path}")
             failed = _dispatch.remove_worktree(root, path, worktree_base(root))
             if failed:
                 print(f"tidy: could not remove {path}: {failed}")
                 rc = 1
-            elif branch:
-                # v2.142 (C6): the removed worktree's record goes too, else it refuses every
-                # tagged intent for its branch; a busy one keeps its branch for the next reap
-                try:
-                    if branch in (_dispatch.forget_branch(root, branch, wait_s=0) or set()):
-                        local_branches = [b for b in local_branches if b != branch]
-                except Exception as exc:  # noqa: BLE001 — host cleanup: say so, never abort
-                    print(f"tidy: {branch}'s dispatch record not cleared — {exc}")
-                    local_branches = [b for b in local_branches if b != branch]
     base_ref = worktree_base(root)
     git_env = _git_env()
     for name in local_branches:
