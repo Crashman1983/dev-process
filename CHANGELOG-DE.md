@@ -21,7 +21,7 @@ English version: [CHANGELOG.md](CHANGELOG.md). Die Releases vor v2.90.0:
 - [recommended] **Ein Start aus der Warteschlange überschreibt keinen Lauf, der dem Steward gehört.** Eine Zeile in der Warteschlange, deren Branch einen beendeten Lauf mit eigener `blocked`- oder `failed`-Meldung hält, wartet unter `launch-refused` bis `dispatch.py stop <branch>`; nichts startet. Eine Wiederaufnahme nach Owner-Antwort ist an den Eintrag gebunden, den sie geprüft hat.
 - [optional] **Zeilen in den Zuständen, die die Warteschlange schützt** (`blocked`, `failed`), werden unter der Slot-Sperre des Branches angehängt; eine späte Steward-Sperre wird also gesehen oder landet nach der Veröffentlichung des neuen Laufs.
 - [optional] **Aufräumen entfernt nur, was es gesehen hat.** `forget_branch` entfernt jeden gelisteten Eintrag unter seiner Branch-Sperre, nachdem es dort erneut geprüft hat, ob er noch lebt; ein geänderter, lebender oder unklarer Eintrag bleibt und wird auf stderr genannt.
-- Registry: `check.dispatch.run_identity` (`blocking`).
+- [optional] Registry: `check.dispatch.run_identity` (`blocking`).
 
 **Wirkung.** Die vier Wettläufe sind geschlossen; ein ersetzter Lauf wird nicht mehr gestoppt, gelöscht, überschrieben oder auf die Meldung eines anderen Laufs vorgerückt.
 

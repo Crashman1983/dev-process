@@ -22,7 +22,7 @@ A few plain sentences per release: [NEWS.md](NEWS.md). Deutsche Fassung:
 - [recommended] **A drained start does not overwrite a run the steward owns.** A queued row whose branch holds an ended run with its own `blocked` or `failed` report waits under `launch-refused` until `dispatch.py stop <branch>`; nothing launches. An owner-answer resume is bound to the record it validated.
 - [optional] **Lines in the states the drain protects** (`blocked`, `failed`) are appended under the branch's slot lock, so a late steward block is seen or lands after the new run's publication.
 - [optional] **Cleanup retires only what it saw.** `forget_branch` retires each listed record under its branch lock, after re-reading its liveness there; a changed, live or unknown record is kept and named on stderr.
-- Registry: `check.dispatch.run_identity` (`blocking`).
+- [optional] Registry: `check.dispatch.run_identity` (`blocking`).
 
 **Effect.** The four races are closed; a replaced run is no longer stopped, unlinked, overwritten or advanced on another run's report.
 
