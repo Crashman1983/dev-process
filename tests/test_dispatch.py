@@ -883,9 +883,9 @@ def test_chain_offers_origin_confirmed_review_pass(
         events.append(("offer", root, branch, tip))
         return {"state": "comparison", "reason": "comparison enabled"}
 
-    def stop(root, branch, *, force, keep_report):
+    def stop(root, branch, *, force, keep_report, **kw):  # v2.142: `expect`, the judged run
         events.append(("stop", root, branch, force, keep_report))
-        return real_stop(root, branch, force=force, keep_report=keep_report)
+        return real_stop(root, branch, force=force, keep_report=keep_report, **kw)
 
     monkeypatch.setitem(sys.modules, "train", SimpleNamespace(offer=offer))
     monkeypatch.setattr(mod, "stop", stop)
@@ -2499,6 +2499,8 @@ def test_chain_queues_no_execute_while_the_plan_gates_are_red(render, tmp_path, 
     verdicts = iter(["FAILED gates: design-contracts", None])
     monkeypatch.setattr(mod, "records", lambda root: [rec])
     monkeypatch.setattr(mod, "_load_record", lambda root, b: (None, rec))
+    mod._record_path(out, "a").parent.mkdir(parents=True, exist_ok=True)
+    mod._record_path(out, "a").write_text(json.dumps(rec))  # on file: the memo goes through `_slot_cas`
     monkeypatch.setattr(mod, "_write_record", lambda root, b, r: written.append(r) or rec.update(r))
     monkeypatch.setattr(mod._report, "read_reports",
                         lambda root, **_kw: [{"worker": "a", "state": "planned", "epoch": 1}])
