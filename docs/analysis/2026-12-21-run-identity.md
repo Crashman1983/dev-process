@@ -6,7 +6,7 @@ Release plan (single stream), 2026-12-21. Status: **plan only**. This document a
 - **Tier:** 3. It changes who may write or remove a branch's dispatch record, which report counts as a run's own, the lock every record writer takes, and one drain admission rule. It is **on by default, with no flag** (owner).
 - **Route:** per [MAINTAINING.md, "Weg einer Änderung"](../../MAINTAINING.md#weg-einer-änderung): a Codex plan review in a fresh session (at most 2 rounds), a Codex code review in a fresh session (at most 3 rounds); Claude builds and fixes.
 - **Plan review** round 1 blocked with 6 findings. Each is answered below; see "Plan review round 1" and Decisions. Round 2 is the cap.
-- **First cut:** C5b, the report stamping (see Cut rule). The four races stay closed without it: race 4 is closed by C5a's read-time rule (an id-less line in the start second is never lent). The lock-free mutators (C6) are core and are not cut (plan review round 1, finding 6).
+- **First cut:** none for the core (see Cut rule); the reap, tidy, orphan-pass and train/finish pieces are the only partial cut. The lock-free mutators (C6) are core and are not cut (plan review round 1, finding 6).
 
 ## Owner's scope
 
@@ -420,19 +420,11 @@ Superseded at plan review round 2 (the cap): the start-second wait is removed (f
 
 ## Cut rule
 
-- The first cut is C5b, the report stamping:
-  - `make_report`'s `run_id`;
-  - `PROCESS_RUN_ID` in `worker_vars`;
-  - the stamped dispatch lines;
-  - the `run_id` filter in `session_report` and in `steward_held`'s worker part.
+Superseded at plan review round 2 (the cap), see Decisions. There is no partial cut:
 
-  With it go AC-6 and AC-5's `PROCESS_RUN_ID` assertion. AC-4 stays green through C5a: A's same-second line is never lent to B.
-- What the cut keeps:
-  - Race 4 stays closed by C5a for every line visible at admission. The cross-host bound in Risks then also covers current reporters.
-  - `steward_held`'s same-epoch tie rule stays, so AC-15 stays green.
-  - The golden harness then strips only `run_id`, and the environments are compared unchanged.
-- C6 is core and is never cut (finding 6). AC-8 has no allowlist, and AC-7 drives every path it names.
-- C1–C4, C3a, C5a, C6 and C7 ship whole. Each closes a race or a round-1 finding, or holds the invariant. If they do not converge at plan review round 2, the release is cut whole and rolls, and the reason is recorded here and in the release notes.
+- C5b (stamping) is core now. With C5a's read-time rule, an id-less line in a run's start second is never lent, so without stamping the dispatcher's own `started` claim and a fast worker's first line would read as `no-report`.
+- C6 is core (round-1 finding 6). AC-8 has no allowlist.
+- The release ships whole, or, if the code review reaches its cap without converging, the lead cuts it whole and it rolls. The reap, tidy, orphan-pass and train/finish pieces are built last; if only they fail to converge, the lead may cut exactly those and keep `forget_branch` as on the base for them, named in the release notes.
 
 ## Plan review round 1
 
@@ -471,7 +463,7 @@ Blocked with 5 findings. Four came from surface added in round 1 (the start-seco
 | 2 · a late legacy `review-pass` of A, appended after B's admission, is lent to B | C5a: an id-less line in B's start second is never lent; C3a: the occupant's report must be as admitted under the branch lock | AC-19 |
 | 3 · `codex_refused` writes past C7's final check | C3a: the refusal write runs in the same lock section with C3a's and C7's checks | AC-20 |
 | 4 · the orphan pass retires a replacement it never judged | the orphan pass passes the judged record to `forget_branch` as `expect`; `forget_branch` unlinks only `_same_run(expect, current)` | AC-21 |
-| 5 · train cleanup deletes the branch ref after a busy `forget_branch` | `train.py` (and `finish.py`) keep the branch ref and the worktree of a branch `forget_branch` returned as kept, as reap and tidy do; the `reap-busy` hold stands | AC-22 |
+| 5 · train cleanup deletes the branch ref after a busy `forget_branch` | `train.py` (and `finish.py`) keep the branch ref and the worktree of a branch `forget_branch` returned as kept; the ordinary reap loop retries it with the judged record; the `reap-busy` hold stands | guard |
 
 New criteria (each red on the base, the test named by the reviewer):
 
@@ -479,7 +471,8 @@ New criteria (each red on the base, the test named by the reviewer):
 - **AC-19** `tests/test_dispatch_run_identity.py::test_late_legacy_handoff_pass_cannot_advance_replacement` — red on the base: B selects A's pass.
 - **AC-20** `tests/test_dispatch_run_identity.py::test_provider_refusal_keeps_block_written_after_drain_admission` — red on the base: the refusal record displaces A's block.
 - **AC-21** `tests/test_dispatch_run_identity.py::test_orphan_reap_keeps_replacement_published_after_candidate_scan` — red on the base: the base's lock-free `forget_branch` retires any non-alive record of the branch.
-- **AC-22** `tests/test_train.py::test_busy_post_merge_retirement_is_retried_after_train_cleanup` — red on the base through the record left after cleanup (the base strands nothing only because it never waits; the test forces a busy slot via the new lock and asserts the record is retired on a later reap).
+- **Guard (not an AC, green on the base):** `tests/test_train.py::test_busy_post_merge_retirement_is_retried_after_train_cleanup` — with a busy slot at train cleanup, the branch's ref and worktree are kept and a later reap retires the record. The base never waits, so it strands nothing here; the guard proves the new wait does not strand either.
+- **Which pass retries a kept branch (finding 5).** A branch whose record was kept keeps its worktree and ref, so the ordinary reap loop of `auto_reap_worktrees` (worktree list, `dispatch.py:2241`) finds it again on the next reap and calls `forget_branch` with the record it judged as `expect`. The orphan pass is only for records whose worktree is already gone (tidy before this release, a manual removal).
 
 ## Decisions
 
@@ -504,3 +497,5 @@ DECISION 2026-12-21 lead (plan review round 2, at the cap): the start-second wai
 DECISION 2026-12-21 lead (plan review round 2, at the cap): a start writes or spawns only if the slot's occupant and its newest own report are as admitted, under the branch lock; the provider-refusal write is in the same section (findings 2, 3).
 DECISION 2026-12-21 lead (plan review round 2, at the cap): `forget_branch` takes the judged record as `expect` from every caller that judged one; finish and train keep the ref and worktree of a kept branch (findings 4, 5).
 DECISION 2026-12-21 lead (plan review round 2, at the cap): no third plan round; the code review (at most 3 rounds) judges the fixes, each with a red-before, green-after test.
+DECISION 2026-12-21 lead (plan review round 2, at the cap): the earlier cut rule ("cut whole and rolls if round 2 does not converge") is overridden. Reason: unlike the two rolled streams cut this morning, which found the same class one step later each round, round 2 here found defects in round-1 additions only (the start-second wait, the orphan pass) and none in the core invariant; the four races are proven on the base and the owner approved fixing them. The fixes are unreviewed until the code review, which judges them.
+DECISION 2026-12-21 lead (plan review round 2, at the cap): C5b is core; the only partial cut is the reap, tidy, orphan-pass and train/finish pieces.
