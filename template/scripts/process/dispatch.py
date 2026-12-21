@@ -4427,6 +4427,13 @@ def launch(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
     want, got = _launch_order(spec), tuple(name for name, _hook in spec.hooks)
     if got != want:
         raise ValueError(f"launch: the hooks {list(got)} are not this arm's {list(want)}")
+    if spec.runner != "cold-start" and isinstance(spec.rec, dict):  # v2.142: fail closed (CR r1 B2)
+        if not spec.rec.get("run_id"):  # every published run names its own id
+            spec.rec["run_id"] = uuid.uuid4().hex
+            if isinstance(spec.extra, dict):
+                spec.extra.setdefault("PROCESS_RUN_ID", spec.rec["run_id"])
+        if spec.admitted is None:  # no start admitted a slot: it must be empty
+            spec.admitted = SlotAdmission(None, None)
     try:
         return _launch_arm(root, spec)
     except _SlotChanged as exc:  # v2.142 (C3): the slot moved since admission — nothing spawned or written
@@ -4451,11 +4458,8 @@ def _publish_slot(root: Path, spec: LaunchSpec) -> bool:
     """C3: the started run's record, written only over the slot as admitted (or an empty one).
     Under the lock `_fallback_launch` holds no current writer can move it; if one did, the
     spawned run stays unrecorded and visible (rc 1), never over another run."""
-    admitted = spec.admitted
-    if admitted is None:  # a spec no start admitted: the base's write, whatever the slot holds
-        ok = _slot_cas(root, spec.branch, {}, spec.rec, absent_ok=True, same=lambda _a, _b: True)
-    else:
-        ok = _slot_cas(root, spec.branch, admitted.resume_source or admitted.expect, spec.rec, absent_ok=True)
+    admitted = spec.admitted or SlotAdmission(None, None)  # nothing admitted: only over an empty slot
+    ok = _slot_cas(root, spec.branch, admitted.resume_source or admitted.expect, spec.rec, absent_ok=True)
     if ok:
         return True
     print(f"dispatch: {spec.branch} — the branch slot changed while {spec.phase} started; its record was not "

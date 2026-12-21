@@ -1435,3 +1435,27 @@ def test_steward_block_after_the_final_slot_check_waits_for_the_publication(prob
     p.mp.undo()
     import execute_publish  # noqa: PLC0415 — the rendered sibling, on sys.path through dispatch
     assert execute_publish.steward_held(out, b), "the steward's block in B's start second does not hold B"
+
+
+# --- code review r1, blocker 2: a launch nothing admitted fails closed -----------------------------
+
+def test_a_launch_nothing_admitted_fails_closed(lab, capsys, tmp_path):
+    """CR r1 B2: `launch()` with `admitted=None` expects an empty slot — over an occupied one it
+    refuses (rc 3), spawns nothing and leaves the record; over an empty one the record it
+    publishes carries a minted 32-hex `run_id`, which the worker's PROCESS_RUN_ID equals."""
+    out, d, _codex, spy, _norm = lab()
+    other = {"branch": "7-seam", "issue": 7, "phase": "execute", "started": 1, "run_id": "e" * 32}
+    with d._review_slot_lock(out, "7-seam"):
+        d._write_record(out, "7-seam", other)
+    seam.SPAWN_RUN_IDS.clear()
+    rc = d.launch(out, seam._seam_spec(d, out, tmp_path))
+    on_file = json.loads(d._record_path(out, "7-seam").read_text())
+    print("OBSERVED", rc, on_file, spy.calls)
+    assert on_file == other, f"RED: a launch nothing admitted wrote over the slot's run — {on_file}"
+    assert rc == 3 and spy.calls == []
+    with d._review_slot_lock(out, "7-seam"):
+        d._record_path(out, "7-seam").unlink()
+    assert d.launch(out, seam._seam_spec(d, out, tmp_path)) == 0
+    rec = json.loads(d._record_path(out, "7-seam").read_text())
+    assert re.fullmatch(r"[0-9a-f]{32}", rec.get("run_id") or ""), f"RED: published without a run id — {rec}"
+    assert seam.SPAWN_RUN_IDS == [rec["run_id"]]
