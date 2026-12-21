@@ -780,7 +780,9 @@ def test_stop_preserves_rows_it_cannot_resolve_and_refuses(world, monkeypatch):
 
 def _decision_block_in_b5(w):
     """b5's execute worker wrote a reversible owner question and reported `blocked --class
-    decision` from its own checkout; then the session ended."""
+    decision` from its own checkout, with the environment dispatch gave it (PROCESS_WORKER,
+    PROCESS_RUN_ID — an id-less line in the run's start second is never lent, C5a); then the
+    session ended."""
     import sys
     wt = Path(w.d._load_record(w.out, "b5")[1]["worktree"])
     (wt / B5_PLAN).parent.mkdir(parents=True, exist_ok=True)
@@ -789,7 +791,9 @@ def _decision_block_in_b5(w):
     _git(wt, "commit", "-qm", "worker: a question for the owner")
     r = subprocess.run([sys.executable, str(w.out / "scripts/process/report.py"), "blocked", "--class", "decision",
                         "--issue", "5", "--note", "Owner choice"], cwd=wt,
-                       env={**os.environ, "PROCESS_PHASE": "execute"}, capture_output=True, text=True)
+                       env={**os.environ, "PROCESS_PHASE": "execute", "PROCESS_WORKER": "b5",
+                            "PROCESS_RUN_ID": w.d._load_record(w.out, "b5")[1]["run_id"]},
+                       capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     w.kill_workers()
     return wt
