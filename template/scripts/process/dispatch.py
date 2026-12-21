@@ -5940,7 +5940,10 @@ def _unhanded_review(rec: object) -> bool:
     return True
 
 
-_SLOT_HELD = threading.local()
+# one registry per process, not per module copy: run as a script this module is `__main__`, and
+# `_dispatch_codex`/`execute_publish` import a second copy as `dispatch` — both take one file lock
+_SLOT_HELD = getattr(process_git, "_dispatch_slots_held", None) or threading.local()
+process_git._dispatch_slots_held = _SLOT_HELD
 
 
 def _slots_held() -> dict[str, int]:
