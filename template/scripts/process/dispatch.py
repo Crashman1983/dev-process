@@ -6030,46 +6030,8 @@ def _unhanded_review(rec: object) -> bool:
     return True
 
 
-# one registry per process, not per module copy: run as a script this module is `__main__`, and
-# `_dispatch_codex`/`execute_publish` import a second copy as `dispatch` — both take one file lock
-_SLOT_HELD = getattr(process_git, "_dispatch_slots_held", None) or threading.local()
-process_git._dispatch_slots_held = _SLOT_HELD
-
-
-def _slots_held() -> dict[str, int]:
-    held = getattr(_SLOT_HELD, "paths", None)
-    if held is None:
-        held = _SLOT_HELD.paths = {}
-    return held
-
-
-class _SlotLock:
-    """v2.142 (C3): the branch lock, reentrant within one thread — `FileLock` is not, and
-    `_slot_cas` runs inside sections that already hold it. A nested entry for a held path
-    counts and yields; other threads and processes still wait on the file lock."""
-
-    def __init__(self, path: Path, *, nonblocking: bool = False):
-        self.path, self.nonblocking, self._inner = path, nonblocking, None
-
-    def __enter__(self):
-        held, key = _slots_held(), str(self.path)
-        if held.get(key):
-            held[key] += 1
-            return self
-        inner = _FileLock(self.path, nonblocking=self.nonblocking)
-        inner.__enter__()
-        self._inner = inner
-        held[key] = 1
-        return self
-
-    def __exit__(self, *exc):
-        held, key = _slots_held(), str(self.path)
-        held[key] -= 1
-        if held[key]:
-            return False
-        del held[key]
-        inner, self._inner = self._inner, None
-        return inner.__exit__(*exc) if inner is not None else False
+# v2.142 (C3): the branch lock and its one per-process registry live in `process_git`
+_SlotLock = process_git.SlotLock
 
 
 def _slot_lock_path(root: Path, branch: str) -> Path:
@@ -6088,7 +6050,7 @@ def _review_slot_try(root: Path, branch: str) -> _SlotLock:
 
 
 def _slot_held(root: Path, branch: str) -> bool:
-    return bool(_slots_held().get(str(_slot_lock_path(root, branch))))
+    return process_git.slot_held(_slot_lock_path(root, branch))
 
 
 def _slot_cas(root: Path, branch: str, expect: dict | None, new: dict | None, *, absent_ok: bool = False,

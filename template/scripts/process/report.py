@@ -238,20 +238,32 @@ def _open_decision_refusal(root: Path, worker: str, checkout: tuple[str, str]) -
             + (f" (armed: {problem})" if problem else ""))
 
 
-def write_report(root: Path, state: str, **kw) -> dict:
+def write_report(root: Path, state: str, *, slot_lock: bool = True, **kw) -> dict:
     """One report line into this host's file (`make_report`, then appended)."""
     record = make_report(root, state, **kw)
-    append_report(root, record)
+    append_report(root, record, slot_lock=slot_lock)
     return record
 
 
-def append_report(root: Path, record: dict) -> None:
+def append_report(root: Path, record: dict, *, slot_lock: bool = True) -> None:
     """Append one finished report line (v2.135 U2: the controller re-appends the line its
-    journal holds, by invocation, when the stream no longer shows it)."""
+    journal holds, by invocation, when the stream no longer shows it). v2.142 (C3): a
+    `blocked` line is appended under its branch's slot lock, so a start's final slot check
+    sees it or the block lands after the start published (`slot_lock=False`: the train's
+    drop lines, which no slot check reads)."""
     p = reports_path(root)
     if p is None:
         raise SystemExit("report: not a git clone — nowhere shared to write")
-    _append_report(p, record)
+    worker = record.get("worker")
+    if not (slot_lock and record.get("state") == "blocked" and isinstance(worker, str) and worker):
+        _append_report(p, record)
+        return
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import process_git  # noqa: PLC0415 — the slot lock and its per-process registry
+    with process_git.SlotLock(process_git.slot_lock_path(p.parent.parent, worker)):
+        _append_report(p, record)
 
 
 _FROM_ENV = object()  # `make_report(run_id=…)` not given: this worker's own PROCESS_RUN_ID, on its own lines
