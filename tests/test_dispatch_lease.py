@@ -264,9 +264,17 @@ def _git(cwd, *args):
 
 
 def _report_from(w, wt, state, issue, *extra):
+    """`report.py` as the dispatched worker in `wt` runs it: with the environment dispatch gave
+    it (PROCESS_WORKER, and since v2.142 PROCESS_RUN_ID — a line of the run's start second
+    without it is never lent, C5a)."""
     import os
+    branch = subprocess.run(["git", "-C", str(wt), "branch", "--show-current"], capture_output=True,
+                            text=True).stdout.strip()
+    found = w.d._load_record(w.out, branch) if branch else None
+    run = {"PROCESS_WORKER": branch, "PROCESS_RUN_ID": found[1]["run_id"]} \
+        if found and found[1].get("run_id") else {}
     r = subprocess.run([sys.executable, str(w.out / "scripts/process/report.py"), state, "--issue", str(issue),
-                        *extra], cwd=wt, env={**os.environ, "PROCESS_PHASE": "execute"}, capture_output=True,
+                        *extra], cwd=wt, env={**os.environ, "PROCESS_PHASE": "execute", **run}, capture_output=True,
                        text=True)
     assert r.returncode == 0, r.stderr
 
