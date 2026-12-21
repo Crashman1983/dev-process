@@ -1398,8 +1398,7 @@ def test_a_quarantined_red_gives_no_publish_proof(project):
         != "green"
 
 
-@pytest.mark.parametrize("case", ["same-second-foreign-first", "later-foreign-run", "same-second-idless"])
-def test_foreign_same_second_report_cannot_mask_the_current_workers_block(project, case):
+def _foreign_report_cannot_mask_the_current_workers_block(project, case):
     """[R] v2.142 AC-15 (plan review round 1, finding 3): a controller-published execute B
     reported its own `blocked`; another run A's non-blocking worker line stands in the same
     second ahead of it in file order (or later, naming A's run). `steward_held` holds: a
@@ -1422,6 +1421,21 @@ def test_foreign_same_second_report_cannot_mask_the_current_workers_block(projec
     for row in rows:
         report.append_report(p.home, row)
     assert ep.steward_held(p.home, rec) == "the worker reported blocked", f"RED: {case} masks B's block"
+
+
+def test_foreign_same_second_report_cannot_mask_the_current_workers_block(project):
+    """AC-15: A's line first in file order, B's `blocked` in the same second."""
+    _foreign_report_cannot_mask_the_current_workers_block(project, "same-second-foreign-first")
+
+
+def test_later_foreign_run_cannot_mask_the_current_workers_block(project):
+    """AC-15's id skip: A's line a second later, naming A's run."""
+    _foreign_report_cannot_mask_the_current_workers_block(project, "later-foreign-run")
+
+
+def test_same_second_idless_tie_holds_the_block(project):
+    """AC-15's tie rule: two id-less lines in one second, the `blocked` second in file order."""
+    _foreign_report_cannot_mask_the_current_workers_block(project, "same-second-idless")
 
 
 def test_same_second_steward_hold_survives_start(project):

@@ -1256,9 +1256,11 @@ def _field_writers_and_reapers_keep_a_replacement(window, probe):
     else:
         a = _ended_record(p, phase="plan" if window == "judge_plan_gates" else "execute")
     b = {**a, "run_id": os.urandom(16).hex()}  # same second, same fields: another run
-    hook = {"pending_write": "_same_run", "stop_for_prompt": "_same_run", "forget_branch": "records",
-            "judge_plan_gates": "_same_run"}[window]
-    w = _Window(d, out, p.mp, hook, b, after=window == "forget_branch")
+    # The hook points exist on the base too, so the base runs into the same window: B publishes
+    # just before the mutator's write, after `_stop_for_prompt`'s read, after the reap's listing.
+    hook = {"pending_write": "_write_record", "stop_for_prompt": "_load_record", "forget_branch": "records",
+            "judge_plan_gates": "_write_record"}[window]
+    w = _Window(d, out, p.mp, hook, b, after=window in ("forget_branch", "stop_for_prompt"))
     if window == "pending_write":
         d._pending_write(out, BRANCH, a, {"target": "x", "text": "t", "since": 1})
     elif window == "stop_for_prompt":

@@ -166,6 +166,8 @@ def test_run_identity_entry(render, tmp_path):
     """AC-12 (v2.142): the run-identity slot refusals are an always-on check, blocking like the
     other script checks."""
     out = render(tmp_path / "on", {"project_name": "d", "modules": {}})
-    [entry] = [e for e in _entries(out) if e.get("id") == "check.dispatch.run_identity"]
+    found = [e for e in _entries(out) if e.get("id") == "check.dispatch.run_identity"]
+    assert len(found) == 1, f"RED: check.dispatch.run_identity is not registered once — {len(found)} entries"
+    [entry] = found
     assert entry["kind"] == "check" and entry["default_mode"] == "blocking"
     assert entry["source"] == {"script": "scripts/process/dispatch.py"}
