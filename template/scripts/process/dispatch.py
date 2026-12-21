@@ -6481,7 +6481,7 @@ def watch_prompts(root: Path, *, dry_run: bool = False) -> list[dict]:
         if found is None:
             continue
         p, rec = found
-        if rec.get("started") != listed.get("started") or rec.get("tmux_window") != listed.get("tmux_window"):
+        if not _same_run(listed, rec, legacy=_same_window):
             continue  # replaced since it was listed: not this run's screen
         pending = rec.get("pending_prompt")
         if line is None:
@@ -6520,7 +6520,7 @@ def _pending_write(root: Path, branch: str, rec: dict, value: dict | None) -> No
         stored = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if stored.get("started") != rec.get("started"):
+    if not _same_run(rec, stored, legacy=_same_started):
         return
     if value is None:
         stored.pop("pending_prompt", None)
@@ -6543,8 +6543,7 @@ def _stop_for_prompt(root: Path, branch: str, rec: dict, target: str,
     still stands on its screen, and remove its record only once the window is confirmed
     gone; a failed or uncertain kill keeps it. Then `failed`: `needs grant <target>`."""
     found = _load_record(root, branch)
-    if found is None or found[1].get("started") != rec.get("started") \
-            or found[1].get("tmux_window") != rec.get("tmux_window"):
+    if found is None or not _same_run(rec, found[1], legacy=_same_window):
         return False
     window = rec["tmux_window"]
     lines = _screen(window)
@@ -12719,7 +12718,8 @@ def judge_plan_gates(ctx: ChainContext, run_gate) -> GateResult:
     except (OSError, ValueError):
         current = None
     if red.startswith("FAILED gates:"):
-        if (head and current is not None and _chain_identity_matches(rec, current[1], remote=False)
+        if (head and current is not None and not current[1].get("remote") and current[1].get("state") != "unknown"
+                and _same_run(rec, current[1], legacy=partial(_chain_identity_matches, remote=False))
                 and _out(wt, "rev-parse", "HEAD") == head):
             kept = {k: v for k, v in current[1].items() if k != "state"}
             _write_record(root, branch, {**kept, "plan_gates_red": head, "plan_gates_reason": red})
@@ -13126,6 +13126,33 @@ def _chain_stop(state: ChainProgress) -> ChainProgress | None:
 
 def _same_source(rec: dict, current: dict) -> bool:
     return all(current.get(k) == rec.get(k) for k in ("started", "phase", "branch", "invocation", "launch_id"))
+
+
+def _same_run(a: dict, b: dict, legacy: Callable[[dict, dict], bool]) -> bool:
+    """v2.142 (run identity): are these two records one run? Both carry `run_id`: exactly when
+    the ids and the branch are equal. Neither (records from before the run id): the call
+    site's own base comparator decides (`legacy`), so an old record keeps today's decision.
+    Only one: two runs — admission alone mints the id, a record never gains one later."""
+    ida, idb = a.get("run_id"), b.get("run_id")
+    if ida and idb:
+        return ida == idb and a.get("branch") == b.get("branch")
+    if ida or idb:
+        return False
+    return bool(legacy(a, b))
+
+
+def _legacy_same(a: dict, b: dict) -> bool:
+    """The widest base identity of a record without `run_id`."""
+    return all(a.get(k) == b.get(k) for k in ("started", "phase", "branch", "invocation", "launch_id", "pid",
+                                              "pid_start", "tmux_window"))
+
+
+def _same_started(a: dict, b: dict) -> bool:
+    return a.get("started") == b.get("started")
+
+
+def _same_window(a: dict, b: dict) -> bool:
+    return a.get("started") == b.get("started") and a.get("tmux_window") == b.get("tmux_window")
 
 
 class HandoffRefused(Exception):
@@ -13603,7 +13630,7 @@ def _handoff_locked(root: Path, rec: dict, successor: dict | None, *, retire: bo
             found = _load_record(root, branch)
         except (OSError, ValueError) as exc:
             raise HandoffRefused(f"record unknown at the handoff: {exc}") from exc
-        if found is None or not _same_source(rec, found[1]):
+        if found is None or not _same_run(rec, found[1], legacy=_same_source):
             # stopped or replaced since it was judged: that stop wins, nothing is queued
             raise HandoffRefused(f"{branch} was stopped or replaced since it was judged — no successor")
         if recheck is not None and (why := recheck(found[1])):
@@ -13872,12 +13899,15 @@ def _same_chain_session(root: Path, rec: dict, *, for_offer: bool, for_remote_re
     if loaded is None:
         return False
     _, current = loaded
-    if any(current.get(key) != rec.get(key) for key in ("started", "phase", "branch")):
+    if not _same_run(rec, current, legacy=lambda a, b: all(b.get(key) == a.get(key)
+                                                            for key in ("started", "phase", "branch"))):
         return False
     if current.get("state") == "unknown":
         return False
     if not (for_offer or for_remote_review):
         return not current.get("remote")
+    if rec.get("run_id"):  # one run (above): only the remote and unknown checks stand
+        return bool(current.get("remote")) == for_remote_review
     return _chain_identity_matches(rec, current, remote=for_remote_review)
 
 
