@@ -858,11 +858,11 @@ def _ended_record(p, **extra) -> dict:
 
 @pytest.mark.parametrize("world", ["supervised", "local"])
 def test_every_slot_change_holds_the_branch_lock_in_order(world, request, capsys, tmp_path, monkeypatch):
-    """AC-7 (stage 2: C3, C4; C6's `forget_branch`, `_pending_write` and `_stop_for_prompt` are
-    stage 3): a foreground supervised, local and remote-run start; a chain tick that stops and
+    """AC-7: a foreground supervised, local and remote-run start; a chain tick that stops and
     drains a legacy row; `_stop_cancelling`; the armed `_handoff_locked`; `_continue_failed_row`;
-    `judge_plan_gates`' write. Every record write and unlink holds that branch's lock, and no
-    lock is taken below one already held. A seeded branch-then-START helper is flagged."""
+    `judge_plan_gates`' write; `_pending_write`; `_stop_for_prompt`; `forget_branch` from a
+    start's reap. Every record write and unlink holds that branch's lock, and no lock is taken
+    below one already held. A seeded branch-then-START helper is flagged."""
     if world == "local":
         return _lab_slot_changes(request.getfixturevalue("lab"), capsys, tmp_path, monkeypatch)
     p = request.getfixturevalue("probe")
@@ -908,6 +908,24 @@ def test_every_slot_change_holds_the_branch_lock_in_order(world, request, capsys
     assert d.judge_plan_gates(ctx, lambda _wt: "FAILED gates: x").status == "red"
     assert (p.record() or {}).get("plan_gates_red") == head and p.record()["run_id"] == gates["run_id"]
     locks.verdict("judge_plan_gates")
+    # C6: `_pending_write`, `_stop_for_prompt`, and `forget_branch` as a start's reap runs it (under START)
+    pend = _dead_tmux_record(p)
+    d._pending_write(out, BRANCH, pend, {"target": "x", "text": "t", "since": 1})
+    assert (p.record() or {}).get("pending_prompt", {}).get("target") == "x"
+    locks.verdict("_pending_write")
+    dialog = ["Run command?", "  npm publish --tag next", "> 1. Yes", "  2. No", "↑/↓ Navigate · Enter select"]
+    pane = {"state": "live"}
+    p.mp.setattr(d, "_screen", lambda _w: dialog)
+    p.mp.setattr(d, "_pane_state", lambda _w: pane["state"])
+    p.mp.setattr(d, "_tmux", lambda *a_: pane.update(state="gone") or subprocess.CompletedProcess(a_, 0, "", ""))
+    assert d._stop_for_prompt(out, BRANCH, pend, (d.grant_target(dialog) or d.dialog_line(dialog))[:d.PENDING_MAX],
+                              d.prompt_pattern(out)) and p.record() is None
+    locks.verdict("_stop_for_prompt")
+    _ended_record(p)
+    with d._FileLock(d._records_dir(out) / d.START_LOCK):
+        d.forget_branch(out, BRANCH, wait_s=0)
+    assert p.record() is None
+    locks.verdict("forget_branch from a start's reap")
 
 
 def _lab_slot_changes(lab, capsys, tmp_path, monkeypatch) -> None:
@@ -1032,9 +1050,6 @@ import ast  # noqa: E402
 
 PROCESS = Path(__file__).resolve().parents[1] / "template" / "scripts" / "process"
 _RECORD_SOURCES = ("_record_path", "_load_record")
-# stage 2 of v2.142: C6 converts these three in stage 3 — that stage empties this set (the
-# test below fails while a listed mutator is no longer an offender, so it cannot go stale)
-_C6_STAGE_3 = frozenset({"_pending_write", "_stop_for_prompt", "forget_branch"})
 
 
 def _called(node: ast.AST, names) -> bool:
@@ -1115,9 +1130,7 @@ def test_no_slot_mutation_outside_the_cas():
     offenders = [(rule, fn, f"{path.name}:{line}") for path in sorted(PROCESS.glob("*.py"))
                  for rule, fn, line in slot_mutations(path.read_text(encoding="utf-8"), str(path))]
     print("OFFENDERS", offenders)
-    outside = [o for o in offenders if o[1] not in _C6_STAGE_3]
-    assert not outside, f"RED: slot mutations outside `_slot_cas` — {outside}"
-    assert {fn for _r, fn, _l in offenders} == _C6_STAGE_3, "a C6 mutator was converted: empty `_C6_STAGE_3`"
+    assert not offenders, f"RED: slot mutations outside `_slot_cas` — {offenders}"  # no allowlist (finding 6)
 
 
 # --- compatibility guard: records from before the run id ------------------------------------------
@@ -1149,3 +1162,228 @@ def test_records_without_run_id_keep_base_selection(probe):
     p.started.append(review)
     _as_old(p)
     assert p.d.stop(p.out, BRANCH, force=True) == 0 and p.record() is None
+
+
+# --- AC-10: the converted mutators keep a replacement published in their window -------------------
+
+class _Window:
+    """At the first call of `d.<name>` after arming, run B publishes its record from another
+    thread under the branch lock; the call waits up to 1 s for it. Code that holds the branch
+    lock there makes B wait until it is done; code that does not lets B in mid-step."""
+
+    def __init__(self, d, out, mp, name: str, b: dict, branch: str = BRANCH, *, after: bool = False):
+        self.d, self.out, self.b, self.branch = d, out, b, branch
+        self.fired, self.published, self.thread = False, threading.Event(), None
+        real = getattr(d, name)
+
+        def hooked(*a, **k):
+            got = real(*a, **k) if after else None  # `after`: B publishes once the call has read
+            if not self.fired:
+                self.fired = True
+                self.thread = threading.Thread(target=self._publish)
+                self.thread.start()
+                self.published.wait(1.0)
+            return got if after else real(*a, **k)
+        mp.setattr(d, name, hooked)
+
+    def _publish(self) -> None:
+        with self.d._review_slot_lock(self.out, self.branch):
+            self.d._write_record(self.out, self.branch, self.b)
+        self.published.set()
+
+    def done(self) -> None:
+        assert self.fired, "window not reached"
+        self.thread.join(10)
+        assert self.published.is_set()
+
+
+def _dead_tmux_record(p, **extra) -> dict:
+    return _ended_record(p, runner="tmux", tmux_window="s:7", grants="session", **extra)
+
+
+@pytest.mark.parametrize("window", ["pending_write", "stop_for_prompt", "forget_branch", "judge_plan_gates"])
+def test_field_writers_and_reapers_keep_a_replacement(window, probe):
+    """AC-10: a same-second replacement B publishes inside each converted mutator's window —
+    between `_pending_write`'s read and write, `_stop_for_prompt`'s check and unlink,
+    `forget_branch`'s listing and unlink, `judge_plan_gates`' load and write. B's record is
+    unchanged and on file afterwards."""
+    p = probe
+    d, out = p.d, p.out
+    if window == "stop_for_prompt":
+        a = _dead_tmux_record(p)
+        dialog = ["Run command?", "  npm publish --tag next", "> 1. Yes", "  2. No", "↑/↓ Navigate · Enter select"]
+        pane = {"state": "live"}
+        p.mp.setattr(d, "_screen", lambda _w: dialog)
+        p.mp.setattr(d, "_pane_state", lambda _w: pane["state"])
+        p.mp.setattr(d, "_tmux", lambda *a_: pane.update(state="gone") or subprocess.CompletedProcess(a_, 0, "", ""))
+        target = (d.grant_target(dialog) or d.dialog_line(dialog))[:d.PENDING_MAX]
+    else:
+        a = _ended_record(p, phase="plan" if window == "judge_plan_gates" else "execute")
+    b = {**a, "run_id": os.urandom(16).hex()}  # same second, same fields: another run
+    hook = {"pending_write": "_same_run", "stop_for_prompt": "_same_run", "forget_branch": "records",
+            "judge_plan_gates": "_same_run"}[window]
+    w = _Window(d, out, p.mp, hook, b, after=window == "forget_branch")
+    if window == "pending_write":
+        d._pending_write(out, BRANCH, a, {"target": "x", "text": "t", "since": 1})
+    elif window == "stop_for_prompt":
+        d._stop_for_prompt(out, BRANCH, a, target, d.prompt_pattern(out))
+    elif window == "forget_branch":
+        kept = d.forget_branch(out, BRANCH, wait_s=0)
+        assert kept is None or BRANCH in kept
+    else:
+        head = d._out(out, "rev-parse", "HEAD")
+        ctx = d.ChainContext(root=out, record=a, report=None, issue=7, worktree=out, dry_run=False, head=head)
+        d.judge_plan_gates(ctx, lambda _wt: "FAILED gates: x")
+    w.done()
+    p.mp.undo()
+    got = p.record()
+    print("OBSERVED", window, got)
+    assert got == b, f"RED: {window} changed or removed B, published in its window — {got}"
+
+
+# --- AC-17 / AC-21: a reaped record is never stranded, and the orphan pass keeps a replacement -----
+
+@pytest.fixture
+def reap_world(render, tmp_path):
+    from _helpers import init_repo
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    init_repo(out)
+    return out, _load_dispatch(out)
+
+
+def _merged_worktree(out: Path, name: str) -> Path:
+    """A worktree of branch `name` with one commit of its own, fast-forwarded into main."""
+    wt = out.parent / f"wt-{name}"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", name, str(wt), "main"], cwd=out, check=True)
+    (wt / f"{name}.txt").write_text(f"{name}\n")
+    subprocess.run(["git", "add", "-A"], cwd=wt, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", name], cwd=wt, check=True)
+    subprocess.run(["git", "merge", "-q", "--ff-only", name], cwd=out, check=True)
+    return wt
+
+
+def _ended_on(d, out: Path, branch: str, wt: Path | None, **extra) -> dict:
+    gone = REAL_POPEN(["true"])
+    pid_start = d._proc_start(gone.pid)
+    gone.wait()
+    rec = {"branch": branch, "issue": 7, "phase": "execute", "tier": 2, "model": "m", "runner": "detached",
+           "started": int(time.time()), "pid": gone.pid, "pid_start": pid_start or "x",
+           "run_id": os.urandom(16).hex(), **({"worktree": str(wt)} if wt else {}), **extra}
+    with d._review_slot_lock(out, branch):
+        d._write_record(out, branch, rec)
+    return rec
+
+
+def _on_file(d, out: Path, branch: str) -> dict | None:
+    p = d._record_path(out, branch)
+    return json.loads(p.read_text()) if p.is_file() else None
+
+
+def _ref(out: Path, branch: str) -> bool:
+    return subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=out,
+                          capture_output=True).returncode == 0
+
+
+class _Holder:
+    """Another thread holds `branch`'s lock until `release()`."""
+
+    def __init__(self, d, out, branch):
+        self.go, self.held = threading.Event(), threading.Event()
+        self.t = threading.Thread(target=self._hold, args=(d, out, branch))
+        self.t.start()
+        assert self.held.wait(10)
+
+    def _hold(self, d, out, branch):
+        with d._review_slot_lock(out, branch):
+            self.held.set()
+            self.go.wait(30)
+
+    def release(self):
+        self.go.set()
+        self.t.join(10)
+
+
+def test_busy_reap_eventually_retires_the_record_after_worktree_removal(reap_world, capsys, monkeypatch):
+    """AC-17 (plan review round 1, finding 5). (a) tidy's `apply_host` removes a merged
+    branch's worktree with an ended record: the record goes, a tagged intent for the branch is
+    no longer refused by it. (b) A reap while another thread holds the branch lock: record and
+    ref stay, the notice names the branch; once released, the next reap (no worktree left)
+    retires the record. (c) finish's `forget_branch` past its wait leaves one `reap-busy` hold,
+    a second call adds none; the retirement in (b) closes it. (d) The orphan pass leaves alone
+    a refusal record with no `worktree` and an unmerged ended `blocked` record."""
+    out, d = reap_world
+    # (a) tidy forgets what it removes
+    wt = _merged_worktree(out, "7-tidied")
+    _ended_on(d, out, "7-tidied", wt)
+    spec = importlib.util.spec_from_file_location("tidy_run_identity", out / "scripts/process/tidy.py")
+    tidy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tidy)
+    items = tidy.collect_host_items(out)
+    assert str(wt) in [str(x) for x in items["worktrees"]], items
+    assert tidy.apply_host(out, {"worktrees": items["worktrees"], "local_branches": []}) == 0
+    assert not wt.exists()
+    left = _on_file(d, out, "7-tidied")
+    print("OBSERVED (a)", left)
+    assert left is None, f"RED: tidy removed the worktree and stranded its record — {left}"
+    assert not any(r["branch"] == "7-tidied" for r in d._record_files(out, strict=True))  # the 4904 refusal's input
+    # (b) a busy reap keeps the record and the ref, and names the branch
+    wt = _merged_worktree(out, "7-busy")
+    rec = _ended_on(d, out, "7-busy", wt)
+    holder = _Holder(d, out, "7-busy")
+    try:
+        capsys.readouterr()
+        d.auto_reap_worktrees(out)
+        said = capsys.readouterr().err
+        assert not wt.exists()  # the worktree went, as on the base
+        print("OBSERVED (b)", _on_file(d, out, "7-busy"), _ref(out, "7-busy"), said)
+        assert _on_file(d, out, "7-busy") == rec and _ref(out, "7-busy"), "RED: the busy reap took the record"
+        assert "7-busy record kept — its slot is busy" in said
+        # (c) finish's call waits (shortened here), then holds `reap-busy` once
+        monkeypatch.setattr(d, "STOP_QUEUE_WAIT_S", 0.3)
+        assert "7-busy" in d.forget_branch(out, "7-busy")
+        assert "7-busy" in d.forget_branch(out, "7-busy")
+        busy = [h for h in d.open_holds(out) if h.get("reason") == "reap-busy"]
+        assert [h["scope"] for h in busy] == ["record:7-busy"], busy
+    finally:
+        holder.release()
+    d.auto_reap_worktrees(out)  # no worktree any more: the orphan pass retires it
+    assert _on_file(d, out, "7-busy") is None and not _ref(out, "7-busy")
+    assert not [h for h in d.open_holds(out) if h.get("reason") == "reap-busy"]  # closed by the retirement
+    # (d) what the orphan pass never takes
+    refusal = _ended_on(d, out, "7-refused", None, launch_refusal="provider")
+    subprocess.run(["git", "branch", "7-refused", "main"], cwd=out, check=True)
+    gone_wt = out.parent / "wt-7-open"
+    subprocess.run(["git", "branch", "7-open", "main"], cwd=out, check=True)
+    subprocess.run(["git", "worktree", "add", "-q", str(gone_wt), "7-open"], cwd=out, check=True)
+    (gone_wt / "o.txt").write_text("o\n")
+    subprocess.run(["git", "add", "-A"], cwd=gone_wt, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "open"], cwd=gone_wt, check=True)
+    subprocess.run(["git", "worktree", "remove", "--force", str(gone_wt)], cwd=out, check=True)
+    blocked = _ended_on(d, out, "7-open", gone_wt)
+    d.auto_reap_worktrees(out)
+    assert _on_file(d, out, "7-refused") == refusal and _on_file(d, out, "7-open") == blocked
+
+
+def test_orphan_reap_keeps_replacement_published_after_candidate_scan(reap_world, monkeypatch):
+    """AC-21 (plan review round 2, finding 4): the orphan pass judged A (worktree gone, merged);
+    B publishes in the slot after that scan. `forget_branch` is bound to A: B stays."""
+    out, d = reap_world
+    wt = _merged_worktree(out, "7-orphan")
+    subprocess.run(["git", "worktree", "remove", str(wt)], cwd=out, check=True)
+    a = _ended_on(d, out, "7-orphan", wt)
+    b = {**a, "run_id": os.urandom(16).hex()}
+    real, scans = d._has_own_commits, []
+
+    def own_commits(root, branch):
+        got = real(root, branch)
+        scans.append(sys._getframe(1).f_code.co_name)
+        if scans[-1] == "_reap_orphans":  # the candidate scan's last check passed A: now B publishes
+            with d._review_slot_lock(out, "7-orphan"):
+                d._write_record(out, "7-orphan", b)
+        return got
+    monkeypatch.setattr(d, "_has_own_commits", own_commits)
+    d.auto_reap_worktrees(out)
+    monkeypatch.undo()
+    got = _on_file(d, out, "7-orphan")
+    print("OBSERVED", scans, got)
+    assert got == b, f"RED: the orphan pass retired B, which it never judged — {got}"

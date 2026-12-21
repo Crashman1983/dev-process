@@ -2142,6 +2142,42 @@ def test_a_pushed_train_removes_the_merged_worktrees_that_hold_no_work(render, t
 
 
 
+
+def test_busy_post_merge_retirement_is_retried_after_train_cleanup(render, tmp_path):
+    """v2.142 guard (plan review round 2, finding 5): the train's `forget_branch` finds the
+    merged branch's slot busy past its wait. The branch's ref and worktree stay and one
+    `reap-busy` hold names it; once the slot is free, the next reap retires the record, removes
+    the worktree and the ref, and closes the hold. Never a stranded record."""
+    out = render(tmp_path / "repo", {"project_name": "d", "modules": {}})
+    _repo(out)
+    _branch(out, "alpha", {"src/alpha.py": "alpha\n"})
+    wt = tmp_path / "repo-alpha"
+    _git(out, "worktree", "add", "-q", str(wt), "alpha")
+    disp = out / "scripts/process/dispatch.py"
+    disp.write_text(disp.read_text() + "\nSTOP_QUEUE_WAIT_S = 0.5  # the train's wait, shortened for the test\n")
+    _git(out, "commit", "-q", "-am", "a short reap wait")
+    d = _dispatch_module(out)
+    gone = subprocess.Popen(["true"])
+    pid_start = d._proc_start(gone.pid)
+    gone.wait()
+    rec = {"branch": "alpha", "issue": 1, "phase": "execute", "tier": 2, "model": "m", "runner": "detached",
+           "started": int(time.time()), "pid": gone.pid, "pid_start": pid_start or "x", "worktree": str(wt),
+           "run_id": "a" * 32}
+    with d._review_slot_lock(out, "alpha"):
+        d._write_record(out, "alpha", rec)
+        r = _train(out, "run", "--force", "--suite", "true")  # the slot stays busy the whole run
+    assert r.returncode == 0, r.stdout[-800:] + r.stderr[-800:]
+    assert "train: merge alpha" in _git(out, "log", "--oneline", "main").stdout
+    assert "alpha's dispatch record is kept" in r.stdout, r.stdout[-1500:]
+    branches = _git(out, "branch", "--list", "--format=%(refname:short)").stdout.split()
+    assert "alpha" in branches and wt.is_dir()
+    assert json.loads((_records_dir(out) / "alpha.json").read_text()) == rec
+    assert [h["scope"] for h in d.open_holds(out) if h.get("reason") == "reap-busy"] == ["record:alpha"]
+    d.auto_reap_worktrees(out)  # the slot is free: the ordinary reap finds the kept branch again
+    assert not (_records_dir(out) / "alpha.json").exists() and not wt.exists()
+    assert "alpha" not in _git(out, "branch", "--list", "--format=%(refname:short)").stdout.split()
+    assert not [h for h in d.open_holds(out) if h.get("reason") == "reap-busy"]
+
 @pytest.mark.parametrize("status,departs", [
     ("scoped: free\nfull: free", True),
     ("scoped: held by pid 1 — pre-push (issue-9) since 09:28 (15 min)\nfull: free", True),
