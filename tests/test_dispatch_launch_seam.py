@@ -217,6 +217,14 @@ def _golden_fields(rec: dict | None, launch: dict | None = None) -> None:
     for got in (rec, None if launch is None else launch["record"]):
         if got is not None:
             assert isinstance(got.get("launcher"), str) and "session_id" not in got, got
+    # v2.142: the run id — 32-hex, one per record (the launch.json copy names the same), and
+    # every captured spawn env of this start carried it as PROCESS_RUN_ID (then stripped)
+    if rec is not None:
+        rid = rec.get("run_id")
+        assert isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{32}", rid), rec
+        assert launch is None or launch["record"].get("run_id") == rid
+        assert all(seen == rid for seen in SPAWN_RUN_IDS), (SPAWN_RUN_IDS, rid)
+    SPAWN_RUN_IDS.clear()
 
 
 # R4's one allowed output difference: an unsupervised `codex` word warns (by its exact text)

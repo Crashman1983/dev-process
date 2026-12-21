@@ -3658,7 +3658,7 @@ def _valid_record(rec: object) -> bool:
     if not isinstance(rec, dict) or not isinstance(rec.get("branch"), str) or not rec["branch"]:
         return False
     for name in ("branch", "phase", "worktree", "tmux_window", "pid_start", "evidence", "invocation",
-                 "harness", "harness_source", "cls", "start_head"):
+                 "harness", "harness_source", "cls", "start_head", "run_id"):
         value = rec.get(name)
         if value is not None and (not isinstance(value, str) or "\0" in value):
             return False
@@ -5142,6 +5142,9 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                            "The plan carries the committed skip. Attest single-family.")
         prompt += fallback_prompt
     started_at = int(time.time())
+    # v2.142 (run identity): one id per admitted run, on every record this start writes
+    # (local, tmux, supervised, remote, provider refusal) and in its worker's PROCESS_RUN_ID
+    run_id = uuid.uuid4().hex
     # an agy run gets its session grants and trust through `--settings` (#491, #479); a
     # supervised review runs in the read-only sandbox instead (`_dispatch_codex`)
     agy_run = cell_word == "agy" and not remote
@@ -5219,6 +5222,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     # PROCESS_EFFORT always set, empty without an effort: a stale one from the steward's env must not leak
     worker_vars = {**pp["env"], "PROCESS_WORKER": branch, "PROCESS_PHASE": phase, "PROCESS_MODEL": model,
                    "PROCESS_EFFORT": effort or "", "PROCESS_ISSUE": str(issue), "PROCESS_TRACK": track or "",
+                   "PROCESS_RUN_ID": run_id,
                    # with steering, every host counts what the others report: the worker publishes each line
                    **({"PROCESS_REPORT_SYNC": "1"} if _holds_wip(settings) else {})}
     codex_binary = None
@@ -5237,7 +5241,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                 rec = {"branch": branch, "issue": issue, "phase": phase, "plan_review": plan_review,
                        "plan_paths": plan_paths, "tier": tier, "cls": cls, "track": track,
                        "model": model, "harness": failed_harness, "start_head": head,
-                       "invocation": uuid.uuid4().hex, "started": started_at, "runner": runner,
+                       "invocation": uuid.uuid4().hex, "started": started_at, "run_id": run_id, "runner": runner,
                        "work": review_work(root, head, branch, issue, plan_paths), "launch_refusal": True,
                        **carry_keys}
                 try:
@@ -5378,7 +5382,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
             return 3
         extra = {**worker_vars, "PROCESS_PHASE_BASE": phase_base(root, branch)}
         rec = {"branch": branch, "issue": issue, "phase": phase, "tier": tier, "model": model, "effort": effort, "remote": True,
-               "started": int(time.time()), "ts": _dt.datetime.now().isoformat(timespec="seconds"),
+               "started": int(time.time()), "run_id": run_id, "ts": _dt.datetime.now().isoformat(timespec="seconds"),
                "runner": runner, "handover_id": pp["handover_id"], "plan_review": plan_review,
                **({"harness": harness} if harness else {}),
                **({"quick": True} if quick else {}), **({"warm": True} if warm else {}),
@@ -5484,6 +5488,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         if codex and codex_run.APPROVAL_FLAG in spec.argv:  # A1: the shaped argv the owner checked
             rec["approval"] = "automatic"
         rec["started"] = started_at
+        rec["run_id"] = run_id
         if _launch_id is not None:  # U1.2: the launch id — the invocation-bound launch evidence
             rec["launch_id"] = _launch_id
         if _repair_flag == "repair_plan":  # stream R: a plan fix (or its plan review) is marked
