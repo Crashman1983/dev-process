@@ -441,8 +441,7 @@ def _dry_run_mints_nothing_visible(d, out, branch, capsys, **kw) -> None:
     assert seam.SPAWN_RUN_IDS == []
 
 
-@pytest.mark.parametrize("arm", ["local", "tmux", "remote", "supervised"])
-def test_every_route_mints_one_run_id(arm, request, capsys, tmp_path):
+def _every_route_mints_one_run_id(arm, request, capsys, tmp_path):
     """AC-5: each arm's record carries a 32-hex `run_id`, two starts give two ids, and the
     worker's (supervisor's, hand-over's) environment carries PROCESS_RUN_ID equal to it; the
     provider-refusal record carries one too. A dry run writes no record and names no id."""
@@ -504,6 +503,26 @@ def test_every_route_mints_one_run_id(arm, request, capsys, tmp_path):
             d._record_path(out, branch).unlink()
     assert ids[0] != ids[1]
     _dry_run_mints_nothing_visible(d, out, branch, capsys, issue=7, phase=phase, tier=2)
+
+
+def test_every_route_mints_one_run_id_local(request, capsys, tmp_path):
+    """AC-5, the local case."""
+    _every_route_mints_one_run_id("local", request, capsys, tmp_path)
+
+
+def test_every_route_mints_one_run_id_tmux(request, capsys, tmp_path):
+    """AC-5, the tmux case."""
+    _every_route_mints_one_run_id("tmux", request, capsys, tmp_path)
+
+
+def test_every_route_mints_one_run_id_remote(request, capsys, tmp_path):
+    """AC-5, the remote case."""
+    _every_route_mints_one_run_id("remote", request, capsys, tmp_path)
+
+
+def test_every_route_mints_one_run_id_supervised(request, capsys, tmp_path):
+    """AC-5, the supervised case."""
+    _every_route_mints_one_run_id("supervised", request, capsys, tmp_path)
 
 
 # --- AC-6: report stamping and selection ----------------------------------------------------------
@@ -856,8 +875,7 @@ def _ended_record(p, **extra) -> dict:
     return rec
 
 
-@pytest.mark.parametrize("world", ["supervised", "local"])
-def test_every_slot_change_holds_the_branch_lock_in_order(world, request, capsys, tmp_path, monkeypatch):
+def _every_slot_change_holds_the_branch_lock_in_order(world, request, capsys, tmp_path, monkeypatch):
     """AC-7: a foreground supervised, local and remote-run start; a chain tick that stops and
     drains a legacy row; `_stop_cancelling`; the armed `_handoff_locked`; `_continue_failed_row`;
     `judge_plan_gates`' write; `_pending_write`; `_stop_for_prompt`; `forget_branch` from a
@@ -926,6 +944,16 @@ def test_every_slot_change_holds_the_branch_lock_in_order(world, request, capsys
         d.forget_branch(out, BRANCH, wait_s=0)
     assert p.record() is None
     locks.verdict("forget_branch from a start's reap")
+
+
+def test_every_slot_change_holds_the_branch_lock_in_order_supervised(request, capsys, tmp_path, monkeypatch):
+    """AC-7, the supervised case."""
+    _every_slot_change_holds_the_branch_lock_in_order("supervised", request, capsys, tmp_path, monkeypatch)
+
+
+def test_every_slot_change_holds_the_branch_lock_in_order_local(request, capsys, tmp_path, monkeypatch):
+    """AC-7, the local case."""
+    _every_slot_change_holds_the_branch_lock_in_order("local", request, capsys, tmp_path, monkeypatch)
 
 
 def _lab_slot_changes(lab, capsys, tmp_path, monkeypatch) -> None:
@@ -1001,8 +1029,7 @@ def _expect(d, rec: dict) -> dict:
 
 # --- AC-14: an owner-answer resume is bound to the run it validated --------------------------------
 
-@pytest.mark.parametrize("slot", ["source", "replacement"])
-def test_owner_answer_resume_refuses_a_replacement_after_validation(slot, answered_session, capsys):
+def _owner_answer_resume_refuses_a_replacement_after_validation(slot, answered_session, capsys):
     """AC-14 (plan review round 1, finding 2): repair off, an owner-answer resume validated
     against ended A. Before `start` takes START, a foreground B on the same worktree and answer
     commit publishes and exits without a report. The drained resume refuses (rc 3): the row
@@ -1042,6 +1069,16 @@ def test_owner_answer_resume_refuses_a_replacement_after_validation(slot, answer
     assert "pid" not in record and record.get("run_id") == "b" * 32, f"RED: the resume launched over B — {observed}"
     [entry] = observed["queue"]
     assert entry.get("resume") and "no longer the branch's run" in entry.get("resume_wait", ""), entry
+
+
+def test_owner_answer_resume_refuses_a_replacement_after_validation_source(answered_session, capsys):
+    """AC-14, the source case."""
+    _owner_answer_resume_refuses_a_replacement_after_validation("source", answered_session, capsys)
+
+
+def test_owner_answer_resume_refuses_a_replacement_after_validation_replacement(answered_session, capsys):
+    """AC-14, the replacement case."""
+    _owner_answer_resume_refuses_a_replacement_after_validation("replacement", answered_session, capsys)
 
 
 # --- AC-8: no slot mutation outside the CAS (static) -----------------------------------------------
@@ -1201,8 +1238,7 @@ def _dead_tmux_record(p, **extra) -> dict:
     return _ended_record(p, runner="tmux", tmux_window="s:7", grants="session", **extra)
 
 
-@pytest.mark.parametrize("window", ["pending_write", "stop_for_prompt", "forget_branch", "judge_plan_gates"])
-def test_field_writers_and_reapers_keep_a_replacement(window, probe):
+def _field_writers_and_reapers_keep_a_replacement(window, probe):
     """AC-10: a same-second replacement B publishes inside each converted mutator's window —
     between `_pending_write`'s read and write, `_stop_for_prompt`'s check and unlink,
     `forget_branch`'s listing and unlink, `judge_plan_gates`' load and write. B's record is
@@ -1239,6 +1275,26 @@ def test_field_writers_and_reapers_keep_a_replacement(window, probe):
     got = p.record()
     print("OBSERVED", window, got)
     assert got == b, f"RED: {window} changed or removed B, published in its window — {got}"
+
+
+def test_field_writers_and_reapers_keep_a_replacement_pending_write(probe):
+    """AC-10, the pending_write case."""
+    _field_writers_and_reapers_keep_a_replacement("pending_write", probe)
+
+
+def test_field_writers_and_reapers_keep_a_replacement_stop_for_prompt(probe):
+    """AC-10, the stop_for_prompt case."""
+    _field_writers_and_reapers_keep_a_replacement("stop_for_prompt", probe)
+
+
+def test_field_writers_and_reapers_keep_a_replacement_forget_branch(probe):
+    """AC-10, the forget_branch case."""
+    _field_writers_and_reapers_keep_a_replacement("forget_branch", probe)
+
+
+def test_field_writers_and_reapers_keep_a_replacement_judge_plan_gates(probe):
+    """AC-10, the judge_plan_gates case."""
+    _field_writers_and_reapers_keep_a_replacement("judge_plan_gates", probe)
 
 
 # --- AC-17 / AC-21: a reaped record is never stranded, and the orphan pass keeps a replacement -----
