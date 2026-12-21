@@ -21,6 +21,7 @@ import pytest
 from test_dispatch_codex import PASS, _run_review, review_repo  # noqa: F401  (fixture)
 import test_dispatch_launch_seam as seam
 from test_dispatch_launch_seam import AGY_ONLY, lab, sup  # noqa: F401  (fixtures)
+from test_dispatch import answered_session  # noqa: F401  (fixture)
 
 BRANCH = "7-widget"
 REAL_POPEN = subprocess.Popen
@@ -115,8 +116,19 @@ class Probe:
 
 @pytest.fixture
 def probe(review_repo, tmp_path, monkeypatch):
+    yield from _probe_world(review_repo, tmp_path, monkeypatch, implementer=None)
+
+
+@pytest.fixture
+def authored_probe(review_repo, tmp_path, monkeypatch):
+    """The probe world with an implementer of another family: a review's provider refusal is
+    eligible for its refusal record (`codex_refused`)."""
+    yield from _probe_world(review_repo, tmp_path, monkeypatch, implementer="claude-opus-5")
+
+
+def _probe_world(review_repo, tmp_path, monkeypatch, *, implementer):
     out, d, codex = review_repo({"verdict": "pass", "findings": [], "criteria": ["AC-1: x"], "refute": []},
-                                implementer=None)
+                                implementer=implementer)
     # the fake codex, wrapped: `exec` appends "<phase> <pid>" to a launch log, lives `delay` seconds, then
     # runs the original fake (exit 0); `app-server` passes straight through
     real = tmp_path / "bin" / "codex"
@@ -604,3 +616,536 @@ def test_reused_pre_upgrade_worktree_cannot_lend_a_push(probe):
     rec = p.record()
     assert p.alive(b) and (rec or {}).get("invocation") == b["invocation"] and p.reviews() == 0
 
+
+
+# --- C7: the drain rule's bounds, and a block written after admission ----------------------------
+
+def _ended_silent(p) -> dict:
+    """B: a foreground execute that ran and ended (exit 0) with no report of its own yet."""
+    p.worker_delay(0)
+    assert p.start() == 0
+    b = p.record()
+    p.wait_end(b, "completed")
+    return b
+
+
+def _drained_over(p, b: dict) -> dict:
+    """One chain tick with a plain execute row queued over B's ended record: what happened."""
+    rec = p.record()
+    replaced = rec is not None and rec.get("invocation") != b["invocation"]
+    if replaced:
+        p.started.append(rec)
+        _worker_running(rec)
+    return {"replaced": replaced, "executes": p.executes(), "queued": [e["phase"] for e in p.queued()],
+            "refused": [h for h in p.holds("launch-refused")]}
+
+
+def test_drain_rule_bounds(probe):
+    """AC-11: a drained row over an ended `failed` record is refused as over a `blocked` one (the
+    row stays, a `launch-refused` hold names B's run, nothing launches); over an ended `pushed`
+    record the drained row still launches, as on the base. (The owner-answer resume over its
+    own kept source: `test_owner_answer_resume_refuses_a_replacement_after_validation`.)"""
+    p = probe
+    b = _ended_silent(p)
+    p.report("failed", b)
+    _queue_execute(p)
+    p.tick()
+    got = _drained_over(p, b)
+    print("OBSERVED failed", got)
+    assert not got["replaced"], f"RED: the drain replaced B's ended `failed` record — {got}"
+    assert got["executes"] == 1 and got["queued"] == ["execute"]
+    assert any(b["run_id"] in json.dumps(h) for h in got["refused"]), got
+    p.d._record_path(p.out, BRANCH).unlink()
+    p.d._queue_save(p.out, [])
+    c = _ended_silent(p)
+    p.report("pushed", c)
+    p.worker_delay(30)
+    _queue_execute(p)
+    p.tick()
+    got = _drained_over(p, c)
+    print("OBSERVED pushed", got)
+    # the chain judges C's `pushed` (stop, review queued); the drained execute row launches as on the base
+    assert got["replaced"] and "execute" not in got["queued"], f"the drain no longer launches over a `pushed` — {got}"
+
+
+def test_drain_keeps_a_block_written_after_admission(probe):
+    """AC-13 (plan review round 1, finding 1): a plain execute row is queued over B's ended
+    record, which has no own report at admission. Right before the spawn — at the entry of the
+    pre-spawn lock section — B's review handoff writes B's `blocked` under the branch lock. The
+    drained start is refused (rc 3), the row stays, nothing launches and B's record stays."""
+    p = probe
+    b = _ended_silent(p)
+    _queue_execute(p)
+    real = p.d._fallback_launch
+    fired: list = []
+
+    def late_block(root, rec, *a, **k):
+        if not fired:
+            fired.append(1)
+            with p.d._review_slot_lock(root, BRANCH):
+                p.report("blocked", b)  # as `handoff` / `_emit_once_blocked` write it: under the branch lock
+        return real(root, rec, *a, **k)
+    p.mp.setattr(p.d, "_fallback_launch", late_block)
+    p.tick()
+    assert fired, "window not reached: the drained start never came to its spawn"
+    got = _drained_over(p, b)
+    print("OBSERVED", got)
+    assert not got["replaced"], f"RED: the drain overwrote B after B's late `blocked` — {got}"
+    assert got["executes"] == 1 and got["queued"] == ["execute"] and got["refused"], got
+
+
+def test_late_legacy_handoff_pass_cannot_advance_replacement(probe):
+    """AC-19 (round 2, finding 2): A ended with no report; a foreground B is admitted over A's
+    record. Before B's spawn, a late id-less `review-pass` of A (an old handoff, a second
+    later) is appended. Safe: B's start is refused under the branch lock (C3a: A's own report
+    is no longer the admitted one) — or, were B started, the line would never be B's."""
+    p = probe
+    a = _ended_silent(p)
+    real = p.d._fallback_launch
+    seen: dict = {}
+
+    def late_pass(root, rec, *x, **k):
+        if "b" not in seen:
+            seen["b"] = dict(rec)
+            line = p.report("review-pass", None)  # id-less: a reporter from before the run id
+            ledger = p.d._report.reports_path(p.out)
+            rows = ledger.read_text().splitlines()
+            assert json.loads(rows[-1])["state"] == "review-pass"
+            rows[-1] = json.dumps({**line, "epoch": int(rec["started"]) + 1})  # it lands a second later
+            ledger.write_text("\n".join(rows) + "\n")
+        return real(root, rec, *x, **k)
+    p.mp.setattr(p.d, "_fallback_launch", late_pass)
+    p.worker_delay(30)
+    rc = p.start()
+    b = p.record()
+    if rc == 0:
+        p.started.append(b)
+    lent = p.d.session_report(b, p.d._report.read_reports(p.out)) if b and b.get("invocation") != a["invocation"] \
+        else None
+    observed = {"rc": rc, "slot_is_a": (b or {}).get("invocation") == a["invocation"], "lent": lent}
+    print("OBSERVED", observed)
+    assert "b" in seen, "window not reached"
+    assert lent is None, f"RED: B selects A's late pass — {observed}"
+    assert rc == 3 and observed["slot_is_a"], observed
+
+
+def test_provider_refusal_keeps_block_written_after_drain_admission(authored_probe):
+    """AC-20 (round 2, finding 3): a review row is queued over A's ended record (no own report
+    at admission). The provider probe refuses — and before `codex_refused` takes the branch
+    lock, A's `blocked` lands. Safe: no provider-refusal record displaces A's record; A's block
+    stays the slot's word and nothing launches."""
+    p = authored_probe
+    a = _ended_silent(p)
+    assert p.d.queue_add(p.out, issue=7, phase="review", tier=2, branch=BRANCH, harness="codex")
+    codex = p.codex
+    fired: list = []
+
+    def refuse(*_a, **_k):
+        if not fired:
+            fired.append(1)
+            p.report("blocked", a)
+        raise codex.ProviderUnavailable("auth", "no logged-in account")
+    p.mp.setattr(codex, "probe", refuse)
+    p.tick()
+    rec = p.record()
+    observed = {"fired": bool(fired), "slot": rec and {k: rec.get(k) for k in ("phase", "launch_refusal", "run_id")},
+                "reviews": p.reviews(), "queued": [e["phase"] for e in p.queued()]}
+    print("OBSERVED", observed)
+    assert fired, "window not reached: the review's provider probe never ran"
+    assert rec and not rec.get("launch_refusal") and rec.get("run_id") == a["run_id"], \
+        f"RED: the refusal record displaced A's block — {observed}"
+    assert p.reviews() == 0
+
+
+# --- AC-7: every slot change holds the branch lock, every lock in the one order ------------------
+
+LOCK_ORDER = ("chain.lock", "queue.lock", "dispatch-start.lock", ".review.lock", "controller.lock", "holds.lock")
+
+
+def _rank(path) -> int | None:
+    name = Path(path).name
+    for i, word in enumerate(LOCK_ORDER):
+        if name == word or (word.startswith(".") and name.endswith(word)):
+            return i
+    return None
+
+
+class LockRecorder:
+    """`process_git.FileLock` entry and exit per thread, ranked chain < Queue < START < branch <
+    lease < holds; every record write (`_write_record`) and record unlink checked against the
+    branch lock this thread holds."""
+
+    def __init__(self, d, out: Path, mp):
+        self.d, self.records = d, d._records_dir(out)
+        self.local = threading.local()
+        self.out_of_order: list[tuple] = []
+        self.unlocked: list[tuple] = []
+        self.changes = 0
+        cls = d.process_git.FileLock
+        enter, exit_ = cls.__enter__, cls.__exit__
+        rec = self
+
+        def entered(lock):
+            got = enter(lock)
+            rec._push(lock.path)
+            return got
+
+        def exited(lock, *exc):
+            rec._pop(lock.path)
+            return exit_(lock, *exc)
+        mp.setattr(cls, "__enter__", entered)
+        mp.setattr(cls, "__exit__", exited)
+        write = d._write_record
+
+        def write_record(root, branch, new):
+            rec._change("write", d._record_path(root, branch))
+            return write(root, branch, new)
+        mp.setattr(d, "_write_record", write_record)
+        unlink = Path.unlink
+
+        def unlinked(path, *a, **k):
+            if path.parent == rec.records and path.suffix == ".json" and path.name != d.QUEUE_FILE:
+                rec._change("unlink", path)
+            return unlink(path, *a, **k)
+        mp.setattr(Path, "unlink", unlinked)
+
+    def held(self) -> list:
+        if not hasattr(self.local, "stack"):
+            self.local.stack = []
+        return self.local.stack
+
+    def _push(self, path) -> None:
+        stack, r = self.held(), _rank(path)
+        if r is not None and any(h > r for _p, h in stack if h is not None):
+            self.out_of_order.append(([Path(p).name for p, _h in stack], Path(path).name))
+        stack.append((str(path), r))
+
+    def _pop(self, path) -> None:
+        stack = self.held()
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i][0] == str(path):
+                del stack[i]
+                return
+
+    def _change(self, kind: str, record: Path) -> None:
+        self.changes += 1
+        lock = str(record.with_suffix(".review.lock"))
+        if not any(p == lock for p, _r in self.held()):
+            self.unlocked.append((kind, record.name, [Path(p).name for p, _r in self.held()]))
+
+    def verdict(self, what: str) -> None:
+        print("LOCKS", what, self.changes, self.unlocked, self.out_of_order)
+        assert self.changes > getattr(self, "mark", 0), f"window not reached: {what} changed no record"
+        self.mark = self.changes
+        assert not self.unlocked, f"RED: {what} changed a record without its branch lock — {self.unlocked}"
+        assert not self.out_of_order, f"RED: {what} took a lock below one it held — {self.out_of_order}"
+        self.unlocked.clear()
+        self.out_of_order.clear()
+
+
+def _ended_record(p, **extra) -> dict:
+    """An ended local run of the branch, published as a start would (a dead pid, its own id)."""
+    gone = REAL_POPEN(["true"])
+    pid_start = p.d._proc_start(gone.pid)
+    gone.wait()
+    rec = {"branch": BRANCH, "issue": 7, "phase": "execute", "tier": 2, "model": "gpt-6-sol", "runner": "detached",
+           "started": int(time.time()), "pid": gone.pid, "pid_start": pid_start or "x", "worktree": str(p.out),
+           "run_id": os.urandom(16).hex(), **extra}
+    with p.d._review_slot_lock(p.out, BRANCH):
+        p.d._write_record(p.out, BRANCH, rec)
+    return rec
+
+
+@pytest.mark.parametrize("world", ["supervised", "local"])
+def test_every_slot_change_holds_the_branch_lock_in_order(world, request, capsys, tmp_path, monkeypatch):
+    """AC-7 (stage 2: C3, C4; C6's `forget_branch`, `_pending_write` and `_stop_for_prompt` are
+    stage 3): a foreground supervised, local and remote-run start; a chain tick that stops and
+    drains a legacy row; `_stop_cancelling`; the armed `_handoff_locked`; `_continue_failed_row`;
+    `judge_plan_gates`' write. Every record write and unlink holds that branch's lock, and no
+    lock is taken below one already held. A seeded branch-then-START helper is flagged."""
+    if world == "local":
+        return _lab_slot_changes(request.getfixturevalue("lab"), capsys, tmp_path, monkeypatch)
+    p = request.getfixturevalue("probe")
+    d, out = p.d, p.out
+    locks = LockRecorder(d, out, p.mp)
+    # the seeded inversion: branch, then START — flagged
+    t = threading.Thread(target=_inverted, args=(d, out))
+    t.start()
+    t.join(10)
+    assert locks.out_of_order, "the recorder does not see a branch → START inversion"
+    locks.out_of_order.clear()
+    # a foreground supervised start
+    _ended_with_push(p)
+    locks.verdict("a foreground supervised start")
+    # the chain's tick: A's push judged → stop (repair off), a legacy review row queued and drained
+    p.tick()
+    assert p.reviews() == 1 and (p.record() or {}).get("phase") == "review"
+    p.started.append(p.record())
+    locks.verdict("a chain tick that stops and drains a legacy row")
+    # `_stop_cancelling` (the CLI stop of a live run)
+    assert d._stop_cancelling(out, BRANCH, force=True) == 0 and p.record() is None
+    locks.verdict("_stop_cancelling")
+    # the armed handoff: queue lock, then the branch lock; its `_stop` retires the source
+    src = _ended_record(p)
+    try:
+        d.handoff_step(out, src, {"issue": 7, "phase": "review", "tier": 2, "branch": BRANCH, "harness": "codex"})
+    except d.HandoffRefused as exc:
+        print("handoff refused:", exc)
+    locks.verdict("the armed _handoff_locked")
+    d._queue_save(out, [])
+    with d._review_slot_lock(out, BRANCH):
+        d._record_path(out, BRANCH).unlink(missing_ok=True)
+    # `_continue_failed_row`: the field on the record of its launch id
+    cont = _ended_record(p, launch_id="l" * 32, continue_of={"session": "s-1"})
+    assert d._continue_failed_row(out, cont)
+    assert (p.record() or {}).get("continue_failed") == "resume-failed"
+    locks.verdict("_continue_failed_row")
+    # `judge_plan_gates`' write of its red head
+    head = d._out(out, "rev-parse", "HEAD")
+    gates = _ended_record(p, phase="plan")
+    ctx = d.ChainContext(root=out, record=d._load_record(out, BRANCH)[1], report=None, issue=7, worktree=out,
+                         dry_run=False, head=head)
+    assert d.judge_plan_gates(ctx, lambda _wt: "FAILED gates: x").status == "red"
+    assert (p.record() or {}).get("plan_gates_red") == head and p.record()["run_id"] == gates["run_id"]
+    locks.verdict("judge_plan_gates")
+
+
+def _lab_slot_changes(lab, capsys, tmp_path, monkeypatch) -> None:
+    """AC-7's lab world: a foreground local start and a remote-run hand-over."""
+    lout, ld, _lcodex, spy, _norm = lab()
+    llocks = LockRecorder(ld, lout, monkeypatch)
+    run = seam._start(ld, spy, capsys, root=lout, issue=7, phase="plan", tier=2, branch="7-seam")
+    assert run["rc"] == 0, run
+    llocks.verdict("a foreground local start")
+    with ld._review_slot_lock(lout, "7-seam"):
+        ld._record_path(lout, "7-seam").unlink()
+    script, _mark = seam._remote_script(tmp_path)
+    seam._remote(lout, script, None)
+    run = seam._start(ld, spy, capsys, root=lout, issue=7, phase="review", tier=2, branch="7-seam")
+    assert run["rc"] == 0, run
+    llocks.verdict("a remote-run start")
+
+
+def _inverted(d, out) -> None:
+    """The seeded helper: the branch lock, then START — the inversion the recorder flags."""
+    with d._review_slot_lock(out, BRANCH), d._FileLock(d._records_dir(out) / d.START_LOCK):
+        pass
+
+
+# --- AC-9: a stop takes the run its caller judged --------------------------------------------------
+
+def _live_local(p, started: int, **extra) -> tuple[dict, subprocess.Popen]:
+    worker = REAL_POPEN(["sleep", "60"], start_new_session=True)
+    rec = {"branch": BRANCH, "issue": 7, "phase": "execute", "tier": 2, "model": "gpt-6-sol", "runner": "detached",
+           "started": started, "pid": worker.pid, "pid_start": p.d._proc_start(worker.pid),
+           "run_id": os.urandom(16).hex(), **extra}
+    return rec, worker
+
+
+def test_judged_stops_refuse_a_same_second_replacement(probe):
+    """AC-9: two local runs of one phase start in one second, repair off, no `launch_id`. The
+    slot holds B. (a) The veto requeue (`owner_questions._requeue`) judged A; (b) the armed
+    handoff judged A. Each refuses: no stop, B's record kept, nothing queued. (c) The CLI stop
+    on the same slot stops B, as on the base."""
+    p = probe
+    d, out = p.d, p.out
+    now = int(time.time())
+    a, wa = _live_local(p, now)
+    b, wb = _live_local(p, now)
+    try:
+        with d._review_slot_lock(out, BRANCH):
+            d._write_record(out, BRANCH, b)
+        oq = d._owner_questions()
+        ctx = d.ChainContext(root=out, record=a, report=None, issue=7, worktree=out, dry_run=False)
+        got = oq._requeue(ctx, d, "plan", "redo the plan without the vetoed option")
+        observed = {"b_alive": d._same_process(b), "slot": (p.record() or {}).get("run_id") == b["run_id"],
+                    "queued": [e["phase"] for e in p.queued()]}
+        print("OBSERVED veto", got, observed)
+        assert observed["b_alive"] and observed["slot"], f"RED: the veto requeue stopped B, judged A — {observed}"
+        assert got is None and observed["queued"] == []
+        with pytest.raises(d.HandoffRefused):
+            d.handoff_step(out, a, {"issue": 7, "phase": "review", "tier": 2, "branch": BRANCH, "harness": "codex"})
+        assert d._same_process(b) and (p.record() or {}).get("run_id") == b["run_id"] and p.queued() == []
+        assert d._stop(out, BRANCH, force=True, keep_report=True, **_expect(d, a)) == 3  # `_stop` itself
+        assert d._same_process(b)
+        assert d.stop(out, BRANCH, force=True) == 0  # (c) the CLI: the record it reads under the lock
+        assert p.record() is None and wb.wait(timeout=20) is not None  # B got its signal
+    finally:
+        for w in (wa, wb):
+            w.kill()
+            w.wait()
+
+
+def _expect(d, rec: dict) -> dict:
+    import inspect
+    return {"expect": rec} if "expect" in inspect.signature(d._stop).parameters else {}
+
+
+# --- AC-14: an owner-answer resume is bound to the run it validated --------------------------------
+
+@pytest.mark.parametrize("slot", ["source", "replacement"])
+def test_owner_answer_resume_refuses_a_replacement_after_validation(slot, answered_session, capsys):
+    """AC-14 (plan review round 1, finding 2): repair off, an owner-answer resume validated
+    against ended A. Before `start` takes START, a foreground B on the same worktree and answer
+    commit publishes and exits without a report. The drained resume refuses (rc 3): the row
+    waits with its reason, nothing launches, B's record stays. Over A itself it still launches."""
+    from test_dispatch import _fake_command, _git as _dgit
+    q = answered_session
+    out, d = q.root, q.d
+    wt = out.with_name("waiting worktree")
+    _dgit(out, "checkout", "main")
+    _dgit(out, "worktree", "add", str(wt), "7-feature")
+    q.rec["worktree"] = str(wt)
+    d._write_record(out, q.rec["branch"], q.rec)
+    _fake_command(out, "exit 0\n")
+    check = d._answer_launch_problem
+    b = {**q.rec, "started": int(time.time()), "start_head": q.answer, "run_id": "b" * 32}
+
+    def b_publishes_after_the_check(root, entry):
+        assert check(root, entry) is None
+        if slot == "replacement":
+            with d._review_slot_lock(root, b["branch"]):
+                d._write_record(root, b["branch"], b)  # B ran and ended: no pid, no report
+        return None
+    p = pytest.MonkeyPatch()
+    p.setattr(d, "_answer_launch_problem", b_publishes_after_the_check)
+    try:
+        with d._ChainLock(out):
+            assert d._chain(out) == 0
+    finally:
+        p.undo()
+    [record] = d.records(out)
+    said = capsys.readouterr()
+    if slot == "source":
+        assert record["start_head"] == q.answer and record["pid"] > 0 and "1 started, 0 waiting" in said.out
+        return
+    observed = {"run_id": record.get("run_id"), "pid": record.get("pid"), "queue": d.queue_load(out)}
+    print("OBSERVED", observed, said.err)
+    assert "pid" not in record and record.get("run_id") == "b" * 32, f"RED: the resume launched over B — {observed}"
+    [entry] = observed["queue"]
+    assert entry.get("resume") and "no longer the branch's run" in entry.get("resume_wait", ""), entry
+
+
+# --- AC-8: no slot mutation outside the CAS (static) -----------------------------------------------
+
+import ast  # noqa: E402
+
+PROCESS = Path(__file__).resolve().parents[1] / "template" / "scripts" / "process"
+_RECORD_SOURCES = ("_record_path", "_load_record")
+# stage 2 of v2.142: C6 converts these three in stage 3 — that stage empties this set (the
+# test below fails while a listed mutator is no longer an offender, so it cannot go stale)
+_C6_STAGE_3 = frozenset({"_pending_write", "_stop_for_prompt", "forget_branch"})
+
+
+def _called(node: ast.AST, names) -> bool:
+    return any(isinstance(n, ast.Call) and (getattr(n.func, "id", None) in names or getattr(n.func, "attr", None)
+                                            in names) for n in ast.walk(node))
+
+
+def _has_lock_literal(node: ast.AST) -> bool:
+    return any(isinstance(n, ast.Constant) and n.value == ".review.lock" for n in ast.walk(node))
+
+
+def _tainted(fn: ast.AST, source) -> set[str]:
+    """Names this function binds from an expression `source` accepts, or from such a name."""
+    names: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign):
+                value, targets = n.value, n.targets
+            elif isinstance(n, (ast.AnnAssign, ast.NamedExpr)) and n.value is not None:
+                value, targets = n.value, [n.target]
+            else:
+                continue
+            if source(value) or any(isinstance(x, ast.Name) and x.id in names for x in ast.walk(value)):
+                for t in targets:
+                    for x in ast.walk(t):
+                        if isinstance(x, ast.Name) and x.id not in names:
+                            names.add(x.id)
+                            changed = True
+    return names
+
+
+def slot_mutations(source: str, filename: str = "<seed>") -> list[tuple[str, str, int]]:
+    """(rule, function, line) for each of the three rules: `_write_record` outside `_slot_cas`;
+    `.unlink(` on a path from `_record_path(`/`_load_record(` outside `_slot_cas`; a
+    `FileLock`/`_FileLock` on a `.review.lock` path outside `_review_slot_lock`."""
+    tree = ast.parse(source, filename)
+    found = []
+    for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        inner = {id(x) for f in ast.walk(fn) if f is not fn and isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 for x in ast.walk(f)}
+        records = _tainted(fn, lambda v: _called(v, _RECORD_SOURCES))
+        lock_paths = _tainted(fn, _has_lock_literal)
+        for n in ast.walk(fn):
+            if id(n) in inner or not isinstance(n, ast.Call):
+                continue
+            name = getattr(n.func, "id", None) or getattr(n.func, "attr", None)
+            if name == "_write_record" and fn.name != "_slot_cas":
+                found.append(("write", fn.name, n.lineno))
+            if name == "unlink" and isinstance(n.func, ast.Attribute) and fn.name != "_slot_cas":
+                recv = n.func.value
+                base = recv.value if isinstance(recv, ast.Subscript) else recv
+                if (isinstance(base, ast.Call) and getattr(base.func, "id", None) in _RECORD_SOURCES) or \
+                        (isinstance(base, ast.Name) and base.id in records):
+                    found.append(("unlink", fn.name, n.lineno))
+            if name in ("FileLock", "_FileLock") and fn.name != "_review_slot_lock":
+                args = [*n.args, *(k.value for k in n.keywords)]
+                if any(_has_lock_literal(a) or any(isinstance(x, ast.Name) and x.id in lock_paths for x in ast.walk(a))
+                       for a in args):
+                    found.append(("lock", fn.name, n.lineno))
+    return found
+
+
+def test_no_slot_mutation_outside_the_cas():
+    """AC-8: the static scan over `template/scripts/process/*.py`; it flags a seeded source with
+    each of its three rules."""
+    seeded = {
+        "write": "def f(root, b, rec):\n    _write_record(root, b, rec)\n",
+        "unlink": "def f(root, b):\n    found = _load_record(root, b)\n    p, rec = found\n    p.unlink()\n",
+        "lock": "def f(root, b):\n    slot = _record_path(root, b).with_suffix('.review.lock')\n"
+                "    with _FileLock(slot, nonblocking=True):\n        pass\n",
+    }
+    for rule, src in seeded.items():
+        assert [r for r, _f, _l in slot_mutations(src)] == [rule], (rule, slot_mutations(src))
+    assert slot_mutations("def _slot_cas(root, b, new):\n    _write_record(root, b, new)\n"
+                          "    _record_path(root, b).unlink()\n") == []
+    offenders = [(rule, fn, f"{path.name}:{line}") for path in sorted(PROCESS.glob("*.py"))
+                 for rule, fn, line in slot_mutations(path.read_text(encoding="utf-8"), str(path))]
+    print("OFFENDERS", offenders)
+    outside = [o for o in offenders if o[1] not in _C6_STAGE_3]
+    assert not outside, f"RED: slot mutations outside `_slot_cas` — {outside}"
+    assert {fn for _r, fn, _l in offenders} == _C6_STAGE_3, "a C6 mutator was converted: empty `_C6_STAGE_3`"
+
+
+# --- compatibility guard: records from before the run id ------------------------------------------
+
+def _as_old(p, **change) -> dict:
+    """The slot's record rewritten in the base's shape: no `run_id`."""
+    with p.d._review_slot_lock(p.out, BRANCH):
+        rec = {k: v for k, v in (p.record() or {}).items() if k != "run_id"}
+        rec.update(change)
+        p.d._write_record(p.out, BRANCH, rec)
+    return rec
+
+
+def test_records_without_run_id_keep_base_selection(probe):
+    """A record in the base's shape (no `run_id`) gets its same-second id-less report as on the
+    base, is judged and stopped by the chain (its review queued and started), and is stopped by
+    the CLI."""
+    p = probe
+    p.worker_delay(0)
+    assert p.start() == 0
+    p.wait_end(p.record(), "completed")
+    rep = p.report("pushed", None)
+    old = _as_old(p, started=rep["epoch"])
+    assert p.d.session_report(old, p.d._report.read_reports(p.out)) == rep  # the base's `epoch >= started`
+    p.worker_delay(30)
+    p.tick()
+    review = p.record()
+    assert review and review["phase"] == "review" and p.reviews() == 1, review
+    p.started.append(review)
+    _as_old(p)
+    assert p.d.stop(p.out, BRANCH, force=True) == 0 and p.record() is None

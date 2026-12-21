@@ -1422,3 +1422,17 @@ def test_foreign_same_second_report_cannot_mask_the_current_workers_block(projec
     for row in rows:
         report.append_report(p.home, row)
     assert ep.steward_held(p.home, rec) == "the worker reported blocked", f"RED: {case} masks B's block"
+
+
+def test_same_second_steward_hold_survives_start(project):
+    """[R] v2.142 guard (round 2, finding 1; green on the base): a `blocked --by steward` line in
+    the start second of a foreground execute keeps publication held — `started` is never
+    shifted (C5a is a read-time rule), so `steward_held` sees exactly the base's lines."""
+    p = project()
+    ep, report = p.mod("execute_publish"), p.mod("report")
+    rec = p.launch_worker()
+    started = int(rec["started"])
+    report.append_report(p.home, {"worker": BRANCH, "branch": BRANCH, "phase": "plan", "state": "blocked",
+                                  "by": "steward", "epoch": started, "note": "Firm hold", "model": "m", "issue": 7})
+    for run in (rec, {**rec, "run_id": "b" * 32}):  # a record from before the run id, and one with it
+        assert (ep.steward_held(p.home, run) or "").startswith("a steward hold is open"), run.get("run_id")
