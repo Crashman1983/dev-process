@@ -56,6 +56,10 @@ from pathlib import Path
 # `started`: dispatch's claim on an issue's first start under a `steering` block, published so the
 # other host's WIP count sees it before the worker's first report (never a phase's end)
 STATES = ("planned", "pushed", "review-pass", "blocked", "failed", "done", "idle", "started")
+# v2.142 (C7): an ended run whose own report is one of these is the steward's — a drained start
+# never overwrites it (`dispatch._steward_owned`), so such a line is appended under the branch's
+# slot lock (`append_report`)
+STEWARD_STATES = ("blocked", "failed")
 CLASSES = ("decision", "form", "red", "wait", "infra", "other")
 REPORTS_DIR = "process-tower"
 REPORTS_FILE = "reports.jsonl"
@@ -247,15 +251,15 @@ def write_report(root: Path, state: str, *, slot_lock: bool = True, **kw) -> dic
 
 def append_report(root: Path, record: dict, *, slot_lock: bool = True) -> None:
     """Append one finished report line (v2.135 U2: the controller re-appends the line its
-    journal holds, by invocation, when the stream no longer shows it). v2.142 (C3): a
-    `blocked` line is appended under its branch's slot lock, so a start's final slot check
-    sees it or the block lands after the start published (`slot_lock=False`: the train's
+    journal holds, by invocation, when the stream no longer shows it). v2.142 (C3, C7): a
+    line in `STEWARD_STATES` is appended under its branch's slot lock, so a start's final slot
+    check sees it or the line lands after the start published (`slot_lock=False`: the train's
     drop lines, which no slot check reads)."""
     p = reports_path(root)
     if p is None:
         raise SystemExit("report: not a git clone — nowhere shared to write")
     worker = record.get("worker")
-    if not (slot_lock and record.get("state") == "blocked" and isinstance(worker, str) and worker):
+    if not (slot_lock and record.get("state") in STEWARD_STATES and isinstance(worker, str) and worker):
         _append_report(p, record)
         return
     here = str(Path(__file__).resolve().parent)

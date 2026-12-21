@@ -1395,12 +1395,10 @@ def _merge_locally(root: Path, branch: str, default: str, other: Path | None) ->
             if not _sh(root, step):
                 return 1
         _observe_landing(root, previous, _git("rev-parse", "--verify", target), branch)
-        if _done(root, branch):  # merged is merged: a branch that cannot be deleted changes nothing
-            kept = f" {branch} stays — its dispatch record is kept (its slot is busy); the next reap retires it."
-        else:
-            kept = "" if _sh(root, ["git", "branch", "-d", branch]) else (
-                f" `git branch -d {branch}` failed — it is checked out in another worktree; "
-                f"delete it there.")
+        _done(root, branch)  # merged is merged: a branch that cannot be deleted changes nothing
+        kept = "" if _sh(root, ["git", "branch", "-d", branch]) else (
+            f" `git branch -d {branch}` failed — it is checked out in another worktree; "
+            f"delete it there.")
     print(f"finish: merged {branch} into {default} locally (the repository has no remote).{kept} {_by_hand()}")
     return 0
 
@@ -1416,18 +1414,14 @@ def _seen_green(target: str) -> bool:
     return _git("rev-parse", "HEAD") == seen[0] and _git("status", "--porcelain") == ""
 
 
-def _done(root: Path, branch: str) -> bool:
+def _done(root: Path, branch: str) -> None:
     """The worker's `done`, with the usage line as its note. A pushed merge
-    never ends in a traceback over bookkeeping. True when dispatch kept the
-    branch's record (its slot stayed busy, v2.142): the local branch then stays
-    for the next reap."""
+    never ends in a traceback over bookkeeping."""
     issue, tokens = usage(root, branch)
     print(f"finish: {tokens}")
-    kept = False
     try:
         import dispatch as _dispatch
-        # closes token windows, kills dead tmux windows, clears map
-        kept = branch in (_dispatch.forget_branch(root, branch) or set())
+        _dispatch.forget_branch(root, branch)  # closes token windows, kills dead tmux windows, clears map
     except (Exception, SystemExit) as exc:  # noqa: BLE001
         print(f"finish: merged, but dispatch cleanup for {branch} failed ({exc})", file=sys.stderr)
     try:
@@ -1440,7 +1434,6 @@ def _done(root: Path, branch: str) -> bool:
     except (Exception, SystemExit) as exc:  # noqa: BLE001
         print(f"finish: merged, but the `done` report was not written ({exc}) — "
               f"`report.py done --issue N` by hand", file=sys.stderr)
-    return kept
 
 
 def usage(root: Path, branch: str | None) -> tuple[int | None, str]:

@@ -1025,26 +1025,9 @@ def apply_host(root: Path, items: dict, *, purge_caches: bool = False) -> int:
     old process logs, optional inactive worktree caches, and unavailable macOS simulators.
     Never modifies tracked files or the git index in the main checkout."""
     rc = 0
-    local_branches = list(items.get("local_branches", []))
     if items.get("worktrees"):
         import dispatch as _dispatch  # noqa: E402, PLC0415  (sibling; one owner for the worktrees)
-        owners = {Path(e["path"]).resolve(): e["branch"] for e in _dispatch.worktree_entries(root) if e["branch"]}
         for path in items["worktrees"]:
-            branch = owners.get(Path(path).resolve())
-            # v2.142 (C6): the worktree's record goes first, else it refuses every tagged intent
-            # for its branch — only the run judged here, before the removal (CR r1 B3); a kept
-            # one keeps the worktree and the branch for the next reap (CR r1 B5)
-            if branch:
-                judged = next((r for r in _dispatch.records(root) if r.get("branch") == branch), None)
-                try:
-                    kept = branch in (_dispatch.forget_branch(root, branch, expect=judged, wait_s=0) or set())
-                except Exception as exc:  # noqa: BLE001 — host cleanup: say so, never abort
-                    print(f"tidy: {branch}'s dispatch record not cleared — {exc}")
-                    kept = True
-                if kept:
-                    print(f"tidy: kept {path} and {branch} — its dispatch record stays for the next reap")
-                    local_branches = [b for b in local_branches if b != branch]
-                    continue
             print(f"tidy: $ git worktree remove {path}")
             failed = _dispatch.remove_worktree(root, path, worktree_base(root))
             if failed:
@@ -1052,7 +1035,7 @@ def apply_host(root: Path, items: dict, *, purge_caches: bool = False) -> int:
                 rc = 1
     base_ref = worktree_base(root)
     git_env = _git_env()
-    for name in local_branches:
+    for name in items.get("local_branches", []):
         chk = subprocess.run(
             ["git", "-C", str(root), "merge-base", "--is-ancestor", f"refs/heads/{name}", base_ref],
             capture_output=True, text=True, env=git_env,

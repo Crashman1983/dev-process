@@ -1449,12 +1449,12 @@ def test_orphan_reap_keeps_replacement_published_after_candidate_scan(reap_world
 
 # --- code review r1, blocker 1: a steward's block never lands between the final check and the spawn
 
-def test_steward_block_after_the_final_slot_check_waits_for_the_publication(probe):
-    """CR r1 B1: a drained execute row over A's ended, silent record passes its final slot check
-    under the branch lock; right then the steward runs `report.py blocked --by steward`. The
-    line is appended under the same lock: it is not in the stream when B's record is published
-    (the start saw the slot as it was, or the block comes after B), and once it lands in B's
-    start second `steward_held` holds B's publication."""
+def _steward_line_after_the_final_slot_check(probe, state: str) -> dict:
+    """CR r1 B1 / r2 B1: a drained execute row over A's ended, silent record passes its final
+    slot check under the branch lock; right then the steward runs `report.py <state> --by
+    steward` (a state C7 protects). The line is appended under the same lock: it is not in the
+    stream when B's record is published (the start saw the slot as it was, or the line comes
+    after B). Returns B's record."""
     p = probe
     d, out = p.d, p.out
     _ended_silent(p)
@@ -1464,8 +1464,9 @@ def test_steward_block_after_the_final_slot_check_waits_for_the_publication(prob
     steward: dict = {}
 
     def steward_blocks():
-        steward["cli"] = _report_cli(out, {}, "blocked", "--by", "steward", "--worker", BRANCH, "--issue", "7",
-                                     "--class", "other", "--note", "steward: hold this branch")
+        cls = ("--class", "other") if state == "blocked" else ()
+        steward["cli"] = _report_cli(out, {}, state, "--by", "steward", "--worker", BRANCH, "--issue", "7",
+                                     *cls, "--note", "steward: hold this branch")
 
     def checked(root, branch, admitted):
         why = real_check(root, branch, admitted)
@@ -1487,12 +1488,26 @@ def test_steward_block_after_the_final_slot_check_waits_for_the_publication(prob
     assert steward["cli"].returncode == 0, steward["cli"].stderr
     print("OBSERVED", steward.get("at_publish"))
     assert steward.get("at_publish") == [], \
-        f"RED: the steward's block was appended inside the start's final lock section — {steward.get('at_publish')}"
+        f"RED: the steward's {state} was appended inside the start's final lock section — {steward.get('at_publish')}"
     b = p.record()
     p.started.append(b)
     p.mp.undo()
+    return b
+
+
+def test_steward_block_after_the_final_slot_check_waits_for_the_publication(probe):
+    """CR r1 B1: the `blocked` case; once the line lands in B's start second, `steward_held`
+    holds B's publication."""
+    b = _steward_line_after_the_final_slot_check(probe, "blocked")
+    out = probe.out
     import execute_publish  # noqa: PLC0415 — the rendered sibling, on sys.path through dispatch
     assert execute_publish.steward_held(out, b), "the steward's block in B's start second does not hold B"
+
+
+def test_steward_failed_after_the_final_slot_check_waits_for_the_publication(probe):
+    """CR r2 B1: the `failed` case — C7 protects a `failed` as it does a `blocked`, so the line
+    takes the same branch lock."""
+    _steward_line_after_the_final_slot_check(probe, "failed")
 
 
 # --- code review r1, blocker 2: a launch nothing admitted fails closed -----------------------------
