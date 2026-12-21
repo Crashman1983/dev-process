@@ -4254,7 +4254,8 @@ class LaunchSpec:
                  probe: Callable[[Path], object] | None = None,
                  admission: Callable[[list[str]], str | None] = runnable,
                  launcher: str | None = None,
-                 session_id: str | None = None):
+                 session_id: str | None = None,
+                 admitted: "SlotAdmission | None" = None):
         self.phase = phase
         self.issue = issue
         self.branch = branch
@@ -4283,6 +4284,7 @@ class LaunchSpec:
         self.admission = admission  # checked by `_start` before the dry run
         self.launcher = launcher
         self.session_id = session_id
+        self.admitted = admitted  # v2.142 (C3): the slot as admitted, rechecked under the branch lock
 
 
 def _probe_step(spec: LaunchSpec) -> LaunchSpec | LaunchRefusal:
@@ -4335,6 +4337,14 @@ def launch(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
     want, got = _launch_order(spec), tuple(name for name, _hook in spec.hooks)
     if got != want:
         raise ValueError(f"launch: the hooks {list(got)} are not this arm's {list(want)}")
+    try:
+        return _launch_arm(root, spec)
+    except _SlotChanged as exc:  # v2.142 (C3): the slot moved since admission — nothing spawned or written
+        print(str(exc), file=sys.stderr)
+        return 3
+
+
+def _launch_arm(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
     if spec.remote:
         _launch_fields(spec)
         return _launch_remote_tmux(root, spec) if spec.runner == "tmux" else _launch_remote_run(root, spec)
@@ -4347,6 +4357,22 @@ def launch(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
     return _launch_supervised(root, step) if step.supervised else _launch_local(root, step)
 
 
+def _publish_slot(root: Path, spec: LaunchSpec) -> bool:
+    """C3: the started run's record, written only over the slot as admitted (or an empty one).
+    Under the lock `_fallback_launch` holds no current writer can move it; if one did, the
+    spawned run stays unrecorded and visible (rc 1), never over another run."""
+    admitted = spec.admitted
+    if admitted is None:  # a spec no start admitted: the base's write, whatever the slot holds
+        ok = _slot_cas(root, spec.branch, {}, spec.rec, absent_ok=True, same=lambda _a, _b: True)
+    else:
+        ok = _slot_cas(root, spec.branch, admitted.resume_source or admitted.expect, spec.rec, absent_ok=True)
+    if ok:
+        return True
+    print(f"dispatch: {spec.branch} — the branch slot changed while {spec.phase} started; its record was not "
+          f"written over the run now there (log {spec.rec.get('log') or spec.log})", file=sys.stderr)
+    return False
+
+
 def _launch_remote_tmux(root: Path, spec: LaunchSpec) -> int:
     # some hand-over CLIs refuse to start without a terminal (observed
     # downstream: a cloud-session start exited at once when detached) —
@@ -4356,17 +4382,18 @@ def _launch_remote_tmux(root: Path, spec: LaunchSpec) -> int:
     window = ("remote-" + branch.replace("/", "-").replace(".", "-"))[:40]
     log = _records_dir(root) / f"{branch.replace('/', '__')}-{phase}-{_dt.datetime.now():%Y%m%d-%H%M%S}.log"
     exit_file = log.with_suffix(".exit")
-    with _fallback_launch(root, rec, None):
+    with _fallback_launch(root, rec, None, spec.admitted):  # C3: spawn and record in one lock section
         _spawn_mark()  # from here a failure cannot prove that nothing started
         window_id, why = _tmux_start(session, window, root, spec.argv, spec.extra, log, exit_file=exit_file)
-    if window_id is None:
-        print(f"dispatch: remote start failed: {why}", file=sys.stderr)
-        return 1
-    spec.observe(root, rec, head=spec.remote_head)
-    rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window,
-                "log": str(log), "exit_file": str(exit_file)})
-    _launch_handle(spec, window_id)
-    _write_record(root, branch, rec)
+        if window_id is None:
+            print(f"dispatch: remote start failed: {why}", file=sys.stderr)
+            return 1
+        spec.observe(root, rec, head=spec.remote_head)
+        rec.update({"tmux_window": window_id, "tmux_session": session, "tmux_name": window,
+                    "log": str(log), "exit_file": str(exit_file)})
+        _launch_handle(spec, window_id)
+        if not _publish_slot(root, spec):
+            return 1
     _remember_issue(root, spec.issue, branch)
     if spec.claim:
         _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model,
@@ -4379,21 +4406,22 @@ def _launch_remote_tmux(root: Path, spec: LaunchSpec) -> int:
 
 def _launch_remote_run(root: Path, spec: LaunchSpec) -> int:
     rec, branch, phase = spec.rec, spec.branch, spec.phase
-    try:
-        with _fallback_launch(root, rec, None):
+    with _fallback_launch(root, rec, None, spec.admitted):  # C3: spawn and record in one lock section
+        try:
             _spawn_mark()  # a hand-over that timed out or failed may still have started the session
             r = subprocess.run(spec.argv, cwd=root, capture_output=True, text=True, timeout=300,
                                env=git_environment(_worker_env(spec.extra)))
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"dispatch: remote start failed: {exc}", file=sys.stderr)
-        return 1
-    if r.returncode != 0:
-        print(f"dispatch: remote start command exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}",
-              file=sys.stderr)
-        return 1
-    spec.observe(root, rec, head=spec.remote_head)
-    rec["handover"] = r.stdout.strip()[-400:]  # no handle: the output is a message, not an id
-    _write_record(root, branch, rec)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"dispatch: remote start failed: {exc}", file=sys.stderr)
+            return 1
+        if r.returncode != 0:
+            print(f"dispatch: remote start command exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}",
+                  file=sys.stderr)
+            return 1
+        spec.observe(root, rec, head=spec.remote_head)
+        rec["handover"] = r.stdout.strip()[-400:]  # no handle: the output is a message, not an id
+        if not _publish_slot(root, spec):
+            return 1
     _remember_issue(root, spec.issue, branch)
     if spec.claim:
         _publish_claim(root, issue=spec.issue, branch=branch, track=spec.track, model=spec.model,
@@ -4413,7 +4441,7 @@ def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
         if isinstance(step, LaunchRefusal):
             return step
         spec = step
-        with _fallback_launch(root, rec, spec.fallback):
+        with _fallback_launch(root, rec, spec.fallback, spec.admitted):
             _spawn_mark()  # the supervisor may own a worker even when the launch then fails
             minutes = (spec.policy.get("review_timeout_minutes", 15) if phase == "review"
                        else spec.policy.get("timeout_minutes", 120))
@@ -4423,7 +4451,8 @@ def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
                                         **({"bind": spec.bind} if getattr(spec, "bind", None) else {})))
             rec["log"] = str(Path(rec["evidence"]) / "stdout.log")
             _launch_handle(spec, rec["invocation"])
-            _write_record(root, branch, rec)
+            if not _publish_slot(root, spec):
+                return 1
             _remember_issue(root, issue, branch)
             if spec.claim and not spec.fallback:
                 _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model,
@@ -4435,7 +4464,7 @@ def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         if rec.get("schema") and "pid" not in rec:  # nothing started: no bundle or scratch stays behind
             shutil.rmtree(Path(rec["schema"]).parent, ignore_errors=True)
-        if isinstance(exc, _LaunchVetoed):
+        if isinstance(exc, (_LaunchVetoed, _SlotChanged)):
             raise
         print(f"dispatch: {rec['harness']} launch refused — {exc}", file=sys.stderr)
         return 3
@@ -4448,7 +4477,7 @@ def _launch_supervised(root: Path, spec: LaunchSpec) -> int | LaunchRefusal:
 def _launch_local(root: Path, spec: LaunchSpec) -> int:
     rec, branch, phase, issue, log, wt, argv = (spec.rec, spec.branch, spec.phase, spec.issue, spec.log,
                                                 spec.worktree, spec.argv)
-    with _fallback_launch(root, rec, spec.fallback):
+    with _fallback_launch(root, rec, spec.fallback, spec.admitted):
         if spec.runner == "tmux":
             session = str(spec.policy.get("tmux_session") or "workers")
             window = branch.replace("/", "-").replace(".", "-")[:40]
@@ -4484,7 +4513,8 @@ def _launch_local(root: Path, spec: LaunchSpec) -> int:
         if prior and prior.get("grant_file") != rec.get("grant_file"):
             drop_grant_file(prior)
         _launch_handle(spec, rec.get("tmux_window") or rec.get("pid"))
-        _write_record(root, branch, rec)
+        if not _publish_slot(root, spec):
+            return 1
         _remember_issue(root, issue, branch)
     if spec.claim:
         _publish_claim(root, issue=issue, branch=branch, track=spec.track, model=spec.model,
@@ -4517,7 +4547,8 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
           _queued_intent: bool = False, _resume: dict | None = None, _launch_id: str | None = None,
           author_session: dict | None = None, continue_of: dict | None = None,
           carry: dict | None = None, model: str | None = None, effort: str | None = None,
-          _repair_flag: str | None = None, _repair_plan_path: str | None = None) -> int:
+          _repair_flag: str | None = None, _repair_plan_path: str | None = None,
+          _drained: bool = False, _resume_source: dict | None = None) -> int:
     """Serialize real starts through worker record publication.
 
     The first-start WIP network prefetch remains outside the lock.
@@ -4535,6 +4566,10 @@ def start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str |
         kw["_queued_intent"] = True
     if _resume is not None:
         kw["_resume"] = _resume
+    if _drained:  # v2.142 (C7): the drain's start, refused over a run the steward owns
+        kw["_drained"] = True
+    if _resume_source is not None:  # C7: the ended source the drain validated an owner-answer resume against
+        kw["_resume_source"] = _resume_source
     if _launch_id is not None:
         kw["_launch_id"] = _launch_id
     if _repair_flag == "repair_plan":  # stream R: the drain's plan-fix mark, written to the record
@@ -4575,7 +4610,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
            _launch_id: str | None = None, author_session: dict | None = None,
            continue_of: dict | None = None, carry: dict | None = None,
            override_model: str | None = None, override_effort: str | None = None,
-           _repair_flag: str | None = None, _repair_plan_path: str | None = None) -> int:
+           _repair_flag: str | None = None, _repair_plan_path: str | None = None,
+           _drained: bool = False, _resume_source: dict | None = None) -> int:
     # every argument, for one re-route after a refused provider probe (`route_review`)
     again = {k: v for k, v in locals().items() if k not in ("root", "route_exclude", "route_skips")}
     phase, warm = _normalize_phase_warm(phase, warm)
@@ -4929,6 +4965,22 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
     if any(r["branch"] == branch for r in live):
         print(f"dispatch: {branch} already has a live session — stop it first", file=sys.stderr)
         return 3
+    # v2.142 (C3, C3a): the slot and its occupant's own report as admitted, rechecked under the
+    # branch lock before the spawn; C7: a drained start never overwrites a run the steward owns
+    admitted = None
+    if not dry_run:
+        occupant = next((r for r in all_records if r.get("branch") == branch), None)
+        admitted = SlotAdmission(occupant, _own_report_now(root, occupant) if occupant else None,
+                                 drained=_drained, resume_source=_resume_source)
+        why = None
+        if _resume_source is not None and not (occupant and _same_run(occupant, _resume_source, _same_source)):
+            why = (f"dispatch: not starting — the owner-answer resume's source on {branch} is no longer the "
+                   f"branch's run ({_run_name(occupant)})")
+        elif _drained and _resume_source is None and occupant is not None:
+            why = _steward_owned(branch, occupant, admitted.report)
+        if why:
+            print(why, file=sys.stderr)
+            return 3
     # a remote phase puts its load on another host: neither this host's cap nor its lanes apply
     # a session whose phase is over (its own final report) holds no slot; one
     # that cannot be told (None) does
@@ -5263,11 +5315,18 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
                         with _review_slot_lock(root, branch):
                             prior = _read_optional_json(_record_path(root, branch))
                             protected = _unhanded_review(prior)
-                            if not protected:
+                            # v2.142 (C3a, C7): the refusal record only over the slot as admitted
+                            moved = None if protected or admitted is None else _slot_refusal(root, branch, admitted)
+                            if moved:
+                                protected = True  # no re-route either: the next tick admits the slot anew
+                                print(moved, file=sys.stderr)
+                            elif not protected:
                                 row = _record_review_unavailable(root, rec, str(exc), exc.cause)
-                                _write_record(root, branch, rec)
+                                if not _slot_cas(root, branch, prior if isinstance(prior, dict) else None, rec,
+                                                 absent_ok=True):
+                                    raise ValueError(f"the branch slot of {branch} changed under the lock")
                                 offered = True
-                        if protected:
+                        if protected and not moved:
                             print("dispatch: existing supervised review evidence kept — hand it off first",
                                   file=sys.stderr)
                 except (ValueError, OSError, _review.GitReadError) as error:
@@ -5399,7 +5458,8 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         return refused(launch(root, LaunchSpec(
             phase=phase, issue=issue, branch=branch, runner=runner, remote=True, supervised=supervised, argv=argv,
             extra=extra, model=model, label=label, policy=policy, rec=rec, claim=claim, track=track,
-            remote_head=remote_head, observe=remember_review_start, admission=admission, launcher=launcher)))
+            remote_head=remote_head, observe=remember_review_start, admission=admission, launcher=launcher,
+            admitted=admitted)))
 
     # the pre-launch steps (`_PRE_LAUNCH_ORDER`): closures over this start's locals; what a later
     # step or the arm reads travels on the spec (worktree, argv, extra, rec, log)
@@ -5641,7 +5701,7 @@ def _start(root: Path, *, issue: int, phase: str, tier: int | None, branch: str 
         harness=("codex" if codex else "antigravity") if supervised else None, claim=claim, track=track,
         fallback=_fallback, observe=remember_review_start, review_path=review_path if observe_review else None,
         prior_records=all_records, resume=_resume is not None, probe=probe, admission=admission,
-        launcher=launcher, session_id=session_id)))
+        launcher=launcher, session_id=session_id, admitted=admitted)))
 
 
 def policy_details(root: Path, policy: dict, cell_key: str, cell: Cell, *, tier: int | None, cls: str | None,
@@ -5880,20 +5940,164 @@ def _unhanded_review(rec: object) -> bool:
     return True
 
 
-def _review_slot_lock(root: Path, branch: str) -> _FileLock:
+_SLOT_HELD = threading.local()
+
+
+def _slots_held() -> dict[str, int]:
+    held = getattr(_SLOT_HELD, "paths", None)
+    if held is None:
+        held = _SLOT_HELD.paths = {}
+    return held
+
+
+class _SlotLock:
+    """v2.142 (C3): the branch lock, reentrant within one thread — `FileLock` is not, and
+    `_slot_cas` runs inside sections that already hold it. A nested entry for a held path
+    counts and yields; other threads and processes still wait on the file lock."""
+
+    def __init__(self, path: Path, *, nonblocking: bool = False):
+        self.path, self.nonblocking, self._inner = path, nonblocking, None
+
+    def __enter__(self):
+        held, key = _slots_held(), str(self.path)
+        if held.get(key):
+            held[key] += 1
+            return self
+        inner = _FileLock(self.path, nonblocking=self.nonblocking)
+        inner.__enter__()
+        self._inner = inner
+        held[key] = 1
+        return self
+
+    def __exit__(self, *exc):
+        held, key = _slots_held(), str(self.path)
+        held[key] -= 1
+        if held[key]:
+            return False
+        del held[key]
+        inner, self._inner = self._inner, None
+        return inner.__exit__(*exc) if inner is not None else False
+
+
+def _slot_lock_path(root: Path, branch: str) -> Path:
+    return _record_path(root, branch).with_suffix(".review.lock")
+
+
+def _review_slot_lock(root: Path, branch: str) -> _SlotLock:
     # Stop can revoke a fallback while START_LOCK is held for network operations.
-    return _FileLock(_record_path(root, branch).with_suffix(".review.lock"))
+    return _SlotLock(_slot_lock_path(root, branch))
+
+
+def _review_slot_try(root: Path, branch: str) -> _SlotLock:
+    """The branch lock taken non-blocking: `BlockingIOError` when another thread or process
+    holds it (C3). Its own helper: tests wrap `_review_slot_lock` with two arguments."""
+    return _SlotLock(_slot_lock_path(root, branch), nonblocking=True)
+
+
+def _slot_held(root: Path, branch: str) -> bool:
+    return bool(_slots_held().get(str(_slot_lock_path(root, branch))))
+
+
+def _slot_cas(root: Path, branch: str, expect: dict | None, new: dict | None, *, absent_ok: bool = False,
+              same: Callable[[dict, dict], bool] | None = None) -> bool:
+    """v2.142 (C3): the one writer and unlinker of a branch record, under the branch lock. It
+    acts only when the slot holds `expect`'s run (`same`, default `_same_run` over
+    `_legacy_same`), or is empty with `absent_ok` or with no expectation; then it writes `new`,
+    or unlinks the record when `new` is None, and returns True. Otherwise nothing changes."""
+    same = same or (lambda a, b: _same_run(a, b, _legacy_same))
+    lock = contextlib.nullcontext() if _slot_held(root, branch) else _review_slot_lock(root, branch)
+    with lock:
+        path = _record_path(root, branch)
+        try:
+            current = _read_optional_json(path)
+        except (OSError, ValueError):
+            return False
+        if current is _ABSENT_JSON:
+            if not (absent_ok or expect is None):
+                return False
+        elif not isinstance(current, dict) or expect is None or not same(expect, current):
+            return False
+        if new is None:
+            path.unlink(missing_ok=True)
+        else:
+            _write_record(root, branch, new)
+        return True
+
+
+class _SlotChanged(ValueError):
+    """v2.142 (C3/C3a/C7): the branch slot is not as the start admitted it — rc 3, nothing
+    spawned and no record written."""
+
+
+def _run_name(rec: dict | None) -> str:
+    if not isinstance(rec, dict):
+        return "empty"
+    return str(rec.get("run_id") or f"started {rec.get('started')}")
+
+
+def _own_report_now(root: Path, rec: dict) -> dict | None:
+    """A record's newest own report, the train's lines left out — as `handoff` and
+    `_emit_once_blocked` read it (C3a, C7)."""
+    import tower  # noqa: PLC0415
+    return session_report(rec, [r for r in _report.read_reports(root) if not tower._train_written(r)])
+
+
+def _steward_owned(branch: str, rec: dict, rep: dict | None) -> str | None:
+    """C7: an ended record whose own report is `blocked` or `failed` is the steward's — a
+    drained start does not overwrite it."""
+    ended = (not rec.get("alive") and rec.get("state") not in ("live", "unknown", "remote")
+             and not rec.get("remote") and not rec.get("launch_refusal"))
+    state = (rep or {}).get("state")
+    if ended and state in ("blocked", "failed"):
+        return (f"dispatch: not starting — {branch} holds an ended run ({_run_name(rec)}) whose {state} report "
+                f"is the steward's; dispatch.py stop {branch} releases it")
+    return None
+
+
+class SlotAdmission(NamedTuple):
+    """What a start admitted in the branch slot (C3, C3a, C7): the record (None: empty), its
+    newest own report, whether the drain starts it, and an owner-answer resume's source."""
+    expect: dict | None
+    report: dict | None
+    drained: bool = False
+    resume_source: dict | None = None
+
+
+def _slot_refusal(root: Path, branch: str, admitted: SlotAdmission) -> str | None:
+    """Under the branch lock, right before a spawn or a record write: is the slot as admitted?
+    The record (`_same_run` over `_legacy_same`, or an empty slot), its own report (C3a), a
+    drained start's steward rule (C7) and a resume's bound source (C7). A reason refuses."""
+    try:
+        raw = _read_optional_json(_record_path(root, branch))
+        if raw is not _ABSENT_JSON and not isinstance(raw, dict):
+            raise ValueError("not a record")
+    except (OSError, ValueError) as exc:
+        return f"dispatch: not starting — {branch} dispatch record unknown: {exc}"
+    current = None if raw is _ABSENT_JSON else _probe_liveness(dict(raw))
+    changed = f"dispatch: not starting — the branch slot of {branch} changed since admission"
+    if admitted.resume_source is not None:
+        if current is None or not _same_run(current, admitted.resume_source, _same_source):
+            return (f"dispatch: not starting — the owner-answer resume's source on {branch} is no longer the "
+                    f"branch's run ({_run_name(current)})")
+    elif current is not None and (admitted.expect is None or not _same_run(admitted.expect, current, _legacy_same)):
+        return f"{changed} ({_run_name(current)})"
+    if current is None:
+        return None
+    rep = _own_report_now(root, current)
+    if rep != admitted.report:
+        return f"{changed} ({_run_name(current)}: its own report is now {(rep or {}).get('state') or 'none'})"
+    if admitted.drained and admitted.resume_source is None:
+        return _steward_owned(branch, current, rep)
+    return None
 
 
 @contextlib.contextmanager
-def _fallback_launch(root: Path, rec: dict, intent: dict | None):
-    """The spawn under the branch lock when it must be rechecked there: a fallback's own
-    invocation, and (U1.3, armed) a bound successor's owner veto — `veto()` commits under
-    the same lock, so a veto that landed after the drain's gate stops the launch here."""
+def _fallback_launch(root: Path, rec: dict, intent: dict | None, admitted: SlotAdmission | None = None):
+    """The spawn under the branch lock (v2.142, C3: always): the slot as admitted
+    (`_slot_refusal`, raising `_SlotChanged`), a fallback's own invocation, and (U1.3, armed)
+    a bound successor's owner veto — `veto()` commits under the same lock, so a veto that
+    landed after the drain's gate stops the launch here."""
     check = _LAUNCH_CHECK.get()
-    if intent is None and check is None:
-        yield
-        return
     branch = rec["branch"]
     with _review_slot_lock(root, branch):
         if intent is not None:
@@ -5904,6 +6108,9 @@ def _fallback_launch(root: Path, rec: dict, intent: dict | None):
         if check is not None and (why := check(rec)):  # the record as selected: its harness and route
             drop_grant_file(rec)
             raise _LaunchVetoed(why)
+        if admitted is not None and (why := _slot_refusal(root, branch, admitted)):
+            drop_grant_file(rec)
+            raise _SlotChanged(why)
         yield
 
 
@@ -6682,12 +6889,14 @@ def _phase_over_by_report(root: Path, rec: dict) -> bool:
         return False
 
 
-def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False) -> int:
+def stop(root: Path, branch: str, *, force: bool, keep_report: bool = False, expect: dict | None = None) -> int:
     with _review_slot_lock(root, branch):
-        return _stop(root, branch, force=force, keep_report=keep_report)
+        return _stop(root, branch, force=force, keep_report=keep_report, expect=expect)
 
 
-def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
+def _stop(root: Path, branch: str, *, force: bool, keep_report: bool, expect: dict | None = None) -> int:
+    """v2.142 (C4): with `expect`, only that run is stopped (`_same_run` over `_same_source`);
+    every unlink goes through `_slot_cas` against the record as read."""
     try:
         found = _load_record(root, branch)
     except (OSError, ValueError) as exc:
@@ -6698,9 +6907,21 @@ def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
     if found is None:
         print(f"dispatch: {branch} was not started by this tool — stop only what you started", file=sys.stderr)
         return 2
-    p, rec = found
+    _p, rec = found
+    if expect is not None and not _same_run(expect, rec, _same_source):
+        print(f"dispatch: {branch} holds another run than the one judged — not stopped", file=sys.stderr)
+        return 3
+    as_read = dict(rec)  # before the defect repair below changes `rec`
+
+    def release() -> bool:
+        if _slot_cas(root, branch, as_read, None):
+            return True
+        print(f"dispatch: {branch} — the slot was replaced during the stop; the record now there is kept",
+              file=sys.stderr)
+        return False
     if rec.get("launch_refusal"):
-        p.unlink()
+        if not release():
+            return 3
         print(f"dispatch: cleared the launch refusal for {branch}")
         return 0
     if supervised_run(rec):
@@ -6721,14 +6942,16 @@ def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
             _exit_hold(root, rec, codex_run, dry_run=False)
         except Exception:  # noqa: BLE001 — visibility only: never changes the stop
             pass
-        p.unlink()
+        if not release():
+            return 3
         print(f"dispatch: stopped {branch}; the run's receipts stay in {rec['evidence']}")
         return 0
     if rec["state"] == "remote":
         if rec.get("tmux_window"):
             _tmux("kill-window", "-t", rec["tmux_window"])
+        if not release():
+            return 3
         print(f"dispatch: {branch} runs on another host — stop it there; record removed here")
-        p.unlink()
         return 0
     if rec.get("defect"):
         # Repair only a known contradiction; an unqueryable tmux stays unknown.
@@ -6745,9 +6968,10 @@ def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
     if rec["state"] != "live":
         if rec.get("tmux_window") and rec["state"] == "dead":
             _tmux("kill-window", "-t", rec["tmux_window"])
+        if not release():
+            return 3
         print(f"dispatch: {branch} is {rec['state']} — record removed")
         drop_grant_file(rec)
-        p.unlink()
         return 0
     wt = Path(rec["worktree"]) if rec.get("worktree") else None  # Path("") would be the cwd
     dirty = _out(wt, "status", "--porcelain") if wt is not None and wt.is_dir() else ""
@@ -6794,7 +7018,8 @@ def _stop(root: Path, branch: str, *, force: bool, keep_report: bool) -> int:
         if _report.publish_if_steered(root) is False:  # the other host would count it until a sync
             print(f"dispatch: {branch}'s idle is written but not published", file=sys.stderr)
     drop_grant_file(rec)
-    p.unlink()
+    if not release():
+        return 3
     print(f"dispatch: stopped {branch}")
     return 0
 
@@ -7527,7 +7752,12 @@ def drain(root: Path, queued_starts: bool = False) -> int:
     return rc
 
 
+_ANSWER_SOURCE: ContextVar[dict | None] = ContextVar("dispatch_answer_source", default=None)
+
+
 def _answer_launch_problem(root: Path, entry: dict) -> str | None:
+    """None when the owner-answer resume may launch. The ended record it validated goes to the
+    drain's holder (`_ANSWER_SOURCE`): v2.142 (C7) binds the resume to exactly that run."""
     import tower
 
     branch, resume = entry["branch"], entry["resume"]
@@ -7553,6 +7783,8 @@ def _answer_launch_problem(root: Path, entry: dict) -> str | None:
             return "answer commit changed"
     except (OSError, ValueError, process_git.GitReadError, subprocess.TimeoutExpired) as exc:
         return str(exc)
+    if (holder := _ANSWER_SOURCE.get()) is not None:
+        holder["source"] = dict(loaded[1])
     return None
 
 
@@ -7619,9 +7851,16 @@ def _drain(root: Path, queued_starts: bool) -> int:
                 # first: an `attempt` is recovered or held before any check below can drop or
                 # replace the entry (a transient report fetch never erases launch evidence)
                 continue
-            if e.get("resume") and (why := _answer_launch_problem(root, e)):
-                _drop_answer_resume(root, entries, e, why)
-                continue
+            answer_source: dict = {}
+            if e.get("resume"):
+                held = _ANSWER_SOURCE.set(answer_source)
+                try:
+                    why = _answer_launch_problem(root, e)
+                finally:
+                    _ANSWER_SOURCE.reset(held)
+                if why:
+                    _drop_answer_resume(root, entries, e, why)
+                    continue
             if e.get("lens") and e.get("branch") and lens_changed(root, e["branch"], e["lens"]):
                 # the plan moved since the first lens passed: this lens would read another plan —
                 # replaced, in this same save, by a plain plan review of the new text
@@ -7655,6 +7894,8 @@ def _drain(root: Path, queued_starts: bool) -> int:
                                warm=bool(e.get("warm")), fix=bool(e.get("fix")),
                                brief=e.get("brief"), refs=e.get("refs") or (), net=net,
                                lens=e.get("lens"), **({"_resume": e["resume"]} if "resume" in e else {}),
+                               _drained=True,
+                               **({"_resume_source": answer_source["source"]} if "source" in answer_source else {}),
                                **({"_launch_id": e["launch_id"]} if bound else {}),
                                **({"_repair_flag": "repair_plan", "_repair_plan_path": e.get("repair_plan_path")}
                                   if bound and e.get("repair_flag") == "repair_plan" else {}),
@@ -10217,16 +10458,16 @@ def _continue_failed_row(root: Path, rec: dict) -> bool:
     lid, cont = rec.get("launch_id"), rec.get("continue_of")
     if not (lid and isinstance(cont, dict)):
         return False
-    slot = _record_path(root, str(rec.get("branch") or "")).with_suffix(".review.lock")
+    branch = str(rec.get("branch") or "")
     try:
         # the order `start` takes them in (start lock, then the slot in `_fallback_launch`)
-        with _FileLock(_records_dir(root) / START_LOCK, nonblocking=True), _FileLock(slot, nonblocking=True):
+        with _FileLock(_records_dir(root) / START_LOCK, nonblocking=True), _review_slot_try(root, branch):
             if any(r.get("kind") == "launch" and r.get("launch_id") == lid and r.get("cohort") == "resume-failed"
                    for r in continue_rows(root)):
                 return False
-            on_disk = _read_optional_json(_record_path(root, str(rec.get("branch") or "")))
+            on_disk = _read_optional_json(_record_path(root, branch))
             if isinstance(on_disk, dict) and on_disk.get("launch_id") == lid:  # the record says it too
-                _write_record(root, rec["branch"], {**on_disk, "continue_failed": "resume-failed"})
+                _slot_cas(root, branch, on_disk, {**on_disk, "continue_failed": "resume-failed"})
             _continue_append(root, {"kind": "launch", "cohort": "resume-failed", "reason": "resume-failed",
                                     "session": cont.get("session"), "issue": rec.get("issue"),
                                     "branch": rec.get("branch"), "launch_id": lid})
@@ -12730,19 +12971,22 @@ def judge_plan_gates(ctx: ChainContext, run_gate) -> GateResult:
     print(f"dispatch: {branch} reported planned, but the gates are red on its plan — {red}; "
           f"no execute queued: the plan session fixes its plan (`dispatch.py say {branch} …`) "
           "or the steward decides", file=sys.stderr)
-    try:
-        with _strict_record_reads():
-            current = _load_record(root, branch)
-    except (OSError, ValueError):
-        current = None
-    if red.startswith("FAILED gates:"):
+    if not red.startswith("FAILED gates:"):
+        return GateResult("unjudged", red)
+    same = partial(_chain_identity_matches, remote=False)
+    with _review_slot_lock(root, branch):  # v2.142 (C6): load, compare and write as one step — chain → branch
+        try:
+            with _strict_record_reads():
+                current = _load_record(root, branch)
+        except (OSError, ValueError):
+            current = None
         if (head and current is not None and not current[1].get("remote") and current[1].get("state") != "unknown"
-                and _same_run(rec, current[1], legacy=partial(_chain_identity_matches, remote=False))
+                and _same_run(rec, current[1], legacy=same)
                 and _out(wt, "rev-parse", "HEAD") == head):
             kept = {k: v for k, v in current[1].items() if k != "state"}
-            _write_record(root, branch, {**kept, "plan_gates_red": head, "plan_gates_reason": red})
-        return GateResult("red", red)
-    return GateResult("unjudged", red)
+            _slot_cas(root, branch, kept, {**kept, "plan_gates_red": head, "plan_gates_reason": red},
+                      same=lambda a, b: _same_run(a, b, legacy=same))
+    return GateResult("red", red)
 
 
 def _plan_gate_history(root: Path, issue: int | None) -> Path:
@@ -13138,7 +13382,7 @@ def _chain_stop(state: ChainProgress) -> ChainProgress | None:
         return _plan_fix_unreviewed(state, "`autopilot.repair` is off, so its plan review cannot carry the "
                                            "binding to the blocked plan")
     with _strict_record_reads():
-        rc = stop(ctx.root, ctx.record["branch"], force=False, keep_report=True)
+        rc = stop(ctx.root, ctx.record["branch"], force=False, keep_report=True, expect=ctx.record)
     return state if rc == 0 else None
 
 
@@ -13695,7 +13939,7 @@ def _handoff_locked(root: Path, rec: dict, successor: dict | None, *, retire: bo
                 added = queue_load(root)[-1]
         staged = _offer_stage(root, rec, offer_tip) if offer_tip and retire else None
         if retire:
-            rc = _stop(root, branch, force=False, keep_report=True)
+            rc = _stop(root, branch, force=False, keep_report=True, expect=found[1])
             if rc != 0:
                 if added is not None:  # roll back: no successor without its retired source
                     _queue_save(root, [e for e in queue_load(root) if e != added])
